@@ -1,0 +1,56 @@
+"""ALSA PCM: finding a card by name, opening a PCM at exact parameters, the
+recovery budget, the capture clock, and a capture stream read as bytes.
+
+An I/O library. It links libasound from the C toolchain's sysroot and carries
+no run-time library: a process built on it loads the libasound of the machine
+it runs on. Its tests run on the pinned library and configuration that
+alsa_rust_test supplies.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "alsa_pcm",
+    srcs = [
+        "src/capture.rs",
+        "src/clock.rs",
+        "src/lib.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@brenn_voice_crates//:alsa",
+        "@brenn_voice_crates//:libc",
+        "@brenn_voice_crates//:log",
+    ],
+)
+
+alsa_rust_test(
+    name = "alsa_pcm_test",
+    size = "small",
+    crate = ":alsa_pcm",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+# Built by the gate and never run. It is the one link here that resolves
+# libasound from the sysroot and from nowhere else, as a process built on this
+# library does: the tests' link also names the pinned run-time library, so a
+# broken sysroot link would not show in them. Deleted when the first process
+# that links //io/alsa_pcm is in the gate.
+rust_binary(
+    name = "link_check",
+    srcs = ["link_check.rs"],
+    edition = "2024",
+    deps = [":alsa_pcm"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":alsa_pcm",
+        ":alsa_pcm_test",
+        ":link_check",
+    ],
+)

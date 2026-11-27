@@ -1,0 +1,39 @@
+"""ALSA at test run time.
+
+Libraries link libasound from the C toolchain's sysroot, whose libasound is a
+link-only stub, and carry no run-time library: a process built on them loads
+the libasound of the machine it runs on. Tests run on a pinned library and a
+pinned configuration instead, through alsa_rust_test (defs.bzl):
+@debian_libasound2 supplies the library and null.conf, which defines the
+`null` PCM and nothing else, is the whole configuration. No host ALSA library
+or configuration is read.
+
+runtime_test holds that arrangement: it fails if any mapped libasound is not
+the file fetched into @debian_libasound2, wherever the other one lives, if
+`null` does not open, or if `default` opens.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rustfmt_test")
+load(":defs.bzl", "alsa_rust_test")
+
+exports_files(
+    [
+        "libasound2.BUILD.bazel",
+        "null.conf",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+alsa_rust_test(
+    name = "runtime_test",
+    size = "small",
+    srcs = ["runtime_test.rs"],
+    edition = "2024",
+    deps = ["@brenn_voice_crates//:alsa"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":runtime_test"],
+)

@@ -1,0 +1,15 @@
+"""Overlay for @debian_libstdcxx6: Debian bullseye's libstdc++6 package.
+
+The C++ runtime that tests loading ONNX Runtime run on. Only
+onnxruntime_rust_test names it. Its version moves together with the ONNX
+Runtime archive (MODULE.bazel): a runtime that needs a newer GLIBCXX than this
+package defines fails to load with the loader naming the missing version.
+"""
+
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+
+cc_import(
+    name = "runtime",
+    shared_library = "usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+    visibility = ["//visibility:public"],
+)

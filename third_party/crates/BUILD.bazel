@@ -1,0 +1,3 @@
+"""The pin files of the `brenn_voice_crates` hub, which MODULE.bazel names by
+label. `make repin` re-renders both after any change to a spec or annotation.
+"""

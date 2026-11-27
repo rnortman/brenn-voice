@@ -1,0 +1,24 @@
+"""The brenn-acoustics pin, exercised.
+
+No library in this repository depends on brenn-acoustics yet, so nothing else
+would notice a pin that cannot be fetched or no longer builds. This test calls
+one of its functions through the pin, so such a pin fails `make check`. It is
+deleted when a library here depends on brenn-acoustics, whose own tests then
+hold the pin.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_test", "rustfmt_test")
+
+rust_test(
+    name = "brenn_acoustics_test",
+    size = "small",
+    srcs = ["brenn_acoustics_test.rs"],
+    edition = "2024",
+    deps = ["@brenn_acoustics"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":brenn_acoustics_test"],
+)

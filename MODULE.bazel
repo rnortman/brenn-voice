@@ -1,0 +1,296 @@
+"""brenn-voice's Bazel module graph.
+
+What a library in this repository needs to build is an ordinary dependency:
+rules_rust and the Rust toolchain, rules_cc and platforms, brenn-acoustics,
+the crate hub `brenn_voice_crates`, ONNX Runtime, and the native libraries the
+tests run on. Everything only the gate uses is a dev dependency: the LLVM C
+toolchain and its sysroot, the shell rules, buildifier, gitleaks and the two
+gate tools' crate hubs. Every toolchain, tool and crate is pinned and fetched
+by checksum; AGENTS.md states what a build and its tests take from the machine.
+
+A module that depends on this one brings its own C toolchain, whose sysroot
+holds libasound if it links //io/alsa_pcm, and states its own override for
+brenn_acoustics: a git_override takes effect only in the root module.
+"""
+
+module(name = "brenn_voice")
+
+bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+bazel_dep(name = "buildifier_prebuilt", version = "10.1.0", dev_dependency = True)
+bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
+
+# --- brenn-acoustics ------------------------------------------------------
+# Pinned by commit on its public remote. A dependant of this module states its
+# own override.
+bazel_dep(name = "brenn_acoustics")
+git_override(
+    module_name = "brenn_acoustics",
+    commit = "fcf014f38ac43c6bd81d48ecbb4ad5a756bb2c41",
+    remote = "https://github.com/rnortman/brenn-acoustics.git",
+)
+
+# --- Rust toolchain -------------------------------------------------------
+# The libraries, their tests and the two gate tools, brenn-scrub and
+# allthechanges, which publish no binaries and are built from their crates.
+RUST_VERSION = "1.98.0"
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    versions = [RUST_VERSION],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+# --- The repository's own crates ------------------------------------------
+# One hub, named for the repository because crate_universe hub names share one
+# namespace across the modules of a build. `repositories` is required, not
+# optional: a crate.spec without it applies to every hub in the module. Pinned
+# by the two files under third_party/crates; `make repin` re-renders them.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(
+    package = "alsa",
+    repositories = ["brenn_voice_crates"],
+    version = "0.12",
+)
+crate.spec(
+    package = "libc",
+    repositories = ["brenn_voice_crates"],
+    version = "0.2",
+)
+crate.spec(
+    package = "log",
+    repositories = ["brenn_voice_crates"],
+    version = "0.4",
+)
+crate.spec(
+    package = "tempfile",
+    repositories = ["brenn_voice_crates"],
+    version = "3",
+)
+
+# The binding's defaults less download-binaries, tls-native and copy-dylibs,
+# which fetch and copy a runtime at build time; the runtime is the pinned
+# release archive instead. The api-24 feature, the ONNX Runtime archive and
+# the libstdc++6 package the tests run on move together.
+crate.spec(
+    default_features = False,
+    features = [
+        "api-24",
+        "ndarray",
+        "std",
+        "tracing",
+    ],
+    package = "ort",
+    repositories = ["brenn_voice_crates"],
+    version = "=2.0.0-rc.12",
+)
+crate.spec(
+    package = "thiserror",
+    repositories = ["brenn_voice_crates"],
+    version = "2",
+)
+crate.spec(
+    package = "sha2",
+    repositories = ["brenn_voice_crates"],
+    version = "0.10",
+)
+crate.spec(
+    package = "hound",
+    repositories = ["brenn_voice_crates"],
+    version = "3",
+)
+
+# The build script would ask the host's pkg-config for libasound. Off, and the
+# link names libasound directly, resolved against the C toolchain's sysroot.
+crate.annotation(
+    crate = "alsa-sys",
+    gen_build_script = "off",
+    repositories = ["brenn_voice_crates"],
+    rustc_flags = ["-ldylib=asound"],
+)
+
+# The build script would download or search for a runtime. Off; a library
+# that depends on ort lists //third_party/onnxruntime in its own link_deps.
+crate.annotation(
+    crate = "ort-sys",
+    gen_build_script = "off",
+    repositories = ["brenn_voice_crates"],
+)
+crate.from_specs(
+    name = "brenn_voice_crates",
+    cargo_lockfile = "//third_party/crates:Cargo.lock",
+    lockfile = "//third_party/crates:cargo-bazel-lock.json",
+)
+use_repo(crate, "brenn_voice_crates")
+
+# --- ONNX Runtime ---------------------------------------------------------
+# Microsoft's release archive, for linux x86_64; //third_party/onnxruntime
+# selects it. Ordinary: a dependant that links //sansio/silero_vad needs it.
+# Moves together with ort's api-24 feature above and the libstdc++6 package
+# below: a runtime older than the binding's API level fails session creation.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "onnxruntime_linux_x64",
+    build_file = "//third_party/onnxruntime:onnxruntime.BUILD.bazel",
+    sha256 = "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
+    strip_prefix = "onnxruntime-linux-x64-1.24.2",
+    urls = ["https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-linux-x64-1.24.2.tgz"],
+)
+
+# --- Run-time libraries for tests -----------------------------------------
+# Debian bullseye packages, fetched by checksum. Only tests load them: a
+# process built on these libraries loads its own machine's libasound and C++
+# runtime. Ordinary rather than dev, because the packages that hold the
+# libraries also hold their tests, and a dependant that loads such a package
+# evaluates the tests' labels too. Each is fetched only when a test that needs
+# it is built.
+deb_archive = use_repo_rule("//third_party/debian:deb.bzl", "deb_archive")
+
+# The package the sysroot's link-only libasound stub was made from; see
+# //third_party/alsa.
+deb_archive(
+    name = "debian_libasound2",
+    build_file = "//third_party/alsa:libasound2.BUILD.bazel",
+    sha256 = "d8c9b5182768db2a7c5c73f1eed0b1be1431ae4f41084d502b325d06d5b0f648",
+    urls = [
+        "https://snapshot.debian.org/archive/debian/20230611T210420Z/pool/main/a/alsa-lib/libasound2_1.2.4-1.1_amd64.deb",
+        "https://deb.debian.org/debian/pool/main/a/alsa-lib/libasound2_1.2.4-1.1_amd64.deb",
+    ],
+)
+
+# The C++ runtime ONNX Runtime needs (GLIBCXX_3.4.22 for 1.24.2; this package
+# defines up to GLIBCXX_3.4.28); see //third_party/onnxruntime. Moves together
+# with the ONNX Runtime archive above.
+deb_archive(
+    name = "debian_libstdcxx6",
+    build_file = "//third_party/onnxruntime:libstdcxx6.BUILD.bazel",
+    sha256 = "5c155c58935870bf3b4bfe769116841c0d286a74f59eccfd5645693ac23f06b1",
+    urls = [
+        "https://snapshot.debian.org/archive/debian/20230611T210420Z/pool/main/g/gcc-10/libstdc++6_10.2.1-6_amd64.deb",
+        "https://deb.debian.org/debian/pool/main/g/gcc-10/libstdc++6_10.2.1-6_amd64.deb",
+    ],
+)
+
+# --- Gate tool crates -----------------------------------------------------
+# brenn-scrub and allthechanges from crates.io, each in a hub of its own.
+# Each hub is pinned by the two files under its tools/ directory; `make repin`
+# re-renders both. A dev dependency, so these hub names do not collide with a
+# dependant's own.
+crate_dev = use_extension(
+    "@rules_rust//crate_universe:extensions.bzl",
+    "crate",
+    dev_dependency = True,
+)
+crate_dev.spec(
+    package = "brenn-scrub",
+    repositories = ["scrub_crates"],
+    version = "=0.2.0",
+)
+crate_dev.annotation(
+    crate = "brenn-scrub",
+    gen_binaries = ["brenn-scrub"],
+    repositories = ["scrub_crates"],
+)
+crate_dev.from_specs(
+    name = "scrub_crates",
+    cargo_lockfile = "//tools/scrub:Cargo.lock",
+    lockfile = "//tools/scrub:cargo-bazel-lock.json",
+)
+crate_dev.spec(
+    package = "allthechanges",
+    repositories = ["allthechanges_crates"],
+    version = "=0.3.0",
+)
+crate_dev.annotation(
+    crate = "allthechanges",
+    gen_binaries = ["allthechanges"],
+    repositories = ["allthechanges_crates"],
+)
+crate_dev.from_specs(
+    name = "allthechanges_crates",
+    cargo_lockfile = "//tools/allthechanges:Cargo.lock",
+    lockfile = "//tools/allthechanges:cargo-bazel-lock.json",
+)
+use_repo(
+    crate_dev,
+    "allthechanges_crates",
+    "scrub_crates",
+)
+
+# --- gitleaks -------------------------------------------------------------
+# The release brenn-scrub 0.2.0 pins. brenn-scrub refuses any other gitleaks
+# version, so this moves together with the crate spec above. The scanner is
+# pinned for linux aarch64 as well as x86_64; the rest of the gate is not (see
+# the C toolchain below).
+GITLEAKS_VERSION = "8.30.0"
+
+GITLEAKS_SHA256_X86_64 = "79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e"
+
+GITLEAKS_SHA256_AARCH64 = "b4cbbb6ddf7d1b2a603088cd03a4e3f7ce48ee7fd449b51f7de6ee2906f5fa2f"
+
+http_archive(
+    name = "gitleaks_x86_64_linux",
+    build_file = "//tools/scrub:gitleaks.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = GITLEAKS_SHA256_X86_64,
+    url = "https://github.com/gitleaks/gitleaks/releases/download/v" + GITLEAKS_VERSION +
+          "/gitleaks_" + GITLEAKS_VERSION + "_linux_x64.tar.gz",
+)
+
+http_archive(
+    name = "gitleaks_aarch64_linux",
+    build_file = "//tools/scrub:gitleaks.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = GITLEAKS_SHA256_AARCH64,
+    url = "https://github.com/gitleaks/gitleaks/releases/download/v" + GITLEAKS_VERSION +
+          "/gitleaks_" + GITLEAKS_VERSION + "_linux_arm64.tar.gz",
+)
+
+# --- Hermetic C toolchain -------------------------------------------------
+# rustc links through a C toolchain, and Bazel's auto-detected host gcc puts
+# machine-specific facts into every action key. A pinned LLVM release plus a
+# pinned Debian sysroot keeps the host compiler out of the build. The sysroot
+# is Chromium's bullseye amd64 sysroot (glibc 2.31); its libasound is a
+# link-only stub, which resolves a link and cannot be run. It is pinned for
+# linux-x86_64 only, the one platform the gate is pinned for.
+# `dev_dependency`: registration is unconditional, and a module depending on
+# this one brings its own toolchain.
+bazel_dep(name = "toolchains_llvm", version = "1.12.0", dev_dependency = True)
+
+sysroot = use_repo_rule("@toolchains_llvm//toolchain:sysroot.bzl", "sysroot")
+
+sysroot(
+    name = "org_chromium_sysroot_linux_x64",
+    dev_dependency = True,
+    sha256 = "52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d",
+    # Chromium serves each sysroot tarball under its own sha256, no filename.
+    urls = ["https://commondatastorage.googleapis.com/chrome-linux-sysroot/52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d"],
+)
+
+llvm = use_extension(
+    "@toolchains_llvm//toolchain/extensions:llvm.bzl",
+    "llvm",
+    dev_dependency = True,
+)
+llvm.toolchain(
+    name = "llvm_toolchain",
+    cxx_include_layout = {"linux-x86_64": "debian"},
+    llvm_version = "23.1.4",
+)
+llvm.sysroot(
+    name = "llvm_toolchain",
+    label = "@org_chromium_sysroot_linux_x64//sysroot",
+    targets = ["linux-x86_64"],
+)
+use_repo(llvm, "llvm_toolchain", "llvm_toolchain_llvm")
+
+register_toolchains(
+    "@llvm_toolchain//:all",
+    dev_dependency = True,
+)

@@ -1,0 +1,13 @@
+"""Overlay for @debian_libasound2: Debian bullseye's libasound2 package.
+
+The run-time ALSA library the tests load, the same version as the link-only
+stub in the C toolchain's sysroot. Only alsa_rust_test names it.
+"""
+
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+
+cc_import(
+    name = "runtime",
+    shared_library = "usr/lib/x86_64-linux-gnu/libasound.so.2",
+    visibility = ["//visibility:public"],
+)

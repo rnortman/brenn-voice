@@ -1,0 +1,5 @@
+"""The deb_archive repository rule, loaded by MODULE.bazel.
+
+It fetches the Debian packages whose run-time libraries the tests load: see
+//third_party/alsa and //third_party/onnxruntime.
+"""

@@ -1,6 +1,7 @@
 """The root package: it exports MODULE.bazel for the buildifier test and holds
-no other target. Libraries live under sansio/ and io/, the gate's targets under
-tools/, pinned native dependencies under third_party/.
+no other target. Libraries live under sansio/ and io/, processes under
+process/, the gate's targets under tools/, pinned native dependencies under
+third_party/.
 """
 
 exports_files(

@@ -1,0 +1,47 @@
+"""The input block: what an I/O library hands a sans-I/O one. A block of a
+source's own samples, the gap reported beside it, the conversion to planar
+f32, a capture stream's accounting, and each channel's level.
+
+A sans-I/O library and front-end code: every buffer is the caller's, and it
+starts no thread, reads no clock and allocates nothing per block.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "audio_input",
+    srcs = [
+        "src/accounting.rs",
+        "src/block.rs",
+        "src/level.rs",
+        "src/lib.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "audio_input_test",
+    size = "small",
+    crate = ":audio_input",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [":audio_input"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":audio_input",
+        ":audio_input_test",
+        ":no_alloc_test",
+    ],
+)

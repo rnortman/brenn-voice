@@ -1,5 +1,6 @@
 """ALSA PCM: finding a card by name, opening a PCM at exact parameters, the
-recovery budget, the capture clock, and a capture stream read as bytes.
+recovery budget, the capture clock, and the capture path, which turns a capture
+stream into input blocks and the gaps between them.
 
 An I/O library. It links libasound from the C toolchain's sysroot and carries
 no run-time library: a process built on it loads the libasound of the machine
@@ -7,7 +8,7 @@ it runs on. Its tests run on the pinned library and configuration that
 alsa_rust_test supplies.
 """
 
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rustfmt_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
 load("//third_party/alsa:defs.bzl", "alsa_rust_test")
 
 rust_library(
@@ -16,10 +17,12 @@ rust_library(
         "src/capture.rs",
         "src/clock.rs",
         "src/lib.rs",
+        "src/stream.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/audio_input",
         "@brenn_voice_crates//:alsa",
         "@brenn_voice_crates//:libc",
         "@brenn_voice_crates//:log",
@@ -33,16 +36,21 @@ alsa_rust_test(
     deps = ["@brenn_voice_crates//:tempfile"],
 )
 
-# Built by the gate and never run. It is the one link here that resolves
-# libasound from the sysroot and from nowhere else, as a process built on this
-# library does: the tests' link also names the pinned run-time library, so a
-# broken sysroot link would not show in them. Deleted when the first process
-# that links //io/alsa_pcm is in the gate.
-rust_binary(
-    name = "link_check",
-    srcs = ["link_check.rs"],
+# Captures from `null`, converts each block to planar f32 and hands the
+# microphones to brenn-acoustics' fixed beams. No library here depends on
+# brenn-acoustics yet, so this test also holds the pin: a pin that cannot be
+# fetched or no longer builds fails it. The first library that depends on
+# brenn-acoustics holds the pin after it.
+alsa_rust_test(
+    name = "capture_to_acoustics_test",
+    size = "small",
+    srcs = ["tests/capture_to_acoustics.rs"],
     edition = "2024",
-    deps = [":alsa_pcm"],
+    deps = [
+        ":alsa_pcm",
+        "//sansio/audio_input",
+        "@brenn_acoustics",
+    ],
 )
 
 rustfmt_test(
@@ -51,6 +59,6 @@ rustfmt_test(
     targets = [
         ":alsa_pcm",
         ":alsa_pcm_test",
-        ":link_check",
+        ":capture_to_acoustics_test",
     ],
 )

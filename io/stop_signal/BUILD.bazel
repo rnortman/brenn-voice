@@ -1,0 +1,29 @@
+"""The stop signal: SIGINT and SIGTERM set a flag a process's loop reads.
+
+An I/O library: it installs signal handlers.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "stop_signal",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_voice_crates//:libc"],
+)
+
+rust_test(
+    name = "stop_signal_test",
+    size = "small",
+    crate = ":stop_signal",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":stop_signal",
+        ":stop_signal_test",
+    ],
+)

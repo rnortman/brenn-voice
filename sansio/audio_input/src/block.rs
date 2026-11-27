@@ -1,0 +1,637 @@
+//! The input block, the gap beside it, and the conversion to planar `f32`.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// How one sample is laid out in a block's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleFormat {
+    /// Signed 16-bit, little-endian.
+    S16Le,
+    /// Signed 32-bit, little-endian.
+    S32Le,
+}
+
+impl SampleFormat {
+    /// Bytes one sample of one channel takes.
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::S16Le => 2,
+            Self::S32Le => 4,
+        }
+    }
+
+    /// The format's name, as it is written and parsed: `s16_le` or `s32_le`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::S16Le => "s16_le",
+            Self::S32Le => "s32_le",
+        }
+    }
+
+    /// The magnitude of the most negative sample, which converts to `-1.0`.
+    pub(crate) const fn full_scale(self) -> f64 {
+        match self {
+            Self::S16Le => 32768.0,
+            Self::S32Le => 2147483648.0,
+        }
+    }
+}
+
+impl fmt::Display for SampleFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for SampleFormat {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [Self::S16Le, Self::S32Le]
+            .into_iter()
+            .find(|format| format.name() == s)
+            .ok_or(ParseError::NotAFormat)
+    }
+}
+
+/// What one channel of a stream carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRole {
+    /// One microphone's own signal; `index` is its place in the source's array.
+    Microphone { index: u8 },
+    /// A signal that processing upstream of the source produced.
+    Beam { index: u8 },
+    /// What the device is playing, on the capture clock.
+    PlaybackReference,
+}
+
+impl fmt::Display for ChannelRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Microphone { index } => write!(f, "mic{index}"),
+            Self::Beam { index } => write!(f, "beam{index}"),
+            Self::PlaybackReference => f.write_str("reference"),
+        }
+    }
+}
+
+impl FromStr for ChannelRole {
+    type Err = ParseError;
+
+    /// `mic<N>`, `beam<N>` or `reference`, with `N` from 0 to 255 written as
+    /// [`Display`](fmt::Display) writes it: decimal digits and no leading zero.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "reference" {
+            return Ok(Self::PlaybackReference);
+        }
+        if let Some(n) = s.strip_prefix("mic") {
+            return Ok(Self::Microphone {
+                index: parse_index(n)?,
+            });
+        }
+        if let Some(n) = s.strip_prefix("beam") {
+            return Ok(Self::Beam {
+                index: parse_index(n)?,
+            });
+        }
+        Err(ParseError::NotARole)
+    }
+}
+
+fn parse_index(s: &str) -> Result<u8, ParseError> {
+    let canonical =
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+    if !canonical {
+        return Err(ParseError::NotARole);
+    }
+    s.parse().map_err(|_| ParseError::NotARole)
+}
+
+/// Why a format or a role name was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    NotAFormat,
+    NotARole,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAFormat => {
+                f.write_str("not a sample format; the formats are s16_le and s32_le")
+            }
+            Self::NotARole => f.write_str(
+                "not a channel role; a role is mic<N>, beam<N> or reference, with N from 0 to 255",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// What a stream's samples are: their rate, their format, and one role per
+/// channel in interleave order. The channel count is the number of roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSpec<'a> {
+    rate_hz: u32,
+    format: SampleFormat,
+    roles: &'a [ChannelRole],
+}
+
+impl<'a> StreamSpec<'a> {
+    /// Refuses a rate of 0, no roles, and a role named twice.
+    pub fn new(
+        rate_hz: u32,
+        format: SampleFormat,
+        roles: &'a [ChannelRole],
+    ) -> Result<Self, SpecError> {
+        if rate_hz == 0 {
+            return Err(SpecError::ZeroRate);
+        }
+        if roles.is_empty() {
+            return Err(SpecError::NoRoles);
+        }
+        for (i, role) in roles.iter().enumerate() {
+            if roles[..i].contains(role) {
+                return Err(SpecError::RoleTwice(*role));
+            }
+        }
+        Ok(Self {
+            rate_hz,
+            format,
+            roles,
+        })
+    }
+
+    pub fn rate_hz(&self) -> u32 {
+        self.rate_hz
+    }
+
+    pub fn format(&self) -> SampleFormat {
+        self.format
+    }
+
+    /// Role `i` describes interleave position `i`.
+    pub fn roles(&self) -> &'a [ChannelRole] {
+        self.roles
+    }
+
+    pub fn channels(&self) -> usize {
+        self.roles.len()
+    }
+
+    /// Bytes one frame, one sample instant across every channel, takes.
+    pub fn frame_bytes(&self) -> usize {
+        self.roles.len() * self.format.bytes_per_sample()
+    }
+}
+
+/// Why a stream's description was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecError {
+    ZeroRate,
+    NoRoles,
+    RoleTwice(ChannelRole),
+}
+
+impl fmt::Display for SpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroRate => f.write_str("a stream's rate is at least 1 Hz"),
+            Self::NoRoles => f.write_str("a stream has at least one channel"),
+            Self::RoleTwice(role) => write!(f, "the role {role} is named twice"),
+        }
+    }
+}
+
+impl std::error::Error for SpecError {}
+
+/// One stretch of a stream: the source's own samples, interleaved, in the
+/// format the source delivered them, borrowed from the buffer they were
+/// captured into, and where in the stream they start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputBlock<'a> {
+    spec: StreamSpec<'a>,
+    first_frame: u64,
+    bytes: &'a [u8],
+}
+
+impl<'a> InputBlock<'a> {
+    /// Refuses no bytes and a length that is not a whole number of frames.
+    pub fn new(
+        spec: StreamSpec<'a>,
+        first_frame: u64,
+        bytes: &'a [u8],
+    ) -> Result<Self, BlockError> {
+        if bytes.is_empty() {
+            return Err(BlockError::NoBytes);
+        }
+        let frame_bytes = spec.frame_bytes();
+        if !bytes.len().is_multiple_of(frame_bytes) {
+            return Err(BlockError::PartialFrame {
+                bytes: bytes.len(),
+                frame_bytes,
+            });
+        }
+        Ok(Self {
+            spec,
+            first_frame,
+            bytes,
+        })
+    }
+
+    pub fn spec(&self) -> StreamSpec<'a> {
+        self.spec
+    }
+
+    /// The stream index of the block's first frame, counted from the stream's
+    /// start.
+    pub fn first_frame(&self) -> u64 {
+        self.first_frame
+    }
+
+    pub fn frames(&self) -> usize {
+        self.bytes.len() / self.spec.frame_bytes()
+    }
+
+    /// The stream index one past the block's last frame.
+    pub fn end_frame(&self) -> u64 {
+        self.first_frame + self.frames() as u64
+    }
+
+    /// The samples as the source delivered them.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Writes channel `c` of the block to `out[c]`, as `f32` scaled so that the
+    /// most negative sample is `-1.0`.
+    ///
+    /// `out` holds one slice per channel in interleave order, each
+    /// [`frames`](Self::frames) long; a wrong count or length is refused before
+    /// anything is written. An S16 output is exact and in `[-1, 1)`. An S32
+    /// output is in `[-1, 1]`: the sample is rounded to the nearest `f32`, which
+    /// holds 24 bits, so samples from 2147483584 up to `i32::MAX` come out as
+    /// exactly `1.0`. One pass over the bytes, no allocation.
+    pub fn to_planar_f32(&self, out: &mut [&mut [f32]]) -> Result<(), ConvertError> {
+        let channels = self.spec.channels();
+        if out.len() != channels {
+            return Err(ConvertError::Channels {
+                expected: channels,
+                got: out.len(),
+            });
+        }
+        let frames = self.frames();
+        if let Some((channel, o)) = out.iter().enumerate().find(|(_, o)| o.len() != frames) {
+            return Err(ConvertError::Frames {
+                channel,
+                expected: frames,
+                got: o.len(),
+            });
+        }
+        let scale = (1.0 / self.spec.format.full_scale()) as f32;
+        for_each_sample(
+            self.bytes,
+            self.spec.format,
+            channels,
+            |frame, channel, v| {
+                out[channel][frame] = v as f32 * scale;
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Calls `f(frame, channel, sample)` for every sample of `bytes`, in memory
+/// order. `bytes` is a whole number of frames of `channels` samples.
+pub(crate) fn for_each_sample(
+    bytes: &[u8],
+    format: SampleFormat,
+    channels: usize,
+    mut f: impl FnMut(usize, usize, i32),
+) {
+    match format {
+        SampleFormat::S16Le => {
+            for (frame, samples) in bytes.chunks_exact(2 * channels).enumerate() {
+                for (channel, s) in samples.as_chunks::<2>().0.iter().enumerate() {
+                    f(frame, channel, i32::from(i16::from_le_bytes(*s)));
+                }
+            }
+        }
+        SampleFormat::S32Le => {
+            for (frame, samples) in bytes.chunks_exact(4 * channels).enumerate() {
+                for (channel, s) in samples.as_chunks::<4>().0.iter().enumerate() {
+                    f(frame, channel, i32::from_le_bytes(*s));
+                }
+            }
+        }
+    }
+}
+
+/// Why bytes were refused as a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockError {
+    NoBytes,
+    PartialFrame { bytes: usize, frame_bytes: usize },
+}
+
+impl fmt::Display for BlockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoBytes => f.write_str("a block has at least one frame"),
+            Self::PartialFrame { bytes, frame_bytes } => write!(
+                f,
+                "{bytes} bytes are not a whole number of {frame_bytes}-byte frames"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BlockError {}
+
+/// Why output buffers were refused by [`InputBlock::to_planar_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertError {
+    /// The number of output slices is not the block's channel count.
+    Channels { expected: usize, got: usize },
+    /// Output slice `channel` is not the block's frame count long.
+    Frames {
+        channel: usize,
+        expected: usize,
+        got: usize,
+    },
+}
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Channels { expected, got } => {
+                write!(f, "{got} output channels for a block of {expected}")
+            }
+            Self::Frames {
+                channel,
+                expected,
+                got,
+            } => write!(
+                f,
+                "output channel {channel} holds {got} frames for a block of {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {}
+
+/// Why samples were lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossCause {
+    /// The source produced samples faster than they were taken.
+    Overrun,
+    /// The source was suspended.
+    Suspend,
+    /// A transfer from the source failed for any other reason.
+    TransferError,
+}
+
+impl LossCause {
+    /// `overrun`, `suspend` or `transfer_error`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Overrun => "overrun",
+            Self::Suspend => "suspend",
+            Self::TransferError => "transfer_error",
+        }
+    }
+}
+
+impl fmt::Display for LossCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Samples a stream lost, reported between the blocks around it.
+///
+/// `at_frame` is the stream index of the first missing frame. `frames: None`
+/// is a loss whose length is not known: the stream's index does not advance
+/// over it, and the next block starts at `at_frame`. `frames: Some(n)` is a
+/// measured loss: the next block starts at `at_frame + n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub at_frame: u64,
+    pub frames: Option<u64>,
+    pub cause: LossCause,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIX: [ChannelRole; 6] = [
+        ChannelRole::Beam { index: 0 },
+        ChannelRole::Beam { index: 1 },
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::Microphone { index: 1 },
+        ChannelRole::Microphone { index: 2 },
+        ChannelRole::Microphone { index: 3 },
+    ];
+    const TWO: [ChannelRole; 2] = [
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::PlaybackReference,
+    ];
+
+    fn s16(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    fn s32(samples: &[i32]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn a_spec_refuses_a_zero_rate_no_roles_and_a_role_twice() {
+        assert_eq!(
+            StreamSpec::new(0, SampleFormat::S16Le, &SIX),
+            Err(SpecError::ZeroRate)
+        );
+        assert_eq!(
+            StreamSpec::new(16000, SampleFormat::S16Le, &[]),
+            Err(SpecError::NoRoles)
+        );
+        let twice = [
+            ChannelRole::Microphone { index: 0 },
+            ChannelRole::Beam { index: 0 },
+            ChannelRole::Microphone { index: 0 },
+        ];
+        assert_eq!(
+            StreamSpec::new(16000, SampleFormat::S16Le, &twice),
+            Err(SpecError::RoleTwice(ChannelRole::Microphone { index: 0 }))
+        );
+        let spec = StreamSpec::new(16000, SampleFormat::S32Le, &SIX).unwrap();
+        assert_eq!(spec.channels(), 6);
+        assert_eq!(spec.frame_bytes(), 24);
+        assert_eq!(spec.roles(), &SIX);
+    }
+
+    #[test]
+    fn a_block_refuses_no_bytes_and_a_partial_frame() {
+        let spec = StreamSpec::new(16000, SampleFormat::S16Le, &SIX).unwrap();
+        assert_eq!(InputBlock::new(spec, 0, &[]), Err(BlockError::NoBytes));
+        assert_eq!(
+            InputBlock::new(spec, 0, &[0; 13]),
+            Err(BlockError::PartialFrame {
+                bytes: 13,
+                frame_bytes: 12
+            })
+        );
+        let bytes = [0; 36];
+        let block = InputBlock::new(spec, 100, &bytes).unwrap();
+        assert_eq!(block.frames(), 3);
+        assert_eq!(block.first_frame(), 100);
+        assert_eq!(block.end_frame(), 103);
+        assert_eq!(block.bytes().len(), 36);
+        assert_eq!(block.spec(), spec);
+    }
+
+    #[test]
+    fn formats_and_roles_read_back_what_they_write() {
+        for format in [SampleFormat::S16Le, SampleFormat::S32Le] {
+            assert_eq!(format.to_string().parse(), Ok(format));
+        }
+        assert_eq!(SampleFormat::S16Le.name(), "s16_le");
+        assert_eq!(SampleFormat::S32Le.name(), "s32_le");
+        for role in SIX.iter().chain(&TWO).chain(&[
+            ChannelRole::Microphone { index: 255 },
+            ChannelRole::Beam { index: 10 },
+        ]) {
+            assert_eq!(role.to_string().parse(), Ok(*role));
+        }
+        assert_eq!(
+            "beam0".parse(),
+            Ok(ChannelRole::Beam { index: 0 }),
+            "the Flex's first channel"
+        );
+        assert_eq!("reference".parse(), Ok(ChannelRole::PlaybackReference));
+    }
+
+    #[test]
+    fn names_that_are_no_format_or_role_are_refused() {
+        for s in ["", "s16", "S16_LE", "s24_le", "s16_le "] {
+            assert_eq!(
+                s.parse::<SampleFormat>(),
+                Err(ParseError::NotAFormat),
+                "{s:?}"
+            );
+        }
+        for s in [
+            "",
+            "mic",
+            "beam",
+            "mic256",
+            "mic01",
+            "mic+1",
+            "mic-1",
+            "Mic0",
+            "mic 0",
+            "ref",
+            "reference0",
+            "speaker0",
+        ] {
+            assert_eq!(s.parse::<ChannelRole>(), Err(ParseError::NotARole), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn s16_converts_exactly_with_full_scale_negative_at_minus_one() {
+        let spec = StreamSpec::new(16000, SampleFormat::S16Le, &SIX).unwrap();
+        let samples = [
+            i16::MIN,
+            i16::MAX,
+            0,
+            1,
+            -1,
+            16384, //
+            -16384,
+            2,
+            3,
+            4,
+            5,
+            6,
+        ];
+        let bytes = s16(&samples);
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let mut planes = [[9.0f32; 2]; 6];
+        let mut out: Vec<&mut [f32]> = planes.iter_mut().map(|p| &mut p[..]).collect();
+        block.to_planar_f32(&mut out).unwrap();
+        let s = 1.0 / 32768.0;
+        assert_eq!(planes[0], [-1.0, -0.5]);
+        assert_eq!(planes[1], [32767.0 * s, 2.0 * s]);
+        assert!(planes[1][0] < 1.0);
+        assert_eq!(planes[2], [0.0, 3.0 * s]);
+        assert_eq!(planes[3], [s, 4.0 * s]);
+        assert_eq!(planes[4], [-s, 5.0 * s]);
+        assert_eq!(planes[5], [0.5, 6.0 * s]);
+    }
+
+    #[test]
+    fn s32_converts_to_the_nearest_f32_with_full_scale_at_one() {
+        let spec = StreamSpec::new(16000, SampleFormat::S32Le, &TWO).unwrap();
+        let samples = [
+            i32::MIN,
+            i32::MAX,
+            2147483520,
+            1 << 30,
+            -(1 << 30),
+            2147483584,
+            0,
+            256,
+        ];
+        let bytes = s32(&samples);
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let mut mic = [0.0f32; 4];
+        let mut reference = [0.0f32; 4];
+        block
+            .to_planar_f32(&mut [&mut mic, &mut reference])
+            .unwrap();
+        assert_eq!(mic, [-1.0, 2147483520.0 / 2147483648.0, -0.5, 0.0]);
+        assert_eq!(reference, [1.0, 0.5, 1.0, 256.0 / 2147483648.0]);
+        assert!(mic[1] < 1.0, "the largest S32 an f32 holds under 2^31");
+    }
+
+    #[test]
+    fn wrong_outputs_are_refused_and_left_untouched() {
+        let spec = StreamSpec::new(16000, SampleFormat::S16Le, &TWO).unwrap();
+        let bytes = s16(&[100, 200, 300, 400]);
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let mut a = [7.0f32; 2];
+        let mut b = [7.0f32; 2];
+        let mut c = [7.0f32; 2];
+        assert_eq!(
+            block.to_planar_f32(&mut [&mut a, &mut b, &mut c]),
+            Err(ConvertError::Channels {
+                expected: 2,
+                got: 3
+            })
+        );
+        let mut short = [7.0f32; 1];
+        assert_eq!(
+            block.to_planar_f32(&mut [&mut a, &mut short]),
+            Err(ConvertError::Frames {
+                channel: 1,
+                expected: 2,
+                got: 1
+            })
+        );
+        assert_eq!(a, [7.0; 2]);
+        assert_eq!(b, [7.0; 2]);
+        assert_eq!(short, [7.0]);
+    }
+
+    #[test]
+    fn loss_causes_are_named_in_snake_case() {
+        assert_eq!(LossCause::Overrun.name(), "overrun");
+        assert_eq!(LossCause::Suspend.name(), "suspend");
+        assert_eq!(LossCause::TransferError.to_string(), "transfer_error");
+    }
+}

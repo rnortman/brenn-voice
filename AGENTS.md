@@ -66,8 +66,28 @@ it is a step towards.
   private remote. No manifest or lock file names a remote a public reader
   cannot fetch.
 - Algorithms that are not specific to voice belong in brenn-acoustics.
-- The `alsa` crate's types are part of `//io/alsa_pcm`'s interface as ported.
-  No other library exposes them.
+- The `alsa` crate's types are part of `//io/alsa_pcm`'s interface, as
+  ported, in `enumerate_cards`, `open_pcm`, `PcmParams`, `Granted`, `granted`,
+  `describe_supported`, `RecoveryBudget` and `PcmError`. Its capture path,
+  `Capture` and what it returns, names none. No other library exposes them.
+
+## What is here
+
+- `//sansio/audio_input`: the input block, `InputBlock`, which is what an I/O
+  library hands a sans-I/O one. A block borrows a source's own interleaved
+  samples from the buffer they were captured into, with the stream's rate,
+  format and channel roles and where in the stream it starts; lost samples are
+  a `Gap` beside the blocks. Also the capture accounting (position, gaps, late
+  runs, stalls), the conversion to planar `f32` and each channel's level.
+- `//sansio/silero_vad`: the Silero voice activity detector on ONNX Runtime.
+- `//io/alsa_pcm`: ALSA cards, PCMs and clocks, and `Capture`, which turns a
+  capture stream into input blocks and gaps.
+- `//io/event_lines`: the JSON event-line envelope and its writer.
+- `//io/capture_lines`: a capture's events as event lines, and why a capture
+  failed.
+- `//io/stop_signal`: SIGINT and SIGTERM set a flag.
+- `//process/flex_capture`: captures every channel of one card, a reSpeaker
+  Flex on the bench, and reports its gaps, late runs and levels.
 
 ## Porting
 
@@ -123,6 +143,15 @@ runs `cargo`.
   gate's targets live under `tools/`; pinned native dependencies under
   `third_party/`. A package that holds a library names nothing that is a dev
   dependency, so a dependant can load it.
+- A process lives at `process/<name>/` and is one public `rust_binary` named
+  for its directory, with its sources listed by name; it carries no run-time
+  library. Its unit tests are a test target with `crate = ":<name>"`, declared
+  with `alsa_rust_test` when they open a PCM, and they open only `null`. A
+  process is started with `bazel run //process/<name> -- <args>` or from
+  `bazel-bin`.
+- A check that needs a real device is run by hand from the built binary and
+  recorded outside the tree. No target in the tree needs a device, and none is
+  tagged to be skipped.
 - For a dependant: rules_rust, the Rust toolchain, rules_cc, platforms, the
   crate hub, ONNX Runtime, the tests' ALSA and C++ runtimes and brenn-acoustics
   are ordinary dependencies and everything else is a dev dependency. A

@@ -1,0 +1,33 @@
+"""Event lines: the JSON envelope every event line shares, a writer of event
+lines, and a note of prose on stderr.
+
+An I/O library: it reads the wall clock and writes.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "event_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "event_lines_test",
+    size = "small",
+    crate = ":event_lines",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":event_lines",
+        ":event_lines_test",
+    ],
+)

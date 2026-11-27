@@ -1,0 +1,731 @@
+//! A capture's events as event lines, and why a capture failed.
+//!
+//! One line per event, in the envelope of [`event_lines`]; every line carries
+//! the clocks of its event as `mono_us` and `wall_us`. The lines are
+//! `capture_started`, `capture_gap`, `capture_late`, `capture_level`,
+//! `capture_stopped` and `capture_failed`. A reader may act on each line alone;
+//! what it may conclude is written on each method of [`CaptureLines`].
+
+use std::io::Write;
+
+use alsa_pcm::{CaptureError, Captured, CardInfo, ClockPair, Opened, SelectError};
+use audio_input::{ChannelLevel, ChannelRole, Lateness, StreamSpec};
+use event_lines::Lines;
+use serde::Serialize;
+
+/// Why a capture failed, as `capture_failed`'s `reason` states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailReason {
+    /// No card matched the name asked for.
+    NoCard,
+    /// More than one card matched the name asked for.
+    AmbiguousCard,
+    /// The card list could not be read, or the capture PCM would not open; a
+    /// busy device says so in `detail`.
+    Open,
+    /// The device refused the parameters; `detail` carries what it advertises.
+    Params,
+    /// The stream failed past recovery, would not start, or delivered nothing
+    /// for too long.
+    StreamDied,
+}
+
+impl FailReason {
+    /// The reason a capture that ended in `error` failed.
+    pub fn of(error: &CaptureError) -> Self {
+        match error {
+            CaptureError::Select(SelectError::NoMatch { .. }) => Self::NoCard,
+            CaptureError::Select(SelectError::Ambiguous { .. }) => Self::AmbiguousCard,
+            CaptureError::Enumerate { .. } | CaptureError::Open { .. } => Self::Open,
+            CaptureError::Params { .. } => Self::Params,
+            CaptureError::Stream { .. } | CaptureError::Stalled { .. } => Self::StreamDied,
+        }
+    }
+}
+
+/// One card as `capture_started` and `capture_failed` state it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct CardLine<'a> {
+    /// The kernel's card index, as ALSA reports it.
+    index: i32,
+    name: &'a str,
+    long_name: &'a str,
+}
+
+impl<'a> From<&'a CardInfo> for CardLine<'a> {
+    fn from(c: &'a CardInfo) -> Self {
+        CardLine {
+            index: c.index,
+            name: &c.name,
+            long_name: &c.long_name,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Asked {
+    rate_hz: u32,
+    format: &'static str,
+    channels: usize,
+}
+
+#[derive(Serialize)]
+struct GrantedLine {
+    rate_hz: u32,
+    format: &'static str,
+    channels: u32,
+    period_frames: u32,
+    buffer_frames: u32,
+}
+
+#[derive(Serialize)]
+struct CaptureStarted<'a> {
+    card: Option<CardLine<'a>>,
+    device: &'a str,
+    asked: Asked,
+    granted: GrantedLine,
+    roles: Vec<String>,
+    frame: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct CaptureGap<'a> {
+    cause: &'static str,
+    at_frame: u64,
+    frames: Option<u64>,
+    detail: &'a str,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct CaptureLate {
+    at_frame: u64,
+    backlog_frames: u32,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct ChannelLine {
+    role: String,
+    min: i32,
+    max: i32,
+    peak_dbfs: Option<f32>,
+    rms_dbfs: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct CaptureLevel {
+    frames: u64,
+    backlog_frames: u32,
+    gaps: u64,
+    channels: Vec<ChannelLine>,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct CaptureStopped {
+    frames: u64,
+    gaps: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct CaptureFailed<'a> {
+    reason: FailReason,
+    detail: String,
+    at_frame: Option<u64>,
+    mono_us: u64,
+    wall_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cards: Option<Vec<CardLine<'a>>>,
+}
+
+/// Writes a capture's event lines.
+pub struct CaptureLines<W: Write> {
+    lines: Lines<W>,
+}
+
+impl<W: Write> CaptureLines<W> {
+    pub fn new(lines: Lines<W>) -> Self {
+        CaptureLines { lines }
+    }
+
+    /// `capture_started`: the stream is running. `card` is `null` for a device
+    /// opened by its ALSA name; `asked` is the spec, `granted` what the device
+    /// granted; `roles` names each interleave position. `frame` is always 0:
+    /// the position the clocks anchor.
+    pub fn started(&mut self, opened: &Opened, spec: &StreamSpec<'_>, at: ClockPair) {
+        let g = &opened.granted;
+        self.lines.emit(
+            "capture_started",
+            &CaptureStarted {
+                card: opened.card.as_ref().map(CardLine::from),
+                device: &opened.device,
+                asked: Asked {
+                    rate_hz: spec.rate_hz(),
+                    format: spec.format().name(),
+                    channels: spec.channels(),
+                },
+                granted: GrantedLine {
+                    rate_hz: g.rate_hz,
+                    format: g.format.name(),
+                    channels: g.channels,
+                    period_frames: g.period_frames,
+                    buffer_frames: g.buffer_frames,
+                },
+                roles: spec.roles().iter().map(ChannelRole::to_string).collect(),
+                frame: 0,
+                mono_us: at.mono_us,
+                wall_us: at.wall_us,
+            },
+        );
+    }
+
+    /// What one turn came to. A gap is `capture_gap`: audio is missing at
+    /// `at_frame`, `frames` long or `null` when not known. The first block of a
+    /// late run is `capture_late`: the reader fell a period or more behind at
+    /// `at_frame`, and nothing was lost; one line per run, and a gap ends a run.
+    /// Any other block, and an idle turn, writes nothing.
+    pub fn captured(&mut self, captured: &Captured<'_>) {
+        match captured {
+            Captured::Gap { gap, detail, at } => self.lines.emit(
+                "capture_gap",
+                &CaptureGap {
+                    cause: gap.cause.name(),
+                    at_frame: gap.at_frame,
+                    frames: gap.frames,
+                    detail,
+                    mono_us: at.mono_us,
+                    wall_us: at.wall_us,
+                },
+            ),
+            Captured::Block {
+                block,
+                lateness: Lateness::LateRunStarts,
+                backlog_frames,
+                read_at,
+            } => self.lines.emit(
+                "capture_late",
+                &CaptureLate {
+                    at_frame: block.first_frame(),
+                    backlog_frames: *backlog_frames,
+                    mono_us: read_at.mono_us,
+                    wall_us: read_at.wall_us,
+                },
+            ),
+            Captured::Block { .. } | Captured::Idle => {}
+        }
+    }
+
+    /// `capture_level`: each channel's level over an interval, in `roles`
+    /// order. `frames` is the delivered position and `backlog_frames` the
+    /// frames waiting in the device at `at`, so `frames + backlog_frames` is
+    /// how many frames the device had produced then, gaps aside; `gaps` counts
+    /// the gaps so far.
+    ///
+    /// `roles` and `levels` are one per channel; a different count is a defect
+    /// of the caller and panics.
+    pub fn level(
+        &mut self,
+        position: u64,
+        backlog_frames: u32,
+        gaps: u64,
+        roles: &[ChannelRole],
+        levels: &[ChannelLevel],
+        at: ClockPair,
+    ) {
+        assert_eq!(
+            roles.len(),
+            levels.len(),
+            "one level per role: {} roles, {} levels",
+            roles.len(),
+            levels.len()
+        );
+        let channels = roles
+            .iter()
+            .zip(levels)
+            .map(|(role, level)| ChannelLine {
+                role: role.to_string(),
+                min: level.min,
+                max: level.max,
+                peak_dbfs: level.peak_dbfs(),
+                rms_dbfs: level.rms_dbfs(),
+            })
+            .collect();
+        self.lines.emit(
+            "capture_level",
+            &CaptureLevel {
+                frames: position,
+                backlog_frames,
+                gaps,
+                channels,
+                mono_us: at.mono_us,
+                wall_us: at.wall_us,
+            },
+        );
+    }
+
+    /// `capture_stopped`: the capture stopped as asked, after delivering
+    /// `frames` frames with `gaps` gaps between them.
+    pub fn stopped(&mut self, frames: u64, gaps: u64, at: ClockPair) {
+        self.lines.emit(
+            "capture_stopped",
+            &CaptureStopped {
+                frames,
+                gaps,
+                mono_us: at.mono_us,
+                wall_us: at.wall_us,
+            },
+        );
+    }
+
+    /// `capture_failed`: the capture is over and did not stop as asked.
+    /// `detail` is the error's text; `at_frame` the position reached, `null`
+    /// before the stream started; `cards` every card the kernel presented, for
+    /// `no_card` and `ambiguous_card` only.
+    pub fn failed(&mut self, error: &CaptureError, at_frame: Option<u64>, at: ClockPair) {
+        let cards = match error {
+            CaptureError::Select(e) => Some(e.cards().iter().map(CardLine::from).collect()),
+            _ => None,
+        };
+        self.lines.emit(
+            "capture_failed",
+            &CaptureFailed {
+                reason: FailReason::of(error),
+                detail: error.to_string(),
+                at_frame,
+                mono_us: at.mono_us,
+                wall_us: at.wall_us,
+                cards,
+            },
+        );
+    }
+
+    pub fn into_inner(self) -> W {
+        self.lines.into_inner()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alsa_pcm::CaptureGranted;
+    use audio_input::{Gap, InputBlock, LevelMeter, LossCause, SampleFormat};
+    use serde_json::Value;
+
+    const AT: ClockPair = ClockPair {
+        mono_us: 1_000,
+        wall_us: 2_000,
+    };
+
+    const ROLES: [ChannelRole; 3] = [
+        ChannelRole::Beam { index: 0 },
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::PlaybackReference,
+    ];
+
+    fn spec() -> StreamSpec<'static> {
+        StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap()
+    }
+
+    fn flex() -> CardInfo {
+        CardInfo {
+            index: 2,
+            name: "reSpeaker Flex XVF3800 L16K6Ch".to_owned(),
+            long_name: "Seeed Studio reSpeaker Flex XVF3800 L16K6Ch at usb-x".to_owned(),
+        }
+    }
+
+    fn other() -> CardInfo {
+        CardInfo {
+            index: 0,
+            name: "HDA Intel PCH".to_owned(),
+            long_name: "HDA Intel PCH at 0xf0000000".to_owned(),
+        }
+    }
+
+    /// The lines `write` wrote, each parsed.
+    fn written(write: impl FnOnce(&mut CaptureLines<Vec<u8>>)) -> Vec<Value> {
+        let mut lines = CaptureLines::new(Lines::new("test", Vec::new()));
+        write(&mut lines);
+        String::from_utf8(lines.into_inner())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn one(write: impl FnOnce(&mut CaptureLines<Vec<u8>>)) -> Value {
+        let mut all = written(write);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    }
+
+    fn failed(error: &CaptureError, at_frame: Option<u64>) -> Value {
+        one(|l| l.failed(error, at_frame, AT))
+    }
+
+    fn stream_died() -> CaptureError {
+        CaptureError::Stream {
+            reason: "recovery failed".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_card_line_carries_the_kernel_names() {
+        let card = flex();
+        let line = CardLine::from(&card);
+        assert_eq!(line.index, 2);
+        assert_eq!(line.name, "reSpeaker Flex XVF3800 L16K6Ch");
+        assert_eq!(
+            line.long_name,
+            "Seeed Studio reSpeaker Flex XVF3800 L16K6Ch at usb-x"
+        );
+    }
+
+    #[test]
+    fn each_error_has_its_reason() {
+        let cases = [
+            (
+                CaptureError::Select(SelectError::NoMatch {
+                    needle: "x".to_owned(),
+                    cards: vec![],
+                }),
+                FailReason::NoCard,
+            ),
+            (
+                CaptureError::Select(SelectError::Ambiguous {
+                    needle: "x".to_owned(),
+                    cards: vec![],
+                    matched: vec![],
+                }),
+                FailReason::AmbiguousCard,
+            ),
+            (
+                CaptureError::Enumerate {
+                    detail: "d".to_owned(),
+                },
+                FailReason::Open,
+            ),
+            (
+                CaptureError::Open {
+                    device: "hw:2,0".to_owned(),
+                    detail: "busy".to_owned(),
+                },
+                FailReason::Open,
+            ),
+            (
+                CaptureError::Params {
+                    device: "hw:2,0".to_owned(),
+                    detail: "refused".to_owned(),
+                },
+                FailReason::Params,
+            ),
+            (stream_died(), FailReason::StreamDied),
+            (
+                CaptureError::Stalled {
+                    waited_ms: 2_000,
+                    timeouts: 20,
+                },
+                FailReason::StreamDied,
+            ),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(FailReason::of(&error), reason, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn cards_are_omitted_unless_given_and_reasons_are_snake_case() {
+        let ambiguous = CaptureError::Select(SelectError::Ambiguous {
+            needle: "Flex".to_owned(),
+            cards: vec![flex(), other()],
+            matched: vec![0, 2],
+        });
+        let some = failed(&ambiguous, None);
+        assert_eq!(some["event"], "capture_failed");
+        assert_eq!(some["reason"], "ambiguous_card");
+        assert!(some["at_frame"].is_null());
+        assert_eq!(some["cards"][0]["index"], 2);
+        assert_eq!(some["cards"][1]["name"], "HDA Intel PCH");
+
+        let none = failed(
+            &CaptureError::Params {
+                device: "hw:2,0".to_owned(),
+                detail: "refused".to_owned(),
+            },
+            None,
+        );
+        assert!(none.get("cards").is_none(), "{none}");
+        assert_eq!(none["reason"], "params");
+    }
+
+    #[test]
+    fn only_the_two_card_refusals_list_cards() {
+        let errors = [
+            CaptureError::Enumerate {
+                detail: "d".to_owned(),
+            },
+            CaptureError::Open {
+                device: "hw:2,0".to_owned(),
+                detail: "busy".to_owned(),
+            },
+            CaptureError::Params {
+                device: "hw:2,0".to_owned(),
+                detail: "refused".to_owned(),
+            },
+            stream_died(),
+            CaptureError::Stalled {
+                waited_ms: 2_000,
+                timeouts: 20,
+            },
+        ];
+        for error in &errors {
+            let line = failed(error, Some(1));
+            assert!(line.get("cards").is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_card_is_refused_with_every_card_listed() {
+        let error = CaptureError::Select(SelectError::NoMatch {
+            needle: "NoSuchCard".to_owned(),
+            cards: vec![other(), flex()],
+        });
+        let all = written(|l| l.failed(&error, None, AT));
+        assert_eq!(all.len(), 1);
+        let line = &all[0];
+        assert_eq!(line["reason"], "no_card");
+        assert!(line["at_frame"].is_null());
+        assert_eq!(line["detail"], error.to_string());
+        let cards = line["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["index"], 0);
+        assert_eq!(cards[1]["index"], 2);
+        assert_eq!(cards[1]["name"], "reSpeaker Flex XVF3800 L16K6Ch");
+        assert_eq!(
+            cards[1]["long_name"],
+            "Seeed Studio reSpeaker Flex XVF3800 L16K6Ch at usb-x"
+        );
+    }
+
+    #[test]
+    fn twenty_timeouts_in_a_row_end_the_stream() {
+        let line = failed(
+            &CaptureError::Stalled {
+                waited_ms: 2_000,
+                timeouts: 20,
+            },
+            Some(60),
+        );
+        assert_eq!(line["reason"], "stream_died");
+        assert_eq!(line["at_frame"], 60);
+        assert!(
+            line["detail"]
+                .as_str()
+                .unwrap()
+                .contains("delivered nothing"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_dies_ends_the_record_with_stream_died() {
+        let line = failed(&stream_died(), Some(80));
+        assert_eq!(line["reason"], "stream_died");
+        assert_eq!(line["at_frame"], 80);
+        assert!(
+            line["detail"].as_str().unwrap().contains("recovery failed"),
+            "{line}"
+        );
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+    }
+
+    #[test]
+    fn a_stream_that_will_not_start_is_refused_before_any_record() {
+        let line = failed(
+            &CaptureError::Stream {
+                reason: "would not start".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(line["reason"], "stream_died");
+        assert!(line["at_frame"].is_null());
+    }
+
+    #[test]
+    fn started_states_the_card_the_ask_the_grant_and_the_roles() {
+        let opened = Opened {
+            card: Some(flex()),
+            device: "hw:2,0".to_owned(),
+            granted: CaptureGranted {
+                rate_hz: 16_000,
+                channels: 3,
+                format: SampleFormat::S16Le,
+                period_frames: 320,
+                buffer_frames: 5_120,
+            },
+        };
+        let line = one(|l| l.started(&opened, &spec(), AT));
+        assert_eq!(line["event"], "capture_started");
+        assert_eq!(line["card"]["index"], 2);
+        assert_eq!(line["card"]["name"], "reSpeaker Flex XVF3800 L16K6Ch");
+        assert_eq!(line["device"], "hw:2,0");
+        assert_eq!(line["asked"]["rate_hz"], 16_000);
+        assert_eq!(line["asked"]["format"], "s16_le");
+        assert_eq!(line["asked"]["channels"], 3);
+        assert_eq!(line["granted"]["rate_hz"], 16_000);
+        assert_eq!(line["granted"]["format"], "s16_le");
+        assert_eq!(line["granted"]["channels"], 3);
+        assert_eq!(line["granted"]["period_frames"], 320);
+        assert_eq!(line["granted"]["buffer_frames"], 5_120);
+        assert_eq!(
+            line["roles"],
+            serde_json::json!(["beam0", "mic0", "reference"])
+        );
+        assert_eq!(line["frame"], 0);
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+        assert!(line["ts_ms"].is_u64());
+    }
+
+    #[test]
+    fn a_device_opened_by_name_has_no_card() {
+        let opened = Opened {
+            card: None,
+            device: "null".to_owned(),
+            granted: CaptureGranted {
+                rate_hz: 16_000,
+                channels: 3,
+                format: SampleFormat::S16Le,
+                period_frames: 320,
+                buffer_frames: 5_120,
+            },
+        };
+        let line = one(|l| l.started(&opened, &spec(), AT));
+        assert!(line["card"].is_null(), "{line}");
+        assert_eq!(line["device"], "null");
+    }
+
+    #[test]
+    fn an_unmeasured_gap_is_one_line_with_null_frames() {
+        let captured = Captured::Gap {
+            gap: Gap {
+                at_frame: 100,
+                frames: None,
+                cause: LossCause::Overrun,
+            },
+            detail: "ALSA function 'snd_pcm_readi' failed (errno 32)".to_owned(),
+            at: AT,
+        };
+        let line = one(|l| l.captured(&captured));
+        assert_eq!(line["event"], "capture_gap");
+        assert_eq!(line["cause"], "overrun");
+        assert_eq!(line["at_frame"], 100);
+        assert!(line["frames"].is_null(), "{line}");
+        assert!(line["detail"].as_str().unwrap().contains("errno"));
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+    }
+
+    #[test]
+    fn a_measured_gap_states_its_length() {
+        let captured = Captured::Gap {
+            gap: Gap {
+                at_frame: 100,
+                frames: Some(40),
+                cause: LossCause::Suspend,
+            },
+            detail: String::new(),
+            at: AT,
+        };
+        let line = one(|l| l.captured(&captured));
+        assert_eq!(line["cause"], "suspend");
+        assert_eq!(line["frames"], 40);
+    }
+
+    #[test]
+    fn only_the_first_block_of_a_late_run_is_a_line() {
+        let spec = spec();
+        let bytes = [0u8; 6 * 4];
+        let block = |lateness| Captured::Block {
+            block: InputBlock::new(spec, 40, &bytes).unwrap(),
+            lateness,
+            backlog_frames: 320,
+            read_at: AT,
+        };
+        let line = one(|l| l.captured(&block(Lateness::LateRunStarts)));
+        assert_eq!(line["event"], "capture_late");
+        assert_eq!(line["at_frame"], 40);
+        assert_eq!(line["backlog_frames"], 320);
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+
+        let none = written(|l| {
+            l.captured(&block(Lateness::OnTime));
+            l.captured(&block(Lateness::LateRunContinues));
+            l.captured(&Captured::Idle);
+        });
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    #[test]
+    fn a_level_line_lists_the_channels_in_role_order() {
+        let spec = spec();
+        // Two frames: beam0 at full scale negative and silent, mic0 at 16384
+        // and -16384, the reference silent.
+        let mut bytes = Vec::new();
+        for s in [i16::MIN, 16_384, 0, 0, -16_384, 0] {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let mut storage = [ChannelLevel::default(); 3];
+        let mut meter = LevelMeter::new(&mut storage, &spec, 2).unwrap();
+        assert!(meter.add(&block).unwrap());
+
+        let line = one(|l| l.level(2, 7, 1, spec.roles(), meter.levels(), AT));
+        assert_eq!(line["event"], "capture_level");
+        assert_eq!(line["frames"], 2);
+        assert_eq!(line["backlog_frames"], 7);
+        assert_eq!(line["gaps"], 1);
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+        let channels = line["channels"].as_array().unwrap();
+        let roles: Vec<_> = channels.iter().map(|c| c["role"].clone()).collect();
+        assert_eq!(roles, ["beam0", "mic0", "reference"]);
+        assert_eq!(channels[0]["min"], -32_768);
+        assert_eq!(channels[0]["max"], 0);
+        assert_eq!(channels[0]["peak_dbfs"], 0.0);
+        assert_eq!(channels[1]["min"], -16_384);
+        assert_eq!(channels[1]["max"], 16_384);
+        let rms = channels[1]["rms_dbfs"].as_f64().unwrap();
+        assert!((rms - 20.0 * 0.5f64.log10()).abs() < 1e-4, "{rms}");
+        assert!(channels[2]["peak_dbfs"].is_null());
+        assert!(channels[2]["rms_dbfs"].is_null());
+    }
+
+    #[test]
+    #[should_panic(expected = "one level per role")]
+    fn a_level_line_needs_one_level_per_role() {
+        let levels = [ChannelLevel::default(); 2];
+        written(|l| l.level(0, 0, 0, &ROLES, &levels, AT));
+    }
+
+    #[test]
+    fn stopped_states_the_frames_and_the_gaps() {
+        let line = one(|l| l.stopped(1_000, 2, AT));
+        assert_eq!(line["event"], "capture_stopped");
+        assert_eq!(line["frames"], 1_000);
+        assert_eq!(line["gaps"], 2);
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+    }
+}

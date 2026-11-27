@@ -1,0 +1,48 @@
+"""flex_capture captures every channel of one ALSA card, a reSpeaker Flex on
+the bench, into input blocks, and reports the stream's gaps, late runs and
+levels as event lines until told to stop.
+
+A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines
+and //io/stop_signal together and owns the command line. It carries no
+run-time library and loads the libasound of the machine it runs on; its link
+is the one here that resolves libasound from the C toolchain's sysroot alone.
+Started with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_binary(
+    name = "flex_capture",
+    srcs = [
+        "src/cli.rs",
+        "src/main.rs",
+        "src/run.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/capture_lines",
+        "//io/event_lines",
+        "//io/stop_signal",
+        "//sansio/audio_input",
+    ],
+)
+
+# Opens only `null`.
+alsa_rust_test(
+    name = "flex_capture_test",
+    size = "small",
+    crate = ":flex_capture",
+    deps = ["@brenn_voice_crates//:serde_json"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":flex_capture",
+        ":flex_capture_test",
+    ],
+)

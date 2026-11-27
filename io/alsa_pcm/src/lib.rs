@@ -1,6 +1,10 @@
 //! ALSA on Linux: finding a sound card by name, opening a PCM at exact
-//! parameters, the recovery budget, the capture clock, and a capture stream
-//! read as bytes.
+//! parameters, the recovery budget, the capture clock, and the capture path,
+//! which turns a capture stream into input blocks and the gaps between them.
+//!
+//! The capture path, [`Capture`] and what it returns, names no `alsa` type.
+//! [`enumerate_cards`], [`open_pcm`], [`PcmParams`], [`Granted`], [`granted`],
+//! [`describe_supported`], [`RecoveryBudget`] and [`PcmError`] do.
 //!
 //! Two rules this crate holds to, both of them bring-up discipline rather than
 //! convenience:
@@ -23,9 +27,13 @@ use alsa::{Direction, ValueOr};
 
 mod capture;
 mod clock;
+mod stream;
 
-pub use capture::{ByteCapture, Period, Read, Recovery, Wait};
 pub use clock::{ClockPair, clock_pair, monotonic_us, realtime_us};
+pub use stream::{
+    BUFFER_PERIODS, Capture, CaptureError, CaptureGranted, Captured, Opened, STALL_TIMEOUTS,
+    WAIT_TIMEOUT, period_frames,
+};
 
 /// How many consecutive recoveries are tolerated before the stream is declared dead.
 ///
@@ -382,6 +390,8 @@ impl RecoveryBudget {
 /// the whole point of this path is that a device which cannot do what we need says
 /// so here, loudly, before any audio is judged.
 pub fn open_pcm(device: &str, direction: Direction, params: &PcmParams) -> Result<PCM, PcmError> {
+    // TODO(errhandling-open-pcm-panics-on-nul-in-device-name): `PCM::new`
+    // panics on a `device` holding a NUL byte.
     let pcm = PCM::new(device, direction, false).map_err(|source| PcmError::Open {
         device: device.to_string(),
         source,
@@ -407,6 +417,9 @@ fn apply_params(pcm: &PCM, params: &PcmParams) -> Result<(), alsa::Error> {
     // exact rate request through a converter and report success for a device that
     // does not run at that rate at all.
     hwp.set_rate_resample(false)?;
+    // `ValueOr::Nearest` is the crate's name for alsa-lib's `dir = 0`. On these
+    // setters, which are not the `_near` ones, it restricts the configuration to
+    // exactly the value and fails when the device does not offer it.
     hwp.set_rate(params.rate_hz, ValueOr::Nearest)?;
     hwp.set_period_size(params.period_frames, ValueOr::Nearest)?;
     hwp.set_periods(params.periods, ValueOr::Nearest)?;

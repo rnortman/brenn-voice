@@ -1,0 +1,39 @@
+"""Capture lines: a capture's events as event lines, and why a capture failed.
+
+An I/O library. Its own library, apart from //io/event_lines, so that the
+envelope does not link libasound, and apart from //io/alsa_pcm, so that a
+capturing caller does not link serde_json.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "capture_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/event_lines",
+        "//sansio/audio_input",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+# Links //io/alsa_pcm, so it runs on the pinned ALSA library; it opens no PCM.
+alsa_rust_test(
+    name = "capture_lines_test",
+    size = "small",
+    crate = ":capture_lines",
+    deps = ["@brenn_voice_crates//:serde_json"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":capture_lines",
+        ":capture_lines_test",
+    ],
+)

@@ -15,6 +15,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//io/alsa_pcm",
+        "//io/capture_recorder",
         "//io/event_lines",
         "//sansio/audio_input",
         "@brenn_voice_crates//:serde",

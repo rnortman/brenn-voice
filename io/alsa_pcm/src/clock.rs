@@ -34,15 +34,7 @@ pub fn realtime_us() -> u64 {
     clock_us(libc::CLOCK_REALTIME, "CLOCK_REALTIME")
 }
 
-/// A monotonic and a wall reading taken as a pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockPair {
-    /// `CLOCK_MONOTONIC`, microseconds: the midpoint of the two monotonic readings
-    /// that bracketed the wall reading.
-    pub mono_us: u64,
-    /// `CLOCK_REALTIME`, microseconds since the Unix epoch.
-    pub wall_us: u64,
-}
+pub use audio_input::ClockPair;
 
 /// Bracket width at which a pair is taken without retrying.
 const PAIR_BRACKET_US: u64 = 50;

@@ -1,5 +1,6 @@
-"""Frame logs as files: the rolling file writer, opening a log by path, a file
-as a capture writer's destination, and the wall clock as a record's stamp.
+"""Frame logs as files: the rolling file writer, opening and summarising a log
+by path, a file as a capture writer's destination, and the wall clock as a
+record's stamp.
 
 An I/O library: it creates, renames, opens and cuts back files and reads the
 wall clock. The format itself is //sansio/frame_log's.
@@ -20,6 +21,7 @@ rust_test(
     size = "small",
     crate = ":frame_log_file",
     deps = [
+        "//sansio/wire_frames",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",
     ],

@@ -15,7 +15,8 @@ use wire_frames::wide::{
     CAPTURE_SCHEMA_VERSION, CaptureFrame, LossCause, StreamEndReason, WideAudio, WideFrame,
 };
 use wire_frames::wire::{
-    AUDIO_PROTOCOL_VERSION, ChannelSource, EndReason, Hello, SegmentEnd, SegmentStart,
+    AUDIO_PROTOCOL_VERSION, ChannelSource, EndReason, Hello, POD_ID_MAX_BYTES, SegmentEnd,
+    SegmentStart,
 };
 
 use super::granted::{Granted, hello_format};
@@ -101,7 +102,7 @@ pub fn prelude(
     }
     let pod_id = pod_id
         .try_into()
-        .map_err(|_| format!("pod id {pod_id:?} is longer than 32 bytes"))?;
+        .map_err(|_| format!("pod id {pod_id:?} is longer than {POD_ID_MAX_BYTES} bytes"))?;
     let channels = u8::try_from(granted.channels)
         .map_err(|_| format!("{} channels do not fit a hello", granted.channels))?;
     let (bits_per_sample, codec) = hello_format(granted.sample_format);
@@ -149,8 +150,18 @@ pub struct Framer {
     next_id: u32,
     open: Option<Open>,
     /// The index after the last frame accounted for: carried or in a
-    /// measured loss.
-    position: u64,
+    /// measured loss. Unknown until the first block or event.
+    position: Option<u64>,
+}
+
+/// An event the framer refuses, because the format's reader would refuse the
+/// log from it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Misplaced {
+    /// A loss or end whose index is not the stream's position.
+    Index { expected: u64, found: u64 },
+    /// A measured loss that ends past the last index a log can state.
+    Overflow { at_frame: u64, frames: u64 },
 }
 
 impl Framer {
@@ -166,13 +177,14 @@ impl Framer {
             frame_bytes: granted.frame_bytes(),
             next_id: 0,
             open: None,
-            position: 0,
+            position: None,
         }
     }
 
-    /// The index after the last frame accounted for.
+    /// The index after the last frame accounted for; 0 before the first
+    /// block or event, the index an end written then carries.
     pub fn position(&self) -> u64 {
-        self.position
+        self.position.unwrap_or(0)
     }
 
     /// Bytes of one interleaved frame.
@@ -185,10 +197,18 @@ impl Framer {
     /// read: `mono_us − (backlog_frames + frames) × 1 000 000 / rate`.
     /// Only the whole frames in `b.pcm` are counted;
     /// [`FrameWriter::block`](super::FrameWriter::block) refuses a block that
-    /// holds part of one.
+    /// holds part of one, and one whose end overflows.
+    ///
+    /// # Panics
+    ///
+    /// If `b.first_frame` plus the block's frames overflows `u64`.
     pub fn block(&mut self, b: Block) -> Vec<Stamped> {
         let stamp = b.wall_us;
         let frames = (b.pcm.len() / self.frame_bytes) as u64;
+        let after = b
+            .first_frame
+            .checked_add(frames)
+            .expect("a block's end overflows the stream's index");
         let behind = (u128::from(b.backlog_frames) + u128::from(frames)) * 1_000_000
             / u128::from(self.rate_hz);
         let device_ts_us = b
@@ -222,7 +242,7 @@ impl Framer {
         open.samples_sent += frames;
         self.open = Some(open);
         let segment_id = open.id;
-        self.position = b.first_frame + frames;
+        self.position = Some(after);
         out.push((
             stamp,
             WideFrame::Audio(WideAudio {
@@ -243,15 +263,40 @@ impl Framer {
         out
     }
 
-    /// The frames for one event, stamped `mono_us`.
-    pub fn event(&mut self, mono_us: u64, event: Event) -> Vec<Stamped> {
-        match event {
+    /// The frames for one event, stamped `mono_us`. A loss or end whose
+    /// index is not the stream's position, once one is known, and a measured
+    /// loss whose end overflows, are [`Misplaced`] and change nothing. Before
+    /// the first block or event the event's index is taken as the position.
+    pub fn event(&mut self, mono_us: u64, event: Event) -> Result<Vec<Stamped>, Misplaced> {
+        let at_frame = match &event {
+            Event::Gap(g) => g.at_frame,
+            Event::End(e) => e.at_frame,
+        };
+        if let Some(expected) = self.position
+            && expected != at_frame
+        {
+            return Err(Misplaced::Index {
+                expected,
+                found: at_frame,
+            });
+        }
+        let after = match &event {
+            Event::Gap(Gap {
+                frames: Some(frames),
+                ..
+            }) => at_frame.checked_add(*frames).ok_or(Misplaced::Overflow {
+                at_frame,
+                frames: *frames,
+            })?,
+            _ => at_frame,
+        };
+        self.position = Some(after);
+        Ok(match event {
             Event::Gap(g) => {
                 let stamp = g.wall_us;
                 let mut out = Vec::with_capacity(2);
-                match g.frames {
-                    Some(n) => self.position = g.at_frame + n,
-                    None => out.extend(self.close(stamp, mono_us, EndReason::SourceLoss)),
+                if g.frames.is_none() {
+                    out.extend(self.close(stamp, mono_us, EndReason::SourceLoss));
                 }
                 out.push((
                     stamp,
@@ -280,7 +325,7 @@ impl Framer {
                 ));
                 out
             }
-        }
+        })
     }
 
     /// Close the open segment, if one is.
@@ -484,7 +529,9 @@ mod tests {
     fn a_measured_gap_is_a_loss_inside_the_segment_and_advances_the_position() {
         let mut f = Framer::new(&granted());
         f.block(block(0, 10, 0));
-        let frames = f.event(3, gap(LossCause::WriterBacklog, 10, Some(30)));
+        let frames = f
+            .event(3, gap(LossCause::WriterBacklog, 10, Some(30)))
+            .unwrap();
         assert_eq!(kinds(&frames), ["loss"]);
         assert_eq!(f.position(), 40);
         assert_eq!(kinds(&f.block(block(40, 10, 0))), ["audio", "read"]);
@@ -495,7 +542,7 @@ mod tests {
         let mut f = Framer::new(&granted());
         f.block(block(0, 10, 0));
         f.block(block(10, 7, 0));
-        let frames = f.event(3, gap(LossCause::Overrun, 17, None));
+        let frames = f.event(3, gap(LossCause::Overrun, 17, None)).unwrap();
         assert_eq!(kinds(&frames), ["end/source_loss", "loss"]);
         assert!(frames.iter().all(|(s, _)| *s == HostMicros(8_000_000)));
         assert_eq!(
@@ -530,15 +577,18 @@ mod tests {
     fn a_loss_with_no_segment_open_is_its_loss_alone() {
         let mut f = Framer::new(&granted());
         assert_eq!(
-            kinds(&f.event(1, gap(LossCause::Suspend, 0, None))),
+            kinds(&f.event(1, gap(LossCause::Suspend, 0, None)).unwrap()),
             ["loss"]
         );
         assert_eq!(
-            kinds(&f.event(2, gap(LossCause::TransferError, 0, None))),
+            kinds(&f.event(2, gap(LossCause::TransferError, 0, None)).unwrap()),
             ["loss"]
         );
         assert_eq!(
-            kinds(&f.event(3, gap(LossCause::WriterBacklog, 0, Some(20)))),
+            kinds(
+                &f.event(3, gap(LossCause::WriterBacklog, 0, Some(20)))
+                    .unwrap()
+            ),
             ["loss"]
         );
         let next = f.block(block(20, 10, 0));
@@ -552,7 +602,7 @@ mod tests {
     fn an_end_closes_an_open_segment_with_stream_end() {
         let mut f = Framer::new(&granted());
         f.block(block(0, 10, 0));
-        let frames = f.event(4, end(10));
+        let frames = f.event(4, end(10)).unwrap();
         assert_eq!(kinds(&frames), ["end/stream_end", "capture_end"]);
         assert_eq!(
             frames[1].1,
@@ -564,7 +614,7 @@ mod tests {
             })
         );
         let mut idle = Framer::new(&granted());
-        assert_eq!(kinds(&idle.event(4, end(0))), ["capture_end"]);
+        assert_eq!(kinds(&idle.event(4, end(0)).unwrap()), ["capture_end"]);
     }
 
     #[test]

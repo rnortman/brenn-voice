@@ -1,4 +1,4 @@
-The chip's control path was ported for the routing register alone. The legacy read of the chip's whole state before a capture (firmware version and build, gains, beam and routing registers: seventeen registers, read once, bounded by a two-second budget and the stop flag) was not ported, because what it produces is the device-state record of the recorder's file header, and the recorder is not in this repository yet. Left behind, with their tests: the protocol library's state module (the register table, the one-register read and the whole-state read) and the recorder's device-state reader (resolving the USB device behind the card, the bounded read, the change check after it, the decoding into the header's record). The tests, by name, with what each holds:
+The chip's control path was ported for the routing register alone. The legacy read of the chip's whole state before a capture (firmware version and build, gains, beam and routing registers: seventeen registers, read once, bounded by a two-second budget and the stop flag) was not ported. What it produces is the device-state record of a recording's file header, and the recorder writes its header with no device state. Left behind, with their tests: the protocol library's state module (the register table, the one-register read and the whole-state read) and the recorder's device-state reader (resolving the USB device behind the card, the bounded read, the change check after it, the decoding into the header's record). The tests, by name, with what each holds:
 
 The state module's eleven, on a scripted read-only transport:
 
@@ -28,4 +28,9 @@ The device-state reader's twenty-four, on a scripted chip, stepped clocks and a 
 - `a_read_whose_last_transfer_ends_after_the_budget_is_read`: a transfer begun inside the budget completes the read.
 - `every_kind_decodes_and_a_non_finite_float_is_null` and `a_non_finite_reading_keeps_its_bytes`: each kind's decoding, and a float that is not finite kept as its bytes with no value.
 
-When the recorder arrives, each is ported with its assertions kept, or listed in that change with what it used to hold and why it could not be kept. Done when a recording's header carries the chip's state as read and every test named here is in the tree or accounted for that way.
+The recorder's, which need a device state to carry:
+
+- `the_header_and_capture_started_carry_the_same_device_state_for_each_outcome`: for each outcome of the read (read, not attempted off USB or for another USB id, unavailable for each reason, cut short by the deadline or the stop), the file header and `capture_started` carry the same device-state record, and the same device.
+- One assertion of `a_capture_told_to_stop_before_its_loop_is_an_empty_stopped_log`, whose other assertions are in the tree: the start line of a capture stopped before its loop states the device state as cut short by the stop.
+
+When the read is ported, each is ported with its assertions kept, or listed in that change with what it used to hold and why it could not be kept. Done when a recording's header carries the chip's state as read and every test named here is in the tree or accounted for that way.

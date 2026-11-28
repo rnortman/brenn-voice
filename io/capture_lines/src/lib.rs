@@ -5,11 +5,17 @@
 //! `capture_started`, `capture_gap`, `capture_late`, `capture_level`,
 //! `capture_stopped` and `capture_failed`. A reader may act on each line alone;
 //! what it may conclude is written on each method of [`CaptureLines`].
+//!
+//! A recorded capture names its log: `capture_started` carries the log's
+//! `record_id` and `path`, and every later line its `record_id`, as its first
+//! fields. The key is absent from every line of a capture that is not
+//! recorded, and from a line written before the log's header exists.
 
 use std::io::Write;
 
 use alsa_pcm::{CaptureError, Captured, CardInfo, ClockPair, Opened, SelectError};
 use audio_input::{ChannelLevel, ChannelRole, Lateness, StreamSpec};
+use capture_recorder::{BacklogGap, DestinationError, RecordFailure, StartError};
 use event_lines::Lines;
 use serde::Serialize;
 
@@ -17,6 +23,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailReason {
+    /// The destination already exists; nothing was opened.
+    DestinationExists,
     /// No card matched the name asked for.
     NoCard,
     /// More than one card matched the name asked for.
@@ -26,9 +34,22 @@ pub enum FailReason {
     Open,
     /// The device refused the parameters; `detail` carries what it advertises.
     Params,
+    /// The destination could not be created or its header written.
+    Destination,
     /// The stream failed past recovery, would not start, or delivered nothing
-    /// for too long.
+    /// for too long. A recorded log ends with `End{stream_died}` where the
+    /// writer could still write it.
     StreamDied,
+    /// Free space fell under the floor; the log ends with
+    /// `End{destination_full}`.
+    DestinationFull,
+    /// A write to the destination failed; `detail` says whether the log ends
+    /// with `End{write_failed}`.
+    WriteFailed,
+    /// The writer had not reported within the bound after the stream stopped.
+    /// It may have been held writing or syncing after the end, so whether the
+    /// log ends is for its reader to say.
+    WriteStalled,
 }
 
 impl FailReason {
@@ -42,6 +63,43 @@ impl FailReason {
             CaptureError::Stream { .. } | CaptureError::Stalled { .. } => Self::StreamDied,
         }
     }
+}
+
+impl From<RecordFailure> for FailReason {
+    fn from(failure: RecordFailure) -> Self {
+        match failure {
+            RecordFailure::DestinationFull => Self::DestinationFull,
+            RecordFailure::WriteFailed => Self::WriteFailed,
+            RecordFailure::WriteStalled => Self::WriteStalled,
+        }
+    }
+}
+
+impl From<&DestinationError> for FailReason {
+    fn from(error: &DestinationError) -> Self {
+        match error {
+            DestinationError::Exists(_) => Self::DestinationExists,
+            DestinationError::Create(_) => Self::Destination,
+        }
+    }
+}
+
+impl From<&StartError> for FailReason {
+    fn from(error: &StartError) -> Self {
+        match error {
+            StartError::Params(_) => Self::Params,
+            StartError::Destination(_) => Self::Destination,
+        }
+    }
+}
+
+/// The log a capture is recorded in, as `capture_started` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded<'a> {
+    /// The id the log's header carries.
+    pub record_id: &'a str,
+    /// Where the log is, as the caller names it.
+    pub path: &'a str,
 }
 
 /// One card as `capture_started` and `capture_failed` state it.
@@ -81,6 +139,10 @@ struct GrantedLine {
 
 #[derive(Serialize)]
 struct CaptureStarted<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
     card: Option<CardLine<'a>>,
     device: &'a str,
     asked: Asked,
@@ -93,6 +155,8 @@ struct CaptureStarted<'a> {
 
 #[derive(Serialize)]
 struct CaptureGap<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
     cause: &'static str,
     at_frame: u64,
     frames: Option<u64>,
@@ -102,7 +166,9 @@ struct CaptureGap<'a> {
 }
 
 #[derive(Serialize)]
-struct CaptureLate {
+struct CaptureLate<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
     at_frame: u64,
     backlog_frames: u32,
     mono_us: u64,
@@ -119,7 +185,9 @@ struct ChannelLine {
 }
 
 #[derive(Serialize)]
-struct CaptureLevel {
+struct CaptureLevel<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
     frames: u64,
     backlog_frames: u32,
     gaps: u64,
@@ -129,7 +197,9 @@ struct CaptureLevel {
 }
 
 #[derive(Serialize)]
-struct CaptureStopped {
+struct CaptureStopped<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
     frames: u64,
     gaps: u64,
     mono_us: u64,
@@ -138,6 +208,8 @@ struct CaptureStopped {
 
 #[derive(Serialize)]
 struct CaptureFailed<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
     reason: FailReason,
     detail: String,
     at_frame: Option<u64>,
@@ -150,22 +222,42 @@ struct CaptureFailed<'a> {
 /// Writes a capture's event lines.
 pub struct CaptureLines<W: Write> {
     lines: Lines<W>,
+    /// The log's id, once `started` was given one.
+    record_id: Option<String>,
+    /// The block of a turn since the last block or gap was dropped into a
+    /// `writer_backlog` gap.
+    after_drop: bool,
 }
 
 impl<W: Write> CaptureLines<W> {
     pub fn new(lines: Lines<W>) -> Self {
-        CaptureLines { lines }
+        CaptureLines {
+            lines,
+            record_id: None,
+            after_drop: false,
+        }
     }
 
     /// `capture_started`: the stream is running. `card` is `null` for a device
     /// opened by its ALSA name; `asked` is the spec, `granted` what the device
     /// granted; `roles` names each interleave position. `frame` is always 0:
-    /// the position the clocks anchor.
-    pub fn started(&mut self, opened: &Opened, spec: &StreamSpec<'_>, at: ClockPair) {
+    /// the position the clocks anchor. Given a `recording`, the line carries
+    /// its `record_id` and `path` first, and every later line its
+    /// `record_id`.
+    pub fn started(
+        &mut self,
+        opened: &Opened,
+        spec: &StreamSpec<'_>,
+        at: ClockPair,
+        recording: Option<Recorded<'_>>,
+    ) {
+        self.record_id = recording.map(|r| r.record_id.to_owned());
         let g = &opened.granted;
         self.lines.emit(
             "capture_started",
             &CaptureStarted {
+                record_id: recording.map(|r| r.record_id),
+                path: recording.map(|r| r.path),
                 card: opened.card.as_ref().map(CardLine::from),
                 device: &opened.device,
                 asked: Asked {
@@ -193,11 +285,26 @@ impl<W: Write> CaptureLines<W> {
     /// late run is `capture_late`: the reader fell a period or more behind at
     /// `at_frame`, and nothing was lost; one line per run, and a gap ends a run.
     /// Any other block, and an idle turn, writes nothing.
+    ///
+    /// In a recorded capture, a block the recorder dropped is part of a
+    /// `writer_backlog` gap and is not shown here but to [`Self::dropped`]; it
+    /// ends a late run as any gap does, so the next late block shown here
+    /// starts one. The late runs these lines name before the log's end are
+    /// then the late runs the log holds. A log the writer ended itself ends at
+    /// its own position, behind the stream's: a block it had queued and not
+    /// written was shown here, and a line at or past the log's end may name a
+    /// run the log does not hold.
     pub fn captured(&mut self, captured: &Captured<'_>) {
+        let after_drop = match captured {
+            Captured::Idle => self.after_drop,
+            Captured::Gap { .. } | Captured::Block { .. } => false,
+        };
+        let record_id = self.record_id.as_deref();
         match captured {
             Captured::Gap { gap, detail, at } => self.lines.emit(
                 "capture_gap",
                 &CaptureGap {
+                    record_id,
                     cause: gap.cause.name(),
                     at_frame: gap.at_frame,
                     frames: gap.frames,
@@ -208,20 +315,52 @@ impl<W: Write> CaptureLines<W> {
             ),
             Captured::Block {
                 block,
-                lateness: Lateness::LateRunStarts,
+                lateness,
                 backlog_frames,
                 read_at,
-            } => self.lines.emit(
-                "capture_late",
-                &CaptureLate {
-                    at_frame: block.first_frame(),
-                    backlog_frames: *backlog_frames,
-                    mono_us: read_at.mono_us,
-                    wall_us: read_at.wall_us,
-                },
-            ),
+            } if *lateness == Lateness::LateRunStarts
+                || (*lateness == Lateness::LateRunContinues && self.after_drop) =>
+            {
+                self.lines.emit(
+                    "capture_late",
+                    &CaptureLate {
+                        record_id,
+                        at_frame: block.first_frame(),
+                        backlog_frames: *backlog_frames,
+                        mono_us: read_at.mono_us,
+                        wall_us: read_at.wall_us,
+                    },
+                )
+            }
             Captured::Block { .. } | Captured::Idle => {}
         }
+        self.after_drop = after_drop;
+    }
+
+    /// The block of this turn was dropped into a `writer_backlog` gap, which
+    /// [`Self::backlog_gap`] announces once its length is final. It writes
+    /// nothing, and ends the late run the lines are in: the next late block
+    /// shown to [`Self::captured`] starts a run.
+    pub fn dropped(&mut self) {
+        self.after_drop = true;
+    }
+
+    /// `capture_gap` with cause `writer_backlog`: blocks the device delivered
+    /// and the recorder dropped before the log, `frames` exactly, from
+    /// `at_frame`; written when the gap entered the recorder's queue.
+    pub fn backlog_gap(&mut self, gap: &BacklogGap) {
+        self.lines.emit(
+            "capture_gap",
+            &CaptureGap {
+                record_id: self.record_id.as_deref(),
+                cause: "writer_backlog",
+                at_frame: gap.at_frame,
+                frames: Some(gap.frames),
+                detail: gap.detail,
+                mono_us: gap.at.mono_us,
+                wall_us: gap.at.wall_us,
+            },
+        );
     }
 
     /// `capture_level`: each channel's level over an interval, in `roles`
@@ -262,6 +401,7 @@ impl<W: Write> CaptureLines<W> {
         self.lines.emit(
             "capture_level",
             &CaptureLevel {
+                record_id: self.record_id.as_deref(),
                 frames: position,
                 backlog_frames,
                 gaps,
@@ -278,6 +418,7 @@ impl<W: Write> CaptureLines<W> {
         self.lines.emit(
             "capture_stopped",
             &CaptureStopped {
+                record_id: self.record_id.as_deref(),
                 frames,
                 gaps,
                 mono_us: at.mono_us,
@@ -295,11 +436,42 @@ impl<W: Write> CaptureLines<W> {
             CaptureError::Select(e) => Some(e.cards().iter().map(CardLine::from).collect()),
             _ => None,
         };
+        self.emit_failed(
+            FailReason::of(error),
+            error.to_string(),
+            at_frame,
+            at,
+            cards,
+        );
+    }
+
+    /// `capture_failed` for a failure that is not a [`CaptureError`]: the
+    /// destination's or the recorder's. `at_frame` and `detail` as for
+    /// [`Self::failed`]; no `cards`.
+    pub fn failed_as(
+        &mut self,
+        reason: FailReason,
+        detail: &str,
+        at_frame: Option<u64>,
+        at: ClockPair,
+    ) {
+        self.emit_failed(reason, detail.to_owned(), at_frame, at, None);
+    }
+
+    fn emit_failed(
+        &mut self,
+        reason: FailReason,
+        detail: String,
+        at_frame: Option<u64>,
+        at: ClockPair,
+        cards: Option<Vec<CardLine<'_>>>,
+    ) {
         self.lines.emit(
             "capture_failed",
             &CaptureFailed {
-                reason: FailReason::of(error),
-                detail: error.to_string(),
+                record_id: self.record_id.as_deref(),
+                reason,
+                detail,
                 at_frame,
                 mono_us: at.mono_us,
                 wall_us: at.wall_us,
@@ -580,7 +752,7 @@ mod tests {
                 buffer_frames: 5_120,
             },
         };
-        let line = one(|l| l.started(&opened, &spec(), AT));
+        let line = one(|l| l.started(&opened, &spec(), AT, None));
         assert_eq!(line["event"], "capture_started");
         assert_eq!(line["card"]["index"], 2);
         assert_eq!(line["card"]["name"], "reSpeaker Flex XVF3800 L16K6Ch");
@@ -616,7 +788,7 @@ mod tests {
                 buffer_frames: 5_120,
             },
         };
-        let line = one(|l| l.started(&opened, &spec(), AT));
+        let line = one(|l| l.started(&opened, &spec(), AT, None));
         assert!(line["card"].is_null(), "{line}");
         assert_eq!(line["device"], "null");
     }
@@ -752,5 +924,275 @@ mod tests {
         assert!(all.iter().all(|e| e["ts_ms"].is_u64()));
         assert_eq!(all[0]["n"], 1);
         assert_eq!(all[2]["n"], 2);
+    }
+
+    const RECORDED: Recorded<'static> = Recorded {
+        record_id: "0123456789abcdef0123456789abcdef",
+        path: "/scratch/one.flog",
+    };
+
+    fn opened() -> Opened {
+        Opened {
+            card: Some(flex()),
+            device: "hw:2,0".to_owned(),
+            granted: CaptureGranted {
+                rate_hz: 16_000,
+                channels: 3,
+                format: SampleFormat::S16Le,
+                period_frames: 320,
+                buffer_frames: 5_120,
+            },
+        }
+    }
+
+    /// The lines `write` wrote, as text.
+    fn raw(write: impl FnOnce(&mut CaptureLines<Vec<u8>>)) -> Vec<String> {
+        let mut lines = CaptureLines::new(Lines::new("test", Vec::new()));
+        write(&mut lines);
+        String::from_utf8(lines.into_inner())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// One of every line, after a start given `recording`.
+    fn every_line(recording: Option<Recorded<'static>>) -> Vec<String> {
+        let spec = spec();
+        let bytes = [0u8; 6 * 4];
+        raw(|l| {
+            l.started(&opened(), &spec, AT, recording);
+            l.captured(&Captured::Gap {
+                gap: Gap {
+                    at_frame: 0,
+                    frames: None,
+                    cause: LossCause::Overrun,
+                },
+                detail: String::new(),
+                at: AT,
+            });
+            l.captured(&Captured::Block {
+                block: InputBlock::new(spec, 0, &bytes).unwrap(),
+                lateness: Lateness::LateRunStarts,
+                backlog_frames: 320,
+                read_at: AT,
+            });
+            l.backlog_gap(&backlog(4, 8));
+            l.level(4, 0, 2, &ROLES, &[ChannelLevel::default(); 3], AT);
+            l.stopped(4, 2, AT);
+            l.failed(&stream_died(), Some(4), AT);
+            l.failed_as(FailReason::WriteFailed, "w", Some(4), AT);
+        })
+    }
+
+    fn backlog(at_frame: u64, frames: u64) -> BacklogGap {
+        BacklogGap {
+            at_frame,
+            frames,
+            at: AT,
+            detail: "dropped before the log",
+        }
+    }
+
+    #[test]
+    fn a_recorded_capture_names_its_log_first_on_every_line() {
+        let all = every_line(Some(RECORDED));
+        let events = [
+            "capture_started",
+            "capture_gap",
+            "capture_late",
+            "capture_gap",
+            "capture_level",
+            "capture_stopped",
+            "capture_failed",
+            "capture_failed",
+        ];
+        assert_eq!(all.len(), events.len(), "{all:?}");
+        for (line, event) in all.iter().zip(events) {
+            let first = format!(
+                "\"event\":\"{event}\",\"record_id\":\"0123456789abcdef0123456789abcdef\","
+            );
+            assert!(line.contains(&first), "{line}");
+        }
+        let started: Value = serde_json::from_str(&all[0]).unwrap();
+        assert!(
+            all[0].contains(
+                "\"record_id\":\"0123456789abcdef0123456789abcdef\",\
+                 \"path\":\"/scratch/one.flog\",\"card\":"
+            ),
+            "{}",
+            all[0]
+        );
+        assert_eq!(started["path"], "/scratch/one.flog");
+    }
+
+    #[test]
+    fn a_capture_not_recorded_has_no_record_id_or_path_on_any_line() {
+        let all = every_line(None);
+        assert_eq!(all.len(), 8, "{all:?}");
+        for line in &all {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert!(v.get("record_id").is_none(), "{line}");
+            assert!(v.get("path").is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_failure_before_the_start_has_no_record_id() {
+        let line = one(|l| l.failed_as(FailReason::Destination, "refused", None, AT));
+        assert!(line.get("record_id").is_none(), "{line}");
+        assert!(line.get("cards").is_none(), "{line}");
+        assert!(line["at_frame"].is_null());
+        assert_eq!(line["reason"], "destination");
+        assert_eq!(line["detail"], "refused");
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+    }
+
+    #[test]
+    fn a_backlog_gap_is_a_measured_capture_gap_of_cause_writer_backlog() {
+        let line = one(|l| l.backlog_gap(&backlog(2_020, 20)));
+        assert_eq!(line["event"], "capture_gap");
+        assert_eq!(line["cause"], "writer_backlog");
+        assert_eq!(line["at_frame"], 2_020);
+        assert_eq!(line["frames"], 20);
+        assert_eq!(line["detail"], "dropped before the log");
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+    }
+
+    /// The `at_frame` of every `capture_late` line `turns` write, a turn being
+    /// a block of the lateness given, a block dropped, a gap or an idle turn.
+    fn late_runs(turns: &[Turn]) -> Vec<u64> {
+        let spec = spec();
+        let bytes = [0u8; 6 * 4];
+        let all = written(|l| {
+            for (i, turn) in turns.iter().enumerate() {
+                let at_frame = 100 * i as u64;
+                match turn {
+                    Turn::Block(lateness) => l.captured(&Captured::Block {
+                        block: InputBlock::new(spec, at_frame, &bytes).unwrap(),
+                        lateness: *lateness,
+                        backlog_frames: 320,
+                        read_at: AT,
+                    }),
+                    Turn::Dropped => l.dropped(),
+                    Turn::Gap => l.captured(&Captured::Gap {
+                        gap: Gap {
+                            at_frame,
+                            frames: None,
+                            cause: LossCause::Overrun,
+                        },
+                        detail: String::new(),
+                        at: AT,
+                    }),
+                    Turn::Idle => l.captured(&Captured::Idle),
+                }
+            }
+        });
+        all.iter()
+            .filter(|v| v["event"] == "capture_late")
+            .map(|v| v["at_frame"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[derive(Clone, Copy)]
+    enum Turn {
+        Block(Lateness),
+        Dropped,
+        Gap,
+        Idle,
+    }
+
+    use Lateness::{LateRunContinues, LateRunStarts, OnTime};
+
+    #[test]
+    fn a_late_block_after_a_dropped_one_starts_a_run_and_the_next_does_not() {
+        let turns = [
+            Turn::Block(LateRunStarts),
+            Turn::Dropped,
+            Turn::Block(LateRunContinues),
+            Turn::Block(LateRunContinues),
+        ];
+        assert_eq!(late_runs(&turns), [0, 200]);
+    }
+
+    #[test]
+    fn an_idle_turn_after_a_drop_keeps_the_next_late_block_a_start() {
+        let turns = [
+            Turn::Dropped,
+            Turn::Idle,
+            Turn::Block(LateRunContinues),
+            Turn::Block(LateRunContinues),
+        ];
+        assert_eq!(late_runs(&turns), [200]);
+    }
+
+    #[test]
+    fn a_gap_or_an_on_time_block_after_a_drop_clears_it() {
+        let after_gap = [Turn::Dropped, Turn::Gap, Turn::Block(LateRunContinues)];
+        assert_eq!(late_runs(&after_gap), [] as [u64; 0]);
+        let after_on_time = [
+            Turn::Dropped,
+            Turn::Block(OnTime),
+            Turn::Block(LateRunContinues),
+        ];
+        assert_eq!(late_runs(&after_on_time), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn with_no_drop_a_continuing_late_run_writes_nothing() {
+        let turns = [
+            Turn::Block(LateRunStarts),
+            Turn::Block(LateRunContinues),
+            Turn::Idle,
+            Turn::Block(LateRunContinues),
+        ];
+        assert_eq!(late_runs(&turns), [0]);
+    }
+
+    #[test]
+    fn each_recording_failure_has_its_reason() {
+        let cases = [
+            (
+                FailReason::from(RecordFailure::DestinationFull),
+                FailReason::DestinationFull,
+                "destination_full",
+            ),
+            (
+                FailReason::from(RecordFailure::WriteFailed),
+                FailReason::WriteFailed,
+                "write_failed",
+            ),
+            (
+                FailReason::from(RecordFailure::WriteStalled),
+                FailReason::WriteStalled,
+                "write_stalled",
+            ),
+            (
+                FailReason::from(&DestinationError::Exists("e".to_owned())),
+                FailReason::DestinationExists,
+                "destination_exists",
+            ),
+            (
+                FailReason::from(&DestinationError::Create("c".to_owned())),
+                FailReason::Destination,
+                "destination",
+            ),
+            (
+                FailReason::from(&StartError::Params("p".to_owned())),
+                FailReason::Params,
+                "params",
+            ),
+            (
+                FailReason::from(&StartError::Destination("d".to_owned())),
+                FailReason::Destination,
+                "destination",
+            ),
+        ];
+        for (from, reason, name) in cases {
+            assert_eq!(from, reason);
+            assert_eq!(serde_json::to_value(reason).unwrap(), name);
+        }
     }
 }

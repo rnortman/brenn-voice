@@ -1,6 +1,7 @@
 """The input block: what an I/O library hands a sans-I/O one. A block of a
-source's own samples, the gap reported beside it, the conversion to planar
-f32, a capture stream's accounting, and each channel's level.
+source's own samples, the gap reported beside it, the clock pair that dates
+them, the conversion to planar f32, a capture stream's accounting, and each
+channel's level.
 
 A sans-I/O library and front-end code: every buffer is the caller's, and it
 starts no thread, reads no clock and allocates nothing per block.
@@ -13,6 +14,7 @@ rust_library(
     srcs = [
         "src/accounting.rs",
         "src/block.rs",
+        "src/clock.rs",
         "src/level.rs",
         "src/lib.rs",
     ],

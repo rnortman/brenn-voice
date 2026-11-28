@@ -3,6 +3,7 @@
 //! - [`FrameLogWriter`]: a frame log written to a file, renamed and rolled to
 //!   a fresh file.
 //! - [`open`]: a frame log read from a file by path.
+//! - [`summarize`]: what the frame log at a path holds.
 //! - [`LogFile`]: a file as a capture writer's destination, which can be cut
 //!   back.
 //! - [`host_micros_now`]: the wall clock as a record's stamp.
@@ -25,7 +26,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use frame_log::capture_stream::Truncate;
-use frame_log::{FrameLogError, FrameLogReader, HostMicros, LogMeta, write_header, write_record};
+use frame_log::{
+    FrameLogError, FrameLogReader, HostMicros, LogMeta, Summary, SummaryError, write_header,
+    write_record,
+};
 
 /// Append-only writer for one frame log. Takes explicit paths and timestamps;
 /// it reads no clock and makes no roll/prune decisions.
@@ -159,6 +163,12 @@ pub fn open(path: &Path) -> Result<FrameLogReader<BufReader<File>>, FrameLogErro
     FrameLogReader::new(BufReader::new(file))
 }
 
+/// What the frame log at `path` holds. A file that will not open, and a header
+/// that cannot be read or is refused, are [`SummaryError::Open`].
+pub fn summarize(path: &Path) -> Result<Summary, SummaryError> {
+    frame_log::summarize(open(path).map_err(SummaryError::Open)?)
+}
+
 /// A file as a capture writer's destination: writes go straight to the file,
 /// and [`Truncate`] cuts it back. The file must be empty when a capture writer
 /// is made over it, as [`File::create_new`] leaves it: the writer cuts back to
@@ -204,9 +214,11 @@ pub fn host_micros_now() -> HostMicros {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use frame_log::LogItem;
+    use frame_log::capture_stream::{Block, End, Event, Granted, Recording, SampleFormat};
     use frame_log::container::{MAX_PAYLOAD, RECORD_HEADER_BYTES};
+    use frame_log::{BuildSource, Device, DeviceControl, LogItem, WriterBuild, WriterInfo};
     use std::fs::OpenOptions;
+    use wire_frames::wide::StreamEndReason;
 
     fn meta(conn_seq: u64) -> LogMeta {
         LogMeta {
@@ -623,5 +635,97 @@ mod tests {
         f.flush().unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), vec![0, 1, 2, 3, 20, 21]);
+    }
+
+    fn recording() -> Recording {
+        Recording {
+            record_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pod_id: "bench".to_owned(),
+            writer: WriterInfo {
+                program: "test".to_owned(),
+                build: WriterBuild {
+                    commit: "b".repeat(40),
+                    dirty: None,
+                    source: BuildSource::Caller,
+                },
+            },
+            device: Device {
+                selector: "null".to_owned(),
+                card_index: 0,
+                card_name: "null".to_owned(),
+                card_long_name: "null".to_owned(),
+                pcm: "null".to_owned(),
+                usb_id: None,
+                usb: None,
+            },
+            granted: Granted {
+                rate_hz: 1000,
+                channels: 1,
+                sample_format: SampleFormat::S16Le,
+                period_frames: 10,
+                buffer_frames: 160,
+            },
+            layout: vec!["mic0".to_owned()],
+            device_control: DeviceControl { performed: false },
+        }
+    }
+
+    #[test]
+    fn a_written_capture_is_summarised_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.framelog");
+        let rec = recording();
+        let mut w = rec
+            .open(
+                LogFile(File::create_new(&path).unwrap()),
+                1_000_000,
+                HostMicros(5_000_000),
+            )
+            .unwrap();
+        for i in 0..3u64 {
+            w.block(Block {
+                mono_us: 1_000_000 + (i + 1) * 10_000,
+                wall_us: HostMicros(5_000_000 + (i + 1) * 10_000),
+                first_frame: i * 10,
+                backlog_frames: 0,
+                pcm: vec![0; 20],
+            })
+            .unwrap();
+        }
+        w.event(
+            1_040_000,
+            Event::End(End {
+                reason: StreamEndReason::Stopped,
+                at_frame: 30,
+                wall_us: HostMicros(5_040_000),
+                detail: "told to stop".to_owned(),
+            }),
+        )
+        .unwrap();
+        drop(w);
+
+        let summary = summarize(&path).unwrap();
+        assert_eq!(summary.record_id.as_deref(), Some(rec.record_id.as_str()));
+        assert_eq!(summary.frames_delivered, 30);
+        assert_eq!(summary.frames_recorded, 30);
+        assert_eq!(summary.blocks, Some(3));
+        assert!(summary.discontinuities.is_empty());
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["tail"]["verdict"], "ended");
+        assert_eq!(json["end"]["reason"], "stopped");
+        assert_eq!(
+            summary.header,
+            serde_json::to_value(rec.meta(HostMicros(5_000_000))).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_an_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = summarize(&dir.path().join("absent.framelog")).unwrap_err();
+        let SummaryError::Open(FrameLogError::Io(e)) = &err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 }

@@ -77,8 +77,9 @@ it is a step towards.
   library hands a sans-I/O one. A block borrows a source's own interleaved
   samples from the buffer they were captured into, with the stream's rate,
   format and channel roles and where in the stream it starts; lost samples are
-  a `Gap` beside the blocks. Also the capture accounting (position, gaps, late
-  runs, stalls), the conversion to planar `f32` and each channel's level.
+  a `Gap` beside the blocks, and `ClockPair` dates both. Also the capture
+  accounting (position, gaps, late runs, stalls), the conversion to planar
+  `f32` and each channel's level.
 - `//sansio/silero_vad`: the Silero voice activity detector on ONNX Runtime.
 - `//sansio/xvf3800_ctrl`: the XVF3800's control protocol, the same over USB
   and I2C: the register table, the request framing, the retry loop, the
@@ -94,11 +95,15 @@ it is a step towards.
 - `//sansio/frame_log`: the frame log's format over any `Read` and `Write`:
   the container of stamped records, the stamp `HostMicros`, the header
   metadata `LogMeta` and `CaptureMeta`, the encoders `write_header` and
-  `write_record`, the reader `FrameLogReader`, and `capture_stream`, a
+  `write_record`, the reader `FrameLogReader`, the walker `walk`, which checks
+  a log's frames against the stream's rules and ends in a tail verdict, and
+  `summarize`, what a log holds; and `capture_stream`: `Recording`, what a
+  capture's header, hello and description state, which opens its log; and a
   capture's grant, blocks, losses and end framed and written by `FrameWriter`,
-  which refuses a grant a hello cannot state, a block of part of a frame and
-  anything after the end, and cuts a torn item back through the `Truncate`
-  seam. It opens no file and reads no clock.
+  which refuses a grant a hello cannot state, a block of part of a frame, a
+  loss or end away from the stream's position and anything after the end, and
+  cuts a torn item back through the `Truncate` seam. It opens no file and
+  reads no clock.
 - `//io/alsa_pcm`: ALSA cards, PCMs and clocks, and `Capture`, which turns a
   capture stream into input blocks and gaps.
 - `//io/xvf3800_usb`: the XVF3800 over USB vendor control transfers on a
@@ -109,22 +114,38 @@ it is a step towards.
   `AUDIO_MGR_OP_ALL`.
 - `//io/event_lines`: the JSON event-line envelope and its writer.
 - `//io/capture_lines`: a capture's events as event lines, and why a capture
-  failed.
+  failed. A recorded capture's lines carry its log's `record_id`; a block the
+  recorder dropped is shown to `dropped`, not `captured`, and ends a late run,
+  so a `capture_late` before the log's end names a late run the log holds;
+  `backlog_gap` is a `writer_backlog` gap.
 - `//io/route_lines`: the chip's routing around one capture, as event lines:
   read and checked against the capture's roles, written, refused, put back.
 - `//io/stop_signal`: SIGINT, SIGTERM and SIGHUP set a flag; a SIGHUP
   ignored at start, as under `nohup`, stays ignored.
 - `//io/frame_log_file`: frame logs as files: `FrameLogWriter`, which writes,
-  renames and rolls a log; `open`, a log read by path; `LogFile`, a file a
-  capture's `FrameWriter` can cut back; and `host_micros_now`, the wall clock
-  as a stamp.
+  renames and rolls a log; `open`, a log read by path; `summarize`, a log's
+  summary by path; `LogFile`, a file a capture's `FrameWriter` can cut back;
+  and `host_micros_now`, the wall clock as a stamp.
+- `//io/capture_recorder`: a capture recorded as a frame log: `Recorder`
+  takes a capture's input blocks, gaps and end, copies each block it can
+  queue and drops one it cannot into a measured `writer_backlog` gap, and a
+  writer thread writes the log, ends it itself when the destination falls
+  under the free-space floor or a write fails, and reports how it ended
+  (`RecordEnd`) within a bound; the `Destination` and `Clock` seams, a
+  `LogFile` as a destination, the destination's checks before a capture
+  (`check_absent`, `create`) and the record id. It names no ALSA type.
 - `//process/flex_capture`: captures every channel of a reSpeaker Flex on its
   six-channel USB image and reports its gaps, late runs and levels. It reads
   the chip's routing, checks the roles it was given against it, writes a
-  routing when given one (`--op-all`) and puts the earlier one back. This
+  routing when given one (`--op-all`) and puts the earlier one back. Given
+  `--out`, `--pod-id` and `--build-commit`, together, it records the capture
+  through `//io/capture_recorder` into a new file, refusing a path anything is
+  at, or in a directory it cannot write, before the card is opened. This
   process writes to the chip: one register, volatile, read back and put back.
   It needs the device's usbfs node, `/dev/bus/usb/<bus>/<address>`, openable
   read-write by its account; a read needs that too.
+- `//process/frame_log_summary`: prints one frame log's summary as one JSON
+  line.
 
 ## Porting
 

@@ -81,8 +81,6 @@ impl<'s> CaptureAccounting<'s> {
     /// advances past it, and the timeout count restarts. A block is late when a
     /// period or more was waiting behind it. Bytes that are not a whole number
     /// of frames are refused and change nothing.
-    // TODO(capture-loop-writer-tests-with-recorder): the block returned here is
-    // what a recorder's writer will take; its tests come with it.
     pub fn delivered<'a>(
         &mut self,
         bytes: &'a [u8],

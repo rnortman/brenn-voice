@@ -104,13 +104,16 @@ pub enum StreamFrame {
     Status(Status),
 }
 
+/// The most bytes a hello's `pod_id` holds.
+pub const POD_ID_MAX_BYTES: usize = 32;
+
 /// Connection handshake.  Sent once immediately after TCP connect.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Hello {
     /// Must equal `AUDIO_PROTOCOL_VERSION`.  Receiver rejects mismatches.
     pub version: u8,
     /// DHCP hostname, e.g. `"pod-aabbcc"`.
-    pub pod_id: HString<32>,
+    pub pod_id: HString<POD_ID_MAX_BYTES>,
     /// I2S sample rate in Hz, e.g. 16 000.
     pub sample_rate_hz: u32,
     /// Bits per sample, e.g. 16 (S16_LE).

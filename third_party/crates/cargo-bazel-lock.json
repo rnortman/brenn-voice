@@ -1,5 +1,5 @@
 {
-  "checksum": "ca8a87a6be9d05818b144f84bfcc377a4afb7a1eacea47a95c4064cc1b99a792",
+  "checksum": "e5e7300ff1828e779b0bfe8a2ab7c6980d5299683b34bbf770f93e9e7283b407",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -582,6 +582,10 @@
           {
             "id": "alsa 0.12.1",
             "target": "alsa"
+          },
+          {
+            "id": "getrandom 0.4.3",
+            "target": "getrandom"
           },
           {
             "id": "heapless 0.9.4",
@@ -2939,6 +2943,7 @@
   },
   "direct_deps": [
     "alsa 0.12.1",
+    "getrandom 0.4.3",
     "heapless 0.9.4",
     "hound 3.5.1",
     "libc 0.2.191",

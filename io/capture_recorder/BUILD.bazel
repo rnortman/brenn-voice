@@ -1,0 +1,45 @@
+"""The capture recorder: a capture's input blocks and gaps put in a frame log
+by a writer thread behind a bounded queue, with the free-space floor, the
+destination's checks and the record id.
+
+An I/O library: it starts a thread, reads the monotonic clock, sleeps, reads a
+file system's free space and syncs a file. It names no ALSA type. Not front-end
+code: it allocates per block, and no front-end library depends on it.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "capture_recorder",
+    srcs = [
+        "src/lib.rs",
+        "src/recorder.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/frame_log_file",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "@brenn_voice_crates//:getrandom",
+        "@brenn_voice_crates//:libc",
+    ],
+)
+
+rust_test(
+    name = "capture_recorder_test",
+    size = "small",
+    crate = ":capture_recorder",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":capture_recorder",
+        ":capture_recorder_test",
+    ],
+)

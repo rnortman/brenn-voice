@@ -36,14 +36,19 @@ pub const DECIDED: [(usize, usize); 2] = [(0, 0), (1, 3)];
 /// canceller, the stream played to the board.
 ///
 /// (12, 0) is measured to carry the stream played to the board's USB playback
-/// interface. Band-limited noise at −20 dBFS RMS played to it, with both `PCM
-/// Playback Volume` controls at 40 of 60, was found in capture channels 2 to
-/// 5 by correlation with the played signal; at that setting those channels'
-/// levels rose too little to pass the level test.
+/// interface, after both `PCM Playback Volume` controls. Band-limited noise at
+/// −20 dBFS RMS played to it, with both controls at 40 of 60, was found in
+/// capture channels 2 to 5 by correlation with the played signal, and those
+/// channels' levels rose too little to pass the level test (more than 3.0 dB
+/// in all four channels in three plays in a row). With both controls raised to
+/// 44 of 60 the level test passed: the reference read about −52.5 dBFS RMS and
+/// those channels' ten-second levels during a play were −65.9 to −67.5 dBFS,
+/// 3.6 to 5.6 dB above the intervals around it.
 ///
 /// TODO(flex-usb-playback-acoustic-path-not-established): whether the stream
-/// reaches the microphones through the air is not established. A correlation
-/// does not tell sound in the room from a signal path inside the board.
+/// reaches the microphones through the air is not established. Neither a
+/// level nor a correlation tells sound in the room from a signal path inside
+/// the board.
 pub fn source_role(category: u8, source: u8) -> Option<ChannelRole> {
     match (category, source) {
         (8, 0) => Some(ChannelRole::Beam { index: 0 }),

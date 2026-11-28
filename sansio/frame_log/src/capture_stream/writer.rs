@@ -9,7 +9,7 @@ use crate::LogMeta;
 use wire_frames::wide::{MAX_WIDE_FRAME_BYTES, encode_wide};
 
 use super::Truncate;
-use super::framer::{Block, Event, Framer, Stamped};
+use super::framer::{Block, Event, Framer, Misplaced, Stamped};
 
 /// Writes one capture's frame log, framing each item with a [`Framer`].
 pub struct FrameWriter<D: Write> {
@@ -61,8 +61,9 @@ impl<D: Write> FrameWriter<D> {
         })
     }
 
-    /// Write one block's frames. A block whose PCM is not whole frames, or
-    /// one after the capture's end, is `InvalidInput` and nothing is written.
+    /// Write one block's frames. A block whose PCM is not whole frames, one
+    /// whose end overflows, or one after the capture's end, is `InvalidInput`
+    /// and nothing is written.
     pub fn block(&mut self, block: Block) -> io::Result<()> {
         self.refuse_after_end()?;
         let frame_bytes = self.framer.frame_bytes();
@@ -72,6 +73,13 @@ impl<D: Write> FrameWriter<D> {
                 block.pcm.len()
             )));
         }
+        let frames = (block.pcm.len() / frame_bytes) as u64;
+        if block.first_frame.checked_add(frames).is_none() {
+            return Err(invalid_input(format!(
+                "a block of {frames} frames at index {} ends past the last index a log can state",
+                block.first_frame
+            )));
+        }
         let mut next = self.framer;
         let frames = next.block(block);
         self.write(&frames)?;
@@ -79,16 +87,29 @@ impl<D: Write> FrameWriter<D> {
         Ok(())
     }
 
-    /// Write one event's frames. An event after the capture's end is
-    /// `InvalidInput` and nothing is written.
-    // TODO(correctness-framer-writes-records-the-format-reader-refuses-as-corrupt):
-    // a loss or end whose index is not the stream's position is written as
-    // given.
+    /// Write one event's frames. An event after the capture's end, a loss or
+    /// end whose index is not the stream's position, and a measured loss
+    /// whose end overflows are `InvalidInput`: nothing is written and the
+    /// writer takes the next item. Before the first block or event any index
+    /// is the position.
     pub fn event(&mut self, mono_us: u64, event: Event) -> io::Result<()> {
         self.refuse_after_end()?;
-        let ends = matches!(event, Event::End(_));
+        let (ends, what) = match event {
+            Event::Gap(_) => (false, "a loss"),
+            Event::End(_) => (true, "an end"),
+        };
         let mut next = self.framer;
-        let frames = next.event(mono_us, event);
+        let frames = next.event(mono_us, event).map_err(|m| {
+            invalid_input(match m {
+                Misplaced::Index { expected, found } => {
+                    format!("{what} at index {found} where the stream's position is {expected}")
+                }
+                Misplaced::Overflow { at_frame, frames } => format!(
+                    "a loss of {frames} frames at index {at_frame} ends past the last index \
+                     a log can state"
+                ),
+            })
+        })?;
         self.write(&frames)?;
         self.framer = next;
         self.ended = ends;
@@ -168,11 +189,11 @@ fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture_stream::framer::{End, prelude};
+    use crate::capture_stream::framer::{End, Gap, prelude};
     use crate::capture_stream::granted::Granted;
-    use crate::{HostMicros, LogItem};
+    use crate::{HostMicros, LogItem, Verdict};
     use audio_input::SampleFormat;
-    use wire_frames::wide::StreamEndReason;
+    use wire_frames::wide::{LossCause, StreamEndReason};
 
     fn granted() -> Granted {
         Granted {
@@ -383,5 +404,149 @@ mod tests {
         assert_eq!(w.get_ref().bytes, ended);
         // prelude 2; start, audio, read; segment end, capture end.
         assert_eq!(records(&w.get_ref().bytes), 7);
+    }
+
+    fn loss(at_frame: u64, frames: Option<u64>) -> Event {
+        Event::Gap(Gap {
+            cause: if frames.is_some() {
+                LossCause::WriterBacklog
+            } else {
+                LossCause::Overrun
+            },
+            at_frame,
+            frames,
+            wall_us: HostMicros(8),
+            detail: String::new(),
+        })
+    }
+
+    fn end(at_frame: u64) -> Event {
+        Event::End(End {
+            reason: StreamEndReason::Stopped,
+            at_frame,
+            wall_us: HostMicros(9),
+            detail: String::new(),
+        })
+    }
+
+    /// The verdict the format's reader gives the destination's bytes.
+    fn verdict(bytes: &[u8]) -> Verdict {
+        let mut walk = crate::walk(crate::FrameLogReader::new(bytes).unwrap());
+        for step in walk.by_ref() {
+            step.unwrap();
+        }
+        walk.tail().unwrap().verdict.clone()
+    }
+
+    #[test]
+    fn a_loss_off_the_position_is_refused_and_nothing_is_written() {
+        let mut w = writer(usize::MAX);
+        w.block(block(0, 20)).unwrap();
+        let before = w.get_ref().bytes.clone();
+        for event in [loss(9, None), loss(11, None), loss(11, Some(5))] {
+            let err = w.event(3, event).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().starts_with("a loss at index "), "{err}");
+        }
+        let err = w.event(3, loss(9, None)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a loss at index 9 where the stream's position is 10"
+        );
+        assert_eq!(w.get_ref().bytes, before);
+        assert_eq!(w.position(), 10);
+    }
+
+    #[test]
+    fn an_end_off_the_position_is_refused_and_nothing_is_written() {
+        let mut w = writer(usize::MAX);
+        w.block(block(0, 20)).unwrap();
+        w.event(3, loss(10, Some(5))).unwrap();
+        let before = w.get_ref().bytes.clone();
+        let err = w.event(4, end(10)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "an end at index 10 where the stream's position is 15"
+        );
+        assert_eq!(w.get_ref().bytes, before);
+        // A refused end does not end the log.
+        w.block(block(15, 20)).unwrap();
+        assert_eq!(w.position(), 25);
+    }
+
+    #[test]
+    fn a_first_loss_or_end_at_any_index_is_taken() {
+        let mut w = writer(usize::MAX);
+        w.event(3, loss(500, None)).unwrap();
+        assert_eq!(w.position(), 500);
+        w.event(4, loss(500, Some(20))).unwrap();
+        assert_eq!(w.position(), 520);
+        w.block(block(520, 20)).unwrap();
+        w.event(5, end(530)).unwrap();
+        assert_eq!(verdict(&w.get_ref().bytes), Verdict::Ended);
+
+        let mut w = writer(usize::MAX);
+        w.event(3, end(77)).unwrap();
+        assert_eq!(verdict(&w.get_ref().bytes), Verdict::Ended);
+
+        let mut w = writer(usize::MAX);
+        w.event(3, loss(40, Some(10))).unwrap();
+        assert_eq!(w.position(), 50);
+        w.event(4, end(50)).unwrap();
+        assert_eq!(verdict(&w.get_ref().bytes), Verdict::Ended);
+    }
+
+    #[test]
+    fn a_measured_loss_that_overflows_is_refused() {
+        let mut w = writer(usize::MAX);
+        let before = w.get_ref().bytes.clone();
+        let err = w.event(3, loss(u64::MAX - 1, Some(2))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "a loss of 2 frames at index {} ends past the last index a log can state",
+                u64::MAX - 1
+            )
+        );
+        assert_eq!(w.get_ref().bytes, before);
+        // The refusal set no position: the next event's index is taken.
+        w.event(4, loss(3, None)).unwrap();
+        assert_eq!(w.position(), 3);
+    }
+
+    #[test]
+    fn a_block_that_overflows_is_refused() {
+        let mut w = writer(usize::MAX);
+        let before = w.get_ref().bytes.clone();
+        let err = w.block(block(u64::MAX - 9, 22)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "a block of 11 frames at index {} ends past the last index a log can state",
+                u64::MAX - 9
+            )
+        );
+        assert_eq!(w.get_ref().bytes, before);
+        // The refusal set no position and did not latch: a block ending at
+        // the last index is taken.
+        w.block(block(u64::MAX - 10, 20)).unwrap();
+        assert_eq!(w.position(), u64::MAX);
+    }
+
+    #[test]
+    fn a_rightly_placed_item_after_a_refusal_is_written() {
+        let mut w = writer(usize::MAX);
+        w.block(block(0, 20)).unwrap();
+        assert!(w.event(3, loss(4, None)).is_err());
+        assert!(w.event(3, end(4)).is_err());
+        w.event(3, loss(10, None)).unwrap();
+        w.block(block(10, 20)).unwrap();
+        w.event(4, loss(20, Some(10))).unwrap();
+        w.block(block(30, 20)).unwrap();
+        w.event(5, end(40)).unwrap();
+        assert_eq!(verdict(&w.get_ref().bytes), Verdict::Ended);
     }
 }

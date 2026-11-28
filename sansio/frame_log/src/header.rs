@@ -307,6 +307,12 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Whether `commit` is a build commit the header states: exactly 40 ASCII hex
+/// digits.
+pub fn is_build_commit(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl CaptureMeta {
     /// Check the rules serde cannot: identity and commit shapes, a dirty flag
     /// only where git vouches, a positive period within the buffer, and the
@@ -320,7 +326,7 @@ impl CaptureMeta {
             ));
         }
         let build = &self.writer.build;
-        if build.commit.len() != 40 || !build.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_build_commit(&build.commit) {
             return bad(format!(
                 "writer.build.commit {:?} is not 40 hex digits",
                 build.commit

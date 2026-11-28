@@ -1,0 +1,245 @@
+//! `frame_log_summary`: print what a frame log holds.
+//!
+//! ```text
+//! frame_log_summary <log>
+//! ```
+//!
+//! Prints one JSON object on stdout, the log's summary: its header, hello,
+//! segments, losses and breaks, blocks, late runs, wall-clock steps, end and
+//! tail. Exit status 0 when the summary was printed, whatever the log's tail
+//! says; 1, with the reason on stderr and nothing on stdout, when the header is
+//! unreadable, the log has no hello, or a read or a write failed; 2 for a
+//! command line this does not understand.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+const EXIT_OK: u8 = 0;
+const EXIT_FAILED: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+const USAGE: &str = "usage: frame_log_summary <log>";
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let code = run(&args, &mut io::stdout().lock(), &mut io::stderr().lock());
+    ExitCode::from(code)
+}
+
+/// Summarise the log `args` names onto `out`, reporting a failure or a
+/// command line not understood on `err`; returns the exit status.
+fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let [log] = args else {
+        // Nothing is left to report a failed write of the usage on.
+        let _ = writeln!(err, "{USAGE}");
+        return EXIT_USAGE;
+    };
+    let printed = frame_log_file::summarize(Path::new(log))
+        .map_err(|e| e.to_string())
+        .and_then(|summary| serde_json::to_string(&summary).map_err(|e| e.to_string()))
+        .and_then(|line| {
+            writeln!(out, "{line}")
+                .and_then(|()| out.flush())
+                .map_err(|e| format!("writing stdout: {e}"))
+        });
+    match printed {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            let _ = writeln!(err, "frame_log_summary: {e}");
+            EXIT_FAILED
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+
+    use frame_log::capture_stream::{Block, End, Event, Granted, Recording, SampleFormat};
+    use frame_log::{
+        BuildSource, Device, DeviceControl, HostMicros, LogMeta, WriterBuild, WriterInfo,
+    };
+    use frame_log_file::LogFile;
+    use wire_frames::wide::{StreamEndReason, WideFrame, encode_wide};
+    use wire_frames::wire::SegmentStart;
+
+    const PERIOD: usize = 320;
+
+    struct Ran {
+        code: u8,
+        out: Vec<u8>,
+        err: String,
+    }
+
+    fn summary(args: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
+        let args: Vec<OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&args, &mut out, &mut err);
+        Ran {
+            code,
+            out,
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    fn json(ran: &Ran) -> serde_json::Value {
+        let stdout = std::str::from_utf8(&ran.out).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        serde_json::from_str(stdout).unwrap()
+    }
+
+    fn recording() -> Recording {
+        Recording {
+            record_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pod_id: "bench".to_owned(),
+            writer: WriterInfo {
+                program: "test".to_owned(),
+                build: WriterBuild {
+                    commit: "c".repeat(40),
+                    dirty: None,
+                    source: BuildSource::Caller,
+                },
+            },
+            device: Device {
+                selector: "null".to_owned(),
+                card_index: 0,
+                card_name: "null".to_owned(),
+                card_long_name: "null".to_owned(),
+                pcm: "null".to_owned(),
+                usb_id: None,
+                usb: None,
+            },
+            granted: Granted {
+                rate_hz: 16_000,
+                channels: 2,
+                sample_format: SampleFormat::S16Le,
+                period_frames: PERIOD as u32,
+                buffer_frames: 16 * PERIOD as u32,
+            },
+            layout: vec!["ch0".to_owned(), "ch1".to_owned()],
+            device_control: DeviceControl { performed: false },
+        }
+    }
+
+    /// A two-channel capture of one period, ended as stopped, in a file.
+    fn capture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.framelog");
+        let mut w = recording()
+            .open(
+                LogFile(File::create_new(&path).unwrap()),
+                1_000_000,
+                HostMicros(5_000_000),
+            )
+            .unwrap();
+        w.block(Block {
+            mono_us: 1_020_000,
+            wall_us: HostMicros(5_020_000),
+            first_frame: 0,
+            backlog_frames: 0,
+            pcm: vec![0; PERIOD * 4],
+        })
+        .unwrap();
+        w.event(
+            1_020_100,
+            Event::End(End {
+                reason: StreamEndReason::Stopped,
+                at_frame: PERIOD as u64,
+                wall_us: HostMicros(5_020_100),
+                detail: "told to stop".to_owned(),
+            }),
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    fn fails(args: &[&dyn AsRef<std::ffi::OsStr>]) -> String {
+        let ran = summary(args);
+        assert_eq!(ran.code, 1);
+        assert!(ran.out.is_empty());
+        assert!(ran.err.starts_with("frame_log_summary: "), "{}", ran.err);
+        ran.err
+    }
+
+    #[test]
+    fn summary_prints_one_json_object_and_exits_0() {
+        let (_dir, log) = capture();
+        let ran = summary(&[&log]);
+        assert_eq!(ran.code, 0);
+        assert!(ran.err.is_empty(), "{}", ran.err);
+        let s = json(&ran);
+        assert_eq!(s["tail"]["verdict"], "ended");
+        assert_eq!(s["hello"]["channels"], 2);
+        assert_eq!(
+            s["capture"]["channel_names"],
+            serde_json::json!(["ch0", "ch1"])
+        );
+    }
+
+    #[test]
+    fn a_torn_log_still_exits_0() {
+        let (_dir, log) = capture();
+        let bytes = fs::read(&log).unwrap();
+        fs::write(&log, &bytes[..bytes.len() - 3]).unwrap();
+        let ran = summary(&[&log]);
+        assert_eq!(ran.code, 0);
+        assert_eq!(json(&ran)["tail"]["verdict"], "torn");
+    }
+
+    #[test]
+    fn an_unreadable_log_exits_1() {
+        let dir = tempfile::tempdir().unwrap();
+        fails(&[&dir.path().join("missing.framelog")]);
+        let garbage = dir.path().join("garbage.framelog");
+        fs::write(&garbage, b"not a frame log").unwrap();
+        fails(&[&garbage]);
+    }
+
+    #[test]
+    fn a_log_with_no_hello_exits_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("no-hello.framelog");
+        let mut bytes = Vec::new();
+        frame_log::write_header(
+            &mut bytes,
+            &LogMeta {
+                build_id: "b".to_owned(),
+                created_epoch_us: HostMicros(0),
+                conn_seq: 0,
+                rolled_from: None,
+                capture: None,
+            },
+        )
+        .unwrap();
+        let mut frame = vec![0; 64];
+        let n = encode_wide(
+            &WideFrame::SegmentStart(SegmentStart {
+                segment_id: 0,
+                base_sample_index: 0,
+                base_device_ts_us: 0,
+                preroll_samples: 0,
+            }),
+            &mut frame,
+        )
+        .unwrap();
+        frame_log::write_record(&mut bytes, HostMicros(0), &frame[..n]).unwrap();
+        fs::write(&log, bytes).unwrap();
+        let err = fails(&[&log]);
+        assert!(err.contains("no hello"), "{err}");
+    }
+
+    #[test]
+    fn a_command_line_it_does_not_understand_exits_2() {
+        let p = Path::new("x");
+        for args in [vec![], vec![&p as &dyn AsRef<std::ffi::OsStr>, &p]] {
+            let ran = summary(&args);
+            assert_eq!(ran.code, 2, "{}", args.len());
+            assert!(ran.out.is_empty());
+            assert_eq!(ran.err, format!("{USAGE}\n"));
+        }
+    }
+}

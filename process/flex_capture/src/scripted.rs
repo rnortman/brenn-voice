@@ -1,0 +1,390 @@
+//! Test support: a capture stream that turns a script through the capture
+//! accounting, and a destination in memory that can hold its writes, refuse
+//! its header or report itself under the floor.
+
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use alsa_pcm::{
+    CaptureError, CaptureGranted, Captured, CardInfo, ClockPair, Opened, STALL_TIMEOUTS,
+    WAIT_TIMEOUT, clock_pair,
+};
+use audio_input::{CaptureAccounting, ChannelRole, LossCause, SampleFormat, StreamSpec, Waited};
+use capture_recorder::Destination;
+use frame_log::capture_stream::{Recording, Truncate};
+use xvf3800_usb::sysfs::UsbDevice;
+
+use crate::cli::{Args, RecordArgs};
+use crate::recording;
+use crate::run::Stream;
+
+pub const RATE: u32 = 1000;
+pub const PERIOD: u32 = 20;
+pub const RECORD_ID: &str = "0123456789abcdef0123456789abcdef";
+pub const POD_ID: &str = "flex-bench";
+pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+pub const SIX: [ChannelRole; 6] = [
+    ChannelRole::Beam { index: 0 },
+    ChannelRole::Beam { index: 1 },
+    ChannelRole::Microphone { index: 0 },
+    ChannelRole::Microphone { index: 1 },
+    ChannelRole::Microphone { index: 2 },
+    ChannelRole::Microphone { index: 3 },
+];
+
+pub const TWO: [ChannelRole; 2] = [
+    ChannelRole::Microphone { index: 0 },
+    ChannelRole::Microphone { index: 1 },
+];
+
+/// One step of a script.
+pub enum Turn {
+    /// A read that delivers `frames` with `backlog` frames waiting behind it.
+    Period { frames: usize, backlog: u32 },
+    /// A wait or read that failed and was recovered with `errno`.
+    Recovered { cause: LossCause, errno: i32 },
+    /// A wait that timed out.
+    TimedOut,
+    /// A turn that fails past recovery; the stream is stopped, as a capture
+    /// stops it, before the error is returned.
+    Fail(CaptureError),
+    /// Run between turns, invisible to the loop.
+    Act(Box<dyn FnMut()>),
+}
+
+pub fn periods(n: usize) -> impl Iterator<Item = Turn> {
+    (0..n).map(|_| late(0))
+}
+
+/// A period with `backlog` frames behind it: late from [`PERIOD`] on.
+pub fn late(backlog: u32) -> Turn {
+    Turn::Period {
+        frames: PERIOD as usize,
+        backlog,
+    }
+}
+
+/// An overrun, recovered.
+pub fn overrun() -> Turn {
+    Turn::Recovered {
+        cause: LossCause::Overrun,
+        errno: 32,
+    }
+}
+
+/// A read whose recovery failed.
+pub fn die() -> Turn {
+    Turn::Fail(CaptureError::Stream {
+        reason: "scripted: recovery failed".to_owned(),
+    })
+}
+
+pub fn act(f: impl FnMut() + 'static) -> Turn {
+    Turn::Act(Box::new(f))
+}
+
+/// A stream that turns its script in order through a [`CaptureAccounting`]
+/// of the granted period, and sets `stop` once the script is spent. Every
+/// delivered byte is its index in the delivered stream modulo 251, so a
+/// block's bytes say which frames they are.
+pub struct Scripted<'a> {
+    accounting: CaptureAccounting<'static>,
+    opened: Opened,
+    pub start_fails: bool,
+    pub stop_fails: bool,
+    pub stopped: bool,
+    script: VecDeque<Turn>,
+    stop: &'a AtomicBool,
+    buf: Vec<u8>,
+    delivered_bytes: usize,
+}
+
+pub fn scripted<'a>(
+    stop: &'a AtomicBool,
+    roles: &'static [ChannelRole],
+    format: SampleFormat,
+    script: impl IntoIterator<Item = Turn>,
+) -> Scripted<'a> {
+    let spec = StreamSpec::new(RATE, format, roles).unwrap();
+    Scripted {
+        accounting: CaptureAccounting::new(spec, PERIOD, STALL_TIMEOUTS).unwrap(),
+        opened: Opened {
+            card: None,
+            device: "scripted".to_owned(),
+            granted: CaptureGranted {
+                rate_hz: RATE,
+                channels: roles.len() as u32,
+                format,
+                period_frames: PERIOD,
+                buffer_frames: PERIOD * 16,
+            },
+        },
+        start_fails: false,
+        stop_fails: false,
+        stopped: false,
+        script: script.into_iter().collect(),
+        stop,
+        buf: Vec::new(),
+        delivered_bytes: 0,
+    }
+}
+
+impl Scripted<'_> {
+    /// The recording this process states for the stream, as for a card
+    /// named `scripted` on a USB device at port `1-1`.
+    pub fn recording(&self) -> Recording {
+        let g = &self.opened.granted;
+        let record = RecordArgs {
+            out: "scripted.flog".to_owned(),
+            pod_id: POD_ID.to_owned(),
+            build_commit: COMMIT.to_owned(),
+        };
+        let args = Args {
+            card: "scripted".to_owned(),
+            rate_hz: g.rate_hz,
+            format: g.format,
+            roles: self.accounting.spec().roles().to_vec(),
+            op_all: None,
+            record: Some(record.clone()),
+        };
+        let card = CardInfo {
+            index: 0,
+            name: "scripted".to_owned(),
+            long_name: "scripted at usb-1-1".to_owned(),
+        };
+        let usb = UsbDevice {
+            dir: PathBuf::from("/sys/bus/usb/devices/1-1"),
+            port: "1-1".to_owned(),
+            bus: 1,
+            address: 2,
+            vendor: 0x2886,
+            product: 0x0022,
+            bcd_device: 0x0203,
+            serial: None,
+        };
+        recording::recording(
+            &args,
+            &record,
+            &card,
+            &self.opened,
+            &usb,
+            RECORD_ID.to_owned(),
+        )
+        .expect("the scripted card's header is one the format states")
+    }
+
+    /// The bytes a block of `frames` frames at `first_frame` carries.
+    pub fn expected_bytes(&self, first_frame: u64, frames: u64) -> Vec<u8> {
+        let frame_bytes = self.accounting.spec().frame_bytes();
+        let start = first_frame as usize * frame_bytes;
+        (start..start + frames as usize * frame_bytes)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+}
+
+impl<'s> Stream<'s> for Scripted<'_> {
+    fn spec(&self) -> StreamSpec<'s> {
+        self.accounting.spec()
+    }
+    fn opened(&self) -> &Opened {
+        &self.opened
+    }
+    fn start(&mut self) -> Result<ClockPair, CaptureError> {
+        if self.start_fails {
+            return Err(CaptureError::Stream {
+                reason: "scripted: the stream would not start".to_owned(),
+            });
+        }
+        Ok(clock_pair())
+    }
+    fn turn(&mut self) -> Result<Captured<'_>, CaptureError> {
+        loop {
+            let Some(turn) = self.script.pop_front() else {
+                self.stop.store(true, Ordering::SeqCst);
+                return Ok(Captured::Idle);
+            };
+            match turn {
+                Turn::Act(mut f) => f(),
+                Turn::Period { frames, backlog } => {
+                    let n = frames * self.accounting.spec().frame_bytes();
+                    self.buf = (self.delivered_bytes..self.delivered_bytes + n)
+                        .map(|i| (i % 251) as u8)
+                        .collect();
+                    self.delivered_bytes += n;
+                    let read_at = clock_pair();
+                    let delivered = self
+                        .accounting
+                        .delivered(&self.buf, backlog)
+                        .expect("a script delivers whole frames");
+                    return Ok(match delivered {
+                        None => Captured::Idle,
+                        Some((block, lateness)) => Captured::Block {
+                            block,
+                            lateness,
+                            backlog_frames: backlog,
+                            read_at,
+                        },
+                    });
+                }
+                Turn::Recovered { cause, errno } => {
+                    let at = clock_pair();
+                    return Ok(Captured::Gap {
+                        gap: self.accounting.recovered(cause),
+                        detail: format!("scripted failure, errno {errno}"),
+                        at,
+                    });
+                }
+                Turn::TimedOut => {
+                    return match self.accounting.timed_out() {
+                        Waited::Waiting => Ok(Captured::Idle),
+                        Waited::Stalled => {
+                            self.stopped = true;
+                            Err(CaptureError::Stalled {
+                                waited_ms: WAIT_TIMEOUT.as_millis() as u64
+                                    * u64::from(STALL_TIMEOUTS),
+                                timeouts: STALL_TIMEOUTS,
+                            })
+                        }
+                    };
+                }
+                Turn::Fail(e) => {
+                    self.stopped = true;
+                    return Err(e);
+                }
+            }
+        }
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.stopped = true;
+        if self.stop_fails {
+            return Err(CaptureError::Stream {
+                reason: "scripted: the stream would not stop".to_owned(),
+            });
+        }
+        Ok(())
+    }
+    fn position(&self) -> u64 {
+        self.accounting.position()
+    }
+    fn gaps(&self) -> u64 {
+        self.accounting.gaps()
+    }
+}
+
+#[derive(Default)]
+struct DestState {
+    data: Mutex<Vec<u8>>,
+    /// Writes wait while this is true.
+    closed: Mutex<bool>,
+    opened: Condvar,
+    /// Writes waiting at the closed gate now.
+    blocked: AtomicU32,
+    /// Writes that landed: the header, then one per record.
+    writes: AtomicU32,
+    /// The first write, the header, is refused.
+    refuse_header: AtomicBool,
+    free: AtomicU64,
+    syncs: AtomicU32,
+}
+
+/// A destination in memory; its clones share it.
+#[derive(Clone)]
+pub struct MemDest(Arc<DestState>);
+
+impl MemDest {
+    pub fn new() -> Self {
+        let state = DestState::default();
+        state.free.store(u64::MAX, Ordering::SeqCst);
+        MemDest(Arc::new(state))
+    }
+
+    /// Writes from now on wait until [`Self::open`].
+    pub fn close(&self) {
+        *self.0.closed.lock().unwrap() = true;
+    }
+
+    pub fn open(&self) {
+        *self.0.closed.lock().unwrap() = false;
+        self.0.opened.notify_all();
+    }
+
+    /// Wait until a write is held at the closed gate.
+    pub fn until_blocked(&self) {
+        while self.0.blocked.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until `n` writes have landed.
+    pub fn until_writes(&self, n: u32) {
+        while self.0.writes.load(Ordering::SeqCst) < n {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until `n` syncs have been asked for.
+    pub fn until_syncs(&self, n: u32) {
+        while self.0.syncs.load(Ordering::SeqCst) < n {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn refuse_header(&self) {
+        self.0.refuse_header.store(true, Ordering::SeqCst);
+    }
+
+    pub fn set_free(&self, bytes: u64) {
+        self.0.free.store(bytes, Ordering::SeqCst);
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.0.data.lock().unwrap().clone()
+    }
+}
+
+impl Write for MemDest {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut closed = self.0.closed.lock().unwrap();
+        while *closed {
+            self.0.blocked.fetch_add(1, Ordering::SeqCst);
+            closed = self.0.opened.wait(closed).unwrap();
+            self.0.blocked.fetch_sub(1, Ordering::SeqCst);
+        }
+        drop(closed);
+        if self.0.refuse_header.load(Ordering::SeqCst) && self.0.writes.load(Ordering::SeqCst) == 0
+        {
+            return Err(io::Error::other("scripted: no space left on device"));
+        }
+        self.0.data.lock().unwrap().extend_from_slice(buf);
+        self.0.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Truncate for MemDest {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.0.data.lock().unwrap().truncate(len as usize);
+        Ok(())
+    }
+}
+
+impl Destination for MemDest {
+    fn free_bytes(&self) -> io::Result<u64> {
+        Ok(self.0.free.load(Ordering::SeqCst))
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.syncs.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}

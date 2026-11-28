@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fourteen libraries and one process:
+Fifteen libraries and two processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -44,8 +44,9 @@ Fourteen libraries and one process:
   that carries a capture.
 - `//sansio/frame_log`, a sans-I/O library: the frame log's format, the one
   the legacy recorder writes: a header that describes the log and stamped
-  records, written to any `Write` and read from any `Read`, and a capture's
-  stream framed and written as a log.
+  records, written to any `Write` and read from any `Read`; a capture's
+  stream framed and written as a log; and a log read back, checked against
+  the stream's rules and summarised.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, and captures a stream as input
   blocks and gaps.
@@ -54,19 +55,28 @@ Fourteen libraries and one process:
 - `//io/xvf_route`, an I/O library: finds the Flex's chip behind a sound card
   and writes its routing, and nothing else.
 - `//io/event_lines`, an I/O library: JSON event lines, one per event.
-- `//io/capture_lines`, an I/O library: a capture's events as event lines.
+- `//io/capture_lines`, an I/O library: a capture's events as event lines,
+  naming the log of a recorded capture.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
 - `//io/frame_log_file`, an I/O library: frame logs as files, written,
-  rolled from one file to the next, and read back by path.
+  rolled from one file to the next, and read back and summarised by path.
+- `//io/capture_recorder`, an I/O library: records a capture as a frame log
+  on a writer thread behind a bounded queue, so a slow destination costs
+  measured gaps in the log and never a held-up capture; it ends the log itself
+  when the destination runs low or a write fails.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
   and checks the channel roles it is given against it; given a routing, it
-  writes it for the capture and puts the earlier one back after. Its account
+  writes it for the capture and puts the earlier one back after. Given a
+  destination, a pod id and a build commit, it records the capture as a frame
+  log in a new file. Its account
   must be able to open the Flex's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
+- `//process/frame_log_summary`, a process: prints what one frame log holds
+  as one JSON line.
 
 There is no audio front end yet.
 

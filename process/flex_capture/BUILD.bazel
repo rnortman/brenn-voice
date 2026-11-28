@@ -2,11 +2,14 @@
 and reports the chip's routing and the stream's gaps, late runs and levels as
 event lines until told to stop. It reads the chip's routing, checks the roles
 it was given against it, writes a routing when given one, and puts the earlier
-one back at its end.
+one back at its end. Given a destination, a pod id and a build commit, it
+records the capture as a frame log in a new file.
 
 A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines,
-//io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //sansio/xvf_routing and
-//io/route_lines together and owns the command line. It carries no run-time
+//io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //sansio/xvf_routing,
+//io/route_lines, //io/capture_recorder, //io/frame_log_file and
+//sansio/frame_log together and owns the command line and what the log's
+header states. It carries no run-time
 library and loads the libasound of the machine it runs on; its link is the one
 here that resolves libasound from the C toolchain's sysroot alone. Started
 with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
@@ -26,19 +29,26 @@ rust_binary(
     srcs = [
         "src/cli.rs",
         "src/main.rs",
+        "src/recorded_tests.rs",
+        "src/recording.rs",
         "src/run.rs",
+        "src/scripted.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
         "//io/alsa_pcm",
         "//io/capture_lines",
+        "//io/capture_recorder",
         "//io/event_lines",
+        "//io/frame_log_file",
         "//io/route_lines",
         "//io/stop_signal",
         "//io/xvf3800_usb",
         "//io/xvf_route",
         "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
         "//sansio/xvf_routing",
     ],
 )
@@ -48,7 +58,10 @@ alsa_rust_test(
     name = "flex_capture_test",
     size = "small",
     crate = ":flex_capture",
-    deps = ["@brenn_voice_crates//:serde_json"],
+    deps = [
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
 )
 
 rustfmt_test(

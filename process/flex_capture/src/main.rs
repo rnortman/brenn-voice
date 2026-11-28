@@ -1,11 +1,21 @@
 //! `flex_capture`: capture every channel of a reSpeaker Flex until told to
 //! stop, reporting the chip's routing and the stream's gaps, late runs and
-//! levels as event lines.
+//! levels as event lines, and, when asked, recording it as a frame log.
 //!
 //! ```text
 //! flex_capture --card <NAME> --rate <HZ> --format <s16_le|s32_le> --roles <r0,r1,...>
 //!     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]
+//!     [--out <PATH> --pod-id <ID> --build-commit <COMMIT>]
 //! ```
+//!
+//! With `--out`, `--pod-id` and `--build-commit`, given together, the capture
+//! is written to a new file at `--out`, which must be UTF-8: one frame log,
+//! whose header states the build as the commit given, vouched for by the
+//! caller. A path anything is at, a dangling link included, is refused before
+//! the card is opened, and is left as it was; so is a path in a directory that
+//! is missing or this process cannot write. The event lines then carry the
+//! log's `record_id`, and a block the writer could not take in time is dropped
+//! into a `writer_backlog` gap, announced as `capture_gap`.
 //!
 //! The card must be a reSpeaker Flex XVF3800 on its six-channel USB image
 //! (`2886:0022`). The roles are those of the channels as the chip routes them:
@@ -29,7 +39,9 @@
 //! `/dev/bus/usb/<bus>/<address>`, read-write; a read needs that too.
 //!
 //! Event lines on stdout, prose on stderr. Exit status 0 after
-//! `capture_stopped` with the routing as found, 1 after `capture_failed`, after
+//! `capture_stopped` with the routing as found and, when recorded, the log
+//! ended and synced; 1 after `capture_failed`, a recording's failures among
+//! them, after
 //! `routing_refused` (nothing is captured) or when the routing was not put
 //! back, 2 for a command line it does not understand. A routing that was not
 //! put back is also told on stderr, so that an operator whose reader of stdout
@@ -38,20 +50,30 @@
 //! ignored.
 
 mod cli;
+#[cfg(test)]
+mod recorded_tests;
+mod recording;
 mod run;
+#[cfg(test)]
+mod scripted;
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
-use alsa_pcm::{Capture, SYS};
+use alsa_pcm::{Capture, CardInfo, SYS, clock_pair};
 use audio_input::ChannelLevel;
-use capture_lines::CaptureLines;
+use capture_lines::{CaptureLines, FailReason};
+use capture_recorder::DestinationError;
+use cli::Args;
 use event_lines::{Lines, note};
+use frame_log_file::LogFile;
 use route_lines::RefuseReason;
 use xvf_routing::NotRestored;
 use xvf3800_usb::DEV_BUS_USB;
+use xvf3800_usb::sysfs::UsbDevice;
 
 const PROGRAM: &str = "flex_capture";
 
@@ -73,10 +95,15 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
             return USAGE_ERROR;
         }
     };
+    let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
+    if let Some(record) = &args.record
+        && let Err(e) = capture_recorder::check_absent(Path::new(&record.out))
+    {
+        return destination_failed(&mut lines, &e);
+    }
     let stop = stop_signal::install();
     let spec = args.spec();
     let mut levels = vec![ChannelLevel::default(); spec.channels()];
-    let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
     let mut capture = match run::opened(Capture::open_card(&args.card, spec), &mut lines) {
         Ok(capture) => capture,
         Err(status) => return status,
@@ -100,7 +127,15 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
         if route_lines::check(&mut reader, &node, &args.roles, lines.lines()).is_none() {
             return run::FAILED;
         }
-        return run::run(&mut capture, &mut levels, stop, &mut lines);
+        return captured(
+            &args,
+            &card,
+            &device,
+            &mut capture,
+            &mut levels,
+            stop,
+            &mut lines,
+        );
     };
     let mut writer = match xvf_route::open_writer(&device, dev_bus_usb) {
         Ok(writer) => writer,
@@ -117,12 +152,74 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     ) else {
         return run::FAILED;
     };
-    let status = run::run(&mut capture, &mut levels, stop, &mut lines);
+    let status = captured(
+        &args,
+        &card,
+        &device,
+        &mut capture,
+        &mut levels,
+        stop,
+        &mut lines,
+    );
     if route_lines::restore(routed, unrestored, lines.lines()) {
         status
     } else {
         run::FAILED
     }
+}
+
+/// The capture, recorded when `args` asks: the recording assembled, its file
+/// created, then the stream run. Returns the exit status; a recording refused
+/// is `capture_failed` and [`run::FAILED`] before the stream starts.
+fn captured<'s, W: Write>(
+    args: &Args,
+    card: &CardInfo,
+    device: &UsbDevice,
+    capture: &mut Capture<'s>,
+    levels: &mut [ChannelLevel],
+    stop: &AtomicBool,
+    lines: &mut CaptureLines<W>,
+) -> u8 {
+    let Some(record) = &args.record else {
+        return run::run::<_, _, LogFile>(capture, levels, stop, lines, None);
+    };
+    let recording = match recording::recording(
+        args,
+        record,
+        card,
+        capture.opened(),
+        device,
+        capture_recorder::record_id(),
+    ) {
+        Ok(recording) => recording,
+        Err(detail) => {
+            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
+            return run::FAILED;
+        }
+    };
+    let dest = match capture_recorder::create(Path::new(&record.out)) {
+        Ok(dest) => dest,
+        Err(e) => return destination_failed(lines, &e),
+    };
+    let record = run::Record {
+        dest,
+        recording,
+        path: record.out.clone(),
+        stop_bound: capture_recorder::STOP_BOUND,
+    };
+    run::run(capture, levels, stop, lines, Some(record))
+}
+
+/// `capture_failed` for a destination refused before the stream started; the
+/// exit status [`run::FAILED`].
+fn destination_failed<W: Write>(lines: &mut CaptureLines<W>, error: &DestinationError) -> u8 {
+    lines.failed_as(
+        FailReason::from(error),
+        &error.to_string(),
+        None,
+        clock_pair(),
+    );
+    run::FAILED
 }
 
 /// `routing_refused` on `lines`; the exit status of a process that does not
@@ -182,5 +279,66 @@ mod tests {
             assert_eq!(main_with(&args, &mut out), USAGE_ERROR, "{args:?}");
             assert!(out.is_empty(), "{args:?}");
         }
+    }
+
+    /// The process on a card no name matches, recorded to `out`: a check that
+    /// reached the card would fail with `select` and the cards it found.
+    fn recorded_to(out: &Path) -> (u8, Vec<serde_json::Value>) {
+        let args: Vec<OsString> = [
+            "--card",
+            "no card is named this",
+            "--rate",
+            "16000",
+            "--format",
+            "s16_le",
+            "--roles",
+            "beam0,beam1,mic0,mic1,mic2,mic3",
+            "--out",
+            out.to_str().unwrap(),
+            "--pod-id",
+            "flex-bench",
+            "--build-commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut written = Vec::new();
+        let status = main_with(&args, &mut written);
+        let lines = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (status, lines)
+    }
+
+    fn assert_refused_as_existing(status: u8, lines: &[serde_json::Value]) {
+        assert_eq!(status, run::FAILED);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "capture_failed");
+        assert_eq!(lines[0]["reason"], "destination_exists");
+        assert!(lines[0].get("cards").is_none(), "{}", lines[0]);
+    }
+
+    #[test]
+    fn an_existing_destination_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("capture.flog");
+        std::fs::write(&out, b"an earlier capture").unwrap();
+        let (status, lines) = recorded_to(&out);
+        assert_refused_as_existing(status, &lines);
+        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier capture");
+    }
+
+    #[test]
+    fn a_dangling_link_at_the_destination_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.flog");
+        let out = dir.path().join("capture.flog");
+        std::os::unix::fs::symlink(&target, &out).unwrap();
+        let (status, lines) = recorded_to(&out);
+        assert_refused_as_existing(status, &lines);
+        assert!(!target.exists(), "the link's target was created");
     }
 }

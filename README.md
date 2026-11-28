@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Eleven libraries and one process:
+Fourteen libraries and one process:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -39,6 +39,13 @@ Eleven libraries and one process:
   which decides what the capture channels carry; read, written and read back,
   put back; and what a routing says each of the Flex's first two capture
   channels carries.
+- `//sansio/wire_frames`, a sans-I/O library: the frames a recording holds
+  and their encoding, the device–host connection frames and the wide frame
+  that carries a capture.
+- `//sansio/frame_log`, a sans-I/O library: the frame log's format, the one
+  the legacy recorder writes: a header that describes the log and stamped
+  records, written to any `Write` and read from any `Read`, and a capture's
+  stream framed and written as a log.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, and captures a stream as input
   blocks and gaps.
@@ -51,6 +58,8 @@ Eleven libraries and one process:
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
+- `//io/frame_log_file`, an I/O library: frame logs as files, written,
+  rolled from one file to the next, and read back by path.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing

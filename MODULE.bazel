@@ -115,6 +115,18 @@ crate.spec(
     repositories = ["brenn_voice_crates"],
     version = "3",
 )
+crate.spec(
+    features = ["serde"],
+    package = "heapless",
+    repositories = ["brenn_voice_crates"],
+    version = "0.9",
+)
+crate.spec(
+    default_features = False,
+    package = "postcard",
+    repositories = ["brenn_voice_crates"],
+    version = "1",
+)
 
 # The build script would ask the host's pkg-config for libasound. Off, and the
 # link names libasound directly, resolved against the C toolchain's sysroot.

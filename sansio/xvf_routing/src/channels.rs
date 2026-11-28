@@ -33,11 +33,17 @@ pub const DECIDED: [(usize, usize); 2] = [(0, 0), (1, 3)];
 /// The role of a (category, source) pair, for the pairs whose content is
 /// known: (8, 0) is the chip's conference beam, `beam0`; (7, 3) its
 /// speech-recognition beam, `beam1`; (12, 0) the reference passed to its echo
-/// canceller, what the board plays.
+/// canceller, the stream played to the board.
 ///
-/// TODO(flex-usb-playback-audibility-unmeasured): (12, 0) is measured to carry
-/// the stream played to the board's USB playback interface; whether the board
-/// emits that stream as sound is not measured.
+/// (12, 0) is measured to carry the stream played to the board's USB playback
+/// interface. Band-limited noise at −20 dBFS RMS played to it, with both `PCM
+/// Playback Volume` controls at 40 of 60, was found in capture channels 2 to
+/// 5 by correlation with the played signal; at that setting those channels'
+/// levels rose too little to pass the level test.
+///
+/// TODO(flex-usb-playback-acoustic-path-not-established): whether the stream
+/// reaches the microphones through the air is not established. A correlation
+/// does not tell sound in the room from a signal path inside the board.
 pub fn source_role(category: u8, source: u8) -> Option<ChannelRole> {
     match (category, source) {
         (8, 0) => Some(ChannelRole::Beam { index: 0 }),

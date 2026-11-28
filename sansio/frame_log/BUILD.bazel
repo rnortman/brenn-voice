@@ -1,0 +1,49 @@
+"""The frame log's format: an append-only container of stamped records behind a
+self-describing header, the record stamp, the header metadata, the format's
+encoder and reader, and a capture's stream framed and written to any Write.
+
+A sans-I/O library: every read and write goes through the caller's Read or
+Write, and nothing here opens a file or reads a clock. Not front-end code: it
+allocates per record, and no front-end library depends on it.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "frame_log",
+    srcs = [
+        "src/capture_stream/framer.rs",
+        "src/capture_stream/granted.rs",
+        "src/capture_stream/mod.rs",
+        "src/capture_stream/writer.rs",
+        "src/container.rs",
+        "src/header.rs",
+        "src/lib.rs",
+        "src/log.rs",
+        "src/stamp.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/wire_frames",
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "frame_log_test",
+    size = "small",
+    crate = ":frame_log",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":frame_log",
+        ":frame_log_test",
+    ],
+)

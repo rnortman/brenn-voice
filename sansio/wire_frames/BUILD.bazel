@@ -1,0 +1,42 @@
+"""The frames a recording holds and their encoding: the device-host connection's
+frames and their length-prefixed postcard codec, and the wide frame a frame log
+holds, with the capture extension.
+
+A sans-I/O library: it encodes into and decodes from the caller's buffers. Not
+front-end code: the frames hold heapless containers sized for a whole frame,
+and no front-end library depends on it.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "wire_frames",
+    srcs = [
+        "src/lib.rs",
+        "src/wide.rs",
+        "src/wire.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@brenn_voice_crates//:heapless",
+        "@brenn_voice_crates//:postcard",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "wire_frames_test",
+    size = "small",
+    crate = ":wire_frames",
+    deps = ["@brenn_voice_crates//:serde_json"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wire_frames",
+        ":wire_frames_test",
+    ],
+)

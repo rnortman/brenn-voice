@@ -88,6 +88,17 @@ it is a step towards.
   over any transport: read, written and read back, and put back by `Routed`;
   the packing register; and the channel map, which capture channels of the
   Flex's six-channel image a routing decides and the role it gives them.
+- `//sansio/wire_frames`: the frames a recording holds and their encoding:
+  the device–host connection frames (`wire`, with `encode_frame` and
+  `decode_frame`) and the wide frame with the capture extension (`wide`).
+- `//sansio/frame_log`: the frame log's format over any `Read` and `Write`:
+  the container of stamped records, the stamp `HostMicros`, the header
+  metadata `LogMeta` and `CaptureMeta`, the encoders `write_header` and
+  `write_record`, the reader `FrameLogReader`, and `capture_stream`, a
+  capture's grant, blocks, losses and end framed and written by `FrameWriter`,
+  which refuses a grant a hello cannot state, a block of part of a frame and
+  anything after the end, and cuts a torn item back through the `Truncate`
+  seam. It opens no file and reads no clock.
 - `//io/alsa_pcm`: ALSA cards, PCMs and clocks, and `Capture`, which turns a
   capture stream into input blocks and gaps.
 - `//io/xvf3800_usb`: the XVF3800 over USB vendor control transfers on a
@@ -103,6 +114,10 @@ it is a step towards.
   read and checked against the capture's roles, written, refused, put back.
 - `//io/stop_signal`: SIGINT, SIGTERM and SIGHUP set a flag; a SIGHUP
   ignored at start, as under `nohup`, stays ignored.
+- `//io/frame_log_file`: frame logs as files: `FrameLogWriter`, which writes,
+  renames and rolls a log; `open`, a log read by path; `LogFile`, a file a
+  capture's `FrameWriter` can cut back; and `host_micros_now`, the wall clock
+  as a stamp.
 - `//process/flex_capture`: captures every channel of a reSpeaker Flex on its
   six-channel USB image and reports its gaps, late runs and levels. It reads
   the chip's routing, checks the roles it was given against it, writes a

@@ -1,0 +1,35 @@
+"""Frame logs as files: the rolling file writer, opening a log by path, a file
+as a capture writer's destination, and the wall clock as a record's stamp.
+
+An I/O library: it creates, renames, opens and cuts back files and reads the
+wall clock. The format itself is //sansio/frame_log's.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "frame_log_file",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//sansio/frame_log"],
+)
+
+rust_test(
+    name = "frame_log_file_test",
+    size = "small",
+    crate = ":frame_log_file",
+    deps = [
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":frame_log_file",
+        ":frame_log_file_test",
+    ],
+)

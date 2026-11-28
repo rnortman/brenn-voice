@@ -1,12 +1,14 @@
-//! The command line: four flags, every one required, each at most once, in any
-//! order. No subcommand and no mode flag: the process has one job.
+//! The command line: four flags required and one optional, each at most once,
+//! in any order. No subcommand and no mode flag: the process has one job.
 
 use std::ffi::OsString;
 
 use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
+use xvf_routing::OpAll;
 
 pub const USAGE: &str = "usage: flex_capture --card <NAME> --rate <HZ> \
-    --format <s16_le|s32_le> --roles <r0,r1,...>";
+    --format <s16_le|s32_le> --roles <r0,r1,...> \
+    [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]";
 
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,9 @@ pub struct Args {
     /// One role per channel, in interleave order. Its length is the channel count
     /// demanded of the device.
     pub roles: Vec<ChannelRole>,
+    /// The routing to write to the chip's `AUDIO_MGR_OP_ALL` for the capture,
+    /// in the vendor's range; `None` writes nothing.
+    pub op_all: Option<OpAll>,
 }
 
 impl Args {
@@ -40,6 +45,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut rate = None;
     let mut format = None;
     let mut roles = None;
+    let mut op_all = None;
     let mut words = args.iter();
     while let Some(flag) = words.next() {
         let flag = flag
@@ -50,6 +56,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             "--rate" => &mut rate,
             "--format" => &mut format,
             "--roles" => &mut roles,
+            "--op-all" => &mut op_all,
             other => return Err(format!("{other:?} is not a flag this understands")),
         };
         if slot.is_some() {
@@ -88,11 +95,16 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         .map_err(|e| format!("--format {format:?}: {e}"))?;
     let roles_text = text(required(roles, "--roles")?, "--roles")?;
     let roles = parse_roles(&roles_text)?;
+    let op_all = match op_all {
+        Some(value) => Some(parse_op_all(&text(value, "--op-all")?)?),
+        None => None,
+    };
     let args = Args {
         card,
         rate_hz,
         format,
         roles,
+        op_all,
     };
     StreamSpec::new(args.rate_hz, args.format, &args.roles).map_err(|e| match e {
         SpecError::RoleTwice(_) => format!("--roles {roles_text:?}: {e}"),
@@ -101,6 +113,13 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         }
     })?;
     Ok(args)
+}
+
+/// Twelve comma-separated decimal bytes, a routing in the vendor's range.
+fn parse_op_all(value: &str) -> Result<OpAll, String> {
+    let op_all = xvf_routing::parse_bytes(value).map_err(|e| format!("--op-all {value:?}: {e}"))?;
+    xvf_routing::validate(&op_all).map_err(|e| format!("--op-all {value:?}: {e}"))?;
+    Ok(op_all)
 }
 
 /// Comma-separated channel roles, each a role.
@@ -136,6 +155,7 @@ mod tests {
                 ChannelRole::Microphone { index: 0 },
                 ChannelRole::PlaybackReference,
             ],
+            op_all: None,
         };
         assert_eq!(parse(&words(FULL)), Ok(want.clone()));
         assert_eq!(
@@ -219,6 +239,64 @@ mod tests {
         );
         let one = parse(&words(&FULL.replace("beam0,mic0,reference", "mic0"))).unwrap();
         assert_eq!(one.roles, vec![ChannelRole::Microphone { index: 0 }]);
+    }
+
+    const REFERENCE_ON_CHANNEL_0: &str = "12,0,1,0,1,2,7,3,1,1,1,3";
+
+    #[test]
+    fn op_all_is_optional_and_taken_in_any_place() {
+        assert_eq!(parse(&words(FULL)).unwrap().op_all, None);
+        let last = parse(&words(&format!("{FULL} --op-all {REFERENCE_ON_CHANNEL_0}"))).unwrap();
+        assert_eq!(last.op_all, Some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]));
+        let first = parse(&words(&format!("--op-all {REFERENCE_ON_CHANNEL_0} {FULL}"))).unwrap();
+        assert_eq!(first, last);
+    }
+
+    #[test]
+    fn op_all_is_not_repeated_and_needs_a_value() {
+        let err = parse(&words(&format!(
+            "{FULL} --op-all {REFERENCE_ON_CHANNEL_0} --op-all {REFERENCE_ON_CHANNEL_0}"
+        )))
+        .unwrap_err();
+        assert_eq!(err, "--op-all is given more than once");
+        assert_eq!(
+            parse(&words(&format!("{FULL} --op-all"))).unwrap_err(),
+            "--op-all needs a value"
+        );
+    }
+
+    #[test]
+    fn op_all_that_is_not_twelve_decimal_bytes_is_refused() {
+        for value in [
+            "12,0,1,0,1,2,7,3,1,1,1",
+            "12,0,1,0,1,2,7,3,1,1,1,3,0",
+            "12,0,1,0,1,2,7,3,1,1,1,256",
+            "12,0,1,0,1,2,7,3,1,1,1,-1",
+            "12,0,1,0,1,2,7,3,1,1,1,0x3",
+            "12,0,1,0,1,2,7,3,1,1,1,3,",
+        ] {
+            let err = parse(&words(&format!("{FULL} --op-all {value}"))).unwrap_err();
+            assert!(err.starts_with(&format!("--op-all {value:?}: ")), "{err}");
+        }
+        assert_eq!(
+            parse(&words(&format!("{FULL} --op-all 12,0,1,0,1,2,7,3,1,1,1"))).unwrap_err(),
+            "--op-all \"12,0,1,0,1,2,7,3,1,1,1\": 11 values; 12 are required"
+        );
+    }
+
+    #[test]
+    fn op_all_outside_the_vendor_s_range_is_refused() {
+        for (value, why) in [
+            ("13,0,1,0,1,2,7,3,1,1,1,3", "category 13 is above 12"),
+            ("12,0,1,0,1,2,7,6,1,1,1,3", "source 6 is above 5"),
+        ] {
+            let err = parse(&words(&format!("{FULL} --op-all {value}"))).unwrap_err();
+            assert!(
+                err.starts_with(&format!("--op-all {value:?}: invalid routing: ")),
+                "{err}"
+            );
+            assert!(err.ends_with(why), "{err}");
+        }
     }
 
     #[test]

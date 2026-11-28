@@ -43,6 +43,9 @@ pub use stream::{
 /// Capture and playback hold to the same ceiling.
 pub const MAX_CONSECUTIVE_RECOVERIES: u32 = 8;
 
+/// Where the kernel presents sysfs.
+pub const SYS: &str = "/sys";
+
 /// One hardware configuration, in the terms ALSA takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcmParams {
@@ -222,7 +225,7 @@ pub fn usb_id(card_index: i32, proc_asound: &Path) -> io::Result<Option<String>>
 /// `<sys_root>/class/sound/card<N>/device`, which for a USB card is one of the
 /// device's interfaces, then that interface's parent. `None` when the parent is
 /// not a USB device (it has no `busnum`), which is how a card on another bus reads.
-/// A card with no such link is an error. `sys_root` is `/sys` outside tests.
+/// A card with no such link is an error. `sys_root` is [`SYS`] outside tests.
 ///
 /// The card is resolved to its own device through the kernel's links, so two
 /// boards with one USB id resolve to two directories.

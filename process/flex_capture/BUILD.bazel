@@ -1,12 +1,21 @@
-"""flex_capture captures every channel of one ALSA card, a reSpeaker Flex on
-the bench, into input blocks, and reports the stream's gaps, late runs and
-levels as event lines until told to stop.
+"""flex_capture captures every channel of a reSpeaker Flex into input blocks,
+and reports the chip's routing and the stream's gaps, late runs and levels as
+event lines until told to stop. It reads the chip's routing, checks the roles
+it was given against it, writes a routing when given one, and puts the earlier
+one back at its end.
 
-A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines
-and //io/stop_signal together and owns the command line. It carries no
-run-time library and loads the libasound of the machine it runs on; its link
-is the one here that resolves libasound from the C toolchain's sysroot alone.
-Started with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
+A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines,
+//io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //sansio/xvf_routing and
+//io/route_lines together and owns the command line. It carries no run-time
+library and loads the libasound of the machine it runs on; its link is the one
+here that resolves libasound from the C toolchain's sysroot alone. Started
+with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
+
+Of the machine it needs a reSpeaker Flex on its six-channel USB image
+(2886:0022), and an account that can open that device's usbfs node,
+/dev/bus/usb/<bus>/<address>, read-write: the kernel refuses the chip's control
+requests on a node opened read-only. A udev rule for that USB id grants it;
+none is in this tree.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
@@ -25,8 +34,12 @@ rust_binary(
         "//io/alsa_pcm",
         "//io/capture_lines",
         "//io/event_lines",
+        "//io/route_lines",
         "//io/stop_signal",
+        "//io/xvf3800_usb",
+        "//io/xvf_route",
         "//sansio/audio_input",
+        "//sansio/xvf_routing",
     ],
 )
 

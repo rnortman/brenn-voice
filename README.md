@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Six libraries and one process:
+Eleven libraries and one process:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -33,15 +33,31 @@ Six libraries and one process:
   detector on ONNX Runtime. It is given the model as bytes and audio as
   samples, and returns the probability of speech per chunk. The model is
   bundled.
+- `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
+  XVF3800, the chip on the reSpeaker Flex, over any transport.
+- `//sansio/xvf_routing`, a sans-I/O library: the chip's output routing,
+  which decides what the capture channels carry; read, written and read back,
+  put back; and what a routing says each of the Flex's first two capture
+  channels carries.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, and captures a stream as input
   blocks and gaps.
+- `//io/xvf3800_usb`, an I/O library: reads the XVF3800 over USB control
+  transfers, with no USB library.
+- `//io/xvf_route`, an I/O library: finds the Flex's chip behind a sound card
+  and writes its routing, and nothing else.
 - `//io/event_lines`, an I/O library: JSON event lines, one per event.
 - `//io/capture_lines`, an I/O library: a capture's events as event lines.
-- `//io/stop_signal`, an I/O library: SIGINT and SIGTERM set a flag.
-- `//process/flex_capture`, a process: captures every channel of one ALSA
-  card, a reSpeaker Flex on the bench, and reports the stream's gaps, late
-  runs and levels as event lines until told to stop.
+- `//io/route_lines`, an I/O library: the chip's routing around a capture as
+  event lines.
+- `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
+- `//process/flex_capture`, a process: captures every channel of a reSpeaker
+  Flex on its six-channel USB image, and reports the stream's gaps, late runs
+  and levels as event lines until told to stop. It reads the chip's routing
+  and checks the channel roles it is given against it; given a routing, it
+  writes it for the capture and puts the earlier one back after. Its account
+  must be able to open the Flex's USB device node,
+  `/dev/bus/usb/<bus>/<address>`, read-write.
 
 There is no audio front end yet.
 

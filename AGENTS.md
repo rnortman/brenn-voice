@@ -80,14 +80,36 @@ it is a step towards.
   a `Gap` beside the blocks. Also the capture accounting (position, gaps, late
   runs, stalls), the conversion to planar `f32` and each channel's level.
 - `//sansio/silero_vad`: the Silero voice activity detector on ONNX Runtime.
+- `//sansio/xvf3800_ctrl`: the XVF3800's control protocol, the same over USB
+  and I2C: the register table, the request framing, the retry loop, the
+  payload decoders, and the transport seams `ControlRead` and
+  `ControlTransport`.
+- `//sansio/xvf_routing`: the chip's routing register, `AUDIO_MGR_OP_ALL`,
+  over any transport: read, written and read back, and put back by `Routed`;
+  the packing register; and the channel map, which capture channels of the
+  Flex's six-channel image a routing decides and the role it gives them.
 - `//io/alsa_pcm`: ALSA cards, PCMs and clocks, and `Capture`, which turns a
   capture stream into input blocks and gaps.
+- `//io/xvf3800_usb`: the XVF3800 over USB vendor control transfers on a
+  usbfs node, with no USB library: the device behind a sysfs directory, and
+  `ChipReader`, a transport that can only read.
+- `//io/xvf_route`: the Flex's USB device behind a sound card, and
+  `ChipWriter`, a transport that refuses every write but twelve bytes to
+  `AUDIO_MGR_OP_ALL`.
 - `//io/event_lines`: the JSON event-line envelope and its writer.
 - `//io/capture_lines`: a capture's events as event lines, and why a capture
   failed.
-- `//io/stop_signal`: SIGINT and SIGTERM set a flag.
-- `//process/flex_capture`: captures every channel of one card, a reSpeaker
-  Flex on the bench, and reports its gaps, late runs and levels.
+- `//io/route_lines`: the chip's routing around one capture, as event lines:
+  read and checked against the capture's roles, written, refused, put back.
+- `//io/stop_signal`: SIGINT, SIGTERM and SIGHUP set a flag; a SIGHUP
+  ignored at start, as under `nohup`, stays ignored.
+- `//process/flex_capture`: captures every channel of a reSpeaker Flex on its
+  six-channel USB image and reports its gaps, late runs and levels. It reads
+  the chip's routing, checks the roles it was given against it, writes a
+  routing when given one (`--op-all`) and puts the earlier one back. This
+  process writes to the chip: one register, volatile, read back and put back.
+  It needs the device's usbfs node, `/dev/bus/usb/<bus>/<address>`, openable
+  read-write by its account; a read needs that too.
 
 ## Porting
 

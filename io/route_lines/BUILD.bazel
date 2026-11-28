@@ -1,0 +1,39 @@
+"""Route lines: the XVF3800's routing around one capture, as event lines.
+
+Reads the routing and the packing, checks a capture's roles against them,
+writes a routing and puts the earlier one back, and states each step as an
+event line on the caller's writer. An I/O library: it writes the lines; every
+transfer goes through the caller's transport. It links no libasound.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "route_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//sansio/audio_input",
+        "//sansio/xvf3800_ctrl",
+        "//sansio/xvf_routing",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "route_lines_test",
+    size = "small",
+    crate = ":route_lines",
+    deps = ["@brenn_voice_crates//:serde_json"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":route_lines",
+        ":route_lines_test",
+    ],
+)

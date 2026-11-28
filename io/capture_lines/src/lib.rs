@@ -308,6 +308,12 @@ impl<W: Write> CaptureLines<W> {
         );
     }
 
+    /// The event lines these are written on, for a caller's own lines between
+    /// them.
+    pub fn lines(&mut self) -> &mut Lines<W> {
+        &mut self.lines
+    }
+
     pub fn into_inner(self) -> W {
         self.lines.into_inner()
     }
@@ -727,5 +733,24 @@ mod tests {
         assert_eq!(line["gaps"], 2);
         assert_eq!(line["mono_us"], 1_000);
         assert_eq!(line["wall_us"], 2_000);
+    }
+
+    #[test]
+    fn a_callers_lines_go_out_between_the_captures_in_the_order_written() {
+        let all = written(|l| {
+            l.lines()
+                .emit("routing_written", &serde_json::json!({"n": 1}));
+            l.stopped(1_000, 0, AT);
+            l.lines()
+                .emit("routing_restored", &serde_json::json!({"n": 2}));
+        });
+        let names: Vec<&str> = all.iter().map(|e| e["event"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["routing_written", "capture_stopped", "routing_restored"]
+        );
+        assert!(all.iter().all(|e| e["ts_ms"].is_u64()));
+        assert_eq!(all[0]["n"], 1);
+        assert_eq!(all[2]["n"], 2);
     }
 }

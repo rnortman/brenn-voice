@@ -1,4 +1,5 @@
-"""The stop signal: SIGINT and SIGTERM set a flag a process's loop reads.
+"""The stop signal: SIGINT, SIGTERM and SIGHUP set a flag a process's loop
+reads. A SIGHUP ignored at start, as under nohup, stays ignored.
 
 An I/O library: it installs signal handlers.
 """

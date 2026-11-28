@@ -1,0 +1,40 @@
+"""The XVF3800's output routing register, AUDIO_MGR_OP_ALL, over any control
+transport: the routing validated, read, written and read back, and put back
+when its holder is done; and what the routing says each capture channel of the
+reSpeaker Flex's six-channel USB image carries.
+
+A sans-I/O library: every transfer goes through the caller's transport. Not
+front-end code: it is the chip's control path, and no front-end library
+depends on it.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "xvf_routing",
+    srcs = [
+        "src/channels.rs",
+        "src/lib.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/xvf3800_ctrl",
+    ],
+)
+
+rust_test(
+    name = "xvf_routing_test",
+    size = "small",
+    crate = ":xvf_routing",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":xvf_routing",
+        ":xvf_routing_test",
+    ],
+)

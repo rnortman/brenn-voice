@@ -1,0 +1,45 @@
+"""The XVF3800 of a reSpeaker Flex on Seeed's six-channel USB audio image
+(2886:0022), reached from the sound card it presents: the USB device behind the
+card, and a control transport that writes the routing register and nothing
+else.
+
+An I/O library: sysfs and the kernel's usbfs control ioctl. It names the card
+by alsa_pcm's own CardInfo, so it links libasound and carries no run-time
+library; its tests run on the pinned library alsa_rust_test supplies and open
+no PCM.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "xvf_route",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/xvf3800_usb",
+        "//sansio/xvf3800_ctrl",
+        "//sansio/xvf_routing",
+    ],
+)
+
+alsa_rust_test(
+    name = "xvf_route_test",
+    size = "small",
+    crate = ":xvf_route",
+    deps = [
+        "@brenn_voice_crates//:libc",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":xvf_route",
+        ":xvf_route_test",
+    ],
+)

@@ -52,21 +52,26 @@ pub const STOPPED: u8 = 0;
 /// Exit status after `capture_failed`.
 pub const FAILED: u8 = 1;
 
-/// Starts `opened` and turns it until `stop` is set or a turn fails, writing
+/// The stream `opened` holds, or, when it failed to open, `capture_failed` on
+/// `lines` and the exit status [`FAILED`].
+pub fn opened<S, W: Write>(
+    opened: Result<S, CaptureError>,
+    lines: &mut CaptureLines<W>,
+) -> Result<S, u8> {
+    opened.map_err(|e| failed(lines, &e, None))
+}
+
+/// Starts `capture` and turns it until `stop` is set or a turn fails, writing
 /// its events to `lines` and its levels every [`LEVEL_INTERVAL_SECONDS`] into
 /// `levels`, one per channel of its stream. `stop` is read before each turn.
 /// Returns the exit status: [`STOPPED`] after `capture_stopped`, [`FAILED`]
-/// after `capture_failed`.
+/// after `capture_failed`. The stream stays open for the caller.
 pub fn run<'s, S: Stream<'s>, W: Write>(
-    opened: Result<S, CaptureError>,
+    capture: &mut S,
     levels: &mut [ChannelLevel],
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
 ) -> u8 {
-    let mut capture = match opened {
-        Ok(capture) => capture,
-        Err(e) => return failed(lines, &e, None),
-    };
     let spec = capture.spec();
     let interval_frames = u64::from(spec.rate_hz()) * LEVEL_INTERVAL_SECONDS;
     let mut meter =
@@ -196,12 +201,8 @@ mod tests {
             },
         ));
         let mut levels = [ChannelLevel::default(); 6];
-        let status = run(
-            Capture::open_device("null", spec()),
-            &mut levels,
-            &stop,
-            &mut lines,
-        );
+        let mut capture = Capture::open_device("null", spec()).expect("null opens");
+        let status = run(&mut capture, &mut levels, &stop, &mut lines);
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner().written);
 
@@ -257,12 +258,8 @@ mod tests {
         let stop = AtomicBool::new(true);
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 6];
-        let status = run(
-            Capture::open_device("null", spec()),
-            &mut levels,
-            &stop,
-            &mut lines,
-        );
+        let mut capture = Capture::open_device("null", spec()).expect("null opens");
+        let status = run(&mut capture, &mut levels, &stop, &mut lines);
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner());
         assert_eq!(events(&lines), ["capture_started", "capture_stopped"]);
@@ -272,16 +269,9 @@ mod tests {
 
     #[test]
     fn a_device_that_will_not_open_is_one_failed_line_and_exit_1() {
-        let stop = AtomicBool::new(false);
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
-        let mut levels = [ChannelLevel::default(); 6];
-        let status = run(
-            Capture::open_device("no_such_pcm", spec()),
-            &mut levels,
-            &stop,
-            &mut lines,
-        );
-        assert_eq!(status, 1);
+        let status = opened(Capture::open_device("no_such_pcm", spec()), &mut lines).err();
+        assert_eq!(status, Some(1));
         let lines = parsed(&lines.into_inner());
         assert_eq!(events(&lines), ["capture_failed"]);
         assert_eq!(lines[0]["reason"], "open");
@@ -413,10 +403,10 @@ mod tests {
 
     /// Runs `stream`, reading `stop`, to its end; returns the exit status and
     /// the lines.
-    fn run_scripted(stream: Scripted<'_>, stop: &AtomicBool) -> (u8, Vec<Value>) {
+    fn run_scripted(mut stream: Scripted<'_>, stop: &AtomicBool) -> (u8, Vec<Value>) {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
-        let status = run(Ok(stream), &mut levels, stop, &mut lines);
+        let status = run(&mut stream, &mut levels, stop, &mut lines);
         (status, parsed(&lines.into_inner()))
     }
 

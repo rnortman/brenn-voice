@@ -1,12 +1,13 @@
 //! `flex_capture`: capture every channel of a reSpeaker Flex until told to
 //! stop, reporting the chip's routing and the stream's gaps, late runs and
-//! levels as event lines, and, when asked, recording it as a frame log and
-//! playing a WAV file through the same card.
+//! levels as event lines, recording it as a series of frame logs under a byte
+//! budget, and, when asked, playing a WAV file through the same card.
 //!
 //! ```text
 //! flex_capture --card <NAME> --rate <HZ> --format <s16_le|s32_le> --roles <r0,r1,...>
+//!     --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N>
+//!     --pod-id <ID> --build-commit <COMMIT>
 //!     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]
-//!     [--out <PATH> --pod-id <ID> --build-commit <COMMIT>]
 //!     [--play <WAV> [--play-at <S[,S...]>]]
 //! ```
 //!
@@ -16,7 +17,7 @@
 //! or once at each of `--play-at`'s starts, whole seconds of captured frames
 //! since the capture started, strictly increasing and each at least the
 //! file's length plus one second after the one before. The file is read and
-//! checked first, before the destination is checked or the card opened; the
+//! checked first, before the directory is checked or the card opened; the
 //! playback device, the card's `hw:` device, is opened after the capture's
 //! PCM and before the chip is read, and stays idle until the first play. Each
 //! play runs on the capture's thread, one step that does not wait after each
@@ -29,14 +30,22 @@
 //! as stopped after playback failed, and the routing put back. A play cut
 //! short by a stop is stopped before the capture is.
 //!
-//! With `--out`, `--pod-id` and `--build-commit`, given together, the capture
-//! is written to a new file at `--out`, which must be UTF-8: one frame log,
-//! whose header states the build as the commit given, vouched for by the
-//! caller. A path anything is at, a dangling link included, is refused before
-//! the card is opened, and is left as it was; so is a path in a directory that
-//! is missing or this process cannot write. The event lines then carry the
-//! log's `record_id`, and a block the writer could not take in time is dropped
-//! into a `writer_backlog` gap, announced as `capture_gap`.
+//! The capture is always recorded, as a series of frame logs in the existing
+//! directory `--record-dir`, which must be UTF-8, each file's header stating
+//! the build as the commit given, vouched for by the caller. No file passes
+//! `--record-file-bytes`, and the series' files in the directory, earlier
+//! runs' among them, never sum to more than `--record-budget-bytes`: the
+//! oldest are deleted first, when the series is opened and at each roll to a
+//! new file. Both are plain decimal byte counts; a file size too small for
+//! the format's largest records, or a budget under two files, is refused as a
+//! command-line error. A directory that is missing (a dangling link
+//! included), is not a directory, cannot be written and searched by this
+//! process, or is held by another recorder is refused before the card is
+//! opened, and is left as it was. Files whose names are not the series' are
+//! never counted or touched. The event lines carry the recording's
+//! `record_id`, `capture_rolled` and `capture_pruned` follow the series, and
+//! a block the writer could not take in time is dropped into a
+//! `writer_backlog` gap, announced as `capture_gap`.
 //!
 //! The card must be a reSpeaker Flex XVF3800 on its six-channel USB image
 //! (`2886:0022`). The roles are those of the channels as the chip routes them:
@@ -60,8 +69,8 @@
 //! `/dev/bus/usb/<bus>/<address>`, read-write; a read needs that too.
 //!
 //! Event lines on stdout, prose on stderr. Exit status 0 after
-//! `capture_stopped` with the routing as found and, when recorded, the log
-//! ended and synced; 1 after `capture_failed`, a recording's failures among
+//! `capture_stopped` with the routing as found and the last file ended and
+//! synced; 1 after `capture_failed`, a recording's failures among
 //! them, after `playback_failed`, after
 //! `routing_refused` (nothing is captured) or when the routing was not put
 //! back, 2 for a command line it does not understand. A routing that was not
@@ -78,6 +87,8 @@ mod recording;
 mod run;
 #[cfg(test)]
 mod scripted;
+#[cfg(test)]
+mod series_tests;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -88,10 +99,9 @@ use std::sync::atomic::AtomicBool;
 use alsa_pcm::{Capture, Playback, SYS, clock_pair};
 use audio_input::ChannelLevel;
 use capture_lines::{CaptureLines, FailReason};
-use capture_recorder::DestinationError;
+use capture_recorder::{DestinationError, RecordDir};
 use cli::Args;
 use event_lines::{Lines, note};
-use frame_log_file::LogFile;
 use play::Plays;
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
@@ -127,11 +137,10 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
             return playback_failed(&mut lines, PlaybackFail::File, &detail);
         }
     };
-    if let Some(record) = &args.record
-        && let Err(e) = capture_recorder::check_absent(Path::new(&record.out))
-    {
-        return destination_failed(&mut lines, &e);
-    }
+    let record_dir = match RecordDir::open(Path::new(&args.record.dir)) {
+        Ok(dir) => dir,
+        Err(e) => return destination_failed(&mut lines, &e),
+    };
     let stop = stop_signal::install();
     let spec = args.spec();
     let mut levels = vec![ChannelLevel::default(); spec.channels()];
@@ -170,6 +179,7 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
         }
         return captured(
             &args,
+            record_dir,
             &device,
             &mut capture,
             &mut levels,
@@ -195,6 +205,7 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     };
     let status = captured(
         &args,
+        record_dir,
         &device,
         &mut capture,
         &mut levels,
@@ -209,12 +220,15 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     }
 }
 
-/// The capture, recorded when `args` asks and playing `plays` when given: the
-/// recording assembled, its file created, then the stream run. Returns the
-/// exit status; a recording refused is `capture_failed` and [`run::FAILED`]
-/// before the stream starts.
+/// The capture, recorded in `record_dir` and playing `plays` when given: the
+/// recording assembled, its series opened, each deletion that makes as
+/// `capture_pruned`, then the stream run. Returns the exit status; a
+/// recording refused is `capture_failed` and [`run::FAILED`] before the
+/// stream starts.
+#[allow(clippy::too_many_arguments)]
 fn captured<'s, W: Write>(
     args: &Args,
+    record_dir: RecordDir,
     device: &UsbDevice,
     capture: &mut Capture<'s>,
     levels: &mut [ChannelLevel],
@@ -222,9 +236,7 @@ fn captured<'s, W: Write>(
     lines: &mut CaptureLines<W>,
     plays: Option<&mut Plays<'_, Playback>>,
 ) -> u8 {
-    let Some(record) = &args.record else {
-        return run::run::<_, _, LogFile, _>(capture, levels, stop, lines, None, plays);
-    };
+    let record = &args.record;
     let card = capture
         .opened()
         .card
@@ -244,17 +256,16 @@ fn captured<'s, W: Write>(
             return run::FAILED;
         }
     };
-    let dest = match capture_recorder::create(Path::new(&record.out)) {
-        Ok(dest) => dest,
-        Err(e) => return destination_failed(lines, &e),
-    };
-    let record = run::Record {
-        dest,
+    match run::open_record(
+        record_dir,
+        record.limits,
         recording,
-        path: record.out.clone(),
-        stop_bound: capture_recorder::STOP_BOUND,
-    };
-    run::run(capture, levels, stop, lines, Some(record), plays)
+        capture_recorder::STOP_BOUND,
+        lines,
+    ) {
+        Ok(record) => run::run(capture, levels, stop, lines, record, plays),
+        Err(status) => status,
+    }
 }
 
 /// `playback_failed` for a file or a stream refused before the capture
@@ -302,14 +313,44 @@ fn unrestored(not: &NotRestored) {
 mod tests {
     use super::*;
 
+    /// The five recording flags, recording into `dir`.
+    fn record_flags(dir: &Path) -> Vec<OsString> {
+        [
+            "--record-dir",
+            dir.to_str().unwrap(),
+            "--record-budget-bytes",
+            "41943040",
+            "--record-file-bytes",
+            "8388608",
+            "--pod-id",
+            "flex-bench",
+            "--build-commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect()
+    }
+
     #[test]
     fn a_command_line_it_does_not_understand_exits_2_with_usage() {
-        for args in [
+        let dir = tempfile::tempdir().unwrap();
+        let whole = |args: &[&str]| {
+            let mut args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            args.extend(record_flags(dir.path()));
+            args
+        };
+        let mut lines: Vec<Vec<OsString>> = [
             &[][..],
             &["--card", "x"][..],
             &["--card", "x", "--card", "y"][..],
             &["--bogus"][..],
-            &[
+        ]
+        .iter()
+        .map(|args| args.iter().map(OsString::from).collect())
+        .collect();
+        lines.extend([
+            whole(&[
                 "--card",
                 "x",
                 "--rate",
@@ -318,8 +359,8 @@ mod tests {
                 "s16_le",
                 "--roles",
                 "mic0,mic0",
-            ][..],
-            &[
+            ]),
+            whole(&[
                 "--card",
                 "x",
                 "--rate",
@@ -330,19 +371,83 @@ mod tests {
                 "reference,beam1,mic0,mic1,mic2,mic3",
                 "--op-all",
                 "12,0,1,0,1,2,7,3,1,1,1,9",
-            ][..],
-        ] {
-            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            ]),
+        ]);
+        for args in &lines {
             let mut out = Vec::new();
-            assert_eq!(main_with(&args, &mut out), USAGE_ERROR, "{args:?}");
+            assert_eq!(main_with(args, &mut out), USAGE_ERROR, "{args:?}");
             assert!(out.is_empty(), "{args:?}");
         }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
-    /// The process on a card no name matches, recorded to `out`: a check that
-    /// reached the card would fail with `select` and the cards it found.
-    fn recorded_to(out: &Path) -> (u8, Vec<serde_json::Value>) {
-        let args: Vec<OsString> = [
+    #[test]
+    fn a_recording_flag_missing_or_a_size_refused_exits_2_before_the_directory_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = dir
+            .path()
+            .join("0000000001-0123456789abcdef0123456789abcdef-0000000000.flog");
+        std::fs::write(&earlier, b"an earlier recording").unwrap();
+        let base: Vec<OsString> = [
+            "--card",
+            "x",
+            "--rate",
+            "16000",
+            "--format",
+            "s16_le",
+            "--roles",
+            "beam0,beam1,mic0,mic1,mic2,mic3",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let flags = record_flags(dir.path());
+        let mut lines: Vec<Vec<OsString>> = Vec::new();
+        // Without each recording flag, and without them all.
+        for missing in (0..flags.len()).step_by(2) {
+            let mut args = base.clone();
+            for (i, pair) in flags.chunks(2).enumerate() {
+                if i * 2 != missing {
+                    args.extend_from_slice(pair);
+                }
+            }
+            lines.push(args);
+        }
+        lines.push(base.clone());
+        // A size that is not a decimal count, and each pair the limits refuse.
+        for (flag, value) in [
+            ("--record-budget-bytes", "40M"),
+            ("--record-file-bytes", "-1"),
+            ("--record-file-bytes", "524359"),
+            ("--record-budget-bytes", "16777215"),
+        ] {
+            let mut args = base.clone();
+            for pair in flags.chunks(2) {
+                if pair[0] == flag {
+                    args.extend([pair[0].clone(), value.into()]);
+                } else {
+                    args.extend_from_slice(pair);
+                }
+            }
+            lines.push(args);
+        }
+        for args in &lines {
+            let mut out = Vec::new();
+            assert_eq!(main_with(args, &mut out), USAGE_ERROR, "{args:?}");
+            assert!(out.is_empty(), "{args:?}");
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, std::slice::from_ref(&earlier));
+        assert_eq!(std::fs::read(&earlier).unwrap(), b"an earlier recording");
+    }
+
+    /// The process on a card no name matches, recorded into `dir`: a check
+    /// that reached the card would fail with `select` and the cards it found.
+    fn recorded_to(dir: &Path) -> (u8, Vec<serde_json::Value>) {
+        let mut args: Vec<OsString> = [
             "--card",
             "no card is named this",
             "--rate",
@@ -351,16 +456,11 @@ mod tests {
             "s16_le",
             "--roles",
             "beam0,beam1,mic0,mic1,mic2,mic3",
-            "--out",
-            out.to_str().unwrap(),
-            "--pod-id",
-            "flex-bench",
-            "--build-commit",
-            "0123456789abcdef0123456789abcdef01234567",
         ]
         .iter()
         .map(OsString::from)
         .collect();
+        args.extend(record_flags(dir));
         let mut written = Vec::new();
         let status = main_with(&args, &mut written);
         let lines = std::str::from_utf8(&written)
@@ -371,22 +471,73 @@ mod tests {
         (status, lines)
     }
 
-    fn assert_refused_as_existing(status: u8, lines: &[serde_json::Value]) {
+    /// One `capture_failed`, reason `destination`, naming `dir` and `why`:
+    /// the card was never looked for.
+    fn assert_refused_as_destination(
+        status: u8,
+        lines: &[serde_json::Value],
+        dir: &Path,
+        why: &str,
+    ) {
         assert_eq!(status, run::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");
-        assert_eq!(lines[0]["reason"], "destination_exists");
+        assert_eq!(lines[0]["reason"], "destination");
         assert!(lines[0].get("cards").is_none(), "{}", lines[0]);
+        let detail = lines[0]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with(&format!("{} cannot take a recording: ", dir.display())),
+            "{detail}"
+        );
+        assert!(detail.ends_with(why), "{detail}");
     }
 
     #[test]
-    fn an_existing_destination_is_refused_and_left_alone() {
+    fn a_missing_directory_or_a_file_is_refused_before_the_card_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("capture.flog");
-        std::fs::write(&out, b"an earlier capture").unwrap();
-        let (status, lines) = recorded_to(&out);
-        assert_refused_as_existing(status, &lines);
-        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier capture");
+        let missing = dir.path().join("missing");
+        let (status, lines) = recorded_to(&missing);
+        assert_refused_as_destination(status, &lines, &missing, "no directory is there");
+        assert!(!missing.exists());
+
+        let file = dir.path().join("capture.flog");
+        std::fs::write(&file, b"an earlier capture").unwrap();
+        let (status, lines) = recorded_to(&file);
+        assert_refused_as_destination(status, &lines, &file, "it is not a directory");
+        assert_eq!(std::fs::read(&file).unwrap(), b"an earlier capture");
+    }
+
+    #[test]
+    fn a_directory_another_recorder_holds_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = RecordDir::open(dir.path()).unwrap();
+        let (status, lines) = recorded_to(dir.path());
+        assert_refused_as_destination(status, &lines, dir.path(), "another recorder holds it");
+        drop(held);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_directory_this_process_cannot_write_is_refused_and_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ro = dir.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (status, lines) = recorded_to(&ro);
+        let created = std::fs::File::create_new(ro.join("probe")).map(|_| ());
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // An account that may write anywhere is refused nothing; the card is
+        // then looked for and not found.
+        if created.is_err() {
+            assert_refused_as_destination(
+                status,
+                &lines,
+                &ro,
+                "it cannot be written and searched: Permission denied (os error 13)",
+            );
+            assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 0);
+        }
     }
 
     /// The process on a card no name matches, playing `wav` at `play_at`: a
@@ -407,6 +558,7 @@ mod tests {
         .iter()
         .map(OsString::from)
         .collect();
+        args.extend(record_flags(wav.parent().unwrap()));
         if let Some(at) = play_at {
             args.extend(["--play-at".into(), at.into()]);
         }
@@ -490,13 +642,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dangling_link_at_the_destination_is_refused() {
+    fn a_dangling_link_as_the_directory_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target.flog");
-        let out = dir.path().join("capture.flog");
-        std::os::unix::fs::symlink(&target, &out).unwrap();
-        let (status, lines) = recorded_to(&out);
-        assert_refused_as_existing(status, &lines);
+        let target = dir.path().join("target");
+        let link = dir.path().join("rec");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (status, lines) = recorded_to(&link);
+        assert_refused_as_destination(status, &lines, &link, "no directory is there");
         assert!(!target.exists(), "the link's target was created");
     }
 }

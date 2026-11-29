@@ -1,6 +1,8 @@
 """The frame log's format: an append-only container of stamped records behind a
 self-describing header, the record stamp, the header metadata, the format's
-encoder and reader, and a capture's stream framed and written to any Write.
+encoder and reader, and a capture's stream framed and written to any Write,
+as a series of files under a byte budget: their names, when a file closes and
+which of the oldest go.
 
 A sans-I/O library: every read and write goes through the caller's Read or
 Write, and nothing here opens a file or reads a clock. Not front-end code: it
@@ -16,6 +18,7 @@ rust_library(
         "src/capture_stream/granted.rs",
         "src/capture_stream/mod.rs",
         "src/capture_stream/recording.rs",
+        "src/capture_stream/series.rs",
         "src/capture_stream/writer.rs",
         "src/container.rs",
         "src/header.rs",

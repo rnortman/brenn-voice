@@ -60,8 +60,8 @@ it is a step towards.
 ## Boundaries
 
 - Depends on: brenn-acoustics, for algorithms, pinned by commit on its public
-  remote; third-party crates through the one crate hub; ONNX Runtime as a
-  pinned release archive.
+  remote; third-party crates through the one crate hub; ONNX Runtime's shared
+  library, taken by checksum from its pinned Maven Central artifact.
 - Must not depend on: Clockwork; brenn-pod, which is legacy, read to port from
   and never a dependency; brenn-lab, brenn-pod-experiments, brenn-reachy; any
   private remote. No manifest or lock file names a remote a public reader
@@ -112,11 +112,13 @@ runs `cargo`.
   (`//third_party/alsa:defs.bzl`), which supplies a pinned library and a
   configuration defining only `null`. A test that needs a real device is not a
   test this gate runs.
-- ONNX Runtime: the pinned release archive. Every library that depends on
+- ONNX Runtime: the shared library of the pinned Maven Central jar,
+  `com.microsoft.onnxruntime:onnxruntime`, fetched by checksum by
+  `//third_party/onnxruntime:jar.bzl`. Every library that depends on
   `ort` lists `//third_party/onnxruntime` in its `link_deps`. Every test that
   links it is declared with `onnxruntime_rust_test`
   (`//third_party/onnxruntime:defs.bzl`), which supplies a pinned C++ runtime.
-  `ort`'s API feature, the archive's version and the C++ runtime package move
+  `ort`'s API feature, the jar's version and the C++ runtime package move
   together. openWakeWord's three graphs are fetched by checksum as
   repositories declared in `MODULE.bazel` and are never committed; their
   licence is stated in `sansio/openwakeword/README.md`. A target takes them
@@ -195,7 +197,8 @@ working tree, so an edit that breaks a file the scanner's build reads makes
 the hook fail on every later write, the repair included. Those files are
 everything Bazel reads before it can build any target, and everything under
 `tools/scrub/`. Today that is `.bazelversion`, `.bazelrc`, `MODULE.bazel`,
-every `.bzl` file `MODULE.bazel` loads (today `third_party/debian/deb.bzl`),
+every `.bzl` file `MODULE.bazel` loads (today `third_party/debian/deb.bzl`
+and `third_party/onnxruntime/jar.bzl`),
 the `BUILD.bazel` of every package `MODULE.bazel` loads from or names a label
 in (today `third_party/alsa/`, `third_party/crates/`, `third_party/debian/`,
 `third_party/onnxruntime/` and `tools/allthechanges/`, besides `tools/scrub/`), `MODULE.bazel.lock`, the lock files of every crate hub (under

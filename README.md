@@ -58,7 +58,15 @@ Twenty libraries and three processes:
   the legacy recorder writes: a header that describes the log and stamped
   records, written to any `Write` and read from any `Read`; a capture's
   stream framed and written as a log; and a log read back, checked against
-  the stream's rules and summarised.
+  the stream's rules and summarised. A capture is recorded as a series of
+  whole logs, `<run>-<record_id>-<seq>.flog`, which sort in the order written
+  and share one `record_id`, each later file naming the one before in
+  `rolled_from`. A file is closed once fewer than five largest records' room
+  is left under the file size, so no file passes it; the budget is kept by
+  deleting the oldest closed files before the next is created, so the closed
+  files, the one being closed and a whole file more never pass it. A file
+  size is at least eight largest records, 524,360 bytes, and a budget at least
+  two files.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -69,7 +77,8 @@ Twenty libraries and three processes:
   and writes its routing, and nothing else.
 - `//io/event_lines`, an I/O library: JSON event lines, one per event.
 - `//io/capture_lines`, an I/O library: a capture's events as event lines,
-  naming the log of a recorded capture.
+  naming the directory, files and budget of a recorded capture, each file it
+  rolls to and each it deletes.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
 - `//io/playback_lines`, an I/O library: the plays of a file through a
@@ -79,17 +88,21 @@ Twenty libraries and three processes:
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
 - `//io/frame_log_file`, an I/O library: frame logs as files, written,
   rolled from one file to the next, and read back and summarised by path.
-- `//io/capture_recorder`, an I/O library: records a capture as a frame log
-  on a writer thread behind a bounded queue, so a slow destination costs
-  measured gaps in the log and never a held-up capture; it ends the log itself
-  when the destination runs low or a write fails.
+- `//io/capture_recorder`, an I/O library: records a capture as a series of
+  frame logs in a directory, held under a byte budget by deleting the oldest
+  recordings first, earlier runs' included, and touching no other file. It
+  writes on a writer thread behind a bounded queue, so a slow destination or
+  a roll costs measured gaps in the log and never a held-up capture; it ends
+  the log itself when the destination runs low, a write fails, or a roll or a
+  deletion fails. A directory is held by one recorder at a time.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
   and checks the channel roles it is given against it; given a routing, it
-  writes it for the capture and puts the earlier one back after. Given a
-  destination, a pod id and a build commit, it records the capture as a frame
-  log in a new file. Given a WAV file, it plays it through the card it
+  writes it for the capture and puts the earlier one back after. It always
+  records the capture, as a series of frame logs in the directory it is given,
+  under the byte budget and the file size it is given, and reports each new
+  file and each deletion as event lines. Given a WAV file, it plays it through the card it
   captures from, once or at stated times, and reports each play as event
   lines. Its account
   must be able to open the Flex's USB device node,
@@ -130,3 +143,7 @@ and are not redistributed here. They are under CC BY-NC-SA 4.0, and whoever
 runs `//sansio/openwakeword` with them, or builds `//process/wake_score`,
 which embeds them, takes on that licence's terms; details in
 `sansio/openwakeword/README.md`.
+
+ONNX Runtime is fetched from Maven Central by checksum and is not
+redistributed here; it is under the MIT licence, and its third-party notices
+are in the artifact fetched, `ThirdPartyNotices.txt`.

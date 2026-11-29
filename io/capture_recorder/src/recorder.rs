@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 
 use audio_input::{ClockPair, InputBlock};
 use frame_log::HostMicros;
-use frame_log::capture_stream::{
-    Block, End, Event, FrameWriter, Gap, Granted, OpenError, Recording,
-};
+use frame_log::capture_stream::{Block, End, Event, Gap, Granted, OpenError};
 use wire_frames::wide::{LossCause, StreamEndReason};
 
-use crate::{Clock, Destination, free_space_floor, queue_capacity};
+use crate::series::{RollError, Series, SeriesDir, SeriesEvent, SeriesWriter};
+use crate::{Destination, free_space_floor, queue_capacity};
 
 /// How often the writer reads the destination's free space.
 const FREE_SPACE_INTERVAL: Duration = Duration::from_secs(1);
@@ -95,6 +94,13 @@ pub enum RecordEnd {
     WriteFailed { detail: String, end_written: bool },
     /// The end handed over was written, and syncing the log then failed.
     SyncFailed { detail: String },
+    /// The next file of the series could not be created or given its head;
+    /// one attempt was made to end the current file with `End{write_failed}`.
+    RollFailed { detail: String, end_written: bool },
+    /// A recording the budget asked to delete at a roll could not be deleted;
+    /// one attempt was made to end the current file with
+    /// `End{destination_full}`.
+    PruneFailed { detail: String, end_written: bool },
     /// The writer had not reported within the stop bound.
     Stalled { bound: Duration },
     /// The writer thread ended without reporting.
@@ -107,6 +113,17 @@ pub enum RecordFailure {
     DestinationFull,
     WriteFailed,
     WriteStalled,
+    RollFailed,
+    PruneFailed,
+}
+
+/// `detail`, and whether the log ends with `End{<end>}`.
+fn with_end(detail: &str, end: StreamEndReason, end_written: bool) -> String {
+    if end_written {
+        format!("{detail}; the log ends with End{{{}}}", end.name())
+    } else {
+        format!("{detail}; the log has no end")
+    }
 }
 
 impl RecordEnd {
@@ -127,11 +144,21 @@ impl RecordEnd {
                 end_written,
             } => (
                 RecordFailure::WriteFailed,
-                if *end_written {
-                    format!("{detail}; the log ends with End{{write_failed}}")
-                } else {
-                    format!("{detail}; the log has no end")
-                },
+                with_end(detail, StreamEndReason::WriteFailed, *end_written),
+            ),
+            Self::RollFailed {
+                detail,
+                end_written,
+            } => (
+                RecordFailure::RollFailed,
+                with_end(detail, StreamEndReason::WriteFailed, *end_written),
+            ),
+            Self::PruneFailed {
+                detail,
+                end_written,
+            } => (
+                RecordFailure::PruneFailed,
+                with_end(detail, StreamEndReason::DestinationFull, *end_written),
             ),
             Self::SyncFailed { detail } => (
                 RecordFailure::WriteFailed,
@@ -169,6 +196,8 @@ pub struct Recorder {
     granted: Granted,
     tx: SyncSender<Item>,
     done: Receiver<RecordEnd>,
+    /// What the writer did to the series' directory, in order.
+    series: Receiver<SeriesEvent>,
     /// Events not yet queued, in order. A block is never here: a block that
     /// finds the queue full, or this list non-empty, is dropped into the
     /// `writer_backlog` gap at its tail. Every `writer_backlog` gap here is
@@ -183,43 +212,43 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Open the log on `dest`, which must be empty, with `started_at` as the
-    /// stream's start pair, and start the writer thread. `stop_bound` is
+    /// Write the head of `series`' first file, with `started_at` as the
+    /// stream's start pair, and start the writer thread, which rolls the
+    /// series from file to file. `stop_bound` is
     /// [`STOP_BOUND`](crate::STOP_BOUND) outside tests.
     ///
     /// # Panics
     ///
     /// If the operating system refuses to start a thread.
-    pub fn start<D: Destination, C: Clock>(
-        dest: D,
-        recording: &Recording,
+    pub fn start<S: SeriesDir>(
+        series: Series<S>,
         started_at: ClockPair,
-        clock: C,
         stop_bound: Duration,
     ) -> Result<Recorder, StartError> {
-        let w = recording
-            .open(dest, started_at.mono_us, HostMicros(started_at.wall_us))
-            .map_err(|e| match e {
-                OpenError::Params(detail) => StartError::Params(detail),
-                OpenError::Write(e) => {
-                    StartError::Destination(format!("writing the log's header failed: {e}"))
-                }
-            })?;
-        let (tx, rx) = mpsc::sync_channel(queue_capacity(&recording.granted));
+        let granted = series.recording().granted.clone();
+        let sw = series.start(started_at).map_err(|e| match e {
+            OpenError::Params(detail) => StartError::Params(detail),
+            OpenError::Write(e) => {
+                StartError::Destination(format!("writing the log's header failed: {e}"))
+            }
+        })?;
+        let (tx, rx) = mpsc::sync_channel(queue_capacity(&granted));
         let (done_tx, done) = mpsc::channel();
+        let (events, series) = mpsc::channel();
         let writer = Writer {
-            w,
-            clock,
-            floor: free_space_floor(&recording.granted),
+            sw,
+            floor: free_space_floor(&granted),
+            events,
         };
         thread::Builder::new()
             .name("capture-recorder-writer".to_owned())
             .spawn(move || writer.run(rx, done_tx))
             .expect("the OS refused to start the writer thread");
         Ok(Recorder {
-            granted: recording.granted.clone(),
+            granted,
             tx,
             done,
+            series,
             pending: VecDeque::new(),
             writer_gone: false,
             backlog_gaps: 0,
@@ -346,15 +375,36 @@ impl Recorder {
         self.backlog_gaps
     }
 
+    /// Hand `each` every roll and deletion the writer has made since the last
+    /// call, in order.
+    pub fn series_events(&mut self, each: &mut dyn FnMut(&SeriesEvent)) {
+        while let Ok(event) = self.series.try_recv() {
+            each(&event);
+        }
+    }
+
     /// Hand over every pending event and `end`, if given one, retrying a full
     /// queue, then wait for the writer's report; both within the stop bound
     /// from now. Call it once the stream is stopped. With no end, a writer
-    /// that has not ended the log itself reports `EndedEarly`.
+    /// that has not ended the log itself reports `EndedEarly`. Returns the
+    /// report and every roll and deletion not yet drained, in order, the last
+    /// items' among them.
     pub fn finish(
+        self,
+        end: Option<StreamEnd>,
+        queued: &mut dyn FnMut(&BacklogGap),
+    ) -> (RecordEnd, Vec<SeriesEvent>) {
+        let (ended, series) = self.hand_over_and_wait(end, queued);
+        (ended, series.try_iter().collect())
+    }
+
+    /// [`Self::finish`]'s hand-over and wait; also gives back the series'
+    /// events.
+    fn hand_over_and_wait(
         mut self,
         end: Option<StreamEnd>,
         queued: &mut dyn FnMut(&BacklogGap),
-    ) -> RecordEnd {
+    ) -> (RecordEnd, Receiver<SeriesEvent>) {
         let deadline = Instant::now() + self.stop_bound;
         if let Some(end) = end {
             self.pending.push_back(Item::Event {
@@ -377,13 +427,14 @@ impl Recorder {
             thread::sleep(HAND_OVER_POLL);
         }
         if !(self.pending.is_empty() || self.writer_gone) {
-            return RecordEnd::Stalled {
+            let stalled = RecordEnd::Stalled {
                 bound: self.stop_bound,
             };
+            return (stalled, self.series);
         }
         // The writer drains what is queued, then sees the queue closed.
         drop(self.tx);
-        match self
+        let ended = match self
             .done
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
@@ -392,7 +443,8 @@ impl Recorder {
                 bound: self.stop_bound,
             },
             Err(RecvTimeoutError::Disconnected) => RecordEnd::Lost,
-        }
+        };
+        (ended, self.series)
     }
 
     /// Queue the pending events in order, as far as the queue takes them.
@@ -450,15 +502,16 @@ fn loss_cause(cause: audio_input::LossCause) -> LossCause {
     }
 }
 
-/// The writer thread: writes each item through the frame writer and does
-/// nothing else.
-struct Writer<C, D: Destination> {
-    w: FrameWriter<D>,
-    clock: C,
+/// The writer thread: writes each item through the series' frame writer, and
+/// rolls the series to its next file after an item that leaves the current
+/// one due to close.
+struct Writer<S: SeriesDir> {
+    sw: SeriesWriter<S>,
     floor: u64,
+    events: Sender<SeriesEvent>,
 }
 
-impl<C: Clock, D: Destination> Writer<C, D> {
+impl<S: SeriesDir> Writer<S> {
     /// Write until the log ends or the queue closes, then report how.
     fn run(mut self, rx: Receiver<Item>, done: Sender<RecordEnd>) {
         let end = self.write(rx);
@@ -472,7 +525,7 @@ impl<C: Clock, D: Destination> Writer<C, D> {
         loop {
             if checked.is_none_or(|t| t.elapsed() >= FREE_SPACE_INTERVAL) {
                 checked = Some(Instant::now());
-                match self.w.get_ref().free_bytes() {
+                match self.sw.writer_ref().get_ref().free_bytes() {
                     Ok(free) if free < self.floor => return self.end_full(free, rx),
                     Ok(_) => {}
                     Err(e) => {
@@ -490,13 +543,13 @@ impl<C: Clock, D: Destination> Writer<C, D> {
             };
             match item {
                 Item::Block(block) => {
-                    if let Err(e) = self.w.block(block) {
+                    if let Err(e) = self.sw.writer().block(block) {
                         return self.fail(format!("writing a block failed: {e}"), rx);
                     }
                 }
                 Item::Event { mono_us, event } => {
                     let is_end = matches!(event, Event::End(_));
-                    if let Err(e) = self.w.event(mono_us, event) {
+                    if let Err(e) = self.sw.writer().event(mono_us, event) {
                         return self.fail(format!("writing an event failed: {e}"), rx);
                     }
                     if is_end {
@@ -509,6 +562,47 @@ impl<C: Clock, D: Destination> Writer<C, D> {
                     }
                 }
             }
+            if self.sw.roll_due()
+                && let Err(e) = self.roll()
+            {
+                return self.roll_failed(e, rx);
+            }
+        }
+    }
+
+    /// Roll the series to its next file, sending each deletion and the roll
+    /// to the caller as they happen.
+    fn roll(&mut self) -> Result<(), RollError> {
+        let events = &self.events;
+        self.sw.roll(&mut |event| {
+            // A caller that stopped listening (a stalled stop) has no use for
+            // it; the directory holds what happened.
+            let _ = events.send(event.clone());
+        })
+    }
+
+    /// End the current file as the failed roll calls for: a failed sync is a
+    /// failed write, a failed deletion `End{destination_full}`, and a next
+    /// file that could not be made `End{write_failed}`.
+    fn roll_failed(&mut self, error: RollError, rx: Receiver<Item>) -> RecordEnd {
+        match error {
+            RollError::Sync(detail) => self.fail(detail, rx),
+            RollError::Prune(detail) => {
+                let (detail, end_written) =
+                    self.end_after_failure(StreamEndReason::DestinationFull, detail, rx);
+                RecordEnd::PruneFailed {
+                    detail,
+                    end_written,
+                }
+            }
+            RollError::Roll(detail) => {
+                let (detail, end_written) =
+                    self.end_after_failure(StreamEndReason::WriteFailed, detail, rx);
+                RecordEnd::RollFailed {
+                    detail,
+                    end_written,
+                }
+            }
         }
     }
 
@@ -516,7 +610,7 @@ impl<C: Clock, D: Destination> Writer<C, D> {
     /// then sync the log, whose end is written.
     fn close_and_sync(&mut self, rx: Receiver<Item>) -> io::Result<()> {
         drop(rx);
-        self.w.get_ref().sync()
+        self.sw.writer_ref().get_ref().sync()
     }
 
     fn end_full(&mut self, free: u64, rx: Receiver<Item>) -> RecordEnd {
@@ -524,14 +618,14 @@ impl<C: Clock, D: Destination> Writer<C, D> {
             "{free} bytes free on the destination, under the floor of {} bytes",
             self.floor
         );
-        let pair = self.clock.pair();
+        let pair = self.sw.now();
         let end = Event::End(End {
             reason: StreamEndReason::DestinationFull,
-            at_frame: self.w.position(),
+            at_frame: self.sw.writer_ref().position(),
             wall_us: HostMicros(pair.wall_us),
             detail: detail.clone(),
         });
-        if let Err(e) = self.w.event(pair.mono_us, end) {
+        if let Err(e) = self.sw.writer().event(pair.mono_us, end) {
             return self.fail(format!("writing the destination_full end failed: {e}"), rx);
         }
         let detail = match self.close_and_sync(rx) {
@@ -544,31 +638,45 @@ impl<C: Clock, D: Destination> Writer<C, D> {
     /// Cut the log back to its last whole item and make one attempt to end it
     /// with `write_failed`.
     fn fail(&mut self, detail: String, rx: Receiver<Item>) -> RecordEnd {
-        if let Err(e) = self.w.truncate_to_last_item() {
-            return RecordEnd::WriteFailed {
-                detail: format!("{detail}; cutting the log back failed: {e}"),
-                end_written: false,
-            };
+        let (detail, end_written) =
+            self.end_after_failure(StreamEndReason::WriteFailed, detail, rx);
+        RecordEnd::WriteFailed {
+            detail,
+            end_written,
         }
-        let pair = self.clock.pair();
+    }
+
+    /// Cut the log back to its last whole item and make one attempt to end it
+    /// with `reason`, then sync it. Returns the detail, with what else failed,
+    /// and whether the end was written.
+    fn end_after_failure(
+        &mut self,
+        reason: StreamEndReason,
+        detail: String,
+        rx: Receiver<Item>,
+    ) -> (String, bool) {
+        if let Err(e) = self.sw.writer().truncate_to_last_item() {
+            return (format!("{detail}; cutting the log back failed: {e}"), false);
+        }
+        let pair = self.sw.now();
         let end = Event::End(End {
-            reason: StreamEndReason::WriteFailed,
-            at_frame: self.w.position(),
+            reason,
+            at_frame: self.sw.writer_ref().position(),
             wall_us: HostMicros(pair.wall_us),
             detail: detail.clone(),
         });
-        match self.w.event(pair.mono_us, end) {
-            Ok(()) => RecordEnd::WriteFailed {
-                detail: match self.close_and_sync(rx) {
-                    Ok(()) => detail,
-                    Err(e) => format!("{detail}; syncing the log after its end failed: {e}"),
-                },
-                end_written: true,
+        match self.sw.writer().event(pair.mono_us, end) {
+            Ok(()) => match self.close_and_sync(rx) {
+                Ok(()) => (detail, true),
+                Err(e) => (
+                    format!("{detail}; syncing the log after its end failed: {e}"),
+                    true,
+                ),
             },
-            Err(e) => RecordEnd::WriteFailed {
-                detail: format!("{detail}; writing the write_failed end failed: {e}"),
-                end_written: false,
-            },
+            Err(e) => (
+                format!("{detail}; writing the {} end failed: {e}", reason.name()),
+                false,
+            ),
         }
     }
 }

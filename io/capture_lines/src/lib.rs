@@ -3,19 +3,25 @@
 //! One line per event, in the envelope of [`event_lines`]; every line carries
 //! the clocks of its event as `mono_us` and `wall_us`. The lines are
 //! `capture_started`, `capture_gap`, `capture_late`, `capture_level`,
-//! `capture_stopped` and `capture_failed`. A reader may act on each line alone;
-//! what it may conclude is written on each method of [`CaptureLines`].
+//! `capture_rolled`, `capture_pruned`, `capture_stopped` and `capture_failed`.
+//! A reader may act on each line alone; what it may conclude is written on
+//! each method of [`CaptureLines`].
 //!
-//! A recorded capture names its log: `capture_started` carries the log's
-//! `record_id` and `path`, and every later line its `record_id`, as its first
-//! fields. The key is absent from every line of a capture that is not
-//! recorded, and from a line written before the log's header exists.
+//! A recorded capture names its series: `capture_started` carries the
+//! recording's `record_id`, its directory and first file, its budget and file
+//! size, and what the directory held before the run, and every later line its
+//! `record_id`, as its first fields. `capture_rolled` names each next file and
+//! `capture_pruned` each file the budget removed, so the lines alone give the files left.
+//! The key is absent from every line of a capture that is not recorded, and
+//! from a line written before the log's header exists.
 
 use std::io::Write;
 
 use alsa_pcm::{CaptureError, Captured, CardInfo, ClockPair, Opened, SelectError};
 use audio_input::{ChannelLevel, ChannelRole, Lateness, StreamSpec};
-use capture_recorder::{BacklogGap, DestinationError, RecordFailure, StartError};
+use capture_recorder::{
+    BacklogGap, DestinationError, RecordFailure, SeriesError, SeriesEvent, StartError,
+};
 use event_lines::Lines;
 use pcm_lines::GrantedLine;
 use serde::Serialize;
@@ -24,8 +30,6 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailReason {
-    /// The destination already exists; nothing was opened.
-    DestinationExists,
     /// No card matched the name asked for.
     NoCard,
     /// More than one card matched the name asked for.
@@ -33,9 +37,12 @@ pub enum FailReason {
     /// The card list could not be read, or the capture PCM would not open; a
     /// busy device says so in `detail`.
     Open,
-    /// The device refused the parameters; `detail` carries what it advertises.
+    /// The device refused the parameters, and `detail` carries what it
+    /// advertises; or the recording is one its log's head cannot state.
     Params,
-    /// The destination could not be created or its header written.
+    /// The recording's directory was refused or could not be listed, its
+    /// first file could not be created or given its header, or it has no run
+    /// number left; `detail` says which.
     Destination,
     /// The stream failed past recovery, would not start, or delivered nothing
     /// for too long. A recorded log ends with `End{stream_died}` where the
@@ -51,6 +58,13 @@ pub enum FailReason {
     /// It may have been held writing or syncing after the end, so whether the
     /// log ends is for its reader to say.
     WriteStalled,
+    /// The series' next file could not be created or given its head; `detail`
+    /// says whether the current file ends with `End{write_failed}`.
+    RollFailed,
+    /// A recording the budget asked to delete could not be deleted, when the
+    /// series was opened or at a roll; at a roll, `detail` says whether the
+    /// current file ends with `End{destination_full}`.
+    PruneFailed,
 }
 
 impl FailReason {
@@ -72,6 +86,8 @@ impl From<RecordFailure> for FailReason {
             RecordFailure::DestinationFull => Self::DestinationFull,
             RecordFailure::WriteFailed => Self::WriteFailed,
             RecordFailure::WriteStalled => Self::WriteStalled,
+            RecordFailure::RollFailed => Self::RollFailed,
+            RecordFailure::PruneFailed => Self::PruneFailed,
         }
     }
 }
@@ -79,8 +95,19 @@ impl From<RecordFailure> for FailReason {
 impl From<&DestinationError> for FailReason {
     fn from(error: &DestinationError) -> Self {
         match error {
-            DestinationError::Exists(_) => Self::DestinationExists,
-            DestinationError::Create(_) => Self::Destination,
+            DestinationError::Refused(_) => Self::Destination,
+        }
+    }
+}
+
+impl From<&SeriesError> for FailReason {
+    fn from(error: &SeriesError) -> Self {
+        match error {
+            SeriesError::List(_) | SeriesError::Create(_) | SeriesError::Runs(_) => {
+                Self::Destination
+            }
+            SeriesError::Prune(_) => Self::PruneFailed,
+            SeriesError::Recording(_) => Self::Params,
         }
     }
 }
@@ -94,13 +121,21 @@ impl From<&StartError> for FailReason {
     }
 }
 
-/// The log a capture is recorded in, as `capture_started` names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The series a capture is recorded in, as `capture_started` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Recorded<'a> {
-    /// The id the log's header carries.
+    /// The id every file's header carries.
     pub record_id: &'a str,
-    /// Where the log is, as the caller names it.
-    pub path: &'a str,
+    /// The directory, as the series' directory displays itself.
+    pub dir: &'a str,
+    /// The first file's name in it.
+    pub file: &'a str,
+    pub budget_bytes: u64,
+    pub file_bytes: u64,
+    /// Recordings the directory held before this run deleted any.
+    pub found_files: u64,
+    /// Their total length.
+    pub found_bytes: u64,
 }
 
 /// One card as `capture_started` and `capture_failed` state it.
@@ -131,10 +166,8 @@ struct Asked {
 
 #[derive(Serialize)]
 struct CaptureStarted<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    record_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<&'a str>,
+    #[serde(flatten)]
+    recorded: Option<Recorded<'a>>,
     card: Option<CardLine<'a>>,
     device: &'a str,
     asked: Asked,
@@ -163,6 +196,28 @@ struct CaptureLate<'a> {
     record_id: Option<&'a str>,
     at_frame: u64,
     backlog_frames: u32,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct CaptureRolled<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
+    closed: &'a str,
+    closed_bytes: u64,
+    opened: &'a str,
+    at_frame: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct CapturePruned<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<&'a str>,
+    file: &'a str,
+    bytes: u64,
     mono_us: u64,
     wall_us: u64,
 }
@@ -234,8 +289,7 @@ impl<W: Write> CaptureLines<W> {
     /// opened by its ALSA name; `asked` is the spec, `granted` what the device
     /// granted; `roles` names each interleave position. `frame` is always 0:
     /// the position the clocks anchor. Given a `recording`, the line carries
-    /// its `record_id` and `path` first, and every later line its
-    /// `record_id`.
+    /// its keys first, and every later line its `record_id`.
     pub fn started(
         &mut self,
         opened: &Opened,
@@ -247,8 +301,7 @@ impl<W: Write> CaptureLines<W> {
         self.lines.emit(
             "capture_started",
             &CaptureStarted {
-                record_id: recording.map(|r| r.record_id),
-                path: recording.map(|r| r.path),
+                recorded: recording,
                 card: opened.card.as_ref().map(CardLine::from),
                 device: &opened.device,
                 asked: Asked {
@@ -397,6 +450,47 @@ impl<W: Write> CaptureLines<W> {
         );
     }
 
+    /// What the recorder did to its series' directory. A roll is
+    /// `capture_rolled`: `closed` was synced and closed at `closed_bytes`, and
+    /// the recording carries on in `opened`, whose first index is `at_frame`.
+    /// A deletion is `capture_pruned`: `file`, a recording of `bytes`, is gone,
+    /// deleted to keep the budget or found already gone when it came to be
+    /// deleted. One written while the series is opened, before
+    /// `capture_started`, carries no `record_id`.
+    pub fn series(&mut self, event: &SeriesEvent) {
+        let record_id = self.record_id.as_deref();
+        match event {
+            SeriesEvent::Rolled {
+                closed,
+                closed_bytes,
+                opened,
+                at_frame,
+                at,
+            } => self.lines.emit(
+                "capture_rolled",
+                &CaptureRolled {
+                    record_id,
+                    closed,
+                    closed_bytes: *closed_bytes,
+                    opened,
+                    at_frame: *at_frame,
+                    mono_us: at.mono_us,
+                    wall_us: at.wall_us,
+                },
+            ),
+            SeriesEvent::Pruned { file, bytes, at } => self.lines.emit(
+                "capture_pruned",
+                &CapturePruned {
+                    record_id,
+                    file,
+                    bytes: *bytes,
+                    mono_us: at.mono_us,
+                    wall_us: at.wall_us,
+                },
+            ),
+        }
+    }
+
     /// `capture_stopped`: the capture stopped as asked, after delivering
     /// `frames` frames with `gaps` gaps between them.
     pub fn stopped(&mut self, frames: u64, gaps: u64, at: ClockPair) {
@@ -431,7 +525,7 @@ impl<W: Write> CaptureLines<W> {
     }
 
     /// `capture_failed` for a failure that is not a [`CaptureError`]: the
-    /// destination's or the recorder's. `at_frame` and `detail` as for
+    /// destination's, the series' or the recorder's. `at_frame` and `detail` as for
     /// [`Self::failed`]; no `cards`.
     pub fn failed_as(
         &mut self,
@@ -913,8 +1007,31 @@ mod tests {
 
     const RECORDED: Recorded<'static> = Recorded {
         record_id: "0123456789abcdef0123456789abcdef",
-        path: "/scratch/one.flog",
+        dir: "/scratch/rec",
+        file: "0000000003-0123456789abcdef0123456789abcdef-0000000000.flog",
+        budget_bytes: 41_943_040,
+        file_bytes: 8_388_608,
+        found_files: 2,
+        found_bytes: 9_000_000,
     };
+
+    fn rolled() -> SeriesEvent {
+        SeriesEvent::Rolled {
+            closed: "0000000003-0123456789abcdef0123456789abcdef-0000000000.flog".to_owned(),
+            closed_bytes: 8_100_000,
+            opened: "0000000003-0123456789abcdef0123456789abcdef-0000000001.flog".to_owned(),
+            at_frame: 640_000,
+            at: AT,
+        }
+    }
+
+    fn pruned() -> SeriesEvent {
+        SeriesEvent::Pruned {
+            file: "0000000002-fedcba9876543210fedcba9876543210-0000000004.flog".to_owned(),
+            bytes: 8_000_000,
+            at: AT,
+        }
+    }
 
     fn opened() -> Opened {
         Opened {
@@ -963,6 +1080,8 @@ mod tests {
                 read_at: AT,
             });
             l.backlog_gap(&backlog(4, 8));
+            l.series(&pruned());
+            l.series(&rolled());
             l.level(4, 0, 2, &ROLES, &[ChannelLevel::default(); 3], AT);
             l.stopped(4, 2, AT);
             l.failed(&stream_died(), Some(4), AT);
@@ -987,6 +1106,8 @@ mod tests {
             "capture_gap",
             "capture_late",
             "capture_gap",
+            "capture_pruned",
+            "capture_rolled",
             "capture_level",
             "capture_stopped",
             "capture_failed",
@@ -1003,23 +1124,75 @@ mod tests {
         assert!(
             all[0].contains(
                 "\"record_id\":\"0123456789abcdef0123456789abcdef\",\
-                 \"path\":\"/scratch/one.flog\",\"card\":"
+                 \"dir\":\"/scratch/rec\",\
+                 \"file\":\"0000000003-0123456789abcdef0123456789abcdef-0000000000.flog\",\
+                 \"budget_bytes\":41943040,\"file_bytes\":8388608,\
+                 \"found_files\":2,\"found_bytes\":9000000,\"card\":"
             ),
             "{}",
             all[0]
         );
-        assert_eq!(started["path"], "/scratch/one.flog");
+        assert_eq!(started["dir"], "/scratch/rec");
+        assert!(started.get("path").is_none(), "{started}");
     }
 
     #[test]
-    fn a_capture_not_recorded_has_no_record_id_or_path_on_any_line() {
+    fn a_capture_not_recorded_has_no_record_id_or_series_on_any_line() {
         let all = every_line(None);
-        assert_eq!(all.len(), 8, "{all:?}");
+        assert_eq!(all.len(), 10, "{all:?}");
         for line in &all {
             let v: Value = serde_json::from_str(line).unwrap();
-            assert!(v.get("record_id").is_none(), "{line}");
-            assert!(v.get("path").is_none(), "{line}");
+            for key in [
+                "record_id",
+                "dir",
+                "budget_bytes",
+                "file_bytes",
+                "found_files",
+                "found_bytes",
+            ] {
+                assert!(v.get(key).is_none(), "{key}: {line}");
+            }
         }
+    }
+
+    #[test]
+    fn a_roll_names_the_file_closed_its_length_the_file_opened_and_its_first_index() {
+        let line = one(|l| l.series(&rolled()));
+        assert_eq!(line["event"], "capture_rolled");
+        assert_eq!(
+            line["closed"],
+            "0000000003-0123456789abcdef0123456789abcdef-0000000000.flog"
+        );
+        assert_eq!(line["closed_bytes"], 8_100_000);
+        assert_eq!(
+            line["opened"],
+            "0000000003-0123456789abcdef0123456789abcdef-0000000001.flog"
+        );
+        assert_eq!(line["at_frame"], 640_000);
+        assert_eq!(line["mono_us"], 1_000);
+        assert_eq!(line["wall_us"], 2_000);
+    }
+
+    #[test]
+    fn a_deletion_names_the_file_and_its_length_with_a_record_id_only_after_the_start() {
+        let all = written(|l| {
+            l.series(&pruned());
+            l.started(&opened(), &spec(), AT, Some(RECORDED));
+            l.series(&pruned());
+        });
+        let (before, after) = (&all[0], &all[2]);
+        for line in [before, after] {
+            assert_eq!(line["event"], "capture_pruned");
+            assert_eq!(
+                line["file"],
+                "0000000002-fedcba9876543210fedcba9876543210-0000000004.flog"
+            );
+            assert_eq!(line["bytes"], 8_000_000);
+            assert_eq!(line["mono_us"], 1_000);
+            assert_eq!(line["wall_us"], 2_000);
+        }
+        assert!(before.get("record_id").is_none(), "{before}");
+        assert_eq!(after["record_id"], "0123456789abcdef0123456789abcdef");
     }
 
     #[test]
@@ -1155,12 +1328,42 @@ mod tests {
                 "write_stalled",
             ),
             (
-                FailReason::from(&DestinationError::Exists("e".to_owned())),
-                FailReason::DestinationExists,
-                "destination_exists",
+                FailReason::from(RecordFailure::RollFailed),
+                FailReason::RollFailed,
+                "roll_failed",
             ),
             (
-                FailReason::from(&DestinationError::Create("c".to_owned())),
+                FailReason::from(RecordFailure::PruneFailed),
+                FailReason::PruneFailed,
+                "prune_failed",
+            ),
+            (
+                FailReason::from(&SeriesError::List("l".to_owned())),
+                FailReason::Destination,
+                "destination",
+            ),
+            (
+                FailReason::from(&SeriesError::Create("c".to_owned())),
+                FailReason::Destination,
+                "destination",
+            ),
+            (
+                FailReason::from(&SeriesError::Runs("r".to_owned())),
+                FailReason::Destination,
+                "destination",
+            ),
+            (
+                FailReason::from(&SeriesError::Prune("p".to_owned())),
+                FailReason::PruneFailed,
+                "prune_failed",
+            ),
+            (
+                FailReason::from(&SeriesError::Recording("r".to_owned())),
+                FailReason::Params,
+                "params",
+            ),
+            (
+                FailReason::from(&DestinationError::Refused("c".to_owned())),
                 FailReason::Destination,
                 "destination",
             ),

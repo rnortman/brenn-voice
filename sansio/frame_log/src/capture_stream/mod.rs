@@ -2,10 +2,19 @@
 //! recording states and how its log is opened, the items a capture is made of
 //! (blocks of samples, losses and an end), the framer that turns them into
 //! wire frames, and the writer that puts those in a log.
+//!
+//! A recording is a series of files, each a whole frame log. Every file opens
+//! with its own header and the stream's hello and `Describe`, the start pair
+//! in every one; a file closed by a roll ends after its last item with no
+//! segment end and no capture end, and the next file names it in
+//! `rolled_from`. Frame indices run on across the files, and segment ids are
+//! distinct across a series. When a file closes, which files are deleted and
+//! how files are named are the `series` module's.
 
 mod framer;
 mod granted;
 mod recording;
+mod series;
 mod writer;
 
 use std::io;
@@ -14,6 +23,10 @@ pub use audio_input::SampleFormat;
 pub use framer::{Block, End, Event, Framer, Gap, MAX_DETAIL_BYTES, Misplaced, Stamped, prelude};
 pub use granted::{Granted, hello_format};
 pub use recording::{OpenError, Recording};
+pub use series::{
+    Limits, LimitsError, Listing, MAX_RECORD_BYTES, MIN_FILE_BYTES, ROLL_RESERVE_BYTES, SeriesName,
+    next_run,
+};
 pub use writer::FrameWriter;
 
 /// A destination a capture's log can be cut back on.

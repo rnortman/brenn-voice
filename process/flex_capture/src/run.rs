@@ -1,5 +1,6 @@
-//! The wiring: a capture stream's turns to its event lines, its levels and,
-//! when it is recorded, its recorder.
+//! The wiring: a capture stream's turns to its event lines, its levels and its
+//! recorder; the opening of the recorder's series in its directory, and each
+//! roll and deletion of the series as an event line.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +10,8 @@ use alsa_pcm::{Capture, CaptureError, Captured, ClockPair, Opened, clock_pair};
 use audio_input::{ChannelLevel, LevelMeter, StreamSpec};
 use audio_output::FramesOut;
 use capture_lines::{CaptureLines, FailReason, Recorded};
-use capture_recorder::{Destination, Offered, RecordEnd, Recorder, StreamEnd};
-use frame_log::capture_stream::Recording;
+use capture_recorder::{Offered, Recorder, Series, SeriesDir, StreamEnd, open_series};
+use frame_log::capture_stream::{Limits, Recording};
 use wire_frames::wide::StreamEndReason;
 
 use crate::play::Plays;
@@ -69,32 +70,53 @@ pub fn opened<S, W: Write>(
     opened.map_err(|e| failed(lines, &e, None))
 }
 
-/// A capture's recording: the log's destination, what its header states, the
-/// path `capture_started` names, and the bound on the recorder's end.
-pub struct Record<D> {
-    pub dest: D,
-    pub recording: Recording,
-    pub path: String,
+/// A capture's recording: its series, opened, and the bound on the recorder's
+/// end.
+pub struct Record<S: SeriesDir> {
+    pub series: Series<S>,
     pub stop_bound: Duration,
+}
+
+/// `recording`'s series opened in `dir` under `limits`, each deletion that
+/// makes written as `capture_pruned`, as the record of a capture ended within
+/// `stop_bound`. A series refused is `capture_failed` on `lines` and the exit
+/// status [`FAILED`].
+pub fn open_record<S: SeriesDir, W: Write>(
+    dir: S,
+    limits: Limits,
+    recording: Recording,
+    stop_bound: Duration,
+    lines: &mut CaptureLines<W>,
+) -> Result<Record<S>, u8> {
+    match open_series(dir, limits, recording, clock_pair, &mut |pruned| {
+        lines.series(pruned)
+    }) {
+        Ok(series) => Ok(Record { series, stop_bound }),
+        Err(e) => {
+            lines.failed_as(FailReason::from(&e), &e.to_string(), None, clock_pair());
+            Err(FAILED)
+        }
+    }
 }
 
 /// Starts `capture` and turns it until `stop` is set, a turn fails, the
 /// recorder ends the log itself or the playback stream dies, writing its
 /// events to `lines` and its levels every [`LEVEL_INTERVAL_SECONDS`] into
 /// `levels`, one per channel of its stream. `stop` is read before each turn.
-/// Given a `record`, every block and gap is offered to a recorder writing its
-/// log, and the log is ended after the stream is stopped. Given `plays`, one
+/// Every block and gap is offered to a recorder writing `record`'s series,
+/// whose rolls and deletions are written to `lines` once per turn and after
+/// the finish, and the log is ended after the stream is stopped. Given `plays`, one
 /// playback step runs after each turn has gone to the recorder, the lines and
 /// the meter, and a running play is stopped before the capture is. Returns the
 /// exit status: [`STOPPED`] after `capture_stopped`, [`FAILED`] after
 /// `capture_failed` or `playback_failed`. The streams stay open for the
 /// caller.
-pub fn run<'s, S: Stream<'s>, W: Write, D: Destination, O: FramesOut>(
-    capture: &mut S,
+pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
+    capture: &mut C,
     levels: &mut [ChannelLevel],
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
-    record: Option<Record<D>>,
+    record: Record<S>,
     mut plays: Option<&mut Plays<'_, O>>,
 ) -> u8 {
     let spec = capture.spec();
@@ -105,50 +127,48 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination, O: FramesOut>(
         Ok(at) => at,
         Err(e) => return failed(lines, &e, None),
     };
-    let mut recorder = match record {
-        None => {
-            lines.started(capture.opened(), &spec, started_at, None);
-            None
+    let series = &record.series;
+    let record_id = series.recording().record_id.clone();
+    let dir = series.dir().to_string();
+    let file = series.first_file();
+    let recorded = Recorded {
+        record_id: &record_id,
+        dir: &dir,
+        file: &file,
+        budget_bytes: series.limits().budget_bytes(),
+        file_bytes: series.limits().file_bytes(),
+        found_files: series.found_files(),
+        found_bytes: series.found_bytes(),
+    };
+    let mut recorder = match Recorder::start(record.series, started_at, record.stop_bound) {
+        Ok(recorder) => {
+            lines.started(capture.opened(), &spec, started_at, Some(recorded));
+            recorder
         }
-        Some(record) => match Recorder::start(
-            record.dest,
-            &record.recording,
-            started_at,
-            clock_pair,
-            record.stop_bound,
-        ) {
-            Ok(recorder) => {
-                let recorded = Recorded {
-                    record_id: &record.recording.record_id,
-                    path: &record.path,
-                };
-                lines.started(capture.opened(), &spec, started_at, Some(recorded));
-                Some(recorder)
-            }
-            Err(e) => {
-                // The refusal is the capture's one terminal line, whatever
-                // stopping the stream comes to.
-                let _ = capture.stop();
-                lines.failed_as(FailReason::from(&e), &e.to_string(), None, clock_pair());
-                return FAILED;
-            }
-        },
+        Err(e) => {
+            // The refusal is the capture's one terminal line, whatever
+            // stopping the stream comes to.
+            let _ = capture.stop();
+            lines.failed_as(FailReason::from(&e), &e.to_string(), None, clock_pair());
+            return FAILED;
+        }
     };
     let mut turn_failed = None;
     let mut play_died = false;
-    while !stop.load(Ordering::SeqCst) && !recorder.as_ref().is_some_and(Recorder::writer_ended) {
+    while !stop.load(Ordering::SeqCst) && !recorder.writer_ended() {
         let interval_done = match capture.turn() {
-            Ok(captured) => turned(&captured, recorder.as_mut(), lines, &mut meter),
+            Ok(captured) => turned(&captured, &mut recorder, lines, &mut meter),
             Err(e) => {
                 turn_failed = Some(e);
                 break;
             }
         };
+        recorder.series_events(&mut |event| lines.series(event));
         if let Some((backlog_frames, read_at)) = interval_done {
             lines.level(
                 capture.position(),
                 backlog_frames,
-                capture.gaps() + recorder.as_ref().map_or(0, Recorder::backlog_gaps),
+                capture.gaps() + recorder.backlog_gaps(),
                 spec.roles(),
                 meter.levels(),
                 read_at,
@@ -171,40 +191,39 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination, O: FramesOut>(
         // A recorded stream is stopped before its log is ended; the failed
         // turn is what the capture reports.
         Some(e) => {
-            if recorder.is_some() {
-                let _ = capture.stop();
-            }
+            let _ = capture.stop();
             Err(e)
         }
         None => capture.stop(),
     };
     let position = capture.position();
-    let gaps = capture.gaps() + recorder.as_ref().map_or(0, Recorder::backlog_gaps);
-    let record_end = recorder.map(|recorder| {
-        let end = (!recorder.writer_ended()).then(|| match &ended {
-            Ok(()) => StreamEnd {
-                reason: StreamEndReason::Stopped,
-                at_frame: position,
-                at: clock_pair(),
-                detail: if play_died {
-                    "stopped after playback failed"
-                } else {
-                    "told to stop"
-                }
-                .to_owned(),
-            },
-            Err(e) => StreamEnd {
-                reason: StreamEndReason::StreamDied,
-                at_frame: position,
-                at: clock_pair(),
-                detail: e.to_string(),
-            },
-        });
-        recorder.finish(end, &mut |gap| lines.backlog_gap(gap))
+    let gaps = capture.gaps() + recorder.backlog_gaps();
+    let end = (!recorder.writer_ended()).then(|| match &ended {
+        Ok(()) => StreamEnd {
+            reason: StreamEndReason::Stopped,
+            at_frame: position,
+            at: clock_pair(),
+            detail: if play_died {
+                "stopped after playback failed"
+            } else {
+                "told to stop"
+            }
+            .to_owned(),
+        },
+        Err(e) => StreamEnd {
+            reason: StreamEndReason::StreamDied,
+            at_frame: position,
+            at: clock_pair(),
+            detail: e.to_string(),
+        },
     });
+    let (record_end, events) = recorder.finish(end, &mut |gap| lines.backlog_gap(gap));
+    for event in &events {
+        lines.series(event);
+    }
     // The record's failure is the line's reason; a failed stream is named in its
     // detail.
-    if let Some((failure, detail)) = record_end.as_ref().and_then(RecordEnd::failure) {
+    if let Some((failure, detail)) = record_end.failure() {
         let detail = match &ended {
             Ok(()) => detail,
             Err(e) => format!("{detail}; the stream had also failed: {e}"),
@@ -228,7 +247,7 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination, O: FramesOut>(
 /// block that completes an interval.
 fn turned<W: Write>(
     captured: &Captured<'_>,
-    recorder: Option<&mut Recorder>,
+    recorder: &mut Recorder,
     lines: &mut CaptureLines<W>,
     meter: &mut LevelMeter<'_>,
 ) -> Option<(u32, ClockPair)> {
@@ -239,15 +258,13 @@ fn turned<W: Write>(
             read_at,
             ..
         } => {
-            let offered = recorder.map(|r| {
-                r.block(block, *backlog_frames, *read_at, &mut |gap| {
-                    lines.backlog_gap(gap)
-                })
+            let offered = recorder.block(block, *backlog_frames, *read_at, &mut |gap| {
+                lines.backlog_gap(gap)
             });
             match offered {
-                None | Some(Offered::Queued) => lines.captured(captured),
-                Some(Offered::Dropped) => lines.dropped(),
-                Some(Offered::WriterGone) => {}
+                Offered::Queued => lines.captured(captured),
+                Offered::Dropped => lines.dropped(),
+                Offered::WriterGone => {}
             }
             meter
                 .add(block)
@@ -256,9 +273,7 @@ fn turned<W: Write>(
         }
         Captured::Gap { gap, detail, at } => {
             lines.captured(captured);
-            if let Some(r) = recorder {
-                r.gap(gap, detail, *at, &mut |gap| lines.backlog_gap(gap));
-            }
+            recorder.gap(gap, detail, *at, &mut |gap| lines.backlog_gap(gap));
             None
         }
         Captured::Idle => {
@@ -281,11 +296,13 @@ fn failed<W: Write>(
 mod tests {
     use super::*;
     use crate::scripted::{
-        FakeOut, OutWrite, RECORD_ID, Scripted, TWO, Turn, die, fake_out_opened, loaded, overrun,
+        FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, Scripted, TWO, Turn, die, dir_record,
+        fake_out_opened, loaded, mem_record, overrun, recording_for,
     };
     use audio_input::{ChannelRole, SampleFormat};
+    use capture_recorder::{RecordDir, STOP_BOUND};
     use event_lines::Lines;
-    use frame_log_file::LogFile;
+    use frame_log::capture_stream::{MIN_FILE_BYTES, Recording};
     use serde_json::Value;
 
     const ROLES: [ChannelRole; 6] = [
@@ -341,9 +358,15 @@ mod tests {
         lines.iter().map(|l| l["event"].as_str().unwrap()).collect()
     }
 
-    /// A capture that is not recorded.
-    fn no_record() -> Option<Record<LogFile>> {
-        None
+    /// A capture recorded in memory, for a run that is not about its
+    /// recording.
+    fn in_memory(recording: Recording) -> Record<MemDir> {
+        mem_record(&MemDest::new(), recording, capture_recorder::STOP_BOUND)
+    }
+
+    /// [`in_memory`], for the capture on `null`.
+    fn null_in_memory(capture: &Capture<'_>) -> Record<MemDir> {
+        in_memory(recording_for(capture.opened(), &ROLES))
     }
 
     /// A capture that plays nothing.
@@ -365,12 +388,13 @@ mod tests {
         ));
         let mut levels = [ChannelLevel::default(); 6];
         let mut capture = Capture::open_device("null", spec()).expect("null opens");
+        let record = null_in_memory(&capture);
         let status = run(
             &mut capture,
             &mut levels,
             &stop,
             &mut lines,
-            no_record(),
+            record,
             no_play(),
         );
         assert_eq!(status, 0);
@@ -415,12 +439,17 @@ mod tests {
         let stopped = lines.last().unwrap();
         assert_eq!(stopped["event"], "capture_stopped");
         assert!(stopped["frames"].as_u64().unwrap() >= last_frames);
-        assert_eq!(stopped["gaps"], 0);
+        // `null` delivers without pacing, faster than the writer may take it:
+        // the only gaps are blocks the recorder dropped, none the stream's.
+        let gaps: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["event"] == "capture_gap")
+            .collect();
         assert!(
-            !events(&lines).contains(&"capture_gap"),
-            "{:?}",
-            events(&lines)
+            gaps.iter().all(|g| g["cause"] == "writer_backlog"),
+            "{gaps:?}"
         );
+        assert_eq!(stopped["gaps"], gaps.len());
     }
 
     #[test]
@@ -429,12 +458,13 @@ mod tests {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 6];
         let mut capture = Capture::open_device("null", spec()).expect("null opens");
+        let record = null_in_memory(&capture);
         let status = run(
             &mut capture,
             &mut levels,
             &stop,
             &mut lines,
-            no_record(),
+            record,
             no_play(),
         );
         assert_eq!(status, 0);
@@ -475,12 +505,13 @@ mod tests {
     fn run_scripted(mut stream: Scripted<'_>, stop: &AtomicBool) -> (u8, Vec<Value>) {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
+        let record = in_memory(stream.recording());
         let status = run(
             &mut stream,
             &mut levels,
             stop,
             &mut lines,
-            no_record(),
+            record,
             no_play(),
         );
         (status, parsed(&lines.into_inner()))
@@ -570,13 +601,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut stream = scripted(&stop, vec![block(20), block(20), overrun(), block(20)]);
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.flog");
-        let record = Record {
-            dest: capture_recorder::create(&path).unwrap(),
-            recording: stream.recording(),
-            path: path.to_string_lossy().into_owned(),
-            stop_bound: capture_recorder::STOP_BOUND,
-        };
+        let (record, path) = dir_record(dir.path(), stream.recording());
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
         let status = run(
@@ -584,7 +609,7 @@ mod tests {
             &mut levels,
             &stop,
             &mut lines,
-            Some(record),
+            record,
             no_play(),
         );
         let lines = parsed(&lines.into_inner());
@@ -598,7 +623,11 @@ mod tests {
             lines.iter().all(|l| l["record_id"] == RECORD_ID),
             "{lines:?}"
         );
-        assert_eq!(lines[0]["path"], path.to_str().unwrap());
+        assert_eq!(lines[0]["dir"], dir.path().to_str().unwrap());
+        assert_eq!(
+            lines[0]["file"],
+            path.file_name().unwrap().to_str().unwrap()
+        );
         assert_eq!(lines[1]["at_frame"], 40);
         assert_eq!(lines[2]["frames"], 60);
         assert_eq!(lines[2]["gaps"], 1);
@@ -624,28 +653,22 @@ mod tests {
     #[test]
     fn a_recording_refused_at_its_start_is_one_failed_line_naming_no_record() {
         let stop = AtomicBool::new(false);
-        let mut stream = scripted(&stop, vec![block(20)]);
+        let stream = scripted(&stop, vec![block(20)]);
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.flog");
         let mut recording = stream.recording();
         // A layout of three names for two channels: a hello cannot state it.
         recording.layout.push("mic2".to_owned());
-        let record = Record {
-            dest: capture_recorder::create(&path).unwrap(),
-            recording,
-            path: path.to_string_lossy().into_owned(),
-            stop_bound: capture_recorder::STOP_BOUND,
-        };
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
-        let mut levels = [ChannelLevel::default(); 2];
-        let status = run(
-            &mut stream,
-            &mut levels,
-            &stop,
+        let status = match open_record(
+            RecordDir::open(dir.path()).unwrap(),
+            Limits::new(MIN_FILE_BYTES, 2 * MIN_FILE_BYTES).unwrap(),
+            recording,
+            STOP_BOUND,
             &mut lines,
-            Some(record),
-            no_play(),
-        );
+        ) {
+            Ok(_) => panic!("the series opened"),
+            Err(status) => status,
+        };
         let lines = parsed(&lines.into_inner());
 
         assert_eq!(status, 1);
@@ -653,7 +676,8 @@ mod tests {
         assert_eq!(lines[0]["reason"], "params");
         assert!(lines[0].get("record_id").is_none(), "{}", lines[0]);
         assert!(lines[0]["at_frame"].is_null(), "{}", lines[0]);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        // Refused before any file is created.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     // ── Playing ──────────────────────────────────────────────────────────────
@@ -667,12 +691,13 @@ mod tests {
     ) -> (u8, Vec<Value>) {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
+        let record = in_memory(stream.recording());
         let status = run(
             &mut stream,
             &mut levels,
             stop,
             &mut lines,
-            no_record(),
+            record,
             Some(plays),
         );
         (status, parsed(&lines.into_inner()))
@@ -818,12 +843,13 @@ mod tests {
         let mut stream = scripted(&stop, blocks(10));
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
+        let record = in_memory(stream.recording());
         let status = run(
             &mut stream,
             &mut levels,
             &stop,
             &mut lines,
-            no_record(),
+            record,
             Some(&mut plays),
         );
         let lines = parsed(&lines.into_inner());
@@ -894,19 +920,13 @@ mod tests {
         let file = loaded(1600, vec![0]);
         let mut plays = Plays::new(&file, playback, opened);
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.flog");
-        let record = Record {
-            dest: capture_recorder::create(&path).unwrap(),
-            recording: crate::scripted::recording_for(capture.opened(), &ROLES),
-            path: path.to_string_lossy().into_owned(),
-            stop_bound: capture_recorder::STOP_BOUND,
-        };
+        let (record, path) = dir_record(dir.path(), recording_for(capture.opened(), &ROLES));
         let status = run(
             &mut capture,
             &mut levels,
             &stop,
             &mut lines,
-            Some(record),
+            record,
             Some(&mut plays),
         );
         assert_eq!(status, STOPPED);

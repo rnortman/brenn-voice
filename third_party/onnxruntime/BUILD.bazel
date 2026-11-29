@@ -1,4 +1,7 @@
-"""ONNX Runtime, from Microsoft's pinned release archive.
+"""ONNX Runtime, the shared library of Microsoft's pinned Maven Central jar.
+
+jar.bzl fetches the jar by checksum and keeps only the linux x86_64 library,
+under both its names, and the jar's third-party notices.
 
 Every library that depends on the ort crate lists //third_party/onnxruntime
 in its link_deps; the ort-sys annotation in MODULE.bazel carries no link of
@@ -26,8 +29,8 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
-# One archive is pinned, for linux x86_64. Another platform is supported by
-# adding its archive to MODULE.bazel and a branch here.
+# One library is pinned, for linux x86_64. Another platform is supported by
+# adding a repository with its library to MODULE.bazel and a branch here.
 config_setting(
     name = "linux_x86_64",
     constraint_values = [
@@ -41,7 +44,8 @@ alias(
     actual = select(
         {":linux_x86_64": "@onnxruntime_linux_x64//:onnxruntime"},
         no_match_error = "ONNX Runtime is pinned for linux x86_64 only: add " +
-                         "this platform's release archive to MODULE.bazel and " +
+                         "a repository with this platform's library to " +
+                         "MODULE.bazel and " +
                          "a branch to //third_party/onnxruntime:onnxruntime",
     ),
     visibility = ["//visibility:public"],

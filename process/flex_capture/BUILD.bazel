@@ -2,8 +2,9 @@
 and reports the chip's routing and the stream's gaps, late runs and levels as
 event lines until told to stop. It reads the chip's routing, checks the roles
 it was given against it, writes a routing when given one, and puts the earlier
-one back at its end. Given a destination, a pod id and a build commit, it
-records the capture as a frame log in a new file. Given a WAV file, it plays
+one back at its end. It records the capture, under the pod id and build commit
+it is given, as a series of frame logs in a directory, held under a byte
+budget by deleting the oldest first. Given a WAV file, it plays
 it through the card it captures from, at the times it is told, and reports
 each play as event lines.
 
@@ -37,6 +38,7 @@ rust_binary(
         "src/recording.rs",
         "src/run.rs",
         "src/scripted.rs",
+        "src/series_tests.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],

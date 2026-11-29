@@ -1,23 +1,26 @@
-//! A capture recorded as a frame log: the caller's input blocks and gaps are
-//! handed through a bounded queue to a writer thread, which frames and writes
-//! them, watches the destination's free space and ends the log itself when the
-//! destination runs low or a write fails. A block the queue cannot take is
-//! dropped into a measured `writer_backlog` gap; the capture is never held up
-//! by its destination.
+//! A capture recorded as a series of frame logs in one directory, held under a
+//! byte budget: the caller's input blocks and gaps are handed through a
+//! bounded queue to a writer thread, which frames and writes them, rolls the
+//! recording to a new file before the current one passes its size, deleting
+//! the oldest recordings the budget asks for first, watches the destination's
+//! free space and ends the log itself when the destination runs low, a write
+//! fails or a roll fails. A block the queue cannot take is dropped into a
+//! measured `writer_backlog` gap; the capture is never held up by its
+//! destination.
 //!
-//! Also the destination's checks before a capture starts, and the record id.
+//! Also the directory's checks before a capture starts, the opening of a
+//! series and the record id.
 
 mod recorder;
+mod series;
+#[cfg(test)]
+mod series_tests;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::CString;
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::time::Duration;
 
 use audio_input::ClockPair;
@@ -27,6 +30,7 @@ use frame_log_file::LogFile;
 pub use recorder::{
     BacklogGap, Offered, RecordEnd, RecordFailure, Recorder, StartError, StreamEnd,
 };
+pub use series::{RecordDir, Series, SeriesDir, SeriesError, SeriesEvent, open_series};
 
 /// From the moment the caller stops its stream, how long the hand-over of the
 /// last items and the writer's drain, sync and close may take together.
@@ -58,7 +62,8 @@ pub fn free_space_floor(granted: &Granted) -> u64 {
         .saturating_add(FLOOR_EXTRA_BYTES)
 }
 
-/// The writer thread's clock: it stamps the ends it writes itself.
+/// The writer thread's clock: it stamps the ends it writes itself, its rolls
+/// and its deletions.
 pub trait Clock: Send + 'static {
     fn pair(&self) -> ClockPair;
 }
@@ -115,75 +120,18 @@ pub fn record_id() -> String {
 /// Why a capture's destination was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestinationError {
-    /// Something is at the path: a capture never writes over a file.
-    Exists(String),
-    /// The file could not be created.
-    Create(String),
+    /// The directory cannot take a recording: it is missing, is not a
+    /// directory, cannot be written and searched, or another recorder holds
+    /// it.
+    Refused(String),
 }
 
 impl fmt::Display for DestinationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exists(detail) | Self::Create(detail) => f.write_str(detail),
+            Self::Refused(detail) => f.write_str(detail),
         }
     }
 }
 
 impl std::error::Error for DestinationError {}
-
-/// Refuse a path anything is at, a dangling link included, as `Exists`; and as
-/// `Create`, a path whose lookup fails other than by finding nothing there, and
-/// a free path whose directory is missing or not writable by this process's
-/// effective ids, so [`create`] would refuse it. [`create`] still decides.
-pub fn check_absent(path: &Path) -> Result<(), DestinationError> {
-    match path.symlink_metadata() {
-        Ok(_) => {
-            return Err(DestinationError::Exists(format!(
-                "{} already exists; a capture never writes over a file",
-                path.display()
-            )));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(DestinationError::Create(format!(
-                "cannot tell whether {} exists: {e}",
-                path.display()
-            )));
-        }
-    }
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let refused = |e: io::Error| {
-        DestinationError::Create(format!(
-            "cannot create {}: {}: {e}",
-            path.display(),
-            dir.display()
-        ))
-    };
-    // The lookup above succeeded on the same bytes, so they hold no NUL.
-    let c_dir = CString::new(dir.as_os_str().as_bytes())
-        .map_err(|e| refused(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-    // SAFETY: `c_dir` is a NUL-terminated path that outlives the call.
-    let rc =
-        unsafe { libc::faccessat(libc::AT_FDCWD, c_dir.as_ptr(), libc::W_OK, libc::AT_EACCESS) };
-    if rc != 0 {
-        return Err(refused(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Create the log's file at `path`, which must not exist.
-pub fn create(path: &Path) -> Result<LogFile, DestinationError> {
-    File::create_new(path).map(LogFile).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            DestinationError::Exists(format!(
-                "{} appeared after it was checked: {e}",
-                path.display()
-            ))
-        } else {
-            DestinationError::Create(format!("creating {} failed: {e}", path.display()))
-        }
-    })
-}

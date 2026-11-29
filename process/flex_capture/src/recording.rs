@@ -79,7 +79,8 @@ mod tests {
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     fn record() -> RecordArgs {
         RecordArgs {
-            out: "/scratch/a.flog".to_owned(),
+            dir: "/scratch/rec".to_owned(),
+            limits: frame_log::capture_stream::Limits::new(1 << 20, 1 << 21).unwrap(),
             pod_id: "flex-bench".to_owned(),
             build_commit: COMMIT.to_owned(),
         }
@@ -96,7 +97,7 @@ mod tests {
                 ChannelRole::Microphone { index: 0 },
             ],
             op_all: op_all.then_some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]),
-            record: Some(record()),
+            record: record(),
             play: None,
         }
     }

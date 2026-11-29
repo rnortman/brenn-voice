@@ -307,6 +307,15 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The length of a `record_id`, in lowercase hex digits.
+pub(crate) const RECORD_ID_DIGITS: usize = 32;
+
+/// Whether `s` is a `record_id` the header states: exactly
+/// [`RECORD_ID_DIGITS`] lowercase hex digits.
+pub(crate) fn is_record_id(s: &str) -> bool {
+    is_lower_hex(s, RECORD_ID_DIGITS)
+}
+
 /// Whether `commit` is a build commit the header states: exactly 40 ASCII hex
 /// digits.
 pub fn is_build_commit(commit: &str) -> bool {
@@ -319,7 +328,7 @@ impl CaptureMeta {
     /// clocks a capture is defined on.
     pub fn validate(&self) -> Result<(), CaptureMetaInvalid> {
         let bad = |msg: String| Err(CaptureMetaInvalid(msg));
-        if !is_lower_hex(&self.record_id, 32) {
+        if !is_record_id(&self.record_id) {
             return bad(format!(
                 "record_id {:?} is not 32 lowercase hex digits",
                 self.record_id

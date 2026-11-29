@@ -715,7 +715,7 @@ mod tests {
         assert_eq!(json["end"]["reason"], "stopped");
         assert_eq!(
             summary.header,
-            serde_json::to_value(rec.meta(HostMicros(5_000_000))).unwrap()
+            serde_json::to_value(rec.meta(HostMicros(5_000_000), None)).unwrap()
         );
     }
 

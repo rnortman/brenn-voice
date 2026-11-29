@@ -1,10 +1,10 @@
-"""Overlay for the ONNX Runtime release archive.
+"""Overlay for ONNX Runtime's shared library, as jar.bzl lays it out.
 
 Both names of the shared library are listed: the link needs
 libonnxruntime.so, and the loader looks for its soname, libonnxruntime.so.1.
-No headers are exported; nothing here compiles C against them.
+The jar has no headers; nothing here compiles C against them.
 
-The archive's version moves together with ort's api-24 feature and with the
+The jar's version moves together with ort's api-24 feature and with the
 libstdc++6 package the tests run on (MODULE.bazel).
 """
 

@@ -93,9 +93,9 @@ crate.spec(
 )
 
 # The binding's defaults less download-binaries, tls-native and copy-dylibs,
-# which fetch and copy a runtime at build time; the runtime is the pinned
-# release archive instead. The api-24 feature, the ONNX Runtime archive and
-# the libstdc++6 package the tests run on move together.
+# which fetch and copy a runtime at build time; the runtime is the library of
+# the pinned Maven Central jar instead. The api-24 feature, the ONNX Runtime
+# jar and the libstdc++6 package the tests run on move together.
 crate.spec(
     default_features = False,
     features = [
@@ -160,21 +160,22 @@ crate.from_specs(
 use_repo(crate, "brenn_voice_crates")
 
 # --- ONNX Runtime ---------------------------------------------------------
-# Microsoft's release archive, for linux x86_64; //third_party/onnxruntime
-# selects it. Ordinary: a dependant that links //sansio/silero_vad needs it.
-# Moves together with ort's api-24 feature above and the libstdc++6 package
-# below: a runtime older than the binding's API level fails session creation.
-# TODO(onnxruntime-archive-url-dead): this URL and the upstream repository
-# that published it return 404; a build with no cached copy of the archive
-# fails at this fetch.
-http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+# Microsoft's 1.24.2 shared library for linux x86_64, taken from its Maven
+# Central jar, com.microsoft.onnxruntime:onnxruntime, by checksum;
+# //third_party/onnxruntime selects it. Ordinary: a dependant that links
+# //sansio/silero_vad needs it. Moves together with ort's api-24 feature above
+# and the libstdc++6 package below: a runtime older than the binding's API
+# level fails session creation.
+onnxruntime_jar = use_repo_rule("//third_party/onnxruntime:jar.bzl", "onnxruntime_jar")
 
-http_archive(
+onnxruntime_jar(
     name = "onnxruntime_linux_x64",
     build_file = "//third_party/onnxruntime:onnxruntime.BUILD.bazel",
-    sha256 = "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6",
-    strip_prefix = "onnxruntime-linux-x64-1.24.2",
-    urls = ["https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-linux-x64-1.24.2.tgz"],
+    sha256 = "f429cc9d64b3bcef00bfac921a6aa231b3c280bee2e55c27f2563035b1a44104",
+    urls = [
+        "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.24.2/onnxruntime-1.24.2.jar",
+        "https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.24.2/onnxruntime-1.24.2.jar",
+    ],
 )
 
 # --- openWakeWord graphs --------------------------------------------------
@@ -230,7 +231,7 @@ deb_archive(
 
 # The C++ runtime ONNX Runtime needs (GLIBCXX_3.4.22 for 1.24.2; this package
 # defines up to GLIBCXX_3.4.28); see //third_party/onnxruntime. Moves together
-# with the ONNX Runtime archive above.
+# with the ONNX Runtime jar above.
 deb_archive(
     name = "debian_libstdcxx6",
     build_file = "//third_party/onnxruntime:libstdcxx6.BUILD.bazel",
@@ -297,6 +298,8 @@ GITLEAKS_VERSION = "8.30.0"
 GITLEAKS_SHA256_X86_64 = "79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e"
 
 GITLEAKS_SHA256_AARCH64 = "b4cbbb6ddf7d1b2a603088cd03a4e3f7ce48ee7fd449b51f7de6ee2906f5fa2f"
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 http_archive(
     name = "gitleaks_x86_64_linux",

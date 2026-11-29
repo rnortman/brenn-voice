@@ -157,6 +157,65 @@ mod tests {
         (dir, path)
     }
 
+    /// The second file of a series of two, one period in each, the capture
+    /// still running when it was cut off: it names the first, its first
+    /// index is a period in, and it has no end.
+    fn later_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let first = "0000000001-0123456789abcdef0123456789abcdef-0000000000.flog";
+        let path = dir
+            .path()
+            .join("0000000001-0123456789abcdef0123456789abcdef-0000000001.flog");
+        let rec = recording();
+        let mut w = rec
+            .open(
+                LogFile(File::create_new(dir.path().join(first)).unwrap()),
+                1_000_000,
+                HostMicros(5_000_000),
+            )
+            .unwrap();
+        let block = |at: u64| Block {
+            mono_us: 1_000_000 + at * 1_000_000 / 16_000,
+            wall_us: HostMicros(5_000_000 + at * 1_000_000 / 16_000),
+            first_frame: at,
+            backlog_frames: 0,
+            pcm: vec![0; PERIOD * 4],
+        };
+        w.block(block(0)).unwrap();
+        rec.roll(
+            &mut w,
+            LogFile(File::create_new(&path).unwrap()),
+            1_000_000,
+            HostMicros(5_000_000),
+            HostMicros(5_030_000),
+            first,
+        )
+        .map_err(|(e, _)| e)
+        .unwrap();
+        w.block(block(PERIOD as u64)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_later_file_of_a_series_is_read_alone_from_its_first_audio() {
+        let (_dir, log) = later_file();
+        let ran = summary(&[&log]);
+        assert_eq!(ran.code, 0);
+        assert!(ran.err.is_empty(), "{}", ran.err);
+        let s = json(&ran);
+        assert_eq!(
+            s["header"]["rolled_from"],
+            "0000000001-0123456789abcdef0123456789abcdef-0000000000.flog"
+        );
+        assert_eq!(s["frames_delivered"], PERIOD);
+        assert_eq!(s["segments"][0]["base_frame"], PERIOD);
+        assert_eq!(s["segments"][0]["not_sent_frames"], 0);
+        assert!(s["segments"][0]["end"].is_null(), "{}", s["segments"]);
+        assert!(s["end"].is_null(), "{}", s["end"]);
+        assert_eq!(s["tail"]["verdict"], "unterminated");
+        assert_eq!(s["capture"]["started"]["mono_us"], 1_000_000);
+    }
+
     fn fails(args: &[&dyn AsRef<std::ffi::OsStr>]) -> String {
         let ran = summary(args);
         assert_eq!(ran.code, 1);

@@ -1,9 +1,11 @@
-"""The capture recorder: a capture's input blocks and gaps put in a frame log
-by a writer thread behind a bounded queue, with the free-space floor, the
-destination's checks and the record id.
+"""The capture recorder: a capture's input blocks and gaps put in a series of
+frame logs in one directory under a byte budget, by a writer thread behind a
+bounded queue that rolls to a new file and deletes the oldest recordings, with
+the free-space floor, the directory's checks and lock, and the record id.
 
-An I/O library: it starts a thread, reads the monotonic clock, sleeps, reads a
-file system's free space and syncs a file. It names no ALSA type. Not front-end
+An I/O library: it starts a thread, reads the monotonic clock, sleeps, lists,
+locks and writes a directory, creates and deletes files in it, reads a file
+system's free space and syncs a file. It names no ALSA type. Not front-end
 code: it allocates per block, and no front-end library depends on it.
 """
 
@@ -14,6 +16,8 @@ rust_library(
     srcs = [
         "src/lib.rs",
         "src/recorder.rs",
+        "src/series.rs",
+        "src/series_tests.rs",
         "src/tests.rs",
     ],
     edition = "2024",

@@ -1,26 +1,29 @@
-//! The command line: four flags required, one optional, three that record the
-//! capture, given together or not at all, and two that play a file, the second
-//! only with the first; each at most once, in any order.
+//! The command line: nine flags required, four of the stream and five of its
+//! recording, one optional, and two that play a file, the second only with
+//! the first; each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 
 use std::ffi::OsString;
 
 use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
+use frame_log::capture_stream::Limits;
 use wire_frames::wire::POD_ID_MAX_BYTES;
 use xvf_routing::OpAll;
 
 pub const USAGE: &str = "usage: flex_capture --card <NAME> --rate <HZ> \
     --format <s16_le|s32_le> --roles <r0,r1,...> \
+    --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N> \
+    --pod-id <ID> --build-commit <COMMIT> \
     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
-    [--out <PATH> --pod-id <ID> --build-commit <COMMIT>] \
     [--play <WAV> [--play-at <S[,S...]>]]";
 
 /// Where and as what a capture is recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordArgs {
-    /// The log's path, which must not exist: UTF-8, so the lines name the file
-    /// the log is in.
-    pub out: String,
+    /// The directory the series is written in: UTF-8, so the lines name it.
+    pub dir: String,
+    /// The budget and the file size, in bytes.
+    pub limits: Limits,
     /// The hello's `pod_id`: 1 to 32 bytes.
     pub pod_id: String,
     /// The commit the caller states this program was built from: 40 hex
@@ -52,8 +55,8 @@ pub struct Args {
     /// The routing to write to the chip's `AUDIO_MGR_OP_ALL` for the capture,
     /// in the vendor's range; `None` writes nothing.
     pub op_all: Option<OpAll>,
-    /// The log to record the capture in; `None` records nothing.
-    pub record: Option<RecordArgs>,
+    /// The series to record the capture in.
+    pub record: RecordArgs,
     /// The file to play through the card; `None` plays nothing.
     pub play: Option<PlayArgs>,
 }
@@ -78,7 +81,9 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut format = None;
     let mut roles = None;
     let mut op_all = None;
-    let mut out = None;
+    let mut record_dir = None;
+    let mut budget_bytes = None;
+    let mut file_bytes = None;
     let mut pod_id = None;
     let mut build_commit = None;
     let mut play = None;
@@ -94,7 +99,9 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             "--format" => &mut format,
             "--roles" => &mut roles,
             "--op-all" => &mut op_all,
-            "--out" => &mut out,
+            "--record-dir" => &mut record_dir,
+            "--record-budget-bytes" => &mut budget_bytes,
+            "--record-file-bytes" => &mut file_bytes,
             "--pod-id" => &mut pod_id,
             "--build-commit" => &mut build_commit,
             "--play" => &mut play,
@@ -141,27 +148,26 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         Some(value) => Some(parse_op_all(&text(value, "--op-all")?)?),
         None => None,
     };
-    let record = match (out, pod_id, build_commit) {
-        (None, None, None) => None,
-        (Some(out), Some(pod_id), Some(build_commit)) => Some(RecordArgs {
-            out: text(out, "--out")?,
-            pod_id: parse_pod_id(text(pod_id, "--pod-id")?)?,
-            build_commit: parse_build_commit(text(build_commit, "--build-commit")?)?,
-        }),
-        (out, pod_id, build_commit) => {
-            let missing: Vec<&str> = [
-                (out.is_none(), "--out"),
-                (pod_id.is_none(), "--pod-id"),
-                (build_commit.is_none(), "--build-commit"),
-            ]
-            .into_iter()
-            .filter_map(|(missing, flag)| missing.then_some(flag))
-            .collect();
-            return Err(format!(
-                "--out, --pod-id and --build-commit are given together; missing: {}",
-                missing.join(", ")
-            ));
-        }
+    let dir = text(required(record_dir, "--record-dir")?, "--record-dir")?;
+    let budget_bytes = text(
+        required(budget_bytes, "--record-budget-bytes")?,
+        "--record-budget-bytes",
+    )?;
+    let budget_bytes = parse_bytes(&budget_bytes, "--record-budget-bytes")?;
+    let file_bytes = text(
+        required(file_bytes, "--record-file-bytes")?,
+        "--record-file-bytes",
+    )?;
+    let file_bytes = parse_bytes(&file_bytes, "--record-file-bytes")?;
+    let pod_id = text(required(pod_id, "--pod-id")?, "--pod-id")?;
+    let build_commit = text(required(build_commit, "--build-commit")?, "--build-commit")?;
+    let record = RecordArgs {
+        dir,
+        limits: Limits::new(file_bytes, budget_bytes).map_err(|e| {
+            format!("--record-file-bytes {file_bytes} --record-budget-bytes {budget_bytes}: {e}")
+        })?,
+        pod_id: parse_pod_id(pod_id)?,
+        build_commit: parse_build_commit(build_commit)?,
     };
     let play = match (play, play_at) {
         (None, None) => None,
@@ -190,6 +196,16 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         }
     })?;
     Ok(args)
+}
+
+/// A count of bytes: decimal digits only, no sign and no suffix, that fit a
+/// `u64`.
+fn parse_bytes(value: &str, flag: &str) -> Result<u64, String> {
+    let refused = || format!("{flag} {value:?} is not a decimal count of bytes");
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(refused());
+    }
+    value.parse().map_err(|_| refused())
 }
 
 /// Not empty, and no longer than the hello's field.
@@ -259,7 +275,15 @@ mod tests {
         line.split_whitespace().map(OsString::from).collect()
     }
 
-    const FULL: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference";
+    const STREAM: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference";
+    const COMMIT: &str = "0123456789abcdef0123456789ABCDEF01234567";
+    const RECORD: &str = "--record-dir /scratch/rec --record-budget-bytes 41943040 \
+        --record-file-bytes 8388608 --pod-id bench \
+        --build-commit 0123456789abcdef0123456789ABCDEF01234567";
+    const FULL: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference \
+        --record-dir /scratch/rec --record-budget-bytes 41943040 \
+        --record-file-bytes 8388608 --pod-id bench \
+        --build-commit 0123456789abcdef0123456789ABCDEF01234567";
 
     #[test]
     fn every_flag_in_any_order() {
@@ -273,14 +297,19 @@ mod tests {
                 ChannelRole::PlaybackReference,
             ],
             op_all: None,
-            record: None,
+            record: RecordArgs {
+                dir: "/scratch/rec".to_owned(),
+                limits: Limits::new(8_388_608, 41_943_040).unwrap(),
+                pod_id: "bench".to_owned(),
+                build_commit: COMMIT.to_owned(),
+            },
             play: None,
         };
         assert_eq!(parse(&words(FULL)), Ok(want.clone()));
         assert_eq!(
-            parse(&words(
-                "--roles beam0,mic0,reference --format s16_le --rate 16000 --card Flex"
-            )),
+            parse(&words(&format!(
+                "--roles beam0,mic0,reference --format s16_le --rate 16000 --card Flex {RECORD}"
+            ))),
             Ok(want)
         );
         let s32 = parse(&words(&FULL.replace("s16_le", "s32_le"))).unwrap();
@@ -289,7 +318,17 @@ mod tests {
 
     #[test]
     fn each_flag_is_required() {
-        for flag in ["--card", "--rate", "--format", "--roles"] {
+        for flag in [
+            "--card",
+            "--rate",
+            "--format",
+            "--roles",
+            "--record-dir",
+            "--record-budget-bytes",
+            "--record-file-bytes",
+            "--pod-id",
+            "--build-commit",
+        ] {
             let mut w = words(FULL);
             let at = w.iter().position(|x| x == flag).unwrap();
             w.drain(at..at + 2);
@@ -302,6 +341,8 @@ mod tests {
     fn no_flag_is_repeated() {
         let err = parse(&words(&format!("{FULL} --rate 48000"))).unwrap_err();
         assert_eq!(err, "--rate is given more than once");
+        let twice = parse(&words(&format!("{FULL} --record-dir /scratch/b")));
+        assert_eq!(twice.unwrap_err(), "--record-dir is given more than once");
     }
 
     #[test]
@@ -423,75 +464,83 @@ mod tests {
         assert_eq!(parse(&[]).unwrap_err(), "--card is required");
     }
 
-    const COMMIT: &str = "0123456789abcdef0123456789ABCDEF01234567";
-    const RECORD: &str = "--out /scratch/a.flog --pod-id bench \
-        --build-commit 0123456789abcdef0123456789ABCDEF01234567";
-
     #[test]
-    fn the_three_record_flags_are_taken_together_in_any_place() {
-        let want = Some(RecordArgs {
-            out: "/scratch/a.flog".to_owned(),
-            pod_id: "bench".to_owned(),
-            build_commit: COMMIT.to_owned(),
-        });
-        let last = parse(&words(&format!("{FULL} {RECORD}"))).unwrap();
-        assert_eq!(last.record, want);
-        let first = parse(&words(&format!("{RECORD} {FULL}"))).unwrap();
+    fn the_record_flags_are_taken_in_any_place() {
+        let last = parse(&words(FULL)).unwrap();
+        let first = parse(&words(&format!("{RECORD} {STREAM}"))).unwrap();
         assert_eq!(first, last);
         let mixed = parse(&words(&format!(
-            "--pod-id bench {FULL} --build-commit {COMMIT} --out /scratch/a.flog"
+            "--pod-id bench --record-file-bytes 8388608 {STREAM} --build-commit {COMMIT} \
+             --record-dir /scratch/rec --record-budget-bytes 41943040"
         )))
         .unwrap();
         assert_eq!(mixed, last);
     }
 
     #[test]
-    fn a_record_flag_without_the_others_is_refused_naming_what_is_missing() {
-        for (given, missing) in [
-            ("--out /scratch/a.flog", "--pod-id, --build-commit"),
-            ("--pod-id bench", "--out, --build-commit"),
-            (&format!("--build-commit {COMMIT}")[..], "--out, --pod-id"),
-            ("--out /scratch/a.flog --pod-id bench", "--build-commit"),
-            (
-                &format!("--pod-id bench --build-commit {COMMIT}")[..],
-                "--out",
-            ),
-        ] {
-            let err = parse(&words(&format!("{FULL} {given}"))).unwrap_err();
-            assert_eq!(
-                err,
-                format!(
-                    "--out, --pod-id and --build-commit are given together; missing: {missing}"
-                ),
-                "{given}"
-            );
-        }
-        let twice = parse(&words(&format!("{FULL} {RECORD} --out /scratch/b.flog")));
-        assert_eq!(twice.unwrap_err(), "--out is given more than once");
-    }
-
-    #[test]
-    fn an_out_path_that_is_not_utf8_is_refused() {
+    fn a_record_dir_that_is_not_utf8_is_refused() {
         use std::os::unix::ffi::OsStringExt;
-        let mut w = words(&format!("{FULL} {RECORD}"));
-        let at = w.iter().position(|x| x == "/scratch/a.flog").unwrap();
-        w[at] = OsString::from_vec(b"/scratch/\xff.flog".to_vec());
+        let mut w = words(FULL);
+        let at = w.iter().position(|x| x == "/scratch/rec").unwrap();
+        w[at] = OsString::from_vec(b"/scratch/\xff".to_vec());
         assert_eq!(
             parse(&w).unwrap_err(),
-            "--out \"/scratch/\\xFF.flog\" is not UTF-8"
+            "--record-dir \"/scratch/\\xFF\" is not UTF-8"
         );
     }
 
     #[test]
+    fn a_size_that_is_not_a_decimal_count_of_bytes_is_refused() {
+        for flag in ["--record-budget-bytes", "--record-file-bytes"] {
+            for bad in [
+                "",
+                "+8388608",
+                "-1",
+                "8M",
+                "8388608B",
+                "18446744073709551616",
+            ] {
+                let mut w = words(FULL);
+                let at = w.iter().position(|x| x == flag).unwrap() + 1;
+                w[at] = OsString::from(bad);
+                assert_eq!(
+                    parse(&w).unwrap_err(),
+                    format!("{flag} {bad:?} is not a decimal count of bytes"),
+                    "{flag} {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_size_or_budget_the_limits_refuse_is_refused_with_their_reason() {
+        let small = FULL.replace("8388608", "524359");
+        let err = parse(&words(&small)).unwrap_err();
+        let limits = Limits::new(524_359, 41_943_040).unwrap_err();
+        assert_eq!(
+            err,
+            format!("--record-file-bytes 524359 --record-budget-bytes 41943040: {limits}")
+        );
+        let tight = FULL.replace("41943040", "16777215");
+        let err = parse(&words(&tight)).unwrap_err();
+        let limits = Limits::new(8_388_608, 16_777_215).unwrap_err();
+        assert_eq!(
+            err,
+            format!("--record-file-bytes 8388608 --record-budget-bytes 16777215: {limits}")
+        );
+        assert!(parse(&words(&FULL.replace("41943040", "16777216"))).is_ok());
+    }
+
+    #[test]
     fn a_pod_id_is_1_to_32_bytes() {
-        let full = format!("{FULL} {RECORD}");
+        let full = FULL;
         let at_most = "p".repeat(POD_ID_MAX_BYTES);
         let ok = parse(&words(&full.replace("bench", &at_most))).unwrap();
-        assert_eq!(ok.record.unwrap().pod_id, at_most);
+        assert_eq!(ok.record.pod_id, at_most);
         let err = parse(&words(&full.replace("bench", &format!("{at_most}p")))).unwrap_err();
         assert!(err.starts_with("--pod-id"), "{err}");
         // Words split on whitespace cannot carry an empty value; build it.
-        let mut w = words(&full);
+        let mut w = words(full);
         let at = w.iter().position(|x| x == "bench").unwrap();
         w[at] = OsString::new();
         assert!(parse(&w).unwrap_err().starts_with("--pod-id"));
@@ -499,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_build_commit_is_exactly_40_hex_digits() {
-        let full = format!("{FULL} {RECORD}");
+        let full = FULL;
         for bad in [
             &COMMIT[..39],
             &format!("{COMMIT}0")[..],

@@ -5,32 +5,34 @@
 //! continuous capture writes: no audio unsent or resent between segments, no
 //! break inside one, and no tail but `ended`, `unterminated` or `torn`.
 
+use std::fmt;
+use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use audio_input::{ChannelRole, ClockPair, InputBlock, SampleFormat, StreamSpec};
-use frame_log::capture_stream::{Granted, Recording, Truncate};
+use frame_log::capture_stream::{Granted, Limits, Recording, Truncate};
 use frame_log::{
     BuildSource, Cause, Device, DeviceControl, FrameLogReader, Step, Summary, WriterBuild,
     WriterInfo, summarize, walk,
 };
+use frame_log_file::LogFile;
 use wire_frames::wide::{LossCause, StreamEndReason};
 use wire_frames::wire::{ChannelSource, EndReason};
 
 use crate::{
-    BacklogGap, Clock, Destination, DestinationError, FLOOR_EXTRA_BYTES, Offered, RecordEnd,
-    RecordFailure, Recorder, StreamEnd, check_absent, create, free_space_floor, queue_capacity,
-    record_id,
+    BacklogGap, Clock, Destination, FLOOR_EXTRA_BYTES, Offered, RecordDir, RecordEnd,
+    RecordFailure, Recorder, Series, SeriesDir, StreamEnd, free_space_floor, open_series,
+    queue_capacity, record_id,
 };
 
-const RATE: u32 = 1000;
+pub(super) const RATE: u32 = 1000;
 const PERIOD: u32 = 20;
-const RECORD_ID: &str = "0123456789abcdef0123456789abcdef";
-const BOUND: Duration = Duration::from_millis(400);
-static ROLES: [ChannelRole; 6] = [
+pub(super) const RECORD_ID: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const BOUND: Duration = Duration::from_millis(400);
+pub(super) static ROLES: [ChannelRole; 6] = [
     ChannelRole::Beam { index: 0 },
     ChannelRole::Beam { index: 1 },
     ChannelRole::Microphone { index: 0 },
@@ -43,7 +45,7 @@ const FRAME_BYTES: usize = 12;
 /// Monotonic time advances 1 ms per reading; wall time is monotonic time plus
 /// an offset a step can move.
 #[derive(Clone)]
-struct StepClock {
+pub(super) struct StepClock {
     mono: Arc<AtomicU64>,
     offset: Arc<AtomicU64>,
 }
@@ -52,14 +54,14 @@ const MONO_START: u64 = 5_000_000;
 const WALL_OFFSET: u64 = 1_794_000_000_000_000;
 
 impl StepClock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         StepClock {
             mono: Arc::new(AtomicU64::new(MONO_START)),
             offset: Arc::new(AtomicU64::new(WALL_OFFSET)),
         }
     }
 
-    fn pair(&self) -> ClockPair {
+    pub(super) fn pair(&self) -> ClockPair {
         let mono_us = self.mono.fetch_add(1000, Ordering::SeqCst);
         ClockPair {
             mono_us,
@@ -67,7 +69,7 @@ impl StepClock {
         }
     }
 
-    fn for_writer(&self) -> impl Clock {
+    pub(super) fn for_writer(&self) -> impl Clock {
         let clock = self.clone();
         move || clock.pair()
     }
@@ -213,7 +215,7 @@ fn granted(rate_hz: u32, channels: u32, period_frames: u32) -> Granted {
     }
 }
 
-fn recording() -> Recording {
+pub(super) fn recording() -> Recording {
     Recording {
         record_id: RECORD_ID.to_owned(),
         pod_id: "bench".to_owned(),
@@ -243,11 +245,56 @@ fn recording() -> Recording {
 /// The bytes of frames `first_frame..first_frame + frames` of the fed stream:
 /// every byte is its index in the stream modulo 251, so a block's bytes say
 /// which frames they are.
-fn expected_bytes(first_frame: u64, frames: u64) -> Vec<u8> {
+pub(super) fn expected_bytes(first_frame: u64, frames: u64) -> Vec<u8> {
     let start = first_frame as usize * FRAME_BYTES;
     (start..start + frames as usize * FRAME_BYTES)
         .map(|i| (i % 251) as u8)
         .collect()
+}
+
+/// A directory that lists nothing and whose one file is the destination it
+/// was given: a series that never rolls, over an in-memory destination.
+struct OneFile(Option<MemDest>);
+
+impl fmt::Display for OneFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("mem:/one")
+    }
+}
+
+impl SeriesDir for OneFile {
+    type File = MemDest;
+
+    fn list(&self) -> io::Result<Vec<(String, Option<u64>)>> {
+        Ok(Vec::new())
+    }
+
+    fn create(&mut self, _name: &str) -> io::Result<MemDest> {
+        self.0
+            .take()
+            .ok_or_else(|| io::Error::other("scripted: one file only"))
+    }
+
+    fn remove(&mut self, _name: &str) -> io::Result<()> {
+        Err(io::Error::other("scripted: nothing to remove"))
+    }
+}
+
+/// Limits no test reaches.
+pub(super) fn unreached() -> Limits {
+    Limits::new(1 << 40, 1 << 41).unwrap()
+}
+
+/// A series whose first and only file is `dest`.
+fn one_file(dest: &MemDest, clock: &StepClock) -> Series<OneFile> {
+    open_series(
+        OneFile(Some(dest.clone())),
+        unreached(),
+        recording(),
+        clock.for_writer(),
+        &mut |e| panic!("{e:?}"),
+    )
+    .unwrap()
 }
 
 /// A recorder fed as a capture loop feeds it: blocks of the delivered stream
@@ -261,14 +308,7 @@ struct Session {
 
 impl Session {
     fn start(dest: &MemDest, clock: &StepClock) -> Session {
-        let rec = Recorder::start(
-            dest.clone(),
-            &recording(),
-            clock.pair(),
-            clock.for_writer(),
-            BOUND,
-        )
-        .unwrap();
+        let rec = Recorder::start(one_file(dest, clock), clock.pair(), BOUND).unwrap();
         Session {
             rec,
             clock: clock.clone(),
@@ -328,7 +368,8 @@ impl Session {
         let backlog_gaps = self.rec.backlog_gaps();
         let t0 = Instant::now();
         let queued = &mut self.queued;
-        let end = self.rec.finish(end, &mut |g| queued.push(g.clone()));
+        let (end, events) = self.rec.finish(end, &mut |g| queued.push(g.clone()));
+        assert!(events.is_empty(), "a series that never rolls: {events:?}");
         Stopped {
             end,
             elapsed: t0.elapsed(),
@@ -352,7 +393,7 @@ impl Stopped {
 }
 
 /// The summary of `bytes`, held to what this recorder writes.
-fn summary_of(bytes: &[u8]) -> Summary {
+pub(super) fn summary_of(bytes: &[u8]) -> Summary {
     let s = summarize(FrameLogReader::new(bytes).unwrap()).unwrap();
     assert!(
         matches!(s.tail.verdict, "ended" | "unterminated" | "torn"),
@@ -379,7 +420,7 @@ fn steps(bytes: &[u8]) -> (Vec<Step>, &'static str) {
 }
 
 /// Every audio frame's bytes are the frames its index names.
-fn assert_blocks_are_the_delivered_frames(bytes: &[u8]) {
+pub(super) fn assert_blocks_are_the_delivered_frames(bytes: &[u8]) {
     let (steps, _) = steps(bytes);
     for step in &steps {
         if let Step::Audio(a) = step {
@@ -794,7 +835,7 @@ fn the_floor_is_five_seconds_of_capture_and_a_mebibyte() {
 #[test]
 fn a_file_reports_free_space_and_syncs() {
     let dir = tempfile::tempdir().unwrap();
-    let file = create(&dir.path().join("r")).unwrap();
+    let file = LogFile(File::create_new(dir.path().join("r")).unwrap());
     assert!(file.free_bytes().unwrap() > 0);
     file.sync().unwrap();
 }
@@ -912,7 +953,7 @@ fn a_recording_finished_with_no_end_reports_it_ended_early() {
     let dest = MemDest::new();
     let mut session = Session::start(&dest, &StepClock::new());
     session.periods(3);
-    let end = session.rec.finish(None, &mut |_| {});
+    let (end, _) = session.rec.finish(None, &mut |_| {});
     assert_eq!(end, RecordEnd::EndedEarly);
     let s = summary_of(&dest.bytes());
     assert_eq!(s.blocks, Some(3));
@@ -956,121 +997,46 @@ fn each_failure_is_named_with_the_legacy_text() {
             "the writer thread ended without reporting; the log may have no end".to_owned()
         )
     );
-}
-
-fn display(path: &Path) -> String {
-    path.display().to_string()
-}
-
-#[test]
-fn an_occupied_destination_is_refused_and_a_free_one_created() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("there");
-    std::fs::write(&file, b"kept").unwrap();
-    let link = dir.path().join("dangling");
-    std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
-    for path in [&file, &link] {
-        assert_eq!(
-            check_absent(path),
-            Err(DestinationError::Exists(format!(
-                "{} already exists; a capture never writes over a file",
-                display(path)
-            )))
-        );
-    }
-    assert_eq!(std::fs::read(&file).unwrap(), b"kept");
-    assert!(!dir.path().join("nowhere").exists());
-
-    // Under a file the lookup fails with ENOTDIR: whether the path is free
-    // cannot be told, so it is refused.
-    let under_file = file.join("x");
-    match check_absent(&under_file) {
-        Err(DestinationError::Create(detail)) => assert!(
-            detail.starts_with(&format!(
-                "cannot tell whether {} exists: ",
-                display(&under_file)
-            )),
-            "{detail}"
-        ),
-        other => panic!("{other:?}"),
-    }
-
-    // A free name in a directory that is not there: `create` would refuse it.
-    let missing_dir = dir.path().join("no-such-dir");
-    let in_missing = missing_dir.join("r");
-    assert_eq!(
-        check_absent(&in_missing),
-        Err(DestinationError::Create(format!(
-            "cannot create {}: {}: No such file or directory (os error 2)",
-            display(&in_missing),
-            display(&missing_dir)
-        )))
-    );
-
-    let free = dir.path().join("free");
-    assert_eq!(check_absent(&free), Ok(()));
-    create(&free).unwrap();
-    assert!(free.exists());
-    match create(&file) {
-        Err(DestinationError::Exists(detail)) => assert!(
-            detail.starts_with(&format!(
-                "{} appeared after it was checked: ",
-                display(&file)
-            )),
-            "{detail}"
-        ),
-        other => panic!("{:?}", other.map(|_| ())),
-    }
-    let missing = dir.path().join("no-such-dir").join("r");
-    match create(&missing) {
-        Err(DestinationError::Create(detail)) => assert!(
-            detail.starts_with(&format!("creating {} failed: ", display(&missing))),
-            "{detail}"
-        ),
-        other => panic!("{:?}", other.map(|_| ())),
-    }
-}
-
-/// A directory without write permission: the check refuses a free name in it
-/// exactly when `create` does, whatever privileges the test runs with.
-#[test]
-fn a_free_name_in_a_read_only_directory_is_refused_when_create_would_be() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let ro = dir.path().join("ro");
-    std::fs::create_dir(&ro).unwrap();
-    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let path = ro.join("r");
-    let checked = check_absent(&path);
-    let created = create(&ro.join("probe")).map(|_| ());
-    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
-    match (checked, created) {
-        (Ok(()), Ok(())) => {}
-        (Err(DestinationError::Create(detail)), Err(DestinationError::Create(_))) => assert_eq!(
-            detail,
-            format!(
-                "cannot create {}: {}: Permission denied (os error 13)",
-                display(&path),
-                display(&ro)
+    for end_written in [true, false] {
+        let (roll, prune) = if end_written {
+            (
+                "d; the log ends with End{write_failed}",
+                "d; the log ends with End{destination_full}",
             )
-        ),
-        other => panic!("the check and create disagree: {other:?}"),
+        } else {
+            ("d; the log has no end", "d; the log has no end")
+        };
+        assert_eq!(
+            failure(RecordEnd::RollFailed {
+                detail: "d".to_owned(),
+                end_written
+            }),
+            (RecordFailure::RollFailed, roll.to_owned())
+        );
+        assert_eq!(
+            failure(RecordEnd::PruneFailed {
+                detail: "d".to_owned(),
+                end_written
+            }),
+            (RecordFailure::PruneFailed, prune.to_owned())
+        );
     }
 }
 
 #[test]
 fn a_log_file_is_a_destination_a_recorder_ends() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("r.framelog");
     let clock = StepClock::new();
-    let mut rec = Recorder::start(
-        create(&path).unwrap(),
-        &recording(),
-        clock.pair(),
+    let series = open_series(
+        RecordDir::open(dir.path()).unwrap(),
+        unreached(),
+        recording(),
         clock.for_writer(),
-        BOUND,
+        &mut |e| panic!("{e:?}"),
     )
     .unwrap();
+    let path = dir.path().join(series.first_file());
+    let mut rec = Recorder::start(series, clock.pair(), BOUND).unwrap();
     let bytes = expected_bytes(0, u64::from(PERIOD));
     let spec = StreamSpec::new(RATE, SampleFormat::S16Le, &ROLES).unwrap();
     let block = InputBlock::new(spec, 0, &bytes).unwrap();
@@ -1085,7 +1051,10 @@ fn a_log_file_is_a_destination_a_recorder_ends() {
         at: clock.pair(),
         detail: "told to stop".to_owned(),
     };
-    assert_eq!(rec.finish(Some(end), &mut none), RecordEnd::Ended);
+    assert_eq!(
+        rec.finish(Some(end), &mut none),
+        (RecordEnd::Ended, Vec::new())
+    );
     let s = frame_log_file::summarize(&path).unwrap();
     assert_eq!(s.record_id.as_deref(), Some(RECORD_ID));
     assert_eq!(s.frames_delivered, u64::from(PERIOD));

@@ -187,6 +187,12 @@ impl Framer {
         self.position.unwrap_or(0)
     }
 
+    /// Forget the open segment without closing it, keeping the position and
+    /// the next segment id: the next block opens a new segment.
+    pub(super) fn drop_open_segment(&mut self) {
+        self.open = None;
+    }
+
     /// Bytes of one interleaved frame.
     pub(super) fn frame_bytes(&self) -> usize {
         self.frame_bytes

@@ -915,6 +915,77 @@ mod tests {
         assert_resets(&lines, at, at);
     }
 
+    /// The second file of a series of two holds `reference()` from `cut` on,
+    /// from `START + cut`, after the first file's `cut` frames; it names the
+    /// first, and it has no end. It is scored alone, from its own first
+    /// audio, as a stream that starts there.
+    #[test]
+    fn a_later_file_of_a_series_is_scored_alone_from_its_first_audio() {
+        let reference = reference();
+        let cut = 12 * CHUNK as usize;
+        let resume = START + cut as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let first = "0000000001-0123456789abcdef0123456789abcdef-0000000000.flog";
+        let later = dir
+            .path()
+            .join("0000000001-0123456789abcdef0123456789abcdef-0000000001.flog");
+        let rec = recording(16_000, SampleFormat::S16Le);
+        let mut w = rec
+            .open(
+                LogFile(File::create_new(dir.path().join(first)).unwrap()),
+                1_000_000,
+                HostMicros(5_000_000),
+            )
+            .unwrap();
+        let blocks =
+            |w: &mut frame_log::capture_stream::FrameWriter<LogFile>, from: usize, to: usize| {
+                for (i, run) in reference[from..to].chunks(PERIOD).enumerate() {
+                    let pcm = run
+                        .iter()
+                        .flat_map(|s| s.to_le_bytes().into_iter().chain([0, 0]))
+                        .collect();
+                    w.block(Block {
+                        mono_us: 1_020_000,
+                        wall_us: HostMicros(5_020_000),
+                        first_frame: START + (from + i * PERIOD) as u64,
+                        backlog_frames: 0,
+                        pcm,
+                    })
+                    .unwrap();
+                }
+            };
+        blocks(&mut w, 0, cut);
+        rec.roll(
+            &mut w,
+            LogFile(File::create_new(&later).unwrap()),
+            1_000_000,
+            HostMicros(5_000_000),
+            HostMicros(5_030_000),
+            first,
+        )
+        .map_err(|(e, _)| e)
+        .unwrap();
+        blocks(&mut w, cut, reference.len());
+        drop(w);
+
+        let lines = lines_of(&later, &["--channel", "reference", "--threshold", "0.5"]);
+        assert!(events(&lines, "reset").is_empty(), "{lines:?}");
+        assert_eq!(lines[0]["event"], "warmup");
+        assert_eq!(lines[0]["chunks"], 5);
+        assert_eq!(frame(&lines[0]["first_chunk_end_frame"]), resume + CHUNK);
+        let scores = events(&lines, "score");
+        assert_eq!(
+            scores.len() as u64,
+            (reference.len() - cut) as u64 / CHUNK - 5
+        );
+        for (i, s) in scores.iter().enumerate() {
+            assert_eq!(frame(&s["end_frame"]), resume + (i as u64 + 6) * CHUNK);
+        }
+        let summary = lines.last().unwrap();
+        assert_eq!(summary["chunks_scored"], scores.len());
+        assert_eq!(summary["tail"], "unterminated");
+    }
+
     #[test]
     fn a_recording_shorter_than_the_warmup_scores_nothing() {
         let (_dir, log) = write_log(&[Item::Audio {

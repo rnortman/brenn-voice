@@ -6,7 +6,7 @@ use crate::{
     CaptureGranted, CaptureMeta, Clocks, Device, DeviceControl, HostMicros, LogMeta, WriterInfo,
 };
 
-use super::framer::{Framer, prelude};
+use super::framer::{Framer, Stamped, prelude};
 use super::granted::Granted;
 use super::writer::FrameWriter;
 
@@ -40,14 +40,15 @@ pub enum OpenError {
 }
 
 impl Recording {
-    /// The header metadata, with the start pair's wall reading as its
-    /// creation time.
-    pub fn meta(&self, start_wall_us: HostMicros) -> LogMeta {
+    /// The header metadata of one file of the recording: `created_wall_us` is
+    /// the wall reading taken when the file was created, and `rolled_from`
+    /// names the file before it in the series, `None` for the first.
+    pub fn meta(&self, created_wall_us: HostMicros, rolled_from: Option<&str>) -> LogMeta {
         LogMeta {
             build_id: self.writer.build.commit.clone(),
-            created_epoch_us: start_wall_us,
+            created_epoch_us: created_wall_us,
             conn_seq: 0,
-            rolled_from: None,
+            rolled_from: rolled_from.map(str::to_owned),
             capture: Some(CaptureMeta {
                 record_id: self.record_id.clone(),
                 writer: self.writer.clone(),
@@ -71,30 +72,68 @@ impl Recording {
         start_mono_us: u64,
         start_wall_us: HostMicros,
     ) -> Result<FrameWriter<D>, OpenError> {
-        let prelude = prelude(
+        let prelude = self
+            .prelude(start_mono_us, start_wall_us)
+            .map_err(OpenError::Params)?;
+        FrameWriter::new(
+            dest,
+            &self.meta(start_wall_us, None),
+            &prelude,
+            Framer::new(&self.granted),
+        )
+        .map_err(OpenError::Write)
+    }
+
+    /// Carry the capture's log on in `next`, which must be empty, through
+    /// [`FrameWriter::roll`]. Its header states `created_wall_us` and names
+    /// `rolled_from`, the file closed; its hello and `Describe` are the first
+    /// file's, carrying the stream's start pair. On success the old
+    /// destination is returned; on failure `next` is handed back and the
+    /// writer is unchanged.
+    pub fn roll<D: Write>(
+        &self,
+        writer: &mut FrameWriter<D>,
+        next: D,
+        start_mono_us: u64,
+        start_wall_us: HostMicros,
+        created_wall_us: HostMicros,
+        rolled_from: &str,
+    ) -> Result<D, (OpenError, D)> {
+        let prelude = match self.prelude(start_mono_us, start_wall_us) {
+            Ok(prelude) => prelude,
+            Err(detail) => return Err((OpenError::Params(detail), next)),
+        };
+        writer
+            .roll(
+                next,
+                &self.meta(created_wall_us, Some(rolled_from)),
+                &prelude,
+            )
+            .map_err(|(e, next)| (OpenError::Write(e), next))
+    }
+
+    fn prelude(
+        &self,
+        start_mono_us: u64,
+        start_wall_us: HostMicros,
+    ) -> Result<[Stamped; 2], String> {
+        prelude(
             &self.pod_id,
             &self.granted,
             &self.layout,
             start_mono_us,
             start_wall_us,
         )
-        .map_err(OpenError::Params)?;
-        FrameWriter::new(
-            dest,
-            &self.meta(start_wall_us),
-            &prelude,
-            Framer::new(&self.granted),
-        )
-        .map_err(OpenError::Write)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BuildSource, FrameLogReader, WriterBuild};
+    use crate::capture_stream::{Block, End, Event};
+    use crate::{BuildSource, FrameLogReader, Verdict, WriterBuild, summarize};
     use audio_input::SampleFormat;
-    use wire_frames::wide::{CaptureFrame, WideFrame};
+    use wire_frames::wide::{CaptureFrame, StreamEndReason, WideFrame};
 
     fn recording() -> Recording {
         Recording {
@@ -132,7 +171,7 @@ mod tests {
     #[test]
     fn the_header_states_the_recording_with_no_device_state() {
         let rec = recording();
-        let meta = rec.meta(HostMicros(1234));
+        let meta = rec.meta(HostMicros(1234), None);
         assert_eq!(meta.build_id, "a".repeat(40));
         assert_eq!(meta.created_epoch_us, HostMicros(1234));
         assert_eq!(meta.conn_seq, 0);
@@ -166,7 +205,7 @@ mod tests {
         assert_eq!(w.position(), 0);
         let bytes = w.get_ref().clone();
         let reader = FrameLogReader::new(&bytes[..]).unwrap();
-        assert_eq!(reader.meta(), &rec.meta(HostMicros(1234)));
+        assert_eq!(reader.meta(), &rec.meta(HostMicros(1234), None));
         let frames: Vec<WideFrame> = reader
             .map(|item| match item.unwrap() {
                 crate::LogItem::Record { host_rx, payload } => {
@@ -193,6 +232,140 @@ mod tests {
         };
         assert_eq!(channel_names, &rec.layout);
         assert_eq!((*period_frames, *mono_us), (320, 77));
+    }
+
+    /// A block of 320 frames at `first_frame`, read when its last frame was
+    /// captured.
+    fn block(first_frame: u64) -> Block {
+        Block {
+            mono_us: 77 + (first_frame + 320) * 1_000_000 / 16_000,
+            wall_us: HostMicros(2000 + first_frame),
+            first_frame,
+            backlog_frames: 0,
+            pcm: vec![3; 320 * 4],
+        }
+    }
+
+    /// Every record's stamp and payload.
+    fn records(bytes: &[u8]) -> Vec<(HostMicros, Vec<u8>)> {
+        FrameLogReader::new(bytes)
+            .unwrap()
+            .map(|item| match item.unwrap() {
+                crate::LogItem::Record { host_rx, payload } => (host_rx, payload),
+                crate::LogItem::TornTail => panic!("torn"),
+            })
+            .collect()
+    }
+
+    fn tail(bytes: &[u8]) -> crate::Tail {
+        let mut walk = crate::walk(FrameLogReader::new(bytes).unwrap());
+        for step in walk.by_ref() {
+            step.unwrap();
+        }
+        walk.tail().unwrap().clone()
+    }
+
+    #[test]
+    fn a_rolled_series_reads_back_file_by_file_with_its_indices_meeting() {
+        let rec = recording();
+        let mut w = rec.open(Vec::new(), 77, HostMicros(1234)).unwrap();
+        w.block(block(0)).unwrap();
+        w.block(block(320)).unwrap();
+        let first = rec
+            .roll(
+                &mut w,
+                Vec::new(),
+                77,
+                HostMicros(1234),
+                HostMicros(9000),
+                "the-first.flog",
+            )
+            .unwrap();
+        assert_eq!(w.bytes(), w.get_ref().len() as u64);
+        w.block(block(640)).unwrap();
+        w.event(
+            99_000,
+            Event::End(End {
+                reason: StreamEndReason::Stopped,
+                at_frame: 960,
+                wall_us: HostMicros(9500),
+                detail: String::new(),
+            }),
+        )
+        .unwrap();
+        let second = w.get_ref().clone();
+
+        // The file closed by the roll: no segment end, no capture end.
+        let t = tail(&first);
+        assert_eq!(t.verdict, Verdict::Unterminated);
+        assert_eq!(t.open_segment, Some(0));
+        assert_eq!(t.offset, first.len() as u64);
+        let a = summarize(FrameLogReader::new(&first[..]).unwrap()).unwrap();
+        assert_eq!(a.tail.verdict, "unterminated");
+        assert_eq!(a.end, None);
+        assert_eq!(a.segments.len(), 1);
+        assert_eq!(a.segments[0].end, None);
+        assert_eq!(a.frames_delivered, 640);
+        assert_eq!(a.header["rolled_from"], serde_json::Value::Null);
+
+        // The file after: its own header, the first file's hello and
+        // `Describe`, and frames from where the first ended.
+        let b = summarize(FrameLogReader::new(&second[..]).unwrap()).unwrap();
+        let meta = FrameLogReader::new(&second[..]).unwrap().meta().clone();
+        assert_eq!(meta, rec.meta(HostMicros(9000), Some("the-first.flog")));
+        assert_eq!(b.record_id, a.record_id);
+        assert!(meta.created_epoch_us > HostMicros(1234));
+        assert_eq!(records(&second)[..2], records(&first)[..2]);
+        assert_eq!(
+            b.capture.as_ref().unwrap().started,
+            a.capture.as_ref().unwrap().started
+        );
+        assert_eq!(b.segments.len(), 1);
+        assert_eq!(b.segments[0].segment_id, 1);
+        assert_eq!(b.segments[0].base_frame, 640);
+        assert_eq!(b.frames_delivered, 320);
+        assert!(b.discontinuities.is_empty(), "{:?}", b.discontinuities);
+        assert_eq!(b.tail.verdict, "ended");
+        assert_eq!(b.end.as_ref().unwrap().at_frame, 960);
+        assert_eq!(tail(&second).verdict, Verdict::Ended);
+    }
+
+    #[test]
+    fn a_roll_whose_head_cannot_be_encoded_hands_the_destination_back() {
+        let rec = recording();
+        let mut w = rec.open(Vec::new(), 77, HostMicros(1234)).unwrap();
+        w.block(block(0)).unwrap();
+        let before = w.get_ref().clone();
+        let mut bad = rec.clone();
+        bad.record_id = "not hex".to_owned();
+        let Err((OpenError::Write(e), next)) = bad.roll(
+            &mut w,
+            Vec::new(),
+            77,
+            HostMicros(1234),
+            HostMicros(9000),
+            "a",
+        ) else {
+            panic!("not refused as a write")
+        };
+        assert!(e.to_string().contains("record_id"), "{e}");
+        assert!(next.is_empty());
+        assert_eq!(w.get_ref(), &before);
+
+        bad = rec.clone();
+        bad.layout.pop();
+        let Err((OpenError::Params(_), next)) = bad.roll(
+            &mut w,
+            Vec::new(),
+            77,
+            HostMicros(1234),
+            HostMicros(9000),
+            "a",
+        ) else {
+            panic!("not refused as params")
+        };
+        assert!(next.is_empty());
+        assert_eq!(w.get_ref(), &before);
     }
 
     #[test]

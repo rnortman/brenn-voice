@@ -1,11 +1,13 @@
 //! Test support: a capture stream that turns a script through the capture
-//! accounting, a playback device that follows a script, and a destination in
+//! accounting, a playback device that follows a script, a destination in
 //! memory that can hold its writes, refuse its header or report itself under
-//! the floor.
+//! the floor, a series' directory in memory whose one file is such a
+//! destination, and records over it or over a real directory.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -16,15 +18,15 @@ use alsa_pcm::{
 };
 use audio_input::{CaptureAccounting, ChannelRole, LossCause, SampleFormat, StreamSpec, Waited};
 use audio_output::{Drained, FramesOut, PlaybackFault};
-use capture_recorder::Destination;
-use frame_log::capture_stream::{Recording, Truncate};
+use capture_recorder::{Destination, RecordDir, STOP_BOUND, SeriesDir, open_series};
+use frame_log::capture_stream::{Limits, Recording, Truncate};
 use wav_frames::WavFrames;
 use xvf3800_usb::sysfs::UsbDevice;
 
 use crate::cli::{Args, RecordArgs};
 use crate::play::Loaded;
 use crate::recording;
-use crate::run::Stream;
+use crate::run::{Record, Stream};
 
 pub const RATE: u32 = 1000;
 pub const PERIOD: u32 = 20;
@@ -160,7 +162,8 @@ impl Scripted<'_> {
 pub fn recording_for(opened: &Opened, roles: &[ChannelRole]) -> Recording {
     let g = &opened.granted;
     let record = RecordArgs {
-        out: "scripted.flog".to_owned(),
+        dir: MEM_DIR.to_owned(),
+        limits: unreached(),
         pod_id: POD_ID.to_owned(),
         build_commit: COMMIT.to_owned(),
     };
@@ -170,7 +173,7 @@ pub fn recording_for(opened: &Opened, roles: &[ChannelRole]) -> Recording {
         format: g.format,
         roles: roles.to_vec(),
         op_all: None,
-        record: Some(record.clone()),
+        record: record.clone(),
         play: None,
     };
     let card = CardInfo {
@@ -493,4 +496,74 @@ impl Destination for MemDest {
         self.0.syncs.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// How the lines name the directory of [`MemDir`].
+pub const MEM_DIR: &str = "mem:/scripted";
+
+/// A series' directory in memory that lists nothing and whose one file is the
+/// destination it was given: under [`unreached`] limits its series never
+/// rolls or deletes.
+pub struct MemDir(Option<MemDest>);
+
+impl fmt::Display for MemDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(MEM_DIR)
+    }
+}
+
+impl SeriesDir for MemDir {
+    type File = MemDest;
+
+    fn list(&self) -> io::Result<Vec<(String, Option<u64>)>> {
+        Ok(Vec::new())
+    }
+
+    fn create(&mut self, _name: &str) -> io::Result<MemDest> {
+        self.0
+            .take()
+            .ok_or_else(|| io::Error::other("scripted: the series' one file is taken"))
+    }
+
+    fn remove(&mut self, _name: &str) -> io::Result<()> {
+        Err(io::Error::other("scripted: nothing to remove"))
+    }
+}
+
+/// Limits no test reaches.
+pub fn unreached() -> Limits {
+    Limits::new(1 << 40, 1 << 41).expect("limits a series takes")
+}
+
+/// A record of `recording` whose series' one file is `dest`, ended within
+/// `stop_bound`.
+pub fn mem_record(dest: &MemDest, recording: Recording, stop_bound: Duration) -> Record<MemDir> {
+    let series = open_series(
+        MemDir(Some(dest.clone())),
+        unreached(),
+        recording,
+        clock_pair,
+        &mut |e| panic!("an empty directory has nothing to delete: {e:?}"),
+    )
+    .expect("an empty directory takes a series");
+    Record { series, stop_bound }
+}
+
+/// A record of `recording` in a series opened in the directory `dir`, and
+/// the path of its first file.
+pub fn dir_record(dir: &Path, recording: Recording) -> (Record<RecordDir>, PathBuf) {
+    let series = open_series(
+        RecordDir::open(dir).expect("a directory that takes a recording"),
+        unreached(),
+        recording,
+        clock_pair,
+        &mut |e| panic!("an empty directory has nothing to delete: {e:?}"),
+    )
+    .expect("an empty directory takes a series");
+    let first = dir.join(series.first_file());
+    let record = Record {
+        series,
+        stop_bound: STOP_BOUND,
+    };
+    (record, first)
 }

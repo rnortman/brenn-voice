@@ -44,21 +44,47 @@ impl<D: Write> FrameWriter<D> {
         framer: Framer,
     ) -> io::Result<Self> {
         let mut scratch = vec![0; MAX_WIDE_FRAME_BYTES + 2];
-        let mut buf = Vec::new();
-        crate::write_header(&mut buf, meta)?;
-        for (stamp, frame) in prelude {
-            append(&mut buf, &mut scratch, *stamp, frame)?;
-        }
-        dest.write_all(&buf)?;
-        dest.flush()?;
+        let offset = write_head(&mut dest, &mut scratch, meta, prelude)?;
         Ok(FrameWriter {
             dest,
             framer,
-            offset: buf.len() as u64,
+            offset,
             failed: false,
             ended: false,
             scratch,
         })
+    }
+
+    /// Carry the log on in `next`, which must be empty: write the header and
+    /// the prelude to it in one write and flush, as [`new`](Self::new) does.
+    /// On success the writer is on `next` with no segment open, the position
+    /// and the next segment id run on, and the old destination is returned as
+    /// it was after its last whole item: no segment end, no capture end.
+    ///
+    /// On failure the writer is unchanged and still on its old destination,
+    /// and `next` is handed back with whatever part of the head reached it.
+    /// Refused, with nothing written, after the capture's end and while a
+    /// failed write has not been cut back.
+    pub fn roll(
+        &mut self,
+        mut next: D,
+        meta: &LogMeta,
+        prelude: &[Stamped],
+    ) -> Result<D, (io::Error, D)> {
+        if let Err(e) = self
+            .refuse_after_end()
+            .and_then(|()| self.refuse_after_failure())
+        {
+            return Err((e, next));
+        }
+        match write_head(&mut next, &mut self.scratch, meta, prelude) {
+            Ok(offset) => {
+                self.offset = offset;
+                self.framer.drop_open_segment();
+                Ok(std::mem::replace(&mut self.dest, next))
+            }
+            Err(e) => Err((e, next)),
+        }
     }
 
     /// Write one block's frames. A block whose PCM is not whole frames, one
@@ -125,9 +151,25 @@ impl<D: Write> FrameWriter<D> {
         Ok(())
     }
 
+    fn refuse_after_failure(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "an earlier write failed; the log must be cut back to its last whole item \
+                 before anything more is written",
+            ));
+        }
+        Ok(())
+    }
+
     /// The index after the last frame the log accounts for.
     pub fn position(&self) -> u64 {
         self.framer.position()
+    }
+
+    /// The destination's length as written: the offset just past the last
+    /// whole item, counted from the first byte of its header.
+    pub fn bytes(&self) -> u64 {
+        self.offset
     }
 
     pub fn get_ref(&self) -> &D {
@@ -139,12 +181,7 @@ impl<D: Write> FrameWriter<D> {
     /// error after that marks the writer failed, since part of the item may
     /// have reached the file.
     fn write(&mut self, frames: &[Stamped]) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other(
-                "an earlier write failed; the log must be cut back to its last whole item \
-                 before anything more is written",
-            ));
-        }
+        self.refuse_after_failure()?;
         let mut buf = Vec::new();
         for (stamp, frame) in frames {
             append(&mut buf, &mut self.scratch, *stamp, frame)?;
@@ -171,6 +208,24 @@ impl<D: Write + Truncate> FrameWriter<D> {
         self.failed = false;
         Ok(())
     }
+}
+
+/// Write the header and `prelude` to `dest` in one write, and flush. Returns
+/// the bytes written. A header or frame that cannot be encoded writes nothing.
+fn write_head<D: Write>(
+    dest: &mut D,
+    scratch: &mut [u8],
+    meta: &LogMeta,
+    prelude: &[Stamped],
+) -> io::Result<u64> {
+    let mut buf = Vec::new();
+    crate::write_header(&mut buf, meta)?;
+    for (stamp, frame) in prelude {
+        append(&mut buf, scratch, *stamp, frame)?;
+    }
+    dest.write_all(&buf)?;
+    dest.flush()?;
+    Ok(buf.len() as u64)
 }
 
 /// Encode `frame` and append it to `buf` as one record stamped `stamp`.
@@ -218,6 +273,7 @@ mod tests {
     /// A destination that takes `allow` writes, then refuses every one; that
     /// takes at most `bytes_left` bytes, the last of them as part of a write;
     /// and whose flush fails while `fail_flush` is set.
+    #[derive(Debug)]
     struct Dest {
         bytes: Vec<u8>,
         allow: usize,
@@ -534,6 +590,100 @@ mod tests {
         // the last index is taken.
         w.block(block(u64::MAX - 10, 20)).unwrap();
         assert_eq!(w.position(), u64::MAX);
+    }
+
+    fn dest(allow: usize) -> Dest {
+        Dest {
+            bytes: Vec::new(),
+            allow,
+            bytes_left: usize::MAX,
+            fail_flush: false,
+        }
+    }
+
+    fn head() -> [Stamped; 2] {
+        prelude("p", &granted(), &["m".to_owned()], 0, HostMicros(1)).unwrap()
+    }
+
+    #[test]
+    fn bytes_is_the_length_up_to_the_last_whole_item() {
+        let mut w = writer(usize::MAX);
+        assert_eq!(w.bytes(), w.get_ref().bytes.len() as u64);
+        w.block(block(0, 20)).unwrap();
+        let whole = w.get_ref().bytes.len() as u64;
+        assert_eq!(w.bytes(), whole);
+        w.dest.bytes_left = 7;
+        assert!(w.block(block(10, 20)).is_err());
+        assert_eq!(w.bytes(), whole);
+        assert_eq!(w.get_ref().bytes.len() as u64, whole + 7);
+    }
+
+    #[test]
+    fn a_roll_moves_to_the_next_destination_and_returns_the_old_one_whole() {
+        let mut w = writer(usize::MAX);
+        w.block(block(0, 20)).unwrap();
+        let first = w.get_ref().bytes.clone();
+        let old = w.roll(dest(usize::MAX), &meta(), &head()).unwrap();
+        assert_eq!(old.bytes, first, "nothing is added to the old destination");
+        assert_eq!(records(&w.get_ref().bytes), 2);
+        assert_eq!(w.bytes(), w.get_ref().bytes.len() as u64);
+        assert_eq!(w.position(), 10);
+        // The new destination opens its own segment at the position.
+        w.block(block(10, 20)).unwrap();
+        assert_eq!(records(&w.get_ref().bytes), 5);
+        w.event(9, end(20)).unwrap();
+        assert_eq!(verdict(&w.get_ref().bytes), Verdict::Ended);
+        assert_eq!(verdict(&old.bytes), Verdict::Unterminated);
+    }
+
+    #[test]
+    fn a_roll_whose_head_fails_leaves_the_writer_on_the_old_destination() {
+        let mut w = writer(usize::MAX);
+        w.block(block(0, 20)).unwrap();
+        let before = w.get_ref().bytes.clone();
+        let (err, next) = w.roll(dest(0), &meta(), &head()).unwrap_err();
+        assert_eq!(err.to_string(), "refused");
+        assert!(next.bytes.is_empty());
+        assert_eq!(w.get_ref().bytes, before);
+        assert_eq!(w.bytes(), before.len() as u64);
+
+        // A head cut short is handed back as it is.
+        let mut short = dest(usize::MAX);
+        short.bytes_left = 5;
+        let (_, next) = w.roll(short, &meta(), &head()).unwrap_err();
+        assert_eq!(next.bytes.len(), 5);
+
+        // A failed flush fails the roll.
+        let mut unflushed = dest(usize::MAX);
+        unflushed.fail_flush = true;
+        assert!(w.roll(unflushed, &meta(), &head()).is_err());
+
+        // The old destination still takes the segment's items and an end.
+        w.block(block(10, 20)).unwrap();
+        w.event(9, end(20)).unwrap();
+        assert_eq!(verdict(&w.get_ref().bytes), Verdict::Ended);
+        // prelude 2; start, audio, read; audio, read; segment end, capture end.
+        assert_eq!(records(&w.get_ref().bytes), 9);
+    }
+
+    #[test]
+    fn a_roll_is_refused_after_the_end_and_while_a_failed_write_is_not_cut_back() {
+        let mut w = writer(usize::MAX);
+        w.block(block(0, 20)).unwrap();
+        w.dest.bytes_left = 7;
+        assert!(w.block(block(10, 20)).is_err());
+        w.dest.bytes_left = usize::MAX;
+        let (err, next) = w.roll(dest(usize::MAX), &meta(), &head()).unwrap_err();
+        assert!(
+            err.to_string().starts_with("an earlier write failed"),
+            "{err}"
+        );
+        assert!(next.bytes.is_empty());
+        w.truncate_to_last_item().unwrap();
+        w.event(9, end(10)).unwrap();
+        let (err, next) = w.roll(dest(usize::MAX), &meta(), &head()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(next.bytes.is_empty());
     }
 
     #[test]

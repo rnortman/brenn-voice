@@ -155,6 +155,18 @@ pub enum StreamEndReason {
     WriteFailed,
 }
 
+impl StreamEndReason {
+    /// The reason's name, as it is serialized.
+    pub fn name(self) -> &'static str {
+        match self {
+            StreamEndReason::Stopped => "stopped",
+            StreamEndReason::DestinationFull => "destination_full",
+            StreamEndReason::StreamDied => "stream_died",
+            StreamEndReason::WriteFailed => "write_failed",
+        }
+    }
+}
+
 impl From<StreamFrame> for WideFrame {
     fn from(frame: StreamFrame) -> Self {
         match frame {
@@ -522,6 +534,21 @@ mod tests {
         );
         assert_eq!(json(&StreamEndReason::StreamDied), "\"stream_died\"");
         assert_eq!(json(&StreamEndReason::WriteFailed), "\"write_failed\"");
+    }
+
+    #[test]
+    fn an_end_reason_is_named_as_it_is_serialized() {
+        for reason in [
+            StreamEndReason::Stopped,
+            StreamEndReason::DestinationFull,
+            StreamEndReason::StreamDied,
+            StreamEndReason::WriteFailed,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&reason).unwrap(),
+                format!("\"{}\"", reason.name())
+            );
+        }
     }
 
     #[test]

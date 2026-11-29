@@ -1,16 +1,11 @@
 //! What `AUDIO_MGR_OP_ALL` says each capture channel of the reSpeaker Flex's
 //! six-channel USB image carries.
 //!
-//! Two channels are decided by the routing, as measured: channel 0 by slot 0
-//! (`AUDIO_MGR_OP_L_PK0`) and channel 1 by slot 3 (`AUDIO_MGR_OP_R_PK0`). What
-//! decides channels 2 to 5 is not established, so [`check_roles`] compares
-//! channels 0 and 1 only, and roles given for the others are taken on trust.
-//!
-//! The map was measured with packing off, `AUDIO_MGR_OP_PACKED` reading 0, 0,
-//! and is known only then: with packing on, the other four slots are further
-//! sources of a side and what every channel carries is not known.
-//! [`check_roles`] takes the packing as read and refuses unless it is
-//! [`PACKING_OFF`].
+//! With packing off (`AUDIO_MGR_OP_PACKED` reading 0, 0), channel 0 is decided
+//! by slot 0 (`AUDIO_MGR_OP_L_PK0`) and channel 1 by slot 3
+//! (`AUDIO_MGR_OP_R_PK0`). [`check_roles`] compares channels 0 and 1 only;
+//! roles given for channels 2 to 5 are not checked. It takes the packing as
+//! read and refuses unless it is [`PACKING_OFF`].
 //!
 //! A role belongs to the source a slot routes, not to the channel:
 //! [`source_role`] knows three (category, source) pairs, and every other pair
@@ -25,30 +20,15 @@ use crate::{OpAll, PACKING_OFF, Packing, bytes};
 
 /// The capture channels a slot of `AUDIO_MGR_OP_ALL` decides, each with the
 /// index of its slot in [`OP_ALL_SLOTS`]: channel 0 by slot 0
-/// (`AUDIO_MGR_OP_L_PK0`), channel 1 by slot 3 (`AUDIO_MGR_OP_R_PK0`).
-/// Measured with packing off (`AUDIO_MGR_OP_PACKED` reading 0, 0), and known
-/// only then.
+/// (`AUDIO_MGR_OP_L_PK0`), channel 1 by slot 3 (`AUDIO_MGR_OP_R_PK0`), with
+/// packing off.
 pub const DECIDED: [(usize, usize); 2] = [(0, 0), (1, 3)];
 
 /// The role of a (category, source) pair, for the pairs whose content is
 /// known: (8, 0) is the chip's conference beam, `beam0`; (7, 3) its
 /// speech-recognition beam, `beam1`; (12, 0) the reference passed to its echo
-/// canceller, the stream played to the board.
-///
-/// (12, 0) is measured to carry the stream played to the board's USB playback
-/// interface, after both `PCM Playback Volume` controls. Band-limited noise at
-/// −20 dBFS RMS played to it, with both controls at 40 of 60, was found in
-/// capture channels 2 to 5 by correlation with the played signal, and those
-/// channels' levels rose too little to pass the level test (more than 3.0 dB
-/// in all four channels in three plays in a row). With both controls raised to
-/// 44 of 60 the level test passed: the reference read about −52.5 dBFS RMS and
-/// those channels' ten-second levels during a play were −65.9 to −67.5 dBFS,
-/// 3.6 to 5.6 dB above the intervals around it.
-///
-/// TODO(flex-usb-playback-acoustic-path-not-established): whether the stream
-/// reaches the microphones through the air is not established. Neither a
-/// level nor a correlation tells sound in the room from a signal path inside
-/// the board.
+/// canceller: the stream played to the board's USB playback interface, after
+/// both `PCM Playback Volume` controls.
 pub fn source_role(category: u8, source: u8) -> Option<ChannelRole> {
     match (category, source) {
         (8, 0) => Some(ChannelRole::Beam { index: 0 }),

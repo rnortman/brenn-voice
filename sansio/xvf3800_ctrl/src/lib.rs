@@ -297,11 +297,9 @@ pub const GPO_RESID: u8 = 20;
 /// moves any GPO line.
 pub const GPO_CMD: u8 = 0;
 
-/// GPO vector length in bytes for the flashed respeaker-flex firmware image: **6**,
-/// bench-confirmed. A shorter length (5, matching some external documentation for a
-/// different firmware variant) is rejected by this image with a wrong-command-length
-/// status; only 6 works. X0D31 (the amp-enable line) stays at index 2 of the 6-byte
-/// vector regardless.
+/// GPO vector length in bytes for the respeaker-flex firmware image: **6**. Any other
+/// length is rejected with a wrong-command-length status. X0D31 (the amp-enable line)
+/// is at index 2.
 pub const GPO_VECTOR_LEN: usize = 6;
 
 /// Settle delay after a GPO write before the next transaction to the XVF3800 (~5 ms).

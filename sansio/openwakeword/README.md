@@ -1,0 +1,46 @@
+# openWakeWord graphs
+
+`//sansio/openwakeword` runs openWakeWord's three-graph chain: raw audio → mel
+spectrogram → embedding → wake score. The library is given the graphs as bytes
+and names no wake phrase; this file is about the graphs this repository pins.
+
+**None of the three files is committed to this repository.** `MODULE.bazel`
+declares each as a repository Bazel fetches from upstream's release and checks
+against the digest below; `BUILD.bazel` here offers them as the filegroups
+`:melspectrogram`, `:embedding_model`, `:hey_jarvis` and `:models` (all three).
+Bazel fetches them only when a target that needs them is built, so a dependant
+that links the library and brings its own graphs fetches nothing.
+
+- Source: https://github.com/dscripka/openWakeWord, release `v0.5.1`, download
+  base `https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/`.
+- Licence: openWakeWord's code is Apache-2.0, but its pre-trained models,
+  these three files among them, are under Creative Commons
+  Attribution-NonCommercial-ShareAlike 4.0 (CC BY-NC-SA 4.0). The
+  NonCommercial term is incompatible with this repository's Apache-2.0
+  licence, so the files are fetched from upstream and not committed here.
+  Whoever runs the library with them takes on that licence's terms.
+- A binary that embeds them carries them: handing such a binary to someone
+  else is redistributing the graphs under their licence. `//process/wake_score`
+  is such a binary.
+- Wake phrase: `hey_jarvis_v0.1.onnx` detects "Hey Jarvis".
+  `melspectrogram.onnx` and `embedding_model.onnx` are phrase-independent and
+  serve any openWakeWord wake head.
+
+| File | sha256 | bytes |
+|---|---|---|
+| `melspectrogram.onnx` | `ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f` | 1087958 |
+| `embedding_model.onnx` | `70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f` | 1326578 |
+| `hey_jarvis_v0.1.onnx` | `94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb` | 1271370 |
+
+## The graphs as the library drives them
+
+- `melspectrogram.onnx`: input f32 `[1, n]`, raw 16-bit sample magnitudes
+  (not normalised to `[-1, 1]`); output read as frames of 32 mel bins, each
+  value scaled `x / 10 + 2`. Valid framing, window 640 samples, hop 160:
+  `(n - 640) / 160 + 1` frames for `n >= 640`, none below.
+- `embedding_model.onnx`: input f32 `[1, 76, 32, 1]`, a window of 76 mel
+  frames; output read as one 96-dimensional embedding.
+- The wake head, here `hey_jarvis_v0.1.onnx`: input f32 `[1, 16, 96]`, a
+  window of 16 embeddings; output read as one sigmoid score.
+
+The recipe for the score tables the tests pin is in `testdata/README.md`.

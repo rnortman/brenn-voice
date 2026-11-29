@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Nineteen libraries and two processes:
+Twenty libraries and three processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -41,6 +41,10 @@ Nineteen libraries and two processes:
   detector on ONNX Runtime. It is given the model as bytes and audio as
   samples, and returns the probability of speech per chunk. The model is
   bundled.
+- `//sansio/openwakeword`, a sans-I/O library: the openWakeWord wake-word
+  chain on ONNX Runtime. It is given its three graphs as bytes and audio as
+  samples, and returns a score per 1280-sample chunk and, as a separate step
+  given a threshold, a fire. The graphs are fetched, not bundled.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
   XVF3800, the chip on the reSpeaker Flex, over any transport.
 - `//sansio/xvf_routing`, a sans-I/O library: the chip's output routing,
@@ -92,6 +96,12 @@ Nineteen libraries and two processes:
   `/dev/bus/usb/<bus>/<address>`, read-write.
 - `//process/frame_log_summary`, a process: prints what one frame log holds
   as one JSON line.
+- `//process/wake_score`, a process: runs `//sansio/openwakeword` over one
+  named channel of a recorded 16 kHz, 16-bit frame log, optionally at a gain,
+  and prints as event lines every score, every fire at the threshold it is
+  given, every restart of the scorer at a loss or a jump, and a summary, each
+  position a frame index of the recording. It embeds the three openWakeWord
+  graphs.
 
 There is no audio front end yet.
 
@@ -114,3 +124,9 @@ lists every target.
 
 Apache-2.0 for the code; see `LICENSE` and `NOTICE`. The bundled Silero VAD
 model is under its own licence, `sansio/silero_vad/model/LICENSE`.
+
+The three openWakeWord graphs are fetched from upstream's release by checksum
+and are not redistributed here. They are under CC BY-NC-SA 4.0, and whoever
+runs `//sansio/openwakeword` with them, or builds `//process/wake_score`,
+which embeds them, takes on that licence's terms; details in
+`sansio/openwakeword/README.md`.

@@ -1,0 +1,1171 @@
+//! `wake_score`: run the openWakeWord scorer over one channel of a recorded
+//! frame log and print every score.
+//!
+//! ```text
+//! wake_score --log <PATH> --channel <NAME> --threshold <T> [--gain-db <DB>]
+//! ```
+//!
+//! The recording must be at the scorer's 16 kHz, in 16-bit samples, with its
+//! channels named; `--channel` picks one by name. `--threshold`, inside
+//! (0, 1), is handed to the scorer's fire step on every chunk. `--gain-db`
+//! multiplies every sample by `10^(dB/20)` before it is scored, rounded to
+//! nearest and saturated to the 16-bit range; it is a measurement's knob, and
+//! absent the samples are scored as recorded. The process embeds the chain's
+//! three graphs, `hey_jarvis_v0.1` as the wake head.
+//!
+//! Prints event lines on stdout, every frame index the recording's own:
+//!
+//! - `warmup`: `chunks`, `first_chunk_end_frame`, `last_chunk_end_frame`; the
+//!   chunks scored nothing after a start or a reset, printed when the first
+//!   score after them arrives, or at a reset or the tail if none does.
+//! - `score`: `end_frame`, `score`; every scored chunk. `end_frame` is the
+//!   frame after the last one the score saw.
+//! - `fire`: `score`, `wake_end_frame`; every fire, after its chunk's `score`
+//!   line. `wake_end_frame` is one chunk before the firing score's
+//!   `end_frame`.
+//! - `reset`: `reason`, `at_frame`, `resume_frame`, and for a loss `cause` and
+//!   `samples` (null when unknown). The scorer starts over at `resume_frame`
+//!   wherever the audio does not continue from `at_frame`: at a loss
+//!   (`loss`), at an index jump the log reports (`gap`, `overlap`), and at any
+//!   other audio that does not start where the last ended (`index`).
+//! - `summary`: `chunks_scored`, `fires`, `max_score` and
+//!   `max_score_end_frame` (both null when nothing scored), `samples_clipped`,
+//!   and `tail`, the log's tail verdict; the last line.
+//!
+//! A trailing partial chunk is not scored: padding it would score samples the
+//! recording does not hold.
+//!
+//! Exit status 0 when the run reached the log's tail and printed its last
+//! line, whatever the tail's verdict; 1, with the reason on stderr, for a
+//! recording the scorer cannot take, a channel the recording does not name, or
+//! a failed read, write or inference; 2 for a command line this does not
+//! understand.
+
+mod cli;
+
+use std::ffi::OsString;
+use std::io::{self, BufWriter, Read, Write};
+use std::process::ExitCode;
+
+use frame_log::{AudioStep, Step, Walk};
+use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels, OwwStream, PushReport, UnscoredRun};
+use serde::Serialize;
+use wire_frames::wide::LossCause;
+use wire_frames::wire::{ChannelSource, Codec, Hello};
+
+const EXIT_OK: u8 = 0;
+const EXIT_FAILED: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+const GRAPHS: OwwGraphs<'static> = OwwGraphs {
+    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
+    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
+    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
+};
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let code = run(&args, &mut io::stdout().lock(), &mut io::stderr().lock());
+    ExitCode::from(code)
+}
+
+/// Score what `args` asks for onto `out`, reporting a failure or a command
+/// line not understood on `err`; returns the exit status.
+fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let args = match cli::parse(args) {
+        Ok(args) => args,
+        Err(e) => {
+            // Nothing is left to report a failed write of the usage on.
+            let _ = writeln!(err, "wake_score: {e}\n{}", cli::USAGE);
+            return EXIT_USAGE;
+        }
+    };
+    match score(&args, BufWriter::new(out)) {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            let _ = writeln!(err, "wake_score: {e}");
+            EXIT_FAILED
+        }
+    }
+}
+
+/// Walk the log, scoring the channel asked for, and print the lines.
+fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
+    let reader = frame_log_file::open(&args.log)
+        .map_err(|e| format!("opening {}: {e}", args.log.display()))?;
+    let mut walk = frame_log::walk(reader);
+    let read = |e: io::Error| format!("reading {}: {e}", args.log.display());
+    // The walker yields the hello first and, for a hello whose channels are
+    // described, the `Describe` directly after it; a log that does neither
+    // ends the walk there.
+    let channels = match walk.next().transpose().map_err(read)? {
+        Some(Step::Hello { hello, .. }) => accept(&hello)?,
+        _ => return Err(stopped("the log has no hello", &walk)),
+    };
+    let channel = match walk.next().transpose().map_err(read)? {
+        Some(Step::Describe { description, .. }) => {
+            let names = &description.channel_names;
+            names
+                .iter()
+                .position(|n| *n == args.channel)
+                .ok_or_else(|| {
+                    format!(
+                        "the recording has no channel {:?}; it has {}",
+                        args.channel,
+                        names.join(", ")
+                    )
+                })?
+        }
+        _ => return Err(stopped("the log ends before its channels are named", &walk)),
+    };
+    let models = OwwModels::from_bytes(&GRAPHS).map_err(|e| format!("loading the graphs: {e}"))?;
+    let mut scorer = Scorer {
+        models,
+        threshold: args.threshold,
+        gain: args.gain_db.map(|db| 10_f64.powf(db / 20.0)),
+        out,
+        channels,
+        channel,
+        stream: None,
+        next_frame: 0,
+        warmup: None,
+        chunks_scored: 0,
+        fires: 0,
+        max: None,
+        samples_clipped: 0,
+    };
+    for step in walk.by_ref() {
+        match step.map_err(read)? {
+            Step::Audio(audio) => scorer.audio(&audio)?,
+            Step::Loss {
+                cause,
+                at_frame,
+                samples,
+                ..
+            } => {
+                scorer.reset(Reset {
+                    reason: "loss",
+                    at_frame,
+                    // The walker refuses a loss whose end overflows.
+                    resume_frame: at_frame + samples.unwrap_or(0),
+                    cause: Some(cause),
+                    samples: Some(samples),
+                })?;
+            }
+            _ => {}
+        }
+    }
+    let tail = walk
+        .tail()
+        .expect("a walk that ended without an I/O error has a tail")
+        .verdict
+        .name();
+    scorer.finish(tail)
+}
+
+/// `what`, then where the walk ended and why: the walker ends at a record it
+/// refuses as well as at the end of the file.
+fn stopped<R: Read>(what: &str, walk: &Walk<R>) -> String {
+    let tail = walk
+        .tail()
+        .expect("a walk that ended without an I/O error has a tail");
+    format!(
+        "{what}: the log is {} at byte {} ({})",
+        tail.verdict.name(),
+        tail.offset,
+        tail.reason()
+    )
+}
+
+/// The hello's channel count, if the scorer can take the stream it opens.
+fn accept(hello: &Hello) -> Result<usize, String> {
+    if hello.sample_rate_hz != OWW_SAMPLE_RATE_HZ {
+        return Err(format!(
+            "the recording is at {} Hz, and the scorer takes {OWW_SAMPLE_RATE_HZ}",
+            hello.sample_rate_hz
+        ));
+    }
+    // The walker refuses a hello whose bits and codec disagree.
+    if hello.codec != Codec::S16Le {
+        return Err(format!(
+            "the recording's samples are {}-bit {}, and the scorer takes 16-bit",
+            hello.bits_per_sample,
+            hello.codec.name()
+        ));
+    }
+    if hello.channel_source != ChannelSource::Described {
+        return Err("the recording carries no channel names".to_owned());
+    }
+    Ok(usize::from(hello.channels))
+}
+
+#[derive(Serialize)]
+struct Warmup {
+    chunks: u32,
+    first_chunk_end_frame: u64,
+    last_chunk_end_frame: u64,
+}
+
+#[derive(Serialize)]
+struct Score {
+    end_frame: u64,
+    score: f32,
+}
+
+#[derive(Serialize)]
+struct Fire {
+    score: f32,
+    wake_end_frame: u64,
+}
+
+#[derive(Serialize)]
+struct Reset {
+    reason: &'static str,
+    at_frame: u64,
+    resume_frame: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<LossCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    samples: Option<Option<u64>>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    chunks_scored: u64,
+    fires: u64,
+    max_score: Option<f32>,
+    max_score_end_frame: Option<u64>,
+    samples_clipped: u64,
+    tail: &'static str,
+}
+
+/// One channel's scoring, and the lines it prints.
+struct Scorer<W: Write> {
+    models: OwwModels,
+    threshold: f32,
+    /// The factor every sample is multiplied by; `None` leaves them as
+    /// recorded.
+    gain: Option<f64>,
+    out: W,
+    /// The hello's channel count.
+    channels: usize,
+    /// The index of the channel scored.
+    channel: usize,
+    /// Started by the first audio, or by a loss before it.
+    stream: Option<OwwStream>,
+    /// The frame the stream expects next.
+    next_frame: u64,
+    /// Unscored chunks since the last start or reset, not yet printed.
+    warmup: Option<UnscoredRun>,
+    chunks_scored: u64,
+    fires: u64,
+    /// The highest score and its chunk's end.
+    max: Option<(f32, u64)>,
+    samples_clipped: u64,
+}
+
+impl<W: Write> Scorer<W> {
+    fn line(&mut self, event: &str, fields: &impl Serialize) -> Result<(), String> {
+        let line = event_lines::format_line_at(event_lines::now_ms(), event, fields);
+        writeln!(self.out, "{line}").map_err(|e| format!("writing stdout: {e}"))
+    }
+
+    fn print_warmup(&mut self) -> Result<(), String> {
+        match self.warmup.take() {
+            Some(run) => self.line(
+                "warmup",
+                &Warmup {
+                    chunks: run.chunks,
+                    first_chunk_end_frame: run.first_chunk_end,
+                    last_chunk_end_frame: run.last_chunk_end,
+                },
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// Start the scorer over at `reset.resume_frame`, and say so.
+    fn reset(&mut self, reset: Reset) -> Result<(), String> {
+        self.print_warmup()?;
+        self.line("reset", &reset)?;
+        match &mut self.stream {
+            Some(stream) => stream.reset(reset.resume_frame),
+            None => self.stream = Some(OwwStream::new(reset.resume_frame)),
+        }
+        self.next_frame = reset.resume_frame;
+        Ok(())
+    }
+
+    fn audio(&mut self, audio: &AudioStep) -> Result<(), String> {
+        let (channels, channel) = (self.channels, self.channel);
+        match self.stream {
+            None => {
+                self.stream = Some(OwwStream::new(audio.first_frame));
+                self.next_frame = audio.first_frame;
+            }
+            Some(_) if audio.first_frame != self.next_frame => {
+                let reason = audio.jump.map_or("index", |jump| jump.kind.name());
+                self.reset(Reset {
+                    reason,
+                    at_frame: self.next_frame,
+                    resume_frame: audio.first_frame,
+                    cause: None,
+                    samples: None,
+                })?;
+            }
+            Some(_) => {}
+        }
+        let pcm: Vec<i16> = audio
+            .pcm
+            .chunks_exact(2 * channels)
+            .map(|frame| {
+                let at = 2 * channel;
+                let sample = i16::from_le_bytes([frame[at], frame[at + 1]]);
+                match self.gain {
+                    Some(factor) => gained(sample, factor, &mut self.samples_clipped),
+                    None => sample,
+                }
+            })
+            .collect();
+        // The walker refuses audio whose end overflows.
+        self.next_frame = audio.first_frame + audio.frames;
+        let stream = self.stream.as_mut().expect("started above");
+        let report = stream
+            .push(&mut self.models, &pcm)
+            .map_err(|e| format!("scoring: {e}"))?;
+        self.report(report)
+    }
+
+    fn report(&mut self, report: PushReport) -> Result<(), String> {
+        if let Some(run) = report.unscored {
+            self.warmup = Some(match self.warmup {
+                Some(before) => UnscoredRun {
+                    chunks: before.chunks + run.chunks,
+                    first_chunk_end: before.first_chunk_end,
+                    last_chunk_end: run.last_chunk_end,
+                },
+                None => run,
+            });
+        }
+        for chunk in report.scored {
+            self.print_warmup()?;
+            self.line(
+                "score",
+                &Score {
+                    end_frame: chunk.end_sample,
+                    score: chunk.score,
+                },
+            )?;
+            self.chunks_scored += 1;
+            if self.max.is_none_or(|(max, _)| chunk.score > max) {
+                self.max = Some((chunk.score, chunk.end_sample));
+            }
+            let stream = self.stream.as_mut().expect("a stream scored");
+            if let Some(fire) = stream.arm(&chunk, self.threshold) {
+                self.fires += 1;
+                self.line(
+                    "fire",
+                    &Fire {
+                        score: fire.score,
+                        wake_end_frame: fire.wake_end_sample,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, tail: &'static str) -> Result<(), String> {
+        self.print_warmup()?;
+        let summary = Summary {
+            chunks_scored: self.chunks_scored,
+            fires: self.fires,
+            max_score: self.max.map(|(score, _)| score),
+            max_score_end_frame: self.max.map(|(_, end)| end),
+            samples_clipped: self.samples_clipped,
+            tail,
+        };
+        self.line("summary", &summary)?;
+        self.out.flush().map_err(|e| format!("writing stdout: {e}"))
+    }
+}
+
+/// `sample` times `factor`, rounded to nearest and saturated to the 16-bit
+/// range; a sample that had to be saturated is counted in `clipped`.
+fn gained(sample: i16, factor: f64, clipped: &mut u64) -> i16 {
+    let scaled = (f64::from(sample) * factor).round();
+    if scaled > f64::from(i16::MAX) {
+        *clipped += 1;
+        i16::MAX
+    } else if scaled < f64::from(i16::MIN) {
+        *clipped += 1;
+        i16::MIN
+    } else {
+        scaled as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::path::{Path, PathBuf};
+
+    use frame_log::capture_stream::{Block, End, Event, Gap, Granted, Recording, SampleFormat};
+    use frame_log::{
+        BuildSource, Device, DeviceControl, HostMicros, LogMeta, WriterBuild, WriterInfo,
+    };
+    use frame_log_file::LogFile;
+    use serde_json::Value;
+    use wire_frames::wide::{StreamEndReason, WideFrame, encode_wide};
+    use wire_frames::wire::{AUDIO_PROTOCOL_VERSION, SegmentStart};
+
+    /// Frames per block, as a 20 ms read at 16 kHz.
+    const PERIOD: usize = 320;
+    const CHUNK: u64 = 1_280;
+    /// The recordings' first frame: not 0, so a position counted from the
+    /// stream's start instead of the recording's shows.
+    const START: u64 = 48_000;
+    /// Silence ahead of the phrase in the `reference` channel.
+    const LEAD: usize = 32_000;
+    /// Silence after it.
+    const TAIL: usize = 16_000;
+    /// Where, after the stream's start, the phrase's first fire at 0.5 lands.
+    const FIRE_AFTER_START: u64 = 46_080;
+
+    fn wake_phrase() -> Vec<i16> {
+        let path = std::env::var("WAKE_PHRASE_WAV").expect("set by the test target");
+        let mut reader = hound::WavReader::open(path).unwrap();
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.spec().sample_rate, OWW_SAMPLE_RATE_HZ);
+        reader.samples::<i16>().map(Result::unwrap).collect()
+    }
+
+    /// The `reference` channel: the phrase between silences. `mic0` is
+    /// silence of the same length.
+    fn reference() -> Vec<i16> {
+        let mut pcm = vec![0; LEAD];
+        pcm.extend(wake_phrase());
+        pcm.extend(vec![0; TAIL]);
+        pcm
+    }
+
+    fn recording(rate_hz: u32, sample_format: SampleFormat) -> Recording {
+        let period = rate_hz / 50;
+        Recording {
+            record_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pod_id: "bench".to_owned(),
+            writer: WriterInfo {
+                program: "test".to_owned(),
+                build: WriterBuild {
+                    commit: "c".repeat(40),
+                    dirty: None,
+                    source: BuildSource::Caller,
+                },
+            },
+            device: Device {
+                selector: "null".to_owned(),
+                card_index: 0,
+                card_name: "null".to_owned(),
+                card_long_name: "null".to_owned(),
+                pcm: "null".to_owned(),
+                usb_id: None,
+                usb: None,
+            },
+            granted: Granted {
+                rate_hz,
+                channels: 2,
+                sample_format,
+                period_frames: period,
+                buffer_frames: 16 * period,
+            },
+            layout: vec!["reference".to_owned(), "mic0".to_owned()],
+            device_control: DeviceControl { performed: false },
+        }
+    }
+
+    enum Item {
+        /// Blocks of `PERIOD` frames from `first_frame`: `reference()` from
+        /// frame `from` on, `frames` long, beside silence.
+        Audio {
+            first_frame: u64,
+            from: usize,
+            frames: usize,
+        },
+        Loss {
+            at_frame: u64,
+            frames: Option<u64>,
+        },
+    }
+
+    /// A 16 kHz, 16-bit recording of `items` in a file, ended as stopped.
+    fn write_log(items: &[Item]) -> (tempfile::TempDir, PathBuf) {
+        let reference = reference();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.framelog");
+        let mut w = recording(16_000, SampleFormat::S16Le)
+            .open(
+                LogFile(File::create_new(&path).unwrap()),
+                1_000_000,
+                HostMicros(5_000_000),
+            )
+            .unwrap();
+        for item in items {
+            match *item {
+                Item::Audio {
+                    first_frame,
+                    from,
+                    frames,
+                } => {
+                    let channel = &reference[from..from + frames];
+                    for (i, run) in channel.chunks(PERIOD).enumerate() {
+                        let pcm = run
+                            .iter()
+                            .flat_map(|s| s.to_le_bytes().into_iter().chain([0, 0]))
+                            .collect();
+                        w.block(Block {
+                            mono_us: 1_020_000,
+                            wall_us: HostMicros(5_020_000),
+                            first_frame: first_frame + (i * PERIOD) as u64,
+                            backlog_frames: 0,
+                            pcm,
+                        })
+                        .unwrap();
+                    }
+                }
+                Item::Loss { at_frame, frames } => w
+                    .event(
+                        1_020_000,
+                        Event::Gap(Gap {
+                            cause: if frames.is_some() {
+                                LossCause::WriterBacklog
+                            } else {
+                                LossCause::Overrun
+                            },
+                            at_frame,
+                            frames,
+                            wall_us: HostMicros(5_020_000),
+                            detail: "lost".to_owned(),
+                        }),
+                    )
+                    .unwrap(),
+            }
+        }
+        let at_frame = w.position();
+        w.event(
+            1_020_100,
+            Event::End(End {
+                reason: StreamEndReason::Stopped,
+                at_frame,
+                wall_us: HostMicros(5_020_100),
+                detail: "told to stop".to_owned(),
+            }),
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    /// The whole `reference()` as one stretch of audio from `START`.
+    fn whole() -> (tempfile::TempDir, PathBuf) {
+        write_log(&[Item::Audio {
+            first_frame: START,
+            from: 0,
+            frames: reference().len(),
+        }])
+    }
+
+    struct Ran {
+        code: u8,
+        out: String,
+        err: String,
+    }
+
+    fn wake_score(args: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
+        let args: Vec<OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&args, &mut out, &mut err);
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// The run's lines, asserting it exited 0 and ended with a summary.
+    fn lines_of(log: &Path, extra: &[&str]) -> Vec<Value> {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"--log", &log];
+        for a in extra {
+            args.push(a);
+        }
+        let ran = wake_score(&args);
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        assert!(ran.err.is_empty(), "{}", ran.err);
+        let lines: Vec<Value> = ran
+            .out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.last().unwrap()["event"], "summary", "{}", ran.out);
+        lines
+    }
+
+    fn events<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
+        lines.iter().filter(|l| l["event"] == event).collect()
+    }
+
+    fn frame(v: &Value) -> u64 {
+        v.as_u64().unwrap()
+    }
+
+    #[test]
+    fn a_run_that_fires() {
+        let (_dir, log) = whole();
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        assert_eq!(lines[0]["event"], "warmup");
+        assert_eq!(lines[0]["chunks"], 5);
+        assert_eq!(frame(&lines[0]["first_chunk_end_frame"]), START + CHUNK);
+        assert_eq!(frame(&lines[0]["last_chunk_end_frame"]), START + 5 * CHUNK);
+        assert_eq!(events(&lines, "warmup").len(), 1);
+
+        let scores = events(&lines, "score");
+        let chunks = reference().len() as u64 / CHUNK;
+        assert_eq!(scores.len() as u64, chunks - 5);
+        for (i, s) in scores.iter().enumerate() {
+            assert_eq!(frame(&s["end_frame"]), START + (i as u64 + 6) * CHUNK);
+        }
+
+        let fires = events(&lines, "fire");
+        assert_eq!(fires.len(), 1, "{lines:?}");
+        let wake_end = frame(&fires[0]["wake_end_frame"]);
+        assert_eq!(wake_end, START + FIRE_AFTER_START);
+        let at = lines.iter().position(|l| l["event"] == "fire").unwrap();
+        assert_eq!(lines[at - 1]["event"], "score");
+        assert_eq!(frame(&lines[at - 1]["end_frame"]), wake_end + CHUNK);
+        assert_eq!(lines[at - 1]["score"], fires[0]["score"]);
+
+        let summary = lines.last().unwrap();
+        assert_eq!(summary["chunks_scored"], scores.len());
+        assert_eq!(summary["fires"], 1);
+        let max = scores
+            .iter()
+            .max_by(|a, b| {
+                a["score"]
+                    .as_f64()
+                    .unwrap()
+                    .total_cmp(&b["score"].as_f64().unwrap())
+            })
+            .unwrap();
+        assert_eq!(summary["max_score"], max["score"]);
+        assert_eq!(summary["max_score_end_frame"], max["end_frame"]);
+        assert!(summary["max_score"].as_f64().unwrap() > 0.5);
+        assert_eq!(summary["samples_clipped"], 0);
+        assert_eq!(summary["tail"], "ended");
+    }
+
+    #[test]
+    fn a_channel_that_does_not_fire() {
+        let (_dir, log) = whole();
+        let lines = lines_of(&log, &["--channel", "mic0", "--threshold", "0.5"]);
+        let scores = events(&lines, "score");
+        assert_eq!(scores.len() as u64, reference().len() as u64 / CHUNK - 5);
+        assert!(events(&lines, "fire").is_empty());
+        let summary = lines.last().unwrap();
+        assert_eq!(summary["fires"], 0);
+        assert!(summary["max_score"].as_f64().unwrap() < 0.5);
+    }
+
+    /// The lines of a reset at `at`, resumed at `resume`, are a `reset` line
+    /// followed by a fresh warm-up; every score before it ends by `at`, and
+    /// every score after it is a whole number of chunks past `resume`.
+    fn assert_resets(lines: &[Value], at: u64, resume: u64) -> Value {
+        let resets = events(lines, "reset");
+        assert_eq!(resets.len(), 1, "{lines:?}");
+        let reset = resets[0].clone();
+        assert_eq!(frame(&reset["at_frame"]), at);
+        assert_eq!(frame(&reset["resume_frame"]), resume);
+        let warmups = events(lines, "warmup");
+        assert_eq!(warmups.len(), 2, "{lines:?}");
+        assert_eq!(warmups[1]["chunks"], 5);
+        assert_eq!(frame(&warmups[1]["first_chunk_end_frame"]), resume + CHUNK);
+        let i = lines.iter().position(|l| l["event"] == "reset").unwrap();
+        assert_eq!(lines[i + 1]["event"], "warmup");
+        for s in events(&lines[..i], "score") {
+            assert!(frame(&s["end_frame"]) <= at, "{s} ends past the reset");
+        }
+        let after: Vec<u64> = events(&lines[i..], "score")
+            .iter()
+            .map(|s| frame(&s["end_frame"]))
+            .collect();
+        assert!(!after.is_empty());
+        for end in after {
+            assert!(
+                end > resume && (end - resume).is_multiple_of(CHUNK),
+                "{end}"
+            );
+        }
+        reset
+    }
+
+    #[test]
+    fn a_loss_resets() {
+        let cut = 20_000;
+        let at = START + cut as u64;
+        let (_dir, log) = write_log(&[
+            Item::Audio {
+                first_frame: START,
+                from: 0,
+                frames: cut,
+            },
+            Item::Loss {
+                at_frame: at,
+                frames: None,
+            },
+            Item::Audio {
+                first_frame: at,
+                from: cut,
+                frames: reference().len() - cut,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        let reset = assert_resets(&lines, at, at);
+        assert_eq!(reset["reason"], "loss");
+        assert_eq!(reset["cause"], "overrun");
+        assert_eq!(reset["samples"], Value::Null);
+    }
+
+    #[test]
+    fn a_measured_loss_resumes_after_the_samples_lost() {
+        let cut = 20_000;
+        let lost = 5_000;
+        let at = START + cut as u64;
+        let (_dir, log) = write_log(&[
+            Item::Audio {
+                first_frame: START,
+                from: 0,
+                frames: cut,
+            },
+            Item::Loss {
+                at_frame: at,
+                frames: Some(lost),
+            },
+            Item::Audio {
+                first_frame: at + lost,
+                from: cut + lost as usize,
+                frames: reference().len() - cut - lost as usize,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        let reset = assert_resets(&lines, at, at + lost);
+        assert_eq!(reset["reason"], "loss");
+        assert_eq!(reset["cause"], "writer_backlog");
+        assert_eq!(reset["samples"], lost);
+    }
+
+    #[test]
+    fn a_jump_resets() {
+        let cut = 20_000;
+        let skip = 10_000;
+        let at = START + cut as u64;
+        let (_dir, log) = write_log(&[
+            Item::Audio {
+                first_frame: START,
+                from: 0,
+                frames: cut,
+            },
+            Item::Audio {
+                first_frame: at + skip,
+                from: cut + skip as usize,
+                frames: reference().len() - cut - skip as usize,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        let reset = assert_resets(&lines, at, at + skip);
+        assert_eq!(reset["reason"], "gap");
+        assert!(reset.get("cause").is_none() && reset.get("samples").is_none());
+    }
+
+    #[test]
+    fn a_backwards_jump_resets_as_an_overlap() {
+        let cut = 20_000;
+        let back = 5_000;
+        let at = START + cut as u64;
+        let (_dir, log) = write_log(&[
+            Item::Audio {
+                first_frame: START,
+                from: 0,
+                frames: cut,
+            },
+            Item::Audio {
+                first_frame: at - back,
+                from: cut - back as usize,
+                frames: reference().len() - cut + back as usize,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        let reset = assert_resets(&lines, at, at - back);
+        assert_eq!(reset["reason"], "overlap");
+        assert!(reset.get("cause").is_none() && reset.get("samples").is_none());
+    }
+
+    /// After a loss of unknown length the log opens a new segment wherever the
+    /// next audio starts, so the log reports no jump: a second reset, `index`,
+    /// follows the loss's.
+    #[test]
+    fn audio_resuming_away_from_a_loss_resets_by_index() {
+        let cut = 20_000;
+        let skip = 10_000;
+        let at = START + cut as u64;
+        let (_dir, log) = write_log(&[
+            Item::Audio {
+                first_frame: START,
+                from: 0,
+                frames: cut,
+            },
+            Item::Loss {
+                at_frame: at,
+                frames: None,
+            },
+            Item::Audio {
+                first_frame: at + skip,
+                from: cut + skip as usize,
+                frames: reference().len() - cut - skip as usize,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        let resets = events(&lines, "reset");
+        assert_eq!(resets.len(), 2, "{lines:?}");
+        assert_eq!(resets[0]["reason"], "loss");
+        assert_eq!(frame(&resets[0]["at_frame"]), at);
+        assert_eq!(frame(&resets[0]["resume_frame"]), at);
+        assert_eq!(resets[1]["reason"], "index");
+        assert_eq!(frame(&resets[1]["at_frame"]), at);
+        assert_eq!(frame(&resets[1]["resume_frame"]), at + skip);
+        assert!(resets[1].get("cause").is_none() && resets[1].get("samples").is_none());
+        let i = lines.iter().position(|l| l["event"] == "reset").unwrap();
+        assert_eq!(lines[i + 1]["event"], "reset");
+        assert_eq!(lines[i + 2]["event"], "warmup");
+        assert_eq!(
+            frame(&lines[i + 2]["first_chunk_end_frame"]),
+            at + skip + CHUNK
+        );
+        assert_eq!(events(&lines, "warmup").len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn a_loss_before_any_audio_starts_the_stream_where_the_audio_resumes() {
+        let lost = 1_000;
+        let (_dir, log) = write_log(&[
+            Item::Loss {
+                at_frame: START,
+                frames: Some(lost),
+            },
+            Item::Audio {
+                first_frame: START + lost,
+                from: lost as usize,
+                frames: reference().len() - lost as usize,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        assert_eq!(lines[0]["event"], "reset", "{lines:?}");
+        assert_eq!(lines[0]["reason"], "loss");
+        assert_eq!(frame(&lines[0]["at_frame"]), START);
+        assert_eq!(frame(&lines[0]["resume_frame"]), START + lost);
+        assert_eq!(lines[1]["event"], "warmup");
+        assert_eq!(lines[1]["chunks"], 5);
+        assert_eq!(
+            frame(&lines[1]["first_chunk_end_frame"]),
+            START + lost + CHUNK
+        );
+        assert_eq!(events(&lines, "reset").len(), 1);
+        assert_eq!(events(&lines, "warmup").len(), 1);
+        assert_eq!(
+            frame(&events(&lines, "score")[0]["end_frame"]),
+            START + lost + 6 * CHUNK
+        );
+    }
+
+    #[test]
+    fn a_loss_inside_the_warmup_prints_the_warmup_so_far_before_the_reset() {
+        let cut = 3 * CHUNK as usize + 100;
+        let at = START + cut as u64;
+        let (_dir, log) = write_log(&[
+            Item::Audio {
+                first_frame: START,
+                from: 0,
+                frames: cut,
+            },
+            Item::Loss {
+                at_frame: at,
+                frames: None,
+            },
+            Item::Audio {
+                first_frame: at,
+                from: cut,
+                frames: reference().len() - cut,
+            },
+        ]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        assert_eq!(lines[0]["event"], "warmup", "{lines:?}");
+        assert_eq!(lines[0]["chunks"], 3);
+        assert_eq!(frame(&lines[0]["first_chunk_end_frame"]), START + CHUNK);
+        assert_eq!(frame(&lines[0]["last_chunk_end_frame"]), START + 3 * CHUNK);
+        assert_eq!(lines[1]["event"], "reset");
+        assert_eq!(lines[2]["event"], "warmup");
+        assert_eq!(frame(&lines[2]["last_chunk_end_frame"]), at + 5 * CHUNK);
+        assert_resets(&lines, at, at);
+    }
+
+    #[test]
+    fn a_recording_shorter_than_the_warmup_scores_nothing() {
+        let (_dir, log) = write_log(&[Item::Audio {
+            first_frame: START,
+            from: 0,
+            frames: 3_000,
+        }]);
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["event"], "warmup");
+        assert_eq!(lines[0]["chunks"], 2);
+        let summary = &lines[1];
+        assert_eq!(summary["chunks_scored"], 0);
+        assert_eq!(summary["max_score"], Value::Null);
+        assert_eq!(summary["max_score_end_frame"], Value::Null);
+    }
+
+    #[test]
+    fn a_torn_log_still_exits_0() {
+        let (_dir, log) = whole();
+        let bytes = fs::read(&log).unwrap();
+        fs::write(&log, &bytes[..bytes.len() - 3]).unwrap();
+        let lines = lines_of(&log, &["--channel", "reference", "--threshold", "0.5"]);
+        assert_eq!(lines.last().unwrap()["tail"], "torn");
+        assert_eq!(events(&lines, "fire").len(), 1);
+    }
+
+    /// Refused with exit 1, nothing on stdout; the reason on stderr.
+    fn refused(log: &Path, channel: &str) -> String {
+        let ran = wake_score(&[
+            &"--log",
+            &log,
+            &"--channel",
+            &channel,
+            &"--threshold",
+            &"0.5",
+        ]);
+        assert_eq!(ran.code, 1, "{}", ran.err);
+        assert!(ran.out.is_empty(), "{}", ran.out);
+        assert!(ran.err.starts_with("wake_score: "), "{}", ran.err);
+        ran.err
+    }
+
+    #[test]
+    fn a_channel_the_recording_does_not_have_is_refused() {
+        let (_dir, log) = whole();
+        let err = refused(&log, "beam0");
+        assert_eq!(
+            err,
+            "wake_score: the recording has no channel \"beam0\"; it has reference, mic0\n"
+        );
+    }
+
+    /// One period of silence in a recording at `rate_hz` in `format`.
+    fn other_format(rate_hz: u32, format: SampleFormat) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.framelog");
+        let rec = recording(rate_hz, format);
+        let bytes = rec.granted.frame_bytes() * rec.granted.period_frames as usize;
+        let mut w = rec
+            .open(
+                LogFile(File::create_new(&path).unwrap()),
+                1_000_000,
+                HostMicros(5_000_000),
+            )
+            .unwrap();
+        w.block(Block {
+            mono_us: 1_020_000,
+            wall_us: HostMicros(5_020_000),
+            first_frame: 0,
+            backlog_frames: 0,
+            pcm: vec![0; bytes],
+        })
+        .unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_recording_at_another_rate_is_refused() {
+        let (_dir, log) = other_format(48_000, SampleFormat::S16Le);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the recording is at 48000 Hz, and the scorer takes 16000\n"
+        );
+    }
+
+    #[test]
+    fn a_recording_in_32_bit_samples_is_refused() {
+        let (_dir, log) = other_format(16_000, SampleFormat::S32Le);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the recording's samples are 32-bit s32_le, and the scorer takes 16-bit\n"
+        );
+    }
+
+    /// A log of a header and `frames`.
+    fn hand_made(frames: &[WideFrame]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hand.framelog");
+        let mut bytes = Vec::new();
+        frame_log::write_header(
+            &mut bytes,
+            &LogMeta {
+                build_id: "b".to_owned(),
+                created_epoch_us: HostMicros(0),
+                conn_seq: 0,
+                rolled_from: None,
+                capture: None,
+            },
+        )
+        .unwrap();
+        for frame in frames {
+            let mut encoded = vec![0; 256];
+            let n = encode_wide(frame, &mut encoded).unwrap();
+            frame_log::write_record(&mut bytes, HostMicros(0), &encoded[..n]).unwrap();
+        }
+        fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    /// A 16 kHz, 16-bit, one-channel hello of `version` from `source`.
+    fn hello(version: u8, source: ChannelSource) -> WideFrame {
+        WideFrame::Hello(Hello {
+            version,
+            pod_id: "bench".try_into().unwrap(),
+            sample_rate_hz: 16_000,
+            bits_per_sample: 16,
+            channels: 1,
+            codec: Codec::S16Le,
+            channel_source: source,
+        })
+    }
+
+    fn segment_start() -> WideFrame {
+        WideFrame::SegmentStart(SegmentStart {
+            segment_id: 0,
+            base_sample_index: 0,
+            base_device_ts_us: 0,
+            preroll_samples: 0,
+        })
+    }
+
+    #[test]
+    fn a_recording_whose_channels_are_not_named_is_refused() {
+        let (_dir, log) = hand_made(&[hello(AUDIO_PROTOCOL_VERSION, ChannelSource::AsrBeam)]);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the recording carries no channel names\n"
+        );
+    }
+
+    #[test]
+    fn a_log_with_no_hello_is_refused() {
+        let (_dir, log) = hand_made(&[segment_start()]);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the log has no hello: the log is corrupt at byte 58 \
+             (first frame is not a hello)\n"
+        );
+    }
+
+    #[test]
+    fn a_hello_the_walker_refuses_is_refused_with_its_reason() {
+        let version = AUDIO_PROTOCOL_VERSION + 1;
+        let (_dir, log) = hand_made(&[hello(version, ChannelSource::Described)]);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the log has no hello: the log is corrupt at byte 58 \
+             (hello version 5 outside 3..=4)\n"
+        );
+    }
+
+    #[test]
+    fn a_log_that_ends_before_its_channels_are_named_is_refused() {
+        let described = || hello(AUDIO_PROTOCOL_VERSION, ChannelSource::Described);
+        let (_dir, log) = hand_made(&[described()]);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the log ends before its channels are named: the log is unterminated \
+             at byte 84 (end of file on a record boundary with no end frame)\n"
+        );
+        let (_dir, log) = hand_made(&[described(), segment_start()]);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the log ends before its channels are named: the log is corrupt at \
+             byte 84 (described channels with no describe after the hello)\n"
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_no_log_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.framelog");
+        assert!(refused(&missing, "mic0").starts_with("wake_score: opening "));
+        let garbage = dir.path().join("garbage.framelog");
+        fs::write(&garbage, b"not a frame log").unwrap();
+        assert!(refused(&garbage, "mic0").starts_with("wake_score: opening "));
+    }
+
+    /// The lines with their wall-clock stamps taken out.
+    fn unstamped(mut lines: Vec<Value>) -> Vec<Value> {
+        for l in &mut lines {
+            l.as_object_mut().unwrap().remove("ts_ms");
+        }
+        lines
+    }
+
+    #[test]
+    fn a_gain_that_clips_counts_the_samples_it_clipped() {
+        let (_dir, log) = whole();
+        let base = ["--channel", "reference", "--threshold", "0.5"];
+        let lines = lines_of(&log, &[&base[..], &["--gain-db", "20"]].concat());
+        // 20 dB is a factor of exactly 10.
+        let want = wake_phrase()
+            .iter()
+            .filter(|&&s| !(-32_768..=32_767).contains(&(i32::from(s) * 10)))
+            .count();
+        assert!(want > 0);
+        assert_eq!(lines.last().unwrap()["samples_clipped"], want);
+
+        let absent = unstamped(lines_of(&log, &base));
+        let zero = unstamped(lines_of(&log, &[&base[..], &["--gain-db", "0"]].concat()));
+        assert_eq!(absent.last().unwrap()["samples_clipped"], 0);
+        assert_eq!(absent, zero);
+    }
+
+    #[test]
+    fn a_command_line_it_does_not_understand_exits_2() {
+        for line in [
+            "",
+            "--log a --channel mic0",
+            "--log a --log b --channel mic0 --threshold 0.5",
+            "--log a --channel mic0 --threshold 0.5 --verbose",
+            "--log a --channel mic0 --threshold 1.5",
+            "--log a --channel mic0 --threshold half",
+            "--log a --channel mic0 --threshold 0.5 --gain-db inf",
+        ] {
+            let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let args: Vec<&dyn AsRef<std::ffi::OsStr>> = words
+                .iter()
+                .map(|w| w as &dyn AsRef<std::ffi::OsStr>)
+                .collect();
+            let ran = wake_score(&args);
+            assert_eq!(ran.code, 2, "{line}");
+            assert!(ran.out.is_empty(), "{line}");
+            assert!(ran.err.starts_with("wake_score: "), "{line}: {}", ran.err);
+            assert!(
+                ran.err.ends_with(&format!("\n{}\n", cli::USAGE)),
+                "{line}: {}",
+                ran.err
+            );
+        }
+    }
+}

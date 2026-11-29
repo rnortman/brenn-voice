@@ -31,10 +31,14 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-# A real recording, for the tests of //sansio/wav_frames.
+# A real recording, for the tests of other packages.
 exports_files(
     ["testdata/wake-phrase.wav"],
-    visibility = ["//sansio/wav_frames:__pkg__"],
+    visibility = [
+        "//process/wake_score:__pkg__",
+        "//sansio/openwakeword:__pkg__",
+        "//sansio/wav_frames:__pkg__",
+    ],
 )
 
 onnxruntime_rust_test(

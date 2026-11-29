@@ -17,3 +17,6 @@ sha256: `cef5108f4acbfea5654519daba9c5546468222c40a9669e91bc8b4551587b017`
 The test `speech_scores_high_enough_to_onset` in `//sansio/silero_vad` embeds
 it and asserts that the model scores it as speech for a run of consecutive
 chunks.
+
+The tests of `//sansio/openwakeword` and the score-capture recipe in
+`sansio/openwakeword/testdata/` use this file too.

@@ -40,7 +40,8 @@ it is a step towards.
   front-end code: buffers are supplied by the caller, no threads, no async
   runtime, no allocation per block. Code that needs a model runtime does not
   meet the test; it lives in its own library behind a seam and is never a
-  dependency of a front-end library. `//sansio/silero_vad` is such a library.
+  dependency of a front-end library. `//sansio/silero_vad` and
+  `//sansio/openwakeword` are such libraries.
 - **The cut between device and host is not fixed.** Where capture runs and
   where processing runs is undecided, and the split into sans-I/O and I/O
   libraries exists to keep it open. Each stage is usable on its own. A stage
@@ -116,7 +117,10 @@ runs `cargo`.
   links it is declared with `onnxruntime_rust_test`
   (`//third_party/onnxruntime:defs.bzl`), which supplies a pinned C++ runtime.
   `ort`'s API feature, the archive's version and the C++ runtime package move
-  together.
+  together. openWakeWord's three graphs are fetched by checksum as
+  repositories declared in `MODULE.bazel` and are never committed; their
+  licence is stated in `sansio/openwakeword/README.md`. A target takes them
+  from `//sansio/openwakeword`'s filegroups.
 - Crates: one hub, `brenn_voice_crates`, pinned by
   `third_party/crates/Cargo.lock` and `third_party/crates/cargo-bazel-lock.json`.
   Every `crate.spec` and `crate.annotation` carries `repositories`: without it

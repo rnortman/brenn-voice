@@ -1,0 +1,65 @@
+"""wake_score runs the openWakeWord scorer over one channel of a recorded
+frame log and prints every score, every fire and every reset as event lines on
+stdout.
+
+A process: it wires //io/frame_log_file, //sansio/frame_log,
+//sansio/openwakeword and //io/event_lines together and owns the command line.
+It embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see
+//sansio/openwakeword's README.md): the built binary carries them. Started
+with `bazel run //process/wake_score -- <args>` or from bazel-bin.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_binary(
+    name = "wake_score",
+    srcs = [
+        "src/cli.rs",
+        "src/main.rs",
+    ],
+    compile_data = [
+        "//sansio/openwakeword:embedding_model",
+        "//sansio/openwakeword:hey_jarvis",
+        "//sansio/openwakeword:melspectrogram",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
+        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
+        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//io/frame_log_file",
+        "//sansio/frame_log",
+        "//sansio/openwakeword",
+        "//sansio/wire_frames",
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "wake_score_test",
+    size = "small",
+    crate = ":wake_score",
+    data = ["//sansio/silero_vad:testdata/wake-phrase.wav"],
+    env = {
+        "WAKE_PHRASE_WAV": "$(rootpath //sansio/silero_vad:testdata/wake-phrase.wav)",
+    },
+    deps = [
+        "@brenn_voice_crates//:hound",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_score",
+        ":wake_score_test",
+    ],
+)

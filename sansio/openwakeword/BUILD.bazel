@@ -1,0 +1,89 @@
+"""openWakeWord: a wake score per 1280-sample chunk of 16 kHz audio.
+
+A sans-I/O library: it is given its three graphs as bytes and audio as
+samples, and opens nothing. It needs a model runtime, ONNX Runtime, so it is
+not front-end code and no front-end library depends on it.
+
+Every library that depends on ort lists //third_party/onnxruntime in its
+link_deps, and every test that links it is an onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "openwakeword",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    link_deps = ["//third_party/onnxruntime"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@brenn_voice_crates//:ort",
+        "@brenn_voice_crates//:thiserror",
+    ],
+)
+
+# openWakeWord's three graphs, fetched from upstream by checksum, for a
+# consumer to take as data or compile_data. They are under CC BY-NC-SA 4.0;
+# see README.md.
+filegroup(
+    name = "melspectrogram",
+    srcs = ["@openwakeword_melspectrogram//file"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "embedding_model",
+    srcs = ["@openwakeword_embedding_model//file"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "hey_jarvis",
+    srcs = ["@openwakeword_hey_jarvis//file"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "models",
+    srcs = [
+        ":embedding_model",
+        ":hey_jarvis",
+        ":melspectrogram",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+onnxruntime_rust_test(
+    name = "openwakeword_test",
+    size = "small",
+    crate = ":openwakeword",
+    data = [
+        ":embedding_model",
+        ":hey_jarvis",
+        ":melspectrogram",
+        "//sansio/silero_vad:testdata/wake-phrase.wav",
+    ],
+    env = {
+        "OWW_EMBEDDING_MODEL": "$(rootpath :embedding_model)",
+        "OWW_HEY_JARVIS": "$(rootpath :hey_jarvis)",
+        "OWW_MELSPECTROGRAM": "$(rootpath :melspectrogram)",
+        "WAKE_PHRASE_WAV": "$(rootpath //sansio/silero_vad:testdata/wake-phrase.wav)",
+    },
+    deps = [
+        "@brenn_voice_crates//:hound",
+        "@brenn_voice_crates//:sha2",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":openwakeword",
+        ":openwakeword_test",
+    ],
+)

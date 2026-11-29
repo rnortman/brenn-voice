@@ -145,6 +145,16 @@ pub enum Codec {
     S32Le,
 }
 
+impl Codec {
+    /// The codec's name, as serde writes it: `s16_le` or `s32_le`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::S16Le => "s16_le",
+            Codec::S32Le => "s32_le",
+        }
+    }
+}
+
 /// What a stream's channels carry, in interleave order.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -569,6 +579,16 @@ mod tests {
         let mut buf = [0u8; MAX_FRAME_BYTES + 2];
         let n = encode_frame(frame, &mut buf).expect("encode");
         decode_frame(&buf[..n]).expect("decode")
+    }
+
+    #[test]
+    fn a_codec_is_named_as_serde_writes_it() {
+        for codec in [Codec::S16Le, Codec::S32Le] {
+            assert_eq!(
+                serde_json::to_value(codec).unwrap(),
+                serde_json::Value::from(codec.name())
+            );
+        }
     }
 
     #[test]

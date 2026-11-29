@@ -1,6 +1,7 @@
 //! Test support: a capture stream that turns a script through the capture
-//! accounting, and a destination in memory that can hold its writes, refuse
-//! its header or report itself under the floor.
+//! accounting, a playback device that follows a script, and a destination in
+//! memory that can hold its writes, refuse its header or report itself under
+//! the floor.
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -10,15 +11,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use alsa_pcm::{
-    CaptureError, CaptureGranted, Captured, CardInfo, ClockPair, Opened, STALL_TIMEOUTS,
+    CaptureError, Captured, CardInfo, ClockPair, Opened, STALL_TIMEOUTS, StreamGranted,
     WAIT_TIMEOUT, clock_pair,
 };
 use audio_input::{CaptureAccounting, ChannelRole, LossCause, SampleFormat, StreamSpec, Waited};
+use audio_output::{Drained, FramesOut, PlaybackFault};
 use capture_recorder::Destination;
 use frame_log::capture_stream::{Recording, Truncate};
+use wav_frames::WavFrames;
 use xvf3800_usb::sysfs::UsbDevice;
 
 use crate::cli::{Args, RecordArgs};
+use crate::play::Loaded;
 use crate::recording;
 use crate::run::Stream;
 
@@ -116,7 +120,7 @@ pub fn scripted<'a>(
         opened: Opened {
             card: None,
             device: "scripted".to_owned(),
-            granted: CaptureGranted {
+            granted: StreamGranted {
                 rate_hz: RATE,
                 channels: roles.len() as u32,
                 format,
@@ -138,44 +142,7 @@ impl Scripted<'_> {
     /// The recording this process states for the stream, as for a card
     /// named `scripted` on a USB device at port `1-1`.
     pub fn recording(&self) -> Recording {
-        let g = &self.opened.granted;
-        let record = RecordArgs {
-            out: "scripted.flog".to_owned(),
-            pod_id: POD_ID.to_owned(),
-            build_commit: COMMIT.to_owned(),
-        };
-        let args = Args {
-            card: "scripted".to_owned(),
-            rate_hz: g.rate_hz,
-            format: g.format,
-            roles: self.accounting.spec().roles().to_vec(),
-            op_all: None,
-            record: Some(record.clone()),
-        };
-        let card = CardInfo {
-            index: 0,
-            name: "scripted".to_owned(),
-            long_name: "scripted at usb-1-1".to_owned(),
-        };
-        let usb = UsbDevice {
-            dir: PathBuf::from("/sys/bus/usb/devices/1-1"),
-            port: "1-1".to_owned(),
-            bus: 1,
-            address: 2,
-            vendor: 0x2886,
-            product: 0x0022,
-            bcd_device: 0x0203,
-            serial: None,
-        };
-        recording::recording(
-            &args,
-            &record,
-            &card,
-            &self.opened,
-            &usb,
-            RECORD_ID.to_owned(),
-        )
-        .expect("the scripted card's header is one the format states")
+        recording_for(&self.opened, self.accounting.spec().roles())
     }
 
     /// The bytes a block of `frames` frames at `first_frame` carries.
@@ -186,6 +153,43 @@ impl Scripted<'_> {
             .map(|i| (i % 251) as u8)
             .collect()
     }
+}
+
+/// The recording this process states for the stream `opened` of `roles`, as
+/// for a card named `scripted` on a USB device at port `1-1`.
+pub fn recording_for(opened: &Opened, roles: &[ChannelRole]) -> Recording {
+    let g = &opened.granted;
+    let record = RecordArgs {
+        out: "scripted.flog".to_owned(),
+        pod_id: POD_ID.to_owned(),
+        build_commit: COMMIT.to_owned(),
+    };
+    let args = Args {
+        card: "scripted".to_owned(),
+        rate_hz: g.rate_hz,
+        format: g.format,
+        roles: roles.to_vec(),
+        op_all: None,
+        record: Some(record.clone()),
+        play: None,
+    };
+    let card = CardInfo {
+        index: 0,
+        name: "scripted".to_owned(),
+        long_name: "scripted at usb-1-1".to_owned(),
+    };
+    let usb = UsbDevice {
+        dir: PathBuf::from("/sys/bus/usb/devices/1-1"),
+        port: "1-1".to_owned(),
+        bus: 1,
+        address: 2,
+        vendor: 0x2886,
+        product: 0x0022,
+        bcd_device: 0x0203,
+        serial: None,
+    };
+    recording::recording(&args, &record, &card, opened, &usb, RECORD_ID.to_owned())
+        .expect("the scripted card's header is one the format states")
 }
 
 impl<'s> Stream<'s> for Scripted<'_> {
@@ -274,6 +278,108 @@ impl<'s> Stream<'s> for Scripted<'_> {
     }
     fn gaps(&self) -> u64 {
         self.accounting.gaps()
+    }
+}
+
+/// What a [`FakeOut`] write does.
+#[derive(Debug, Clone, Copy)]
+pub enum OutWrite {
+    /// Take at most this many frames.
+    Take(usize),
+    /// Report a recovered underrun, taking nothing.
+    Underrun,
+    /// Die with a reason.
+    Fatal(&'static str),
+}
+
+/// A playback device that records what it was given and follows a script: a
+/// write takes what its script says, and everything offered once the script
+/// is spent; a drain answers its script, and `Idle` once it is spent.
+#[derive(Default)]
+pub struct FakeOut {
+    pub written: Vec<i16>,
+    pub writes: VecDeque<OutWrite>,
+    pub drains: VecDeque<Result<Drained, PlaybackFault>>,
+    pub stop_fails: bool,
+    pub write_calls: usize,
+    pub drain_calls: usize,
+    pub stops: usize,
+    /// Writes between a drain's start and the next `Idle` or stop: a caller
+    /// that broke the seam's contract.
+    pub written_while_draining: usize,
+    draining: bool,
+}
+
+impl FramesOut for FakeOut {
+    fn write_frames(&mut self, samples: &[i16]) -> Result<usize, PlaybackFault> {
+        self.write_calls += 1;
+        if self.draining {
+            self.written_while_draining += 1;
+        }
+        let offered = samples.len() / OUT_CHANNELS;
+        let taken = match self.writes.pop_front() {
+            None => offered,
+            Some(OutWrite::Take(n)) => n.min(offered),
+            Some(OutWrite::Underrun) => return Err(PlaybackFault::Underrun),
+            Some(OutWrite::Fatal(why)) => return Err(PlaybackFault::Fatal(why.to_owned())),
+        };
+        self.written
+            .extend_from_slice(&samples[..taken * OUT_CHANNELS]);
+        Ok(taken)
+    }
+
+    fn drain(&mut self) -> Result<Drained, PlaybackFault> {
+        self.drain_calls += 1;
+        self.draining = true;
+        let answer = self.drains.pop_front().unwrap_or(Ok(Drained::Idle));
+        if answer == Ok(Drained::Idle) {
+            self.draining = false;
+        }
+        answer
+    }
+
+    fn stop(&mut self) -> Result<(), PlaybackFault> {
+        self.stops += 1;
+        self.draining = false;
+        if self.stop_fails {
+            return Err(PlaybackFault::Fatal(
+                "scripted: the stream would not stop".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The channels a [`FakeOut`] plays.
+pub const OUT_CHANNELS: usize = 2;
+
+/// What a [`FakeOut`] states it opened: [`RATE`], two channels.
+pub fn fake_out_opened() -> Opened {
+    Opened {
+        card: None,
+        device: "scripted-out".to_owned(),
+        granted: StreamGranted {
+            rate_hz: RATE,
+            channels: OUT_CHANNELS as u32,
+            format: SampleFormat::S16Le,
+            period_frames: PERIOD,
+            buffer_frames: PERIOD * 4,
+        },
+    }
+}
+
+/// A file of `frames` frames to play at `starts`, in frames: each frame's
+/// two samples are its index, so a reordering or a lost run is visible.
+pub fn loaded(frames: usize, starts: Vec<u64>) -> Loaded {
+    let samples = (0..frames).flat_map(|i| [i as i16; OUT_CHANNELS]).collect();
+    Loaded {
+        path: "scripted.wav".to_owned(),
+        wav: WavFrames {
+            samples,
+            frames: frames as u64,
+            file_channels: 1,
+        },
+        starts,
     }
 }
 

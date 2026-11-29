@@ -6,15 +6,12 @@ use std::fmt;
 use std::time::Duration;
 
 use alsa::Direction;
-use alsa::pcm::Format;
-use audio_input::{
-    CaptureAccounting, Gap, InputBlock, Lateness, LossCause, SampleFormat, StreamSpec, Waited,
-};
+use audio_input::{CaptureAccounting, Gap, InputBlock, Lateness, LossCause, StreamSpec, Waited};
 
 use crate::capture::{ByteCapture, CaptureSource, Read, Wait};
 use crate::{
-    CardInfo, ClockPair, PcmError, PcmParams, SelectError, clock_pair, describe_supported,
-    enumerate_cards, granted, open_pcm, select_one,
+    CardInfo, ClockPair, Opened, PcmError, PcmParams, Refused, SelectError, StreamGranted,
+    alsa_format, card_named, clock_pair, demanded_period, open_exact,
 };
 
 /// How long one wait for a period lasts before the turn returns.
@@ -33,25 +30,6 @@ pub const BUFFER_PERIODS: u32 = 16;
 pub fn period_frames(rate_hz: u32) -> Option<u32> {
     let period = rate_hz / 50;
     (period > 0).then_some(period)
-}
-
-/// What a capture stream was granted, read back from the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CaptureGranted {
-    pub rate_hz: u32,
-    pub channels: u32,
-    pub format: SampleFormat,
-    pub period_frames: u32,
-    pub buffer_frames: u32,
-}
-
-/// What was opened: the card it was found as, when it was found by name, the
-/// device, and what the device granted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Opened {
-    pub card: Option<CardInfo>,
-    pub device: String,
-    pub granted: CaptureGranted,
 }
 
 /// What one turn of a capture stream came to.
@@ -119,6 +97,17 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
+impl From<Refused> for CaptureError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Enumerate(detail) => Self::Enumerate { detail },
+            Refused::Select(e) => Self::Select(e),
+            Refused::Open { device, detail } => Self::Open { device, detail },
+            Refused::Params { device, detail } => Self::Params { device, detail },
+        }
+    }
+}
+
 /// A stream error from the seam, as the capture path reports it.
 fn stream_error(e: PcmError) -> CaptureError {
     match e {
@@ -154,13 +143,6 @@ fn loss_cause(errno: i32) -> LossCause {
     }
 }
 
-fn alsa_format(format: SampleFormat) -> Format {
-    match format {
-        SampleFormat::S16Le => Format::S16LE,
-        SampleFormat::S32Le => Format::S32LE,
-    }
-}
-
 /// A capture stream, turned into blocks and gaps.
 ///
 /// One turn is one wait of at most [`WAIT_TIMEOUT`] and at most one read. The
@@ -174,11 +156,8 @@ impl<'s> Capture<'s> {
     /// Find the one card whose name contains `needle` and open its `hw:` device
     /// at `spec`.
     pub fn open_card(needle: &str, spec: StreamSpec<'s>) -> Result<Self, CaptureError> {
-        let cards = enumerate_cards().map_err(|e| CaptureError::Enumerate {
-            detail: e.to_string(),
-        })?;
-        let card = select_one(&cards, needle).map_err(CaptureError::Select)?;
-        Self::open(&card.hw_device(), Some(card.clone()), spec)
+        let card = card_named(needle)?;
+        Self::open(&card.hw_device(), Some(card), spec)
     }
 
     /// Open the PCM ALSA names `device` at `spec`.
@@ -195,24 +174,11 @@ impl<'s> Capture<'s> {
         card: Option<CardInfo>,
         spec: StreamSpec<'s>,
     ) -> Result<Self, CaptureError> {
-        if device.contains('\0') {
-            return Err(CaptureError::Open {
-                device: device.to_string(),
-                detail: "the name holds a NUL byte, which no ALSA name can".to_string(),
-            });
-        }
-        let params_error = |detail: String| CaptureError::Params {
+        let period = demanded_period(device, spec.rate_hz())?;
+        let channels = u32::try_from(spec.channels()).map_err(|_| CaptureError::Params {
             device: device.to_string(),
-            detail,
-        };
-        let period = period_frames(spec.rate_hz()).ok_or_else(|| {
-            params_error(format!(
-                "{device}: a rate of {} Hz gives a 20 ms period of no frames",
-                spec.rate_hz()
-            ))
+            detail: format!("{device}: {} channels", spec.channels()),
         })?;
-        let channels = u32::try_from(spec.channels())
-            .map_err(|_| params_error(format!("{device}: {} channels", spec.channels())))?;
         let wanted = PcmParams {
             rate_hz: spec.rate_hz(),
             channels,
@@ -220,38 +186,8 @@ impl<'s> Capture<'s> {
             period_frames: i64::from(period),
             periods: BUFFER_PERIODS,
         };
-        let pcm = open_pcm(device, Direction::Capture, &wanted).map_err(|e| match e {
-            PcmError::Open { source, .. } => CaptureError::Open {
-                device: device.to_string(),
-                detail: source.to_string(),
-            },
-            other => params_error(other.to_string()),
-        })?;
-        let g = granted(&pcm)
-            .map_err(|e| params_error(format!("reading back what {device} granted failed: {e}")))?;
-        let refused = |what: String| {
-            params_error(format!(
-                "{device} granted {what} where {wanted} was demanded\n  it advertises: {}",
-                describe_supported(&pcm)
-            ))
-        };
-        if g.rate_hz != wanted.rate_hz || g.channels != wanted.channels || g.format != wanted.format
-        {
-            return Err(refused(format!(
-                "{} Hz {} {} ch",
-                g.rate_hz, g.format, g.channels
-            )));
-        }
-        if g.period_frames == 0 {
-            return Err(refused("a period of no frames".to_string()));
-        }
-        let granted = CaptureGranted {
-            rate_hz: g.rate_hz,
-            channels: g.channels,
-            format: spec.format(),
-            period_frames: g.period_frames,
-            buffer_frames: g.buffer_frames,
-        };
+        let (pcm, g) = open_exact(device, Direction::Capture, false, &wanted)?;
+        let granted = StreamGranted::read_back(&g, spec.format());
         let source = ByteCapture::new(
             pcm,
             granted.period_frames,
@@ -430,7 +366,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use alsa::pcm::State;
-    use audio_input::ChannelRole;
+    use audio_input::{ChannelRole, SampleFormat};
 
     use super::*;
     use crate::capture::Recovery;
@@ -970,7 +906,7 @@ mod tests {
             &Opened {
                 card: None,
                 device: "null".to_string(),
-                granted: CaptureGranted {
+                granted: StreamGranted {
                     rate_hz: 16_000,
                     channels: roles.len() as u32,
                     format,

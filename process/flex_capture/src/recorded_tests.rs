@@ -19,10 +19,11 @@ use serde_json::Value;
 use wire_frames::wide::{LossCause, StreamEndReason};
 use wire_frames::wire::{ChannelSource, EndReason};
 
+use crate::play::Plays;
 use crate::run::{Record, run};
 use crate::scripted::{
-    COMMIT, MemDest, PERIOD, POD_ID, RATE, RECORD_ID, SIX, Scripted, TWO, Turn, act, die, late,
-    overrun, periods, scripted,
+    COMMIT, FakeOut, MemDest, OutWrite, PERIOD, POD_ID, RATE, RECORD_ID, SIX, Scripted, TWO, Turn,
+    act, die, fake_out_opened, late, loaded, overrun, periods, scripted,
 };
 
 /// Runs `stream` to its end, recorded into `dest`, whose path the lines name
@@ -45,6 +46,18 @@ fn record_within<D: Destination>(
     path: &str,
     stop_bound: Duration,
 ) -> (u8, Vec<Value>) {
+    record_playing(stream, stop, dest, path, stop_bound, None)
+}
+
+/// [`record_within`], playing `plays` when given.
+fn record_playing<D: Destination>(
+    stream: &mut Scripted<'_>,
+    stop: &AtomicBool,
+    dest: D,
+    path: &str,
+    stop_bound: Duration,
+    plays: Option<&mut Plays<'_, FakeOut>>,
+) -> (u8, Vec<Value>) {
     let recording = stream.recording();
     let mut levels = vec![ChannelLevel::default(); recording.granted.channels as usize];
     let record = Record {
@@ -54,7 +67,7 @@ fn record_within<D: Destination>(
         stop_bound,
     };
     let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
-    let status = run(stream, &mut levels, stop, &mut lines, Some(record));
+    let status = run(stream, &mut levels, stop, &mut lines, Some(record), plays);
     let lines = std::str::from_utf8(&lines.into_inner())
         .unwrap()
         .lines()
@@ -499,4 +512,112 @@ fn a_stream_that_dies_while_the_record_fails_names_both_failures() {
 /// The stream's position when the loop let it go.
 fn stop_position(stream: &Scripted<'_>) -> u64 {
     <Scripted<'_> as crate::run::Stream<'static>>::position(stream)
+}
+
+/// Every audio step of a log in memory: its first frame, frames and bytes.
+fn audio_in(bytes: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
+    steps(FrameLogReader::new(bytes).unwrap())
+        .0
+        .into_iter()
+        .filter_map(|s| match s {
+            Step::Audio(a) => Some((a.first_frame, a.frames, a.pcm.to_vec())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_play_beside_a_recording_leaves_its_blocks_as_they_are_without_one() {
+    let script = || periods(10).chain([overrun()]).chain(periods(10));
+    let stop = AtomicBool::new(false);
+    let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, script());
+    let without = MemDest::new();
+    let (status, _) = record(&mut stream, &stop, without.clone(), "a.flog");
+    assert_eq!(status, 0);
+
+    let stop = AtomicBool::new(false);
+    let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, script());
+    let with = MemDest::new();
+    let file = loaded(100, vec![0, 160]);
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(20), OutWrite::Underrun]);
+    let mut plays = Plays::new(&file, out, fake_out_opened());
+    let (status, lines) = record_playing(
+        &mut stream,
+        &stop,
+        with.clone(),
+        "a.flog",
+        STOP_BOUND,
+        Some(&mut plays),
+    );
+    assert_eq!(status, 0);
+    let played: Vec<&str> = events(&lines)
+        .into_iter()
+        .filter(|e| e.starts_with("playback_"))
+        .collect();
+    assert_eq!(
+        played,
+        [
+            "playback_started",
+            "playback_underrun",
+            "playback_ended",
+            "playback_started",
+            "playback_ended"
+        ]
+    );
+
+    let (a, b) = (audio_in(&without.bytes()), audio_in(&with.bytes()));
+    assert_eq!(a.len(), 20);
+    assert_eq!(a, b);
+    let (s, t) = (
+        bytes_summary(&without.bytes()),
+        bytes_summary(&with.bytes()),
+    );
+    assert_eq!(gaps(&s), gaps(&t));
+    assert_eq!(segments(&s), segments(&t));
+    assert_eq!(t.end.unwrap().detail, "told to stop");
+}
+
+#[test]
+fn after_a_playback_failure_the_log_ends_stopped_with_its_detail_and_is_whole() {
+    let stop = AtomicBool::new(false);
+    let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, periods(10));
+    let dest = MemDest::new();
+    let file = loaded(100, vec![0]);
+    let mut out = FakeOut::default();
+    out.writes
+        .extend([OutWrite::Take(20), OutWrite::Fatal("the device went away")]);
+    let mut plays = Plays::new(&file, out, fake_out_opened());
+    let (status, lines) = record_playing(
+        &mut stream,
+        &stop,
+        dest.clone(),
+        "a.flog",
+        STOP_BOUND,
+        Some(&mut plays),
+    );
+    assert_eq!(status, 1);
+    assert_eq!(
+        events(&lines),
+        [
+            "capture_started",
+            "playback_started",
+            "playback_failed",
+            "capture_stopped"
+        ]
+    );
+    assert_eq!(line(&lines, "capture_stopped")["record_id"], RECORD_ID);
+    assert!(stream.stopped);
+    let s = bytes_summary(&dest.bytes());
+    assert_eq!(s.frames_delivered, 2 * u64::from(PERIOD));
+    assert_eq!(s.frames_recorded, 2 * u64::from(PERIOD));
+    assert_eq!(
+        segments(&s),
+        [(0, 2 * u64::from(PERIOD), Some(EndReason::StreamEnd))]
+    );
+    let end = s.end.unwrap();
+    assert_eq!(end.reason, StreamEndReason::Stopped);
+    assert_eq!(end.at_frame, 2 * u64::from(PERIOD));
+    assert_eq!(end.detail, "stopped after playback failed");
+    assert_eq!(s.tail.verdict, "ended");
 }

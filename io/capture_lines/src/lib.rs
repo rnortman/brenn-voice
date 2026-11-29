@@ -17,6 +17,7 @@ use alsa_pcm::{CaptureError, Captured, CardInfo, ClockPair, Opened, SelectError}
 use audio_input::{ChannelLevel, ChannelRole, Lateness, StreamSpec};
 use capture_recorder::{BacklogGap, DestinationError, RecordFailure, StartError};
 use event_lines::Lines;
+use pcm_lines::GrantedLine;
 use serde::Serialize;
 
 /// Why a capture failed, as `capture_failed`'s `reason` states it.
@@ -126,15 +127,6 @@ struct Asked {
     rate_hz: u32,
     format: &'static str,
     channels: usize,
-}
-
-#[derive(Serialize)]
-struct GrantedLine {
-    rate_hz: u32,
-    format: &'static str,
-    channels: u32,
-    period_frames: u32,
-    buffer_frames: u32,
 }
 
 #[derive(Serialize)]
@@ -252,7 +244,6 @@ impl<W: Write> CaptureLines<W> {
         recording: Option<Recorded<'_>>,
     ) {
         self.record_id = recording.map(|r| r.record_id.to_owned());
-        let g = &opened.granted;
         self.lines.emit(
             "capture_started",
             &CaptureStarted {
@@ -265,13 +256,7 @@ impl<W: Write> CaptureLines<W> {
                     format: spec.format().name(),
                     channels: spec.channels(),
                 },
-                granted: GrantedLine {
-                    rate_hz: g.rate_hz,
-                    format: g.format.name(),
-                    channels: g.channels,
-                    period_frames: g.period_frames,
-                    buffer_frames: g.buffer_frames,
-                },
+                granted: GrantedLine::from(&opened.granted),
                 roles: spec.roles().iter().map(ChannelRole::to_string).collect(),
                 frame: 0,
                 mono_us: at.mono_us,
@@ -494,7 +479,7 @@ impl<W: Write> CaptureLines<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alsa_pcm::CaptureGranted;
+    use alsa_pcm::StreamGranted;
     use audio_input::{Gap, InputBlock, LevelMeter, LossCause, SampleFormat};
     use serde_json::Value;
 
@@ -744,7 +729,7 @@ mod tests {
         let opened = Opened {
             card: Some(flex()),
             device: "hw:2,0".to_owned(),
-            granted: CaptureGranted {
+            granted: StreamGranted {
                 rate_hz: 16_000,
                 channels: 3,
                 format: SampleFormat::S16Le,
@@ -780,7 +765,7 @@ mod tests {
         let opened = Opened {
             card: None,
             device: "null".to_owned(),
-            granted: CaptureGranted {
+            granted: StreamGranted {
                 rate_hz: 16_000,
                 channels: 3,
                 format: SampleFormat::S16Le,
@@ -935,7 +920,7 @@ mod tests {
         Opened {
             card: Some(flex()),
             device: "hw:2,0".to_owned(),
-            granted: CaptureGranted {
+            granted: StreamGranted {
                 rate_hz: 16_000,
                 channels: 3,
                 format: SampleFormat::S16Le,

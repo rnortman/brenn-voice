@@ -1,0 +1,42 @@
+"""The output seam: what a sans-I/O library writes frames through. The seam
+itself, its faults, the expansion of one channel to two, and one play of
+frames the caller holds, turned one call to the seam at a time.
+
+A sans-I/O library and front-end code: every buffer is the caller's, and it
+starts no thread, reads no clock and allocates nothing.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "audio_output",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "audio_output_test",
+    size = "small",
+    crate = ":audio_output",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [":audio_output"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":audio_output",
+        ":audio_output_test",
+        ":no_alloc_test",
+    ],
+)

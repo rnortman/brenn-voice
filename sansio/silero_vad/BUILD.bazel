@@ -31,6 +31,12 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# A real recording, for the tests of //sansio/wav_frames.
+exports_files(
+    ["testdata/wake-phrase.wav"],
+    visibility = ["//sansio/wav_frames:__pkg__"],
+)
+
 onnxruntime_rust_test(
     name = "silero_vad_test",
     size = "small",

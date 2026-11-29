@@ -17,6 +17,7 @@ rust_library(
         "//io/alsa_pcm",
         "//io/capture_recorder",
         "//io/event_lines",
+        "//io/pcm_lines",
         "//sansio/audio_input",
         "@brenn_voice_crates//:serde",
     ],

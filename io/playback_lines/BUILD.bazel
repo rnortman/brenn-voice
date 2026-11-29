@@ -1,0 +1,42 @@
+"""Playback lines: the plays of a file through a playback stream, as event
+lines.
+
+An I/O library: it writes the lines on the caller's writer. Its own library,
+apart from //io/alsa_pcm, so that a playing caller does not link serde_json.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "playback_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/event_lines",
+        "//io/pcm_lines",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+# Links //io/alsa_pcm, so it runs on the pinned ALSA library; it opens no PCM.
+alsa_rust_test(
+    name = "playback_lines_test",
+    size = "small",
+    crate = ":playback_lines",
+    deps = [
+        "//sansio/audio_input",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":playback_lines",
+        ":playback_lines_test",
+    ],
+)

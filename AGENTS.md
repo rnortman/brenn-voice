@@ -69,7 +69,8 @@ it is a step towards.
 - The `alsa` crate's types are part of `//io/alsa_pcm`'s interface, as
   ported, in `enumerate_cards`, `open_pcm`, `PcmParams`, `Granted`, `granted`,
   `describe_supported`, `RecoveryBudget` and `PcmError`. Its capture path,
-  `Capture` and what it returns, names none. No other library exposes them.
+  `Capture` and what it returns, and its playback path, `Playback` and what it
+  returns, name none. No other library exposes them.
 
 ## Porting
 

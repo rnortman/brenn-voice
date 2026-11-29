@@ -1,0 +1,42 @@
+"""PCM lines: what the event lines of both stream directions share, today
+the grant of a stream as the object each started line carries under
+`granted`.
+
+An I/O library. Its own library, apart from //io/alsa_pcm, so that the ALSA
+library holds no event line's shape, and apart from each direction's lines,
+so that a caller that only plays or only captures links nothing of the other.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "pcm_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+# Links //io/alsa_pcm, so it runs on the pinned ALSA library; it opens no PCM.
+alsa_rust_test(
+    name = "pcm_lines_test",
+    size = "small",
+    crate = ":pcm_lines",
+    deps = [
+        "//sansio/audio_input",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":pcm_lines",
+        ":pcm_lines_test",
+    ],
+)

@@ -1,5 +1,6 @@
-//! The command line: four flags required, one optional, and three that record
-//! the capture, given together or not at all; each at most once, in any order.
+//! The command line: four flags required, one optional, three that record the
+//! capture, given together or not at all, and two that play a file, the second
+//! only with the first; each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 
 use std::ffi::OsString;
@@ -11,7 +12,8 @@ use xvf_routing::OpAll;
 pub const USAGE: &str = "usage: flex_capture --card <NAME> --rate <HZ> \
     --format <s16_le|s32_le> --roles <r0,r1,...> \
     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
-    [--out <PATH> --pod-id <ID> --build-commit <COMMIT>]";
+    [--out <PATH> --pod-id <ID> --build-commit <COMMIT>] \
+    [--play <WAV> [--play-at <S[,S...]>]]";
 
 /// Where and as what a capture is recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,16 @@ pub struct RecordArgs {
     /// The commit the caller states this program was built from: 40 hex
     /// digits, written as given.
     pub build_commit: String,
+}
+
+/// What to play, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayArgs {
+    /// The WAV file: UTF-8, so the lines name the file played.
+    pub path: String,
+    /// When each play starts, in whole seconds of captured frames since the
+    /// capture started; strictly increasing, and `[0]` without `--play-at`.
+    pub at_s: Vec<u32>,
 }
 
 /// What the command line asked for.
@@ -42,6 +54,8 @@ pub struct Args {
     pub op_all: Option<OpAll>,
     /// The log to record the capture in; `None` records nothing.
     pub record: Option<RecordArgs>,
+    /// The file to play through the card; `None` plays nothing.
+    pub play: Option<PlayArgs>,
 }
 
 impl Args {
@@ -67,6 +81,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut out = None;
     let mut pod_id = None;
     let mut build_commit = None;
+    let mut play = None;
+    let mut play_at = None;
     let mut words = args.iter();
     while let Some(flag) = words.next() {
         let flag = flag
@@ -81,6 +97,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             "--out" => &mut out,
             "--pod-id" => &mut pod_id,
             "--build-commit" => &mut build_commit,
+            "--play" => &mut play,
+            "--play-at" => &mut play_at,
             other => return Err(format!("{other:?} is not a flag this understands")),
         };
         if slot.is_some() {
@@ -145,6 +163,17 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             ));
         }
     };
+    let play = match (play, play_at) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--play-at is given only with --play".to_owned()),
+        (Some(path), at) => Some(PlayArgs {
+            path: text(path, "--play")?,
+            at_s: match at {
+                None => vec![0],
+                Some(at) => parse_play_at(&text(at, "--play-at")?)?,
+            },
+        }),
+    };
     let args = Args {
         card,
         rate_hz,
@@ -152,6 +181,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         roles,
         op_all,
         record,
+        play,
     };
     StreamSpec::new(args.rate_hz, args.format, &args.roles).map_err(|e| match e {
         SpecError::RoleTwice(_) => format!("--roles {roles_text:?}: {e}"),
@@ -186,6 +216,27 @@ fn parse_op_all(value: &str) -> Result<OpAll, String> {
     let op_all = xvf_routing::parse_bytes(value).map_err(|e| format!("--op-all {value:?}: {e}"))?;
     xvf_routing::validate(&op_all).map_err(|e| format!("--op-all {value:?}: {e}"))?;
     Ok(op_all)
+}
+
+/// Comma-separated whole seconds, strictly increasing.
+fn parse_play_at(value: &str) -> Result<Vec<u32>, String> {
+    if value.is_empty() {
+        return Err("--play-at is empty".to_owned());
+    }
+    let at_s = value
+        .split(',')
+        .map(|s| {
+            s.parse::<u32>()
+                .map_err(|_| format!("--play-at {value:?}: {s:?} is not a whole number of seconds"))
+        })
+        .collect::<Result<Vec<u32>, String>>()?;
+    if let Some(pair) = at_s.windows(2).find(|pair| pair[1] <= pair[0]) {
+        return Err(format!(
+            "--play-at {value:?}: {} does not come after {}",
+            pair[1], pair[0]
+        ));
+    }
+    Ok(at_s)
 }
 
 /// Comma-separated channel roles, each a role.
@@ -223,6 +274,7 @@ mod tests {
             ],
             op_all: None,
             record: None,
+            play: None,
         };
         assert_eq!(parse(&words(FULL)), Ok(want.clone()));
         assert_eq!(
@@ -469,5 +521,88 @@ mod tests {
         assert_eq!(spec.rate_hz(), 16_000);
         assert_eq!(spec.format(), SampleFormat::S16Le);
         assert_eq!(spec.roles(), &args.roles[..]);
+    }
+
+    #[test]
+    fn play_alone_is_one_play_at_the_start() {
+        let args = parse(&words(&format!("{FULL} --play /scratch/a.wav"))).unwrap();
+        assert_eq!(
+            args.play,
+            Some(PlayArgs {
+                path: "/scratch/a.wav".to_owned(),
+                at_s: vec![0],
+            })
+        );
+    }
+
+    #[test]
+    fn play_at_lists_the_starts_in_any_place() {
+        let last = parse(&words(&format!(
+            "{FULL} --play /scratch/a.wav --play-at 20,55"
+        )))
+        .unwrap();
+        assert_eq!(last.play.as_ref().unwrap().at_s, vec![20, 55]);
+        let first = parse(&words(&format!(
+            "--play-at 20,55 {FULL} --play /scratch/a.wav"
+        )))
+        .unwrap();
+        assert_eq!(first, last);
+        let one = parse(&words(&format!("{FULL} --play a.wav --play-at 10"))).unwrap();
+        assert_eq!(one.play.unwrap().at_s, vec![10]);
+    }
+
+    #[test]
+    fn play_at_without_play_is_refused() {
+        assert_eq!(
+            parse(&words(&format!("{FULL} --play-at 10"))).unwrap_err(),
+            "--play-at is given only with --play"
+        );
+    }
+
+    #[test]
+    fn a_play_at_list_that_is_empty_not_numbers_or_not_increasing_is_refused() {
+        let mut w = words(&format!("{FULL} --play a.wav --play-at 1"));
+        let at = w.len() - 1;
+        w[at] = OsString::new();
+        assert_eq!(parse(&w).unwrap_err(), "--play-at is empty");
+        for (list, why) in [
+            ("ten", "\"ten\" is not a whole number of seconds"),
+            ("10,", "\"\" is not a whole number of seconds"),
+            ("1.5", "\"1.5\" is not a whole number of seconds"),
+            ("-1", "\"-1\" is not a whole number of seconds"),
+            (
+                "4294967296",
+                "\"4294967296\" is not a whole number of seconds",
+            ),
+            ("20,10", "10 does not come after 20"),
+            ("10,10", "10 does not come after 10"),
+        ] {
+            let err = parse(&words(&format!("{FULL} --play a.wav --play-at {list}"))).unwrap_err();
+            assert_eq!(err, format!("--play-at {list:?}: {why}"), "{list}");
+        }
+    }
+
+    #[test]
+    fn play_and_play_at_are_not_repeated() {
+        assert_eq!(
+            parse(&words(&format!("{FULL} --play a.wav --play b.wav"))).unwrap_err(),
+            "--play is given more than once"
+        );
+        assert_eq!(
+            parse(&words(&format!(
+                "{FULL} --play a.wav --play-at 1 --play-at 2"
+            )))
+            .unwrap_err(),
+            "--play-at is given more than once"
+        );
+    }
+
+    #[test]
+    fn a_play_path_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut w = words(&format!("{FULL} --play a.wav"));
+        let at = w.len() - 1;
+        w[at] = OsString::from_vec(b"\xff.wav".to_vec());
+        assert_eq!(parse(&w).unwrap_err(), "--play \"\\xFF.wav\" is not UTF-8");
     }
 }

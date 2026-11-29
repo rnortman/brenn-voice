@@ -1,12 +1,33 @@
 //! `flex_capture`: capture every channel of a reSpeaker Flex until told to
 //! stop, reporting the chip's routing and the stream's gaps, late runs and
-//! levels as event lines, and, when asked, recording it as a frame log.
+//! levels as event lines, and, when asked, recording it as a frame log and
+//! playing a WAV file through the same card.
 //!
 //! ```text
 //! flex_capture --card <NAME> --rate <HZ> --format <s16_le|s32_le> --roles <r0,r1,...>
 //!     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]
 //!     [--out <PATH> --pod-id <ID> --build-commit <COMMIT>]
+//!     [--play <WAV> [--play-at <S[,S...]>]]
 //! ```
+//!
+//! With `--play`, the file, which must be UTF-8 in its name, 16-bit integer
+//! PCM at `--rate`, and of one or two channels, is played through the card's
+//! playback device, two channels at `--rate`: once, from the capture's start,
+//! or once at each of `--play-at`'s starts, whole seconds of captured frames
+//! since the capture started, strictly increasing and each at least the
+//! file's length plus one second after the one before. The file is read and
+//! checked first, before the destination is checked or the card opened; the
+//! playback device, the card's `hw:` device, is opened after the capture's
+//! PCM and before the chip is read, and stays idle until the first play. Each
+//! play runs on the capture's thread, one step that does not wait after each
+//! capture turn, and is reported as `playback_started` (when the device took
+//! its first frames), `playback_underrun` and `playback_ended` (`played`, or
+//! `stopped` when the capture stops first); each line carries the capture's
+//! position as `at_frame`. A file or a device refused is one
+//! `playback_failed` and nothing is captured; a stream that dies mid-play is
+//! `playback_failed`, and the capture is then stopped, its recording ended
+//! as stopped after playback failed, and the routing put back. A play cut
+//! short by a stop is stopped before the capture is.
 //!
 //! With `--out`, `--pod-id` and `--build-commit`, given together, the capture
 //! is written to a new file at `--out`, which must be UTF-8: one frame log,
@@ -41,7 +62,7 @@
 //! Event lines on stdout, prose on stderr. Exit status 0 after
 //! `capture_stopped` with the routing as found and, when recorded, the log
 //! ended and synced; 1 after `capture_failed`, a recording's failures among
-//! them, after
+//! them, after `playback_failed`, after
 //! `routing_refused` (nothing is captured) or when the routing was not put
 //! back, 2 for a command line it does not understand. A routing that was not
 //! put back is also told on stderr, so that an operator whose reader of stdout
@@ -50,6 +71,7 @@
 //! ignored.
 
 mod cli;
+mod play;
 #[cfg(test)]
 mod recorded_tests;
 mod recording;
@@ -63,13 +85,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use alsa_pcm::{Capture, CardInfo, SYS, clock_pair};
+use alsa_pcm::{Capture, Playback, SYS, clock_pair};
 use audio_input::ChannelLevel;
 use capture_lines::{CaptureLines, FailReason};
 use capture_recorder::DestinationError;
 use cli::Args;
 use event_lines::{Lines, note};
 use frame_log_file::LogFile;
+use play::Plays;
+use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
 use xvf_routing::NotRestored;
 use xvf3800_usb::DEV_BUS_USB;
@@ -96,6 +120,13 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
         }
     };
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
+    let loaded = match args.play.as_ref().map(|p| play::load(p, args.rate_hz)) {
+        None => None,
+        Some(Ok(loaded)) => Some(loaded),
+        Some(Err(detail)) => {
+            return playback_failed(&mut lines, PlaybackFail::File, &detail);
+        }
+    };
     if let Some(record) = &args.record
         && let Err(e) = capture_recorder::check_absent(Path::new(&record.out))
     {
@@ -113,6 +144,16 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
         .card
         .clone()
         .expect("a capture opened by card name records its card");
+    let mut plays = match &loaded {
+        None => None,
+        Some(loaded) => match Playback::open_device(&card.hw_device(), play::spec(args.rate_hz)) {
+            Ok(playback) => {
+                let opened = playback.opened().clone();
+                Some(Plays::new(loaded, playback, opened))
+            }
+            Err(e) => return playback_failed(&mut lines, PlaybackFail::of(&e), &e),
+        },
+    };
     let device = match xvf_route::flex_device(&card, Path::new(SYS)) {
         Ok(device) => device,
         Err(why) => return refused(&mut lines, RefuseReason::NotFlex, &why),
@@ -129,12 +170,12 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
         }
         return captured(
             &args,
-            &card,
             &device,
             &mut capture,
             &mut levels,
             stop,
             &mut lines,
+            plays.as_mut(),
         );
     };
     let mut writer = match xvf_route::open_writer(&device, dev_bus_usb) {
@@ -154,12 +195,12 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     };
     let status = captured(
         &args,
-        &card,
         &device,
         &mut capture,
         &mut levels,
         stop,
         &mut lines,
+        plays.as_mut(),
     );
     if route_lines::restore(routed, unrestored, lines.lines()) {
         status
@@ -168,21 +209,27 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     }
 }
 
-/// The capture, recorded when `args` asks: the recording assembled, its file
-/// created, then the stream run. Returns the exit status; a recording refused
-/// is `capture_failed` and [`run::FAILED`] before the stream starts.
+/// The capture, recorded when `args` asks and playing `plays` when given: the
+/// recording assembled, its file created, then the stream run. Returns the
+/// exit status; a recording refused is `capture_failed` and [`run::FAILED`]
+/// before the stream starts.
 fn captured<'s, W: Write>(
     args: &Args,
-    card: &CardInfo,
     device: &UsbDevice,
     capture: &mut Capture<'s>,
     levels: &mut [ChannelLevel],
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
+    plays: Option<&mut Plays<'_, Playback>>,
 ) -> u8 {
     let Some(record) = &args.record else {
-        return run::run::<_, _, LogFile>(capture, levels, stop, lines, None);
+        return run::run::<_, _, LogFile, _>(capture, levels, stop, lines, None, plays);
     };
+    let card = capture
+        .opened()
+        .card
+        .as_ref()
+        .expect("a capture opened by card name records its card");
     let recording = match recording::recording(
         args,
         record,
@@ -207,7 +254,18 @@ fn captured<'s, W: Write>(
         path: record.out.clone(),
         stop_bound: capture_recorder::STOP_BOUND,
     };
-    run::run(capture, levels, stop, lines, Some(record))
+    run::run(capture, levels, stop, lines, Some(record), plays)
+}
+
+/// `playback_failed` for a file or a stream refused before the capture
+/// started; the exit status [`run::FAILED`].
+fn playback_failed<W: Write>(
+    lines: &mut CaptureLines<W>,
+    reason: PlaybackFail,
+    detail: &dyn std::fmt::Display,
+) -> u8 {
+    playback_lines::failed(lines.lines(), reason, detail, None, clock_pair());
+    run::FAILED
 }
 
 /// `capture_failed` for a destination refused before the stream started; the
@@ -329,6 +387,106 @@ mod tests {
         let (status, lines) = recorded_to(&out);
         assert_refused_as_existing(status, &lines);
         assert_eq!(std::fs::read(&out).unwrap(), b"an earlier capture");
+    }
+
+    /// The process on a card no name matches, playing `wav` at `play_at`: a
+    /// check that reached the card would fail with `capture_failed`.
+    fn played(wav: &Path, play_at: Option<&str>) -> (u8, Vec<serde_json::Value>) {
+        let mut args: Vec<OsString> = [
+            "--card",
+            "no card is named this",
+            "--rate",
+            "16000",
+            "--format",
+            "s16_le",
+            "--roles",
+            "beam0,beam1,mic0,mic1,mic2,mic3",
+            "--play",
+            wav.to_str().unwrap(),
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        if let Some(at) = play_at {
+            args.extend(["--play-at".into(), at.into()]);
+        }
+        let mut written = Vec::new();
+        let status = main_with(&args, &mut written);
+        let lines = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (status, lines)
+    }
+
+    fn wav(path: &Path, rate: u32, channels: u16, frames: usize) {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..frames * usize::from(channels) {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    fn assert_refused_as_file(status: u8, lines: &[serde_json::Value], wav: &Path) {
+        assert_eq!(status, run::FAILED);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "playback_failed");
+        assert_eq!(lines[0]["reason"], "file");
+        assert!(lines[0].get("play").is_none(), "{}", lines[0]);
+        let detail = lines[0]["detail"].as_str().unwrap();
+        assert!(detail.contains(wav.to_str().unwrap()), "{detail}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_played_is_refused_before_the_card_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.wav");
+        let (status, lines) = played(&missing, None);
+        assert_refused_as_file(status, &lines, &missing);
+
+        let not_wav = dir.path().join("not.wav");
+        std::fs::write(&not_wav, b"not a WAV file").unwrap();
+        let (status, lines) = played(&not_wav, None);
+        assert_refused_as_file(status, &lines, &not_wav);
+
+        let other_rate = dir.path().join("8k.wav");
+        wav(&other_rate, 8000, 1, 80);
+        let (status, lines) = played(&other_rate, None);
+        assert_refused_as_file(status, &lines, &other_rate);
+
+        let three = dir.path().join("three.wav");
+        wav(&three, 16_000, 3, 160);
+        let (status, lines) = played(&three, None);
+        assert_refused_as_file(status, &lines, &three);
+    }
+
+    #[test]
+    fn starts_closer_than_the_file_plus_one_second_are_refused_before_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let two_seconds = dir.path().join("2s.wav");
+        wav(&two_seconds, 16_000, 1, 32_000);
+        let (status, lines) = played(&two_seconds, Some("10,12"));
+        assert_refused_as_file(status, &lines, &two_seconds);
+        assert!(
+            lines[0]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("--play-at starts at 10 s and 12 s"),
+            "{}",
+            lines[0]
+        );
+        // Three seconds apart is far enough: the card is looked for.
+        let (status, lines) = played(&two_seconds, Some("10,13"));
+        assert_eq!(status, run::FAILED);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "capture_failed");
     }
 
     #[test]

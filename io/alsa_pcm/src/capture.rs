@@ -202,7 +202,7 @@ mod tests {
     }
 
     fn null(params: &PcmParams) -> PCM {
-        open_pcm("null", Direction::Capture, params)
+        open_pcm("null", Direction::Capture, false, params)
             .expect("the ALSA configuration in force must define the `null` PCM")
     }
 

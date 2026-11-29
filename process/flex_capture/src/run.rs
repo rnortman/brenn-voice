@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use alsa_pcm::{Capture, CaptureError, Captured, ClockPair, Opened, clock_pair};
 use audio_input::{ChannelLevel, LevelMeter, StreamSpec};
+use audio_output::FramesOut;
 use capture_lines::{CaptureLines, FailReason, Recorded};
 use capture_recorder::{Destination, Offered, RecordEnd, Recorder, StreamEnd};
 use frame_log::capture_stream::Recording;
 use wire_frames::wide::StreamEndReason;
+
+use crate::play::Plays;
 
 /// What [`run`] uses of a capture stream: [`Capture`]'s own methods.
 pub trait Stream<'s> {
@@ -75,20 +78,24 @@ pub struct Record<D> {
     pub stop_bound: Duration,
 }
 
-/// Starts `capture` and turns it until `stop` is set, a turn fails or the
-/// recorder ends the log itself, writing its events to `lines` and its levels
-/// every [`LEVEL_INTERVAL_SECONDS`] into `levels`, one per channel of its
-/// stream. `stop` is read before each turn. Given a `record`, every block and
-/// gap is offered to a recorder writing its log, and the log is ended after
-/// the stream is stopped. Returns the exit status: [`STOPPED`] after
-/// `capture_stopped`, [`FAILED`] after `capture_failed`. The stream stays open
-/// for the caller.
-pub fn run<'s, S: Stream<'s>, W: Write, D: Destination>(
+/// Starts `capture` and turns it until `stop` is set, a turn fails, the
+/// recorder ends the log itself or the playback stream dies, writing its
+/// events to `lines` and its levels every [`LEVEL_INTERVAL_SECONDS`] into
+/// `levels`, one per channel of its stream. `stop` is read before each turn.
+/// Given a `record`, every block and gap is offered to a recorder writing its
+/// log, and the log is ended after the stream is stopped. Given `plays`, one
+/// playback step runs after each turn has gone to the recorder, the lines and
+/// the meter, and a running play is stopped before the capture is. Returns the
+/// exit status: [`STOPPED`] after `capture_stopped`, [`FAILED`] after
+/// `capture_failed` or `playback_failed`. The streams stay open for the
+/// caller.
+pub fn run<'s, S: Stream<'s>, W: Write, D: Destination, O: FramesOut>(
     capture: &mut S,
     levels: &mut [ChannelLevel],
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
     record: Option<Record<D>>,
+    mut plays: Option<&mut Plays<'_, O>>,
 ) -> u8 {
     let spec = capture.spec();
     let interval_frames = u64::from(spec.rate_hz()) * LEVEL_INTERVAL_SECONDS;
@@ -128,6 +135,7 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination>(
         },
     };
     let mut turn_failed = None;
+    let mut play_died = false;
     while !stop.load(Ordering::SeqCst) && !recorder.as_ref().is_some_and(Recorder::writer_ended) {
         let interval_done = match capture.turn() {
             Ok(captured) => turned(&captured, recorder.as_mut(), lines, &mut meter),
@@ -147,6 +155,17 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination>(
             );
             meter.reset();
         }
+        if let Some(plays) = plays.as_deref_mut()
+            && plays.step(capture.position(), lines.lines()).is_err()
+        {
+            play_died = true;
+            break;
+        }
+    }
+    if let Some(plays) = plays
+        && plays.stop(capture.position(), lines.lines()).is_err()
+    {
+        play_died = true;
     }
     let ended = match turn_failed {
         // A recorded stream is stopped before its log is ended; the failed
@@ -167,7 +186,12 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination>(
                 reason: StreamEndReason::Stopped,
                 at_frame: position,
                 at: clock_pair(),
-                detail: "told to stop".to_owned(),
+                detail: if play_died {
+                    "stopped after playback failed"
+                } else {
+                    "told to stop"
+                }
+                .to_owned(),
             },
             Err(e) => StreamEnd {
                 reason: StreamEndReason::StreamDied,
@@ -191,7 +215,7 @@ pub fn run<'s, S: Stream<'s>, W: Write, D: Destination>(
     match ended {
         Ok(()) => {
             lines.stopped(position, gaps, clock_pair());
-            STOPPED
+            if play_died { FAILED } else { STOPPED }
         }
         Err(e) => failed(lines, &e, Some(position)),
     }
@@ -256,7 +280,9 @@ fn failed<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scripted::{RECORD_ID, Scripted, TWO, Turn, overrun};
+    use crate::scripted::{
+        FakeOut, OutWrite, RECORD_ID, Scripted, TWO, Turn, die, fake_out_opened, loaded, overrun,
+    };
     use audio_input::{ChannelRole, SampleFormat};
     use event_lines::Lines;
     use frame_log_file::LogFile;
@@ -275,16 +301,17 @@ mod tests {
         StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap()
     }
 
-    /// Event lines that set `stop` once `levels` `capture_level` lines are
-    /// written: `null` delivers without pacing, so a run on it is bounded by
-    /// what it has written.
-    struct StopAfterLevels<'a> {
+    /// Event lines that set `stop` once `count` lines of `event` are written:
+    /// `null` delivers without pacing, so a run on it is bounded by what it
+    /// has written.
+    struct StopAfter<'a> {
         written: Vec<u8>,
-        levels: usize,
+        event: &'static str,
+        count: usize,
         stop: &'a AtomicBool,
     }
 
-    impl Write for StopAfterLevels<'_> {
+    impl Write for StopAfter<'_> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.written.extend_from_slice(buf);
             Ok(buf.len())
@@ -293,9 +320,9 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             let seen = parsed(&self.written)
                 .iter()
-                .filter(|line| line["event"] == "capture_level")
+                .filter(|line| line["event"] == self.event)
                 .count();
-            if seen >= self.levels {
+            if seen >= self.count {
                 self.stop.store(true, Ordering::SeqCst);
             }
             Ok(())
@@ -319,20 +346,33 @@ mod tests {
         None
     }
 
+    /// A capture that plays nothing.
+    fn no_play() -> Option<&'static mut Plays<'static, FakeOut>> {
+        None
+    }
+
     #[test]
     fn a_capture_on_null_states_its_grant_its_levels_and_its_end() {
         let stop = AtomicBool::new(false);
         let mut lines = CaptureLines::new(Lines::new(
             "flex_capture",
-            StopAfterLevels {
+            StopAfter {
                 written: Vec::new(),
-                levels: 3,
+                event: "capture_level",
+                count: 3,
                 stop: &stop,
             },
         ));
         let mut levels = [ChannelLevel::default(); 6];
         let mut capture = Capture::open_device("null", spec()).expect("null opens");
-        let status = run(&mut capture, &mut levels, &stop, &mut lines, no_record());
+        let status = run(
+            &mut capture,
+            &mut levels,
+            &stop,
+            &mut lines,
+            no_record(),
+            no_play(),
+        );
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner().written);
 
@@ -389,7 +429,14 @@ mod tests {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 6];
         let mut capture = Capture::open_device("null", spec()).expect("null opens");
-        let status = run(&mut capture, &mut levels, &stop, &mut lines, no_record());
+        let status = run(
+            &mut capture,
+            &mut levels,
+            &stop,
+            &mut lines,
+            no_record(),
+            no_play(),
+        );
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner());
         assert_eq!(events(&lines), ["capture_started", "capture_stopped"]);
@@ -428,7 +475,14 @@ mod tests {
     fn run_scripted(mut stream: Scripted<'_>, stop: &AtomicBool) -> (u8, Vec<Value>) {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
-        let status = run(&mut stream, &mut levels, stop, &mut lines, no_record());
+        let status = run(
+            &mut stream,
+            &mut levels,
+            stop,
+            &mut lines,
+            no_record(),
+            no_play(),
+        );
         (status, parsed(&lines.into_inner()))
     }
 
@@ -525,7 +579,14 @@ mod tests {
         };
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
-        let status = run(&mut stream, &mut levels, &stop, &mut lines, Some(record));
+        let status = run(
+            &mut stream,
+            &mut levels,
+            &stop,
+            &mut lines,
+            Some(record),
+            no_play(),
+        );
         let lines = parsed(&lines.into_inner());
 
         assert_eq!(status, 0);
@@ -577,7 +638,14 @@ mod tests {
         };
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
-        let status = run(&mut stream, &mut levels, &stop, &mut lines, Some(record));
+        let status = run(
+            &mut stream,
+            &mut levels,
+            &stop,
+            &mut lines,
+            Some(record),
+            no_play(),
+        );
         let lines = parsed(&lines.into_inner());
 
         assert_eq!(status, 1);
@@ -586,5 +654,293 @@ mod tests {
         assert!(lines[0].get("record_id").is_none(), "{}", lines[0]);
         assert!(lines[0]["at_frame"].is_null(), "{}", lines[0]);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    // ── Playing ──────────────────────────────────────────────────────────────
+
+    /// Runs `stream` to its end with `plays`, not recorded; returns the exit
+    /// status and the lines.
+    fn run_playing(
+        mut stream: Scripted<'_>,
+        stop: &AtomicBool,
+        plays: &mut Plays<'_, FakeOut>,
+    ) -> (u8, Vec<Value>) {
+        let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
+        let mut levels = [ChannelLevel::default(); 2];
+        let status = run(
+            &mut stream,
+            &mut levels,
+            stop,
+            &mut lines,
+            no_record(),
+            Some(plays),
+        );
+        (status, parsed(&lines.into_inner()))
+    }
+
+    fn blocks(n: usize) -> Vec<Turn> {
+        (0..n).map(|_| block(20)).collect()
+    }
+
+    #[test]
+    fn a_play_s_lines_come_between_the_capture_s_in_order() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(30, vec![0]);
+        let mut plays = Plays::new(&file, FakeOut::default(), fake_out_opened());
+        let (status, lines) = run_playing(scripted(&stop, blocks(4)), &stop, &mut plays);
+        assert_eq!(status, STOPPED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "playback_started",
+                "playback_ended",
+                "capture_stopped"
+            ]
+        );
+        assert_eq!(
+            lines[1]["at_frame"], 20,
+            "the first step follows the first turn"
+        );
+        assert_eq!(lines[1]["frames"], 30);
+        assert_eq!(lines[2]["reason"], "played");
+        assert_eq!(lines[2]["frames"], 30);
+        assert_eq!(lines[2]["at_frame"], 40);
+        assert_eq!(plays.out().written, file.wav.samples);
+        assert_eq!(plays.out().stops, 0);
+    }
+
+    #[test]
+    fn a_play_starts_at_its_position_and_not_before() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(10, vec![60]);
+        let mut out = FakeOut::default();
+        out.drains.extend([Ok(audio_output::Drained::Playing)]);
+        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let (status, lines) = run_playing(scripted(&stop, blocks(6)), &stop, &mut plays);
+        assert_eq!(status, STOPPED);
+        let started = lines
+            .iter()
+            .find(|l| l["event"] == "playback_started")
+            .unwrap();
+        assert_eq!(started["at_frame"], 60);
+    }
+
+    #[test]
+    fn two_plays_are_numbered_and_each_ends_played() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(10, vec![0, 60]);
+        let mut plays = Plays::new(&file, FakeOut::default(), fake_out_opened());
+        let (status, lines) = run_playing(scripted(&stop, blocks(6)), &stop, &mut plays);
+        assert_eq!(status, STOPPED);
+        let plays_lines: Vec<(&str, u64, u64)> = lines
+            .iter()
+            .filter(|l| l.get("play").is_some())
+            .map(|l| {
+                (
+                    l["event"].as_str().unwrap(),
+                    l["play"].as_u64().unwrap(),
+                    l["at_frame"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            plays_lines,
+            [
+                ("playback_started", 1, 20),
+                ("playback_ended", 1, 40),
+                ("playback_started", 2, 60),
+                ("playback_ended", 2, 80),
+            ]
+        );
+        assert_eq!(plays.out().written.len(), 40);
+    }
+
+    #[test]
+    fn an_underrun_is_a_line_and_counted_on_the_play_s_end() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(30, vec![0]);
+        let mut out = FakeOut::default();
+        out.writes.extend([OutWrite::Take(10), OutWrite::Underrun]);
+        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let (status, lines) = run_playing(scripted(&stop, blocks(5)), &stop, &mut plays);
+        assert_eq!(status, STOPPED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "playback_started",
+                "playback_underrun",
+                "playback_ended",
+                "capture_stopped"
+            ]
+        );
+        assert_eq!(lines[2]["frames_taken"], 10);
+        assert_eq!(lines[2]["underruns"], 1);
+        assert_eq!(lines[3]["underruns"], 1);
+        assert_eq!(lines[3]["reason"], "played");
+        assert_eq!(plays.out().written, file.wav.samples);
+    }
+
+    #[test]
+    fn a_stop_mid_play_ends_the_play_stopped_before_the_capture_and_exits_0() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(1000, vec![0]);
+        let mut out = FakeOut::default();
+        out.writes.extend([OutWrite::Take(20); 10]);
+        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let (status, lines) = run_playing(scripted(&stop, blocks(3)), &stop, &mut plays);
+        assert_eq!(status, STOPPED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "playback_started",
+                "playback_ended",
+                "capture_stopped"
+            ]
+        );
+        assert_eq!(lines[2]["reason"], "stopped");
+        // Three blocks and the turn that finds the script spent: four writes.
+        assert_eq!(lines[2]["frames"], 80);
+        assert_eq!(lines[2]["at_frame"], 60);
+        assert_eq!(plays.out().stops, 1);
+    }
+
+    #[test]
+    fn a_dead_playback_stream_stops_the_capture_and_exits_1() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(100, vec![0]);
+        let mut out = FakeOut::default();
+        out.writes
+            .extend([OutWrite::Take(20), OutWrite::Fatal("the device went away")]);
+        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let mut stream = scripted(&stop, blocks(10));
+        let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
+        let mut levels = [ChannelLevel::default(); 2];
+        let status = run(
+            &mut stream,
+            &mut levels,
+            &stop,
+            &mut lines,
+            no_record(),
+            Some(&mut plays),
+        );
+        let lines = parsed(&lines.into_inner());
+        assert_eq!(status, FAILED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "playback_started",
+                "playback_failed",
+                "capture_stopped"
+            ]
+        );
+        assert_eq!(lines[2]["reason"], "stream_died");
+        assert_eq!(lines[2]["detail"], "the device went away");
+        assert_eq!(lines[2]["frames"], 20);
+        assert_eq!(lines[2]["at_frame"], 40);
+        assert_eq!(lines[3]["frames"], 40);
+        assert!(stream.stopped, "the capture was stopped");
+        assert!(!stop.load(Ordering::SeqCst), "the loop ended on its own");
+    }
+
+    #[test]
+    fn a_capture_that_dies_mid_play_stops_the_play_then_fails() {
+        let stop = AtomicBool::new(false);
+        let file = loaded(1000, vec![0]);
+        let mut out = FakeOut::default();
+        out.writes.extend([OutWrite::Take(20); 10]);
+        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let (status, lines) = run_playing(
+            scripted(&stop, vec![block(20), block(20), die()]),
+            &stop,
+            &mut plays,
+        );
+        assert_eq!(status, FAILED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "playback_started",
+                "playback_ended",
+                "capture_failed"
+            ]
+        );
+        assert_eq!(lines[2]["reason"], "stopped");
+        assert_eq!(lines[2]["frames"], 40);
+        assert_eq!(lines[3]["reason"], "stream_died");
+        assert_eq!(plays.out().stops, 1);
+    }
+
+    #[test]
+    fn a_whole_run_on_null_plays_and_records_until_told_to_stop() {
+        let stop = AtomicBool::new(false);
+        let mut lines = CaptureLines::new(Lines::new(
+            "flex_capture",
+            StopAfter {
+                written: Vec::new(),
+                event: "playback_ended",
+                count: 1,
+                stop: &stop,
+            },
+        ));
+        let mut levels = [ChannelLevel::default(); 6];
+        let mut capture = Capture::open_device("null", spec()).expect("null opens for capture");
+        let playback = alsa_pcm::Playback::open_device("null", crate::play::spec(16_000))
+            .expect("null opens for playback");
+        let opened = playback.opened().clone();
+        let file = loaded(1600, vec![0]);
+        let mut plays = Plays::new(&file, playback, opened);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flog");
+        let record = Record {
+            dest: capture_recorder::create(&path).unwrap(),
+            recording: crate::scripted::recording_for(capture.opened(), &ROLES),
+            path: path.to_string_lossy().into_owned(),
+            stop_bound: capture_recorder::STOP_BOUND,
+        };
+        let status = run(
+            &mut capture,
+            &mut levels,
+            &stop,
+            &mut lines,
+            Some(record),
+            Some(&mut plays),
+        );
+        assert_eq!(status, STOPPED);
+        let lines = parsed(&lines.into_inner().written);
+        // `null` delivers without pacing, so the capture may also report
+        // itself late; the play's lines and the capture's ends are what count.
+        let kept: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["event"] != "capture_late")
+            .collect();
+        let kept_events: Vec<&str> = kept.iter().map(|l| l["event"].as_str().unwrap()).collect();
+        assert_eq!(
+            kept_events,
+            [
+                "capture_started",
+                "playback_started",
+                "playback_ended",
+                "capture_stopped"
+            ]
+        );
+        assert_eq!(kept[0]["record_id"], RECORD_ID);
+        assert_eq!(kept[1]["device"], "null");
+        assert_eq!(kept[1]["granted"]["channels"], 2);
+        assert_eq!(kept[1]["granted"]["rate_hz"], 16_000);
+        assert_eq!(kept[2]["reason"], "played");
+        assert_eq!(kept[2]["frames"], 1600);
+        let summary = frame_log_file::summarize(&path).unwrap();
+        let end = summary.end.unwrap();
+        assert_eq!(end.reason, StreamEndReason::Stopped);
+        assert_eq!(end.detail, "told to stop");
+        assert_eq!(summary.tail.verdict, "ended");
+        assert_eq!(
+            summary.frames_delivered,
+            kept[3]["frames"].as_u64().unwrap()
+        );
     }
 }

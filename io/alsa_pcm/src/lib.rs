@@ -1,10 +1,21 @@
 //! ALSA on Linux: finding a sound card by name, opening a PCM at exact
-//! parameters, the recovery budget, the capture clock, and the capture path,
-//! which turns a capture stream into input blocks and the gaps between them.
+//! parameters, the recovery budget, the capture clock, the capture path,
+//! which turns a capture stream into input blocks and the gaps between them,
+//! and the playback path, which writes frames to a playback stream.
 //!
-//! The capture path, [`Capture`] and what it returns, names no `alsa` type.
+//! The capture path, [`Capture`] and what it returns, names no `alsa` type;
+//! nor does the playback path, [`Playback`] and what it returns.
 //! [`enumerate_cards`], [`open_pcm`], [`PcmParams`], [`Granted`], [`granted`],
 //! [`describe_supported`], [`RecoveryBudget`] and [`PcmError`] do.
+//!
+//! A playback stream is opened non-blocking and no call on it but
+//! [`Playback::wait`] waits for the device. An idle stream (opened and never
+//! written, drained, or stopped) is left alone and the next write starts it; a
+//! running stream given nothing runs empty and the next write is a recovered
+//! underrun, so a caller with no more frames for now drains or stops. The end
+//! of a drain is read from the stream's state, and nothing is written while
+//! one is under way. A playback stream that takes no frames, or does not finish
+//! a drain, for the capture's stall bound is dead.
 //!
 //! Two rules this crate holds to, both of them bring-up discipline rather than
 //! convenience:
@@ -17,6 +28,7 @@
 //!   stops. Resampling or converting in software would hide a configuration finding
 //!   behind audio that sounds nearly right.
 
+use std::ffi::CString;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,15 +36,17 @@ use std::path::{Path, PathBuf};
 use alsa::PCM;
 use alsa::pcm::{Access, Format, HwParams};
 use alsa::{Direction, ValueOr};
+use audio_input::SampleFormat;
 
 mod capture;
 mod clock;
+mod playback;
 mod stream;
 
 pub use clock::{ClockPair, clock_pair, monotonic_us, realtime_us};
+pub use playback::{PLAYBACK_BUFFER_PERIODS, Playback, PlaybackOpenError, PlaybackSpec};
 pub use stream::{
-    BUFFER_PERIODS, Capture, CaptureError, CaptureGranted, Captured, Opened, STALL_TIMEOUTS,
-    WAIT_TIMEOUT, period_frames,
+    BUFFER_PERIODS, Capture, CaptureError, Captured, STALL_TIMEOUTS, WAIT_TIMEOUT, period_frames,
 };
 
 /// How many consecutive recoveries are tolerated before the stream is declared dead.
@@ -246,6 +260,9 @@ pub fn usb_device_dir(card_index: i32, sys_root: &Path) -> io::Result<Option<Pat
     }
 }
 
+/// Why a device name holding a NUL byte is refused.
+pub(crate) const NUL_IN_NAME: &str = "the name holds a NUL byte, which no ALSA name can";
+
 /// Why a stream on a device could not be brought up, or could not continue.
 ///
 /// Shared by capture and playback: finding the card, opening a node and demanding
@@ -254,6 +271,8 @@ pub fn usb_device_dir(card_index: i32, sys_root: &Path) -> io::Result<Option<Pat
 pub enum PcmError {
     /// The card list could not be read.
     Enumerate(alsa::Error),
+    /// The device name holds a NUL byte, which no ALSA name can.
+    Name { device: String },
     /// No card answers to the names asked for.
     NoCard(String),
     /// The device node would not open — usually the `audio` group, or another
@@ -274,6 +293,7 @@ impl fmt::Display for PcmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Enumerate(e) => write!(f, "cannot enumerate sound cards: {e}"),
+            Self::Name { device } => write!(f, "cannot open {device:?}: {NUL_IN_NAME}"),
             Self::NoCard(why) => write!(f, "{why}"),
             Self::Open { device, source } => write!(f, "cannot open {device}: {source}"),
             Self::Params {
@@ -377,10 +397,22 @@ impl RecoveryBudget {
         pcm: &PCM,
         e: alsa::Error,
     ) -> Result<Retry, String> {
+        self.recover_with(direction, e, |e| pcm.try_recover(e, true))
+    }
+
+    /// [`note_failure`](Self::note_failure) with the driver's recovery as
+    /// `recover`, so a stream over a seam other than a `PCM` holds to the same
+    /// policy.
+    pub(crate) fn recover_with(
+        &mut self,
+        direction: &str,
+        e: alsa::Error,
+        recover: impl FnOnce(alsa::Error) -> alsa::Result<()>,
+    ) -> Result<Retry, String> {
         if self.charge(direction, &e)? == Retry::Interrupted {
             return Ok(Retry::Interrupted);
         }
-        pcm.try_recover(e, true)
+        recover(e)
             .map(|()| Retry::Recovered)
             .map_err(|e| format!("recovery failed: {e}"))
     }
@@ -392,10 +424,20 @@ impl RecoveryBudget {
 /// a device that cannot do 16 kHz ends up opened at 48 kHz with nothing said, and
 /// the whole point of this path is that a device which cannot do what we need says
 /// so here, loudly, before any audio is judged.
-pub fn open_pcm(device: &str, direction: Direction, params: &PcmParams) -> Result<PCM, PcmError> {
-    // TODO(errhandling-open-pcm-panics-on-nul-in-device-name): `PCM::new`
-    // panics on a `device` holding a NUL byte.
-    let pcm = PCM::new(device, direction, false).map_err(|source| PcmError::Open {
+///
+/// `nonblock` opens the PCM non-blocking: no call on it then waits for the
+/// device. A name holding a NUL byte is refused as [`PcmError::Name`] before
+/// ALSA is called.
+pub fn open_pcm(
+    device: &str,
+    direction: Direction,
+    nonblock: bool,
+    params: &PcmParams,
+) -> Result<PCM, PcmError> {
+    let name = CString::new(device).map_err(|_| PcmError::Name {
+        device: device.to_string(),
+    })?;
+    let pcm = PCM::open(&name, direction, nonblock).map_err(|source| PcmError::Open {
         device: device.to_string(),
         source,
     })?;
@@ -495,6 +537,132 @@ pub fn granted(pcm: &PCM) -> Result<Granted, alsa::Error> {
         period_frames: frames(hwp.get_period_size()?, "snd_pcm_hw_params_get_period_size")?,
         buffer_frames: frames(hwp.get_buffer_size()?, "snd_pcm_hw_params_get_buffer_size")?,
     })
+}
+
+/// What a stream of either direction was granted, read back from the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamGranted {
+    pub rate_hz: u32,
+    pub channels: u32,
+    pub format: SampleFormat,
+    pub period_frames: u32,
+    pub buffer_frames: u32,
+}
+
+impl StreamGranted {
+    /// The grant `g` read back from a stream demanded in `format`, which
+    /// [`open_exact`] has checked `g` holds.
+    pub(crate) fn read_back(g: &Granted, format: SampleFormat) -> Self {
+        Self {
+            rate_hz: g.rate_hz,
+            channels: g.channels,
+            format,
+            period_frames: g.period_frames,
+            buffer_frames: g.buffer_frames,
+        }
+    }
+}
+
+/// The ALSA format a stream of `format` is demanded in.
+pub(crate) fn alsa_format(format: SampleFormat) -> Format {
+    match format {
+        SampleFormat::S16Le => Format::S16LE,
+        SampleFormat::S32Le => Format::S32LE,
+    }
+}
+
+/// What a stream of either direction opened: the card it was found as, when it
+/// was found by name, the device, and what the device granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub card: Option<CardInfo>,
+    pub device: String,
+    pub granted: StreamGranted,
+}
+
+/// Why a stream of either direction could not be opened, as each direction's
+/// own open error reports it: the card list unreadable, no single card for the
+/// name, the device node would not open, or the device refused the parameters
+/// or granted others.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    Enumerate(String),
+    Select(SelectError),
+    Open { device: String, detail: String },
+    Params { device: String, detail: String },
+}
+
+impl Refused {
+    fn params(device: &str, detail: String) -> Self {
+        Self::Params {
+            device: device.to_string(),
+            detail,
+        }
+    }
+}
+
+/// The one card whose name contains `needle`.
+pub(crate) fn card_named(needle: &str) -> Result<CardInfo, Refused> {
+    let cards = enumerate_cards().map_err(|e| Refused::Enumerate(e.to_string()))?;
+    select_one(&cards, needle).cloned().map_err(Refused::Select)
+}
+
+/// The period demanded of `device` at `rate_hz`: [`period_frames`], or a
+/// refusal for a rate that gives a period of no frames.
+pub(crate) fn demanded_period(device: &str, rate_hz: u32) -> Result<u32, Refused> {
+    period_frames(rate_hz).ok_or_else(|| {
+        Refused::params(
+            device,
+            format!("{device}: a rate of {rate_hz} Hz gives a 20 ms period of no frames"),
+        )
+    })
+}
+
+/// Open one direction of `device` at `wanted` and read back what it granted;
+/// refuse unless the rate, channels and format granted are those demanded and
+/// the period holds frames. Both directions' streams are opened through it.
+pub(crate) fn open_exact(
+    device: &str,
+    direction: Direction,
+    nonblock: bool,
+    wanted: &PcmParams,
+) -> Result<(PCM, Granted), Refused> {
+    let pcm = open_pcm(device, direction, nonblock, wanted).map_err(|e| match e {
+        PcmError::Name { .. } => Refused::Open {
+            device: device.to_string(),
+            detail: NUL_IN_NAME.to_string(),
+        },
+        PcmError::Open { source, .. } => Refused::Open {
+            device: device.to_string(),
+            detail: source.to_string(),
+        },
+        other => Refused::params(device, other.to_string()),
+    })?;
+    let g = granted(&pcm).map_err(|e| {
+        Refused::params(
+            device,
+            format!("reading back what {device} granted failed: {e}"),
+        )
+    })?;
+    let refused = |what: String| {
+        Refused::params(
+            device,
+            format!(
+                "{device} granted {what} where {wanted} was demanded\n  it advertises: {}",
+                describe_supported(&pcm)
+            ),
+        )
+    };
+    if g.rate_hz != wanted.rate_hz || g.channels != wanted.channels || g.format != wanted.format {
+        return Err(refused(format!(
+            "{} Hz {} {} ch",
+            g.rate_hz, g.format, g.channels
+        )));
+    }
+    if g.period_frames == 0 {
+        return Err(refused("a period of no frames".to_string()));
+    }
+    Ok((pcm, g))
 }
 
 #[cfg(test)]
@@ -715,7 +883,7 @@ mod tests {
 
     #[test]
     fn what_was_granted_is_read_back_from_the_open_stream() {
-        let pcm = open_pcm("null", Direction::Capture, &PARAMS).expect("null device");
+        let pcm = open_pcm("null", Direction::Capture, false, &PARAMS).expect("null device");
         assert_eq!(
             granted(&pcm).expect("granted"),
             Granted {

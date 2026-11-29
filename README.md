@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifteen libraries and two processes:
+Nineteen libraries and two processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -29,6 +29,14 @@ Fifteen libraries and two processes:
   lost samples are reported as gaps beside the blocks. It also counts a
   capture stream's position, gaps, late blocks and stalls, converts blocks to
   planar `f32`, and reads each channel's level.
+- `//sansio/audio_output`, a sans-I/O library: the seam frames are written
+  through to a device, which never waits; one channel put on both of a
+  frame; and one play of frames the caller holds, turned one call to the seam
+  at a time with its caller owning the pacing.
+- `//sansio/wav_frames`, a sans-I/O library: the bytes of a WAV file as
+  frames for a stream of a stated rate and channel count, a one-channel file
+  put on both channels of a two-channel stream; nothing is resampled or
+  converted.
 - `//sansio/silero_vad`, a sans-I/O library: the Silero voice activity
   detector on ONNX Runtime. It is given the model as bytes and audio as
   samples, and returns the probability of speech per chunk. The model is
@@ -48,8 +56,9 @@ Fifteen libraries and two processes:
   stream framed and written as a log; and a log read back, checked against
   the stream's rules and summarised.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
-  cards present, reads the kernel's clocks, and captures a stream as input
-  blocks and gaps.
+  cards present, reads the kernel's clocks, captures a stream as input blocks
+  and gaps, and plays frames through a playback stream that never holds its
+  caller.
 - `//io/xvf3800_usb`, an I/O library: reads the XVF3800 over USB control
   transfers, with no USB library.
 - `//io/xvf_route`, an I/O library: finds the Flex's chip behind a sound card
@@ -59,6 +68,10 @@ Fifteen libraries and two processes:
   naming the log of a recorded capture.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
+- `//io/playback_lines`, an I/O library: the plays of a file through a
+  playback stream as event lines, each placed by the capture's position.
+- `//io/pcm_lines`, an I/O library: the grant of a stream of either
+  direction, as `capture_started` and `playback_started` both carry it.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
 - `//io/frame_log_file`, an I/O library: frame logs as files, written,
   rolled from one file to the next, and read back and summarised by path.
@@ -72,7 +85,9 @@ Fifteen libraries and two processes:
   and checks the channel roles it is given against it; given a routing, it
   writes it for the capture and puts the earlier one back after. Given a
   destination, a pod id and a build commit, it records the capture as a frame
-  log in a new file. Its account
+  log in a new file. Given a WAV file, it plays it through the card it
+  captures from, once or at stated times, and reports each play as event
+  lines. Its account
   must be able to open the Flex's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
 - `//process/frame_log_summary`, a process: prints what one frame log holds

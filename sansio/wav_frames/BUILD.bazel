@@ -1,0 +1,37 @@
+"""WAV frames: the bytes of a WAV file as interleaved frames for a stream of a
+stated rate and channel count, a one-channel file put on both channels of a
+two-channel stream.
+
+A sans-I/O library: it is given the file's bytes and opens nothing. It
+allocates when a file is loaded and not after.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "wav_frames",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_output",
+        "@brenn_voice_crates//:hound",
+    ],
+)
+
+rust_test(
+    name = "wav_frames_test",
+    size = "small",
+    crate = ":wav_frames",
+    data = ["//sansio/silero_vad:testdata/wake-phrase.wav"],
+    env = {"WAKE_PHRASE_WAV": "$(rootpath //sansio/silero_vad:testdata/wake-phrase.wav)"},
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wav_frames",
+        ":wav_frames_test",
+    ],
+)

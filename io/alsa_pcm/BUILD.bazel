@@ -1,6 +1,7 @@
 """ALSA PCM: finding a card by name, opening a PCM at exact parameters, the
-recovery budget, the capture clock, and the capture path, which turns a capture
-stream into input blocks and the gaps between them.
+recovery budget, the capture clock, the capture path, which turns a capture
+stream into input blocks and the gaps between them, and the playback path,
+which writes frames to a playback stream opened non-blocking.
 
 An I/O library. It links libasound from the C toolchain's sysroot and carries
 no run-time library: a process built on it loads the libasound of the machine
@@ -17,12 +18,14 @@ rust_library(
         "src/capture.rs",
         "src/clock.rs",
         "src/lib.rs",
+        "src/playback.rs",
         "src/stream.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
         "//sansio/audio_input",
+        "//sansio/audio_output",
         "@brenn_voice_crates//:alsa",
         "@brenn_voice_crates//:libc",
         "@brenn_voice_crates//:log",

@@ -71,7 +71,7 @@ pub fn recording(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alsa_pcm::CaptureGranted;
+    use alsa_pcm::StreamGranted;
     use audio_input::SampleFormat;
     use std::path::PathBuf;
 
@@ -97,6 +97,7 @@ mod tests {
             ],
             op_all: op_all.then_some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]),
             record: Some(record()),
+            play: None,
         }
     }
 
@@ -112,7 +113,7 @@ mod tests {
         Opened {
             card: Some(card(2)),
             device: "hw:2,0".to_owned(),
-            granted: CaptureGranted {
+            granted: StreamGranted {
                 rate_hz: 16_000,
                 channels: 3,
                 format: SampleFormat::S32Le,

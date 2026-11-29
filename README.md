@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Twenty libraries and three processes:
+Twenty-two libraries and three processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -46,11 +46,17 @@ Twenty libraries and three processes:
   samples, and returns a score per 1280-sample chunk and, as a separate step
   given a threshold, a fire. The graphs are fetched, not bundled.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
-  XVF3800, the chip on the reSpeaker Flex, over any transport.
+  XVF3800, the chip on the reSpeaker Flex, over any transport, and the read
+  of its state: firmware identity, routing and gains, seventeen registers in
+  one pass.
 - `//sansio/xvf_routing`, a sans-I/O library: the chip's output routing,
   which decides what the capture channels carry; read, written and read back,
   put back; and what a routing says each of the Flex's first two capture
   channels carries.
+- `//sansio/xvf_state`, a sans-I/O library: the chip's state read under a
+  bound, over any transport: no transfer begins once a stop flag is set or a
+  two-second budget has passed, and the outcome, read, cut short or failed,
+  is stated as the frame log header records it.
 - `//sansio/wire_frames`, a sans-I/O library: the frames a recording holds
   and their encoding, the device–host connection frames and the wide frame
   that carries a capture.
@@ -75,10 +81,15 @@ Twenty libraries and three processes:
   transfers, with no USB library.
 - `//io/xvf_route`, an I/O library: finds the Flex's chip behind a sound card
   and writes its routing, and nothing else.
+- `//io/xvf_device_state`, an I/O library: finds the USB device behind a
+  sound card and, for an XVF3800, reads its chip's state under the bound,
+  recording a card not on USB, another USB id, a node that will not open and
+  a board replaced during the read each as its own outcome; no outcome
+  refuses the capture.
 - `//io/event_lines`, an I/O library: JSON event lines, one per event.
 - `//io/capture_lines`, an I/O library: a capture's events as event lines,
-  naming the directory, files and budget of a recorded capture, each file it
-  rolls to and each it deletes.
+  naming the directory, files and budget of a recorded capture and the device
+  state its headers state, each file it rolls to and each it deletes.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
 - `//io/playback_lines`, an I/O library: the plays of a file through a
@@ -99,7 +110,10 @@ Twenty libraries and three processes:
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
   and checks the channel roles it is given against it; given a routing, it
-  writes it for the capture and puts the earlier one back after. It always
+  writes it for the capture and puts the earlier one back after. Before the
+  stream starts it reads the chip's state once, within 3.01 s, and states
+  what it read, or why it could not, in every file's header and in
+  `capture_started`; no outcome of that read stops the capture. It always
   records the capture, as a series of frame logs in the directory it is given,
   under the byte budget and the file size it is given, and reports each new
   file and each deletion as event lines. Given a WAV file, it plays it through the card it

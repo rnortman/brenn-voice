@@ -667,6 +667,7 @@ mod tests {
             },
             layout: vec!["mic0".to_owned()],
             device_control: DeviceControl { performed: false },
+            device_state: None,
         }
     }
 

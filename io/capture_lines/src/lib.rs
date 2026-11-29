@@ -9,7 +9,8 @@
 //!
 //! A recorded capture names its series: `capture_started` carries the
 //! recording's `record_id`, its directory and first file, its budget and file
-//! size, and what the directory held before the run, and every later line its
+//! size, what the directory held before the run and the device state its
+//! headers state, and every later line its
 //! `record_id`, as its first fields. `capture_rolled` names each next file and
 //! `capture_pruned` each file the budget removed, so the lines alone give the files left.
 //! The key is absent from every line of a capture that is not recorded, and
@@ -23,6 +24,7 @@ use capture_recorder::{
     BacklogGap, DestinationError, RecordFailure, SeriesError, SeriesEvent, StartError,
 };
 use event_lines::Lines;
+use frame_log::DeviceState;
 use pcm_lines::GrantedLine;
 use serde::Serialize;
 
@@ -136,6 +138,10 @@ pub struct Recorded<'a> {
     pub found_files: u64,
     /// Their total length.
     pub found_bytes: u64,
+    /// What was read of the device's state, the value every file's header
+    /// states; the key is absent when the series' header states none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_state: Option<&'a DeviceState>,
 }
 
 /// One card as `capture_started` and `capture_failed` state it.
@@ -575,6 +581,7 @@ mod tests {
     use super::*;
     use alsa_pcm::StreamGranted;
     use audio_input::{Gap, InputBlock, LevelMeter, LossCause, SampleFormat};
+    use frame_log::NotAttemptedWhy;
     use serde_json::Value;
 
     const AT: ClockPair = ClockPair {
@@ -1013,6 +1020,7 @@ mod tests {
         file_bytes: 8_388_608,
         found_files: 2,
         found_bytes: 9_000_000,
+        device_state: None,
     };
 
     fn rolled() -> SeriesEvent {
@@ -1134,6 +1142,25 @@ mod tests {
         );
         assert_eq!(started["dir"], "/scratch/rec");
         assert!(started.get("path").is_none(), "{started}");
+    }
+
+    #[test]
+    fn started_states_the_series_device_state_when_it_has_one() {
+        let state = DeviceState::NotAttempted {
+            why: NotAttemptedWhy::NotUsb,
+            detail: "card 0's device is not on USB".to_owned(),
+        };
+        let with = Recorded {
+            device_state: Some(&state),
+            ..RECORDED
+        };
+        let line = one(|l| l.started(&opened(), &spec(), AT, Some(with)));
+        assert_eq!(line["event"], "capture_started");
+        assert_eq!(line["device_state"], serde_json::to_value(&state).unwrap());
+        assert_eq!(line["device_state"]["why"], "not_usb");
+
+        let line = one(|l| l.started(&opened(), &spec(), AT, Some(RECORDED)));
+        assert!(line.get("device_state").is_none(), "{line}");
     }
 
     #[test]

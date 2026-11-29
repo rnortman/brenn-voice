@@ -1,7 +1,8 @@
 """The XVF3800's control protocol, independent of transport: resource and
 command ids, payload lengths, status semantics, the retry policy, the
 transport seam (`ControlTransport`, and `ControlRead` for a transport that
-must never write), the payload decoders and the I2C header arithmetic.
+must never write), the payload decoders, the I2C header arithmetic, and the
+read of the chip's state, seventeen registers in one pass.
 
 A sans-I/O library with no dependencies, `no_std` outside its tests. Not
 front-end code: it is the chip's control path, and no front-end library
@@ -12,7 +13,10 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
 
 rust_library(
     name = "xvf3800_ctrl",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/state.rs",
+    ],
     edition = "2024",
     visibility = ["//visibility:public"],
 )

@@ -239,6 +239,7 @@ pub(super) fn recording() -> Recording {
         granted: granted(RATE, 6, PERIOD),
         layout: ROLES.iter().map(ToString::to_string).collect(),
         device_control: DeviceControl { performed: false },
+        device_state: None,
     }
 }
 

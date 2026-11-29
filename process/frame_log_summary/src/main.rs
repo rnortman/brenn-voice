@@ -122,6 +122,7 @@ mod tests {
             },
             layout: vec!["ch0".to_owned(), "ch1".to_owned()],
             device_control: DeviceControl { performed: false },
+            device_state: None,
         }
     }
 

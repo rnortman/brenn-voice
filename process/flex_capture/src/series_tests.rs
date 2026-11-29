@@ -21,7 +21,7 @@ use serde_json::Value;
 use wire_frames::wide::StreamEndReason;
 
 use crate::run::{self, open_record};
-use crate::scripted::{PERIOD, RECORD_ID, SIX, Scripted, Turn, act, late, scripted};
+use crate::scripted::{PERIOD, RECORD_ID, SIX, Scripted, Turn, act, late, read_state, scripted};
 
 /// The smallest file and a budget of two of them: a file closes a little
 /// past 196 KB, so a run of these blocks rolls every few hundred periods and
@@ -427,6 +427,34 @@ fn a_run_that_rolls_and_deletes_keeps_its_budget_and_leaves_files_whose_indices_
     assert_eq!(end.at_frame, 1600 * u64::from(PERIOD));
     assert_eq!(one(&lines, "capture_stopped")["frames"], end.at_frame);
     assert!(!limits().closes(on_disk.last().unwrap().1));
+}
+
+#[test]
+fn every_file_a_run_that_rolls_and_deletes_leaves_states_the_device_state_of_capture_started() {
+    let bench = Bench::new();
+    let stop = stop_flag();
+    let mut stream = scripted(
+        stop,
+        &SIX,
+        SampleFormat::S32Le,
+        bench.paced(1600, stop, false),
+    );
+    let (status, lines) = record(&mut stream, stop, &bench);
+    assert_eq!(status, 0, "{lines:?}");
+    assert!(!all(&lines, "capture_rolled").is_empty());
+    assert!(!all(&lines, "capture_pruned").is_empty());
+    let state = &one(&lines, "capture_started")["device_state"];
+    assert_eq!(*state, serde_json::to_value(read_state()).unwrap());
+
+    let left: Vec<String> = recordings(bench.path())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(left.len() >= 2, "{left:?}");
+    for name in &left {
+        let s = read_back(&stream, bench.path(), name);
+        assert_eq!(s.header["capture"]["device_state"], *state, "{name}");
+    }
 }
 
 /// The record id of an earlier run's recordings.

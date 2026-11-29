@@ -129,6 +129,7 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
     };
     let series = &record.series;
     let record_id = series.recording().record_id.clone();
+    let device_state = series.recording().device_state.clone();
     let dir = series.dir().to_string();
     let file = series.first_file();
     let recorded = Recorded {
@@ -139,6 +140,7 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
         file_bytes: series.limits().file_bytes(),
         found_files: series.found_files(),
         found_bytes: series.found_bytes(),
+        device_state: device_state.as_ref(),
     };
     let mut recorder = match Recorder::start(record.series, started_at, record.stop_bound) {
         Ok(recorder) => {
@@ -296,14 +298,17 @@ fn failed<W: Write>(
 mod tests {
     use super::*;
     use crate::scripted::{
-        FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, Scripted, TWO, Turn, die, dir_record,
-        fake_out_opened, loaded, mem_record, overrun, recording_for,
+        FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, Scripted, TWO, Turn, cut_short_state, die,
+        dir_record, fake_out_opened, flex_location, loaded, mem_record, overrun, recording_for,
+        recording_read_as,
     };
     use audio_input::{ChannelRole, SampleFormat};
     use capture_recorder::{RecordDir, STOP_BOUND};
     use event_lines::Lines;
+    use frame_log::CutShortWhy;
     use frame_log::capture_stream::{MIN_FILE_BYTES, Recording};
     use serde_json::Value;
+    use xvf_device_state::DeviceReading;
 
     const ROLES: [ChannelRole; 6] = [
         ChannelRole::Beam { index: 0 },
@@ -458,7 +463,11 @@ mod tests {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 6];
         let mut capture = Capture::open_device("null", spec()).expect("null opens");
-        let record = null_in_memory(&capture);
+        let reading = DeviceReading {
+            usb: Some(flex_location()),
+            state: cut_short_state(CutShortWhy::Stopped),
+        };
+        let record = in_memory(recording_read_as(capture.opened(), &ROLES, reading));
         let status = run(
             &mut capture,
             &mut levels,
@@ -470,6 +479,7 @@ mod tests {
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner());
         assert_eq!(events(&lines), ["capture_started", "capture_stopped"]);
+        assert_eq!(lines[0]["device_state"]["why"], "stopped");
         assert_eq!(lines[1]["frames"], 0);
         assert_eq!(lines[1]["gaps"], 0);
     }

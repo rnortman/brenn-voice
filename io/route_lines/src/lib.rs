@@ -131,8 +131,6 @@ where
     let unchecked_channels = (0..roles.len())
         .filter(|c| !DECIDED.iter().any(|&(channel, _)| channel == *c))
         .collect();
-    // TODO(xvf-chip-state-read-with-recorder): this line is what is reported of
-    // the chip, and it carries the routing and nothing else of its state.
     lines.emit(
         "routing_read",
         &RoutingRead {

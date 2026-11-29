@@ -4,7 +4,8 @@
 use alsa_pcm::{CardInfo, Opened};
 use audio_input::ChannelRole;
 use frame_log::capture_stream::{Granted, Recording};
-use frame_log::{BuildSource, Device, DeviceControl, UsbLocation, WriterBuild, WriterInfo};
+use frame_log::{BuildSource, Device, DeviceControl, WriterBuild, WriterInfo};
+use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
 use crate::cli::{Args, RecordArgs};
@@ -13,16 +14,18 @@ use crate::cli::{Args, RecordArgs};
 const WRITER: &str = "flex_capture";
 
 /// The capture `args` asks for, of `card` opened as `opened` on the USB
-/// device `usb`, recorded as `record` asks under `record_id`. The selector is
-/// `--card` verbatim; the layout is the roles by name; the device control is
-/// performed when a routing is written. `Err` is the detail of a card the
-/// header cannot state.
+/// device `usb` whose state was read as `reading`, recorded as `record` asks
+/// under `record_id`. The selector is `--card` verbatim; the USB id is
+/// `usb`'s, and the location and the device state are the reading's; the
+/// layout is the roles by name; the device control is performed when a
+/// routing is written. `Err` is the detail of a card the header cannot state.
 pub fn recording(
     args: &Args,
     record: &RecordArgs,
     card: &CardInfo,
     opened: &Opened,
     usb: &UsbDevice,
+    reading: DeviceReading,
     record_id: String,
 ) -> Result<Recording, String> {
     let card_index =
@@ -46,13 +49,7 @@ pub fn recording(
             card_long_name: card.long_name.clone(),
             pcm: opened.device.clone(),
             usb_id: Some(usb.usb_id()),
-            usb: Some(UsbLocation {
-                port: usb.port.clone(),
-                bus: usb.bus,
-                address: usb.address,
-                serial: usb.serial.clone(),
-                bcd_device: format!("{:04x}", usb.bcd_device),
-            }),
+            usb: reading.usb,
         },
         granted: Granted {
             rate_hz: g.rate_hz,
@@ -65,6 +62,7 @@ pub fn recording(
         device_control: DeviceControl {
             performed: args.op_all.is_some(),
         },
+        device_state: Some(reading.state),
     })
 }
 
@@ -73,6 +71,7 @@ mod tests {
     use super::*;
     use alsa_pcm::StreamGranted;
     use audio_input::SampleFormat;
+    use frame_log::{DeviceState, UnavailableWhy, UsbLocation};
     use std::path::PathBuf;
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -137,6 +136,33 @@ mod tests {
         }
     }
 
+    fn location() -> UsbLocation {
+        UsbLocation {
+            port: "3-2.2".to_owned(),
+            bus: 3,
+            address: 17,
+            serial: Some("S1".to_owned()),
+            bcd_device: "0203".to_owned(),
+        }
+    }
+
+    fn state() -> DeviceState {
+        DeviceState::Unavailable {
+            why: UnavailableWhy::Transfer,
+            detail: "reading version failed: scripted".to_owned(),
+            kind: Some("xvf3800".to_owned()),
+            begun_mono_us: Some(10),
+            wall_us: Some(11),
+        }
+    }
+
+    fn reading(usb: Option<UsbLocation>) -> DeviceReading {
+        DeviceReading {
+            usb,
+            state: state(),
+        }
+    }
+
     fn of(op_all: bool) -> Recording {
         recording(
             &args(op_all),
@@ -144,6 +170,7 @@ mod tests {
             &card(2),
             &opened(),
             &usb(Some("S1")),
+            reading(Some(location())),
             ID.to_owned(),
         )
         .unwrap()
@@ -174,13 +201,7 @@ mod tests {
                 card_long_name: "Seeed Studio reSpeaker Flex XVF3800 L16K6Ch at usb-x".to_owned(),
                 pcm: "hw:2,0".to_owned(),
                 usb_id: Some("2886:0022".to_owned()),
-                usb: Some(UsbLocation {
-                    port: "3-2.2".to_owned(),
-                    bus: 3,
-                    address: 17,
-                    serial: Some("S1".to_owned()),
-                    bcd_device: "0203".to_owned(),
-                }),
+                usb: Some(location()),
             }
         );
         assert_eq!(
@@ -195,6 +216,7 @@ mod tests {
         );
         assert_eq!(r.layout, ["reference", "beam1", "mic0"]);
         assert_eq!(r.device_control, DeviceControl { performed: false });
+        assert_eq!(r.device_state, Some(state()));
     }
 
     #[test]
@@ -204,17 +226,20 @@ mod tests {
     }
 
     #[test]
-    fn a_device_with_no_serial_states_none() {
+    fn a_reading_with_no_location_states_no_usb_and_keeps_the_usb_id() {
         let r = recording(
             &args(false),
             &record(),
             &card(2),
             &opened(),
             &usb(None),
+            reading(None),
             ID.to_owned(),
         )
         .unwrap();
-        assert_eq!(r.device.usb.unwrap().serial, None);
+        assert_eq!(r.device.usb, None);
+        assert_eq!(r.device.usb_id.as_deref(), Some("2886:0022"));
+        assert_eq!(r.device_state, Some(state()));
     }
 
     #[test]
@@ -225,6 +250,7 @@ mod tests {
             &card(-1),
             &opened(),
             &usb(None),
+            reading(None),
             ID.to_owned(),
         )
         .unwrap_err();

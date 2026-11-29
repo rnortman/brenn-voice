@@ -19,6 +19,7 @@ rust_library(
         "//io/event_lines",
         "//io/pcm_lines",
         "//sansio/audio_input",
+        "//sansio/frame_log",
         "@brenn_voice_crates//:serde",
     ],
 )

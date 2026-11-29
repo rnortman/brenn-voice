@@ -15,16 +15,21 @@ use capture_lines::CaptureLines;
 use capture_recorder::{STOP_BOUND, SeriesDir};
 use event_lines::Lines;
 use frame_log::capture_stream::hello_format;
-use frame_log::{Cause, FrameLogReader, Step, Summary, walk};
+use frame_log::{
+    Cause, CutShortWhy, DeviceState, FrameLogReader, NotAttemptedWhy, Step, Summary,
+    UnavailableWhy, walk,
+};
 use serde_json::Value;
 use wire_frames::wide::{LossCause, StreamEndReason};
 use wire_frames::wire::{ChannelSource, EndReason};
+use xvf_device_state::DeviceReading;
 
 use crate::play::Plays;
 use crate::run::{Record, run};
 use crate::scripted::{
     COMMIT, FakeOut, MemDest, OutWrite, PERIOD, POD_ID, RATE, RECORD_ID, SIX, Scripted, TWO, Turn,
-    act, die, dir_record, fake_out_opened, late, loaded, mem_record, overrun, periods, scripted,
+    act, cut_short_state, die, dir_record, fake_out_opened, flex_location, late, loaded,
+    mem_record, overrun, periods, read_state, scripted,
 };
 
 /// Runs `stream` to its end, recorded in a series whose one file is `dest`.
@@ -368,12 +373,98 @@ fn a_late_block_carries_its_backlog_and_each_late_run_is_announced_once() {
 }
 
 #[test]
+fn the_header_and_capture_started_carry_the_same_device_state_for_each_outcome() {
+    let unavailable = |why, kind: Option<&str>, begun: Option<u64>| DeviceState::Unavailable {
+        why,
+        detail: "scripted".to_owned(),
+        kind: kind.map(str::to_owned),
+        begun_mono_us: begun,
+        wall_us: begun.map(|t| t + 1),
+    };
+    let states = [
+        (read_state(), "read", true),
+        (
+            DeviceState::NotAttempted {
+                why: NotAttemptedWhy::NotUsb,
+                detail: "card 2's device is not on USB".to_owned(),
+            },
+            "not_attempted",
+            false,
+        ),
+        (
+            DeviceState::NotAttempted {
+                why: NotAttemptedWhy::UnknownUsbId,
+                detail: "046d:0825 at port 1-4".to_owned(),
+            },
+            "not_attempted",
+            true,
+        ),
+        (
+            unavailable(UnavailableWhy::Sysfs, None, None),
+            "unavailable",
+            false,
+        ),
+        (
+            unavailable(UnavailableWhy::Open, Some("xvf3800"), None),
+            "unavailable",
+            true,
+        ),
+        (
+            unavailable(UnavailableWhy::Transfer, Some("xvf3800"), Some(10)),
+            "unavailable",
+            true,
+        ),
+        (
+            unavailable(UnavailableWhy::DeviceChanged, Some("xvf3800"), Some(10)),
+            "unavailable",
+            true,
+        ),
+        (cut_short_state(CutShortWhy::Deadline), "cut_short", true),
+        (cut_short_state(CutShortWhy::Stopped), "cut_short", true),
+    ];
+    for (state, outcome, on_usb) in states {
+        let stop = AtomicBool::new(false);
+        let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, periods(3));
+        let reading = DeviceReading {
+            usb: on_usb.then(flex_location),
+            state: state.clone(),
+        };
+        let dest = MemDest::new();
+        let record = mem_record(&dest, stream.recording_read_as(reading), STOP_BOUND);
+        let (status, lines) = run_recorded(&mut stream, &stop, record, None);
+        assert_eq!(status, 0, "{outcome}");
+        assert_eq!(events(&lines), ["capture_started", "capture_stopped"]);
+        let started = line(&lines, "capture_started");
+        assert_eq!(started["device_state"]["outcome"], outcome);
+        assert_eq!(
+            started["device_state"],
+            serde_json::to_value(&state).unwrap()
+        );
+
+        let s = bytes_summary(&dest.bytes());
+        assert_eq!(s.header["capture"]["device_state"], started["device_state"]);
+        assert_eq!(s.header["capture"]["device"]["usb"].is_null(), !on_usb);
+        assert_eq!(s.header["capture"]["device_control"]["performed"], false);
+    }
+}
+
+#[test]
 fn a_capture_told_to_stop_before_its_loop_is_an_empty_stopped_log() {
     let stop = AtomicBool::new(true);
     let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, periods(3));
-    let (status, lines, path, _dir) = record_to_file(&mut stream, &stop);
+    let dir = tempfile::tempdir().unwrap();
+    let reading = DeviceReading {
+        usb: Some(flex_location()),
+        state: cut_short_state(CutShortWhy::Stopped),
+    };
+    let (record, path) = dir_record(dir.path(), stream.recording_read_as(reading));
+    let (status, lines) = run_recorded(&mut stream, &stop, record, None);
     assert_eq!(status, 0);
     assert_eq!(events(&lines), ["capture_started", "capture_stopped"]);
+    assert_eq!(
+        line(&lines, "capture_started")["device_state"]["why"],
+        "stopped"
+    );
     assert_eq!(line(&lines, "capture_stopped")["frames"], 0);
     let (steps, tail) = file_steps(&path);
     assert_eq!(tail, "ended");

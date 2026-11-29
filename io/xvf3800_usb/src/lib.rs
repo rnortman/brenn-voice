@@ -96,6 +96,12 @@ impl ReadError {
             Self::Transfer(e)
         }
     }
+
+    /// Whether this is a transfer the system reports as interrupted by a
+    /// signal, as against a transfer that failed for its own reason.
+    pub fn interrupted(&self) -> bool {
+        matches!(self, Self::Transfer(e) if e.raw_os_error() == Some(libc::EINTR))
+    }
 }
 
 impl fmt::Display for ReadError {
@@ -262,6 +268,14 @@ mod tests {
         assert_eq!(ids, ["38fb:1001", "2886:001a", "2886:0022"]);
         assert_eq!(known_id(0x2886, 0x0022), Some(&XVF3800_IDS[2]));
         assert_eq!(known_id(0x2886, 0x0023), None);
+    }
+
+    #[test]
+    fn only_a_transfer_failing_with_eintr_is_interrupted() {
+        let eintr = || io::Error::from_raw_os_error(libc::EINTR);
+        assert!(ReadError::Transfer(eintr()).interrupted());
+        assert!(!ReadError::Transfer(io::Error::from_raw_os_error(libc::ETIMEDOUT)).interrupted());
+        assert!(!ReadError::Declined(eintr()).interrupted());
     }
 
     #[test]

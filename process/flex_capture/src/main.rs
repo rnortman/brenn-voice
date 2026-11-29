@@ -65,6 +65,15 @@
 //! outright puts nothing back; a power cycle returns the board to its stored
 //! routing.
 //!
+//! Then, with the PCM still open and not started and the routing checked or
+//! written, the chip's state is read once: seventeen registers, through an
+//! opening of the node of its own that cannot write. No transfer begins once
+//! the stop signal has come or two seconds have passed since the first, so
+//! the read ends within 3.01 s. No outcome of it stops the capture: what was
+//! read, or why it could not be, is stated in the header of every file of the
+//! series and in `capture_started`, and a read that failed or was cut short
+//! is also told on stderr. The chip is not read again.
+//!
 //! The account must be able to open the chip's usbfs node,
 //! `/dev/bus/usb/<bus>/<address>`, read-write; a read needs that too.
 //!
@@ -102,6 +111,7 @@ use capture_lines::{CaptureLines, FailReason};
 use capture_recorder::{DestinationError, RecordDir};
 use cli::Args;
 use event_lines::{Lines, note};
+use frame_log::DeviceState;
 use play::Plays;
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
@@ -221,7 +231,8 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
 }
 
 /// The capture, recorded in `record_dir` and playing `plays` when given: the
-/// recording assembled, its series opened, each deletion that makes as
+/// device's state read once, the recording assembled with it, its series
+/// opened, each deletion that makes as
 /// `capture_pruned`, then the stream run. Returns the exit status; a
 /// recording refused is `capture_failed` and [`run::FAILED`] before the
 /// stream starts.
@@ -242,12 +253,22 @@ fn captured<'s, W: Write>(
         .card
         .as_ref()
         .expect("a capture opened by card name records its card");
+    let reading = xvf_device_state::read_device(
+        card.index,
+        Path::new(SYS),
+        |device| xvf3800_usb::open_reader(device, Path::new(DEV_BUS_USB)),
+        clock_pair,
+        stop,
+        xvf3800_usb::ReadError::interrupted,
+    );
+    note_reading(&reading.state);
     let recording = match recording::recording(
         args,
         record,
         card,
         capture.opened(),
         device,
+        reading,
         capture_recorder::record_id(),
     ) {
         Ok(recording) => recording,
@@ -265,6 +286,27 @@ fn captured<'s, W: Write>(
     ) {
         Ok(record) => run::run(capture, levels, stop, lines, record, plays),
         Err(status) => status,
+    }
+}
+
+/// A device state that could not be read, or whose read was cut short: one
+/// line of prose on stderr. The capture goes on either way.
+fn note_reading(state: &DeviceState) {
+    if let Some(line) = reading_note(state) {
+        note(PROGRAM, format_args!("{line}"));
+    }
+}
+
+/// The line [`note_reading`] writes for `state`, or `None` when it writes none.
+fn reading_note(state: &DeviceState) -> Option<String> {
+    match state {
+        DeviceState::Unavailable { detail, .. } => Some(format!(
+            "the device's state could not be read: {detail}; the capture goes on and its record says so"
+        )),
+        DeviceState::CutShort { detail, .. } => Some(format!(
+            "the device's state read was cut short: {detail}; the capture goes on and its record says so"
+        )),
+        DeviceState::NotAttempted { .. } | DeviceState::Read { .. } => None,
     }
 }
 
@@ -650,5 +692,36 @@ mod tests {
         let (status, lines) = recorded_to(&link);
         assert_refused_as_destination(status, &lines, &link, "no directory is there");
         assert!(!target.exists(), "the link's target was created");
+    }
+
+    #[test]
+    fn a_state_unread_or_cut_short_is_noted_and_any_other_is_not() {
+        let unavailable = DeviceState::Unavailable {
+            why: frame_log::UnavailableWhy::Open,
+            detail: "permission denied".to_owned(),
+            kind: Some("xvf3800".to_owned()),
+            begun_mono_us: None,
+            wall_us: None,
+        };
+        assert_eq!(
+            reading_note(&unavailable).as_deref(),
+            Some(
+                "the device's state could not be read: permission denied; \
+                 the capture goes on and its record says so"
+            )
+        );
+        assert_eq!(
+            reading_note(&scripted::cut_short_state(frame_log::CutShortWhy::Stopped)).as_deref(),
+            Some(
+                "the device's state read was cut short: scripted; \
+                 the capture goes on and its record says so"
+            )
+        );
+        assert_eq!(reading_note(&scripted::read_state()), None);
+        let not_attempted = DeviceState::NotAttempted {
+            why: frame_log::NotAttemptedWhy::NotUsb,
+            detail: "card 2's device is not on USB".to_owned(),
+        };
+        assert_eq!(reading_note(&not_attempted), None);
     }
 }

@@ -2,14 +2,17 @@
 and reports the chip's routing and the stream's gaps, late runs and levels as
 event lines until told to stop. It reads the chip's routing, checks the roles
 it was given against it, writes a routing when given one, and puts the earlier
-one back at its end. It records the capture, under the pod id and build commit
+one back at its end. It reads the chip's state once, under a bound, before
+the stream starts, and states it in every file's header and in
+capture_started. It records the capture, under the pod id and build commit
 it is given, as a series of frame logs in a directory, held under a byte
 budget by deleting the oldest first. Given a WAV file, it plays
 it through the card it captures from, at the times it is told, and reports
 each play as event lines.
 
 A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines,
-//io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //sansio/xvf_routing,
+//io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //io/xvf_device_state,
+//sansio/xvf_routing,
 //io/route_lines, //io/capture_recorder, //io/frame_log_file,
 //sansio/frame_log, //sansio/audio_output, //sansio/wav_frames and
 //io/playback_lines together and owns the command line and what the log's
@@ -52,6 +55,7 @@ rust_binary(
         "//io/route_lines",
         "//io/stop_signal",
         "//io/xvf3800_usb",
+        "//io/xvf_device_state",
         "//io/xvf_route",
         "//sansio/audio_input",
         "//sansio/audio_output",

@@ -1,0 +1,61 @@
+"""The XVF3800's state read under a bound, over any control transport: no
+transfer begins once a stop flag is set or a budget has passed, and the read's
+outcome is the frame log header's device state, each register's payload
+beside its decoded value.
+
+A sans-I/O library: every transfer goes through the caller's transport, and
+the clock and the classing of an interrupted transfer are the caller's. Not
+front-end code: it allocates the record it returns, and no front-end library
+depends on it.
+
+`scripted_chip` is a test fixture, a stand-in chip and two stepped clocks,
+shared with the tests of the reader that opens the chip; it is `testonly` and
+nothing else links it.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "xvf_state",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/xvf3800_ctrl",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_library(
+    name = "scripted_chip",
+    testonly = True,
+    srcs = ["src/scripted_chip.rs"],
+    edition = "2024",
+    visibility = ["//io/xvf_device_state:__pkg__"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/xvf3800_ctrl",
+    ],
+)
+
+rust_test(
+    name = "xvf_state_test",
+    size = "small",
+    crate = ":xvf_state",
+    deps = [":scripted_chip"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":scripted_chip",
+        ":xvf_state",
+        ":xvf_state_test",
+    ],
+)

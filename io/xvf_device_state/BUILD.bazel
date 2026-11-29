@@ -1,0 +1,50 @@
+"""The device behind a sound card, read once: its USB location and, for an
+XVF3800, the chip's state under a bound, as the frame log header records them.
+Every outcome is a reading; nothing here refuses a capture.
+
+An I/O library: sysfs, and the chip opened through a caller's opener. It finds
+the card's USB device through alsa_pcm, so it links libasound and carries no
+run-time library; its tests run on the pinned library alsa_rust_test supplies
+and open no PCM.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "xvf_device_state",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/xvf3800_usb",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/xvf3800_ctrl",
+        "//sansio/xvf_state",
+    ],
+)
+
+alsa_rust_test(
+    name = "xvf_device_state_test",
+    size = "small",
+    crate = ":xvf_device_state",
+    deps = [
+        "//sansio/xvf_state:scripted_chip",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":xvf_device_state",
+        ":xvf_device_state_test",
+    ],
+)

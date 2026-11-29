@@ -21,8 +21,8 @@ use std::fmt;
 use xvf3800_ctrl::{
     AUDIO_MGR_OP_ALL_CMD, AUDIO_MGR_OP_ALL_LABEL, AUDIO_MGR_OP_ALL_READ_LEN,
     AUDIO_MGR_OP_PACKED_CMD, AUDIO_MGR_OP_PACKED_LABEL, AUDIO_MGR_PAIR_READ_LEN, AUDIO_MGR_RESID,
-    ControlRead, ControlTransport, OP_ALL_SLOTS, STATUS_DONE, USB_RETRY, control_read,
-    control_write,
+    ControlRead, ControlTransport, OP_ALL_SLOTS, STATUS_DONE, USB_RETRY, control_write,
+    state::{RegisterRead, read_one},
 };
 
 pub mod channels;
@@ -175,17 +175,22 @@ fn read_register<T: ControlRead>(
 where
     T::Error: fmt::Display,
 {
-    match control_read(transport, USB_RETRY, AUDIO_MGR_RESID, cmd, payload) {
-        Err(e) => Err(RouteError::Read {
-            register,
-            error: e.to_string(),
-            refused: T::refused(&e),
-        }),
-        Ok((STATUS_DONE, _)) => Ok(()),
-        Ok((status, attempts)) => Err(RouteError::Status {
+    match read_one(transport, USB_RETRY, AUDIO_MGR_RESID, cmd, payload) {
+        RegisterRead::Done => Ok(()),
+        RegisterRead::Status { status, attempts } => Err(RouteError::Status {
             register,
             status,
             attempts,
+        }),
+        RegisterRead::Declined(e) => Err(RouteError::Read {
+            register,
+            error: e.to_string(),
+            refused: true,
+        }),
+        RegisterRead::Failed(e) => Err(RouteError::Read {
+            register,
+            error: e.to_string(),
+            refused: false,
         }),
     }
 }
@@ -610,7 +615,14 @@ mod tests {
         }
 
         fn delay_ms(&mut self, _ms: u32) {}
+
+        fn refused(err: &BoardError) -> bool {
+            err.0 == STALLED
+        }
     }
+
+    /// The error a [`Board`] reports as the device declining the request.
+    const STALLED: &str = "stalled";
 
     const ROUTED: OpAll = [8, 0, 12, 0, 1, 2, 7, 3, 1, 1, 1, 3];
 
@@ -651,6 +663,26 @@ mod tests {
             err.to_string(),
             "AUDIO_MGR_OP_PACKED (resid 35 cmd 13): no answer: timed out \
              (declined by the device: false)"
+        );
+    }
+
+    #[test]
+    fn a_read_the_device_declines_says_so() {
+        let mut board = Board::new();
+        board.read_error = Some(STALLED);
+        let err = read_op_all(&mut board).expect_err("declined");
+        assert_eq!(
+            err,
+            RouteError::Read {
+                register: AUDIO_MGR_OP_ALL_LABEL,
+                error: STALLED.into(),
+                refused: true
+            }
+        );
+        assert!(
+            err.to_string()
+                .ends_with("no answer: stalled (declined by the device: true)"),
+            "{err}"
         );
     }
 

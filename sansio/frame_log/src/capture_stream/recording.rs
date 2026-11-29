@@ -3,7 +3,8 @@
 use std::io::{self, Write};
 
 use crate::{
-    CaptureGranted, CaptureMeta, Clocks, Device, DeviceControl, HostMicros, LogMeta, WriterInfo,
+    CaptureGranted, CaptureMeta, Clocks, Device, DeviceControl, DeviceState, HostMicros, LogMeta,
+    WriterInfo,
 };
 
 use super::framer::{Framer, Stamped, prelude};
@@ -11,8 +12,7 @@ use super::granted::Granted;
 use super::writer::FrameWriter;
 
 /// What a capture records and how it names it: everything its header, hello
-/// and `Describe` state but the start pair. The header states no device
-/// state.
+/// and `Describe` state but the start pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recording {
     /// 32 lowercase hex digits.
@@ -25,6 +25,9 @@ pub struct Recording {
     /// One name per channel, in interleave order.
     pub layout: Vec<String>,
     pub device_control: DeviceControl,
+    /// What the writer read of the device's state, stated in every file's
+    /// header; `None` for a writer that reads none.
+    pub device_state: Option<DeviceState>,
 }
 
 /// Why a capture's log could not be opened.
@@ -59,7 +62,7 @@ impl Recording {
                 },
                 clocks: Clocks::v1(),
                 device_control: self.device_control.clone(),
-                device_state: None,
+                device_state: self.device_state.clone(),
             }),
         }
     }
@@ -131,7 +134,10 @@ impl Recording {
 mod tests {
     use super::*;
     use crate::capture_stream::{Block, End, Event};
-    use crate::{BuildSource, FrameLogReader, Verdict, WriterBuild, summarize};
+    use crate::{
+        BuildSource, CutShortWhy, FrameLogReader, RegisterEntry, RegisterReading, Verdict,
+        WriterBuild, summarize,
+    };
     use audio_input::SampleFormat;
     use wire_frames::wide::{CaptureFrame, StreamEndReason, WideFrame};
 
@@ -165,6 +171,7 @@ mod tests {
             },
             layout: vec!["mic0".to_owned(), "mic1".to_owned()],
             device_control: DeviceControl { performed: true },
+            device_state: None,
         }
     }
 
@@ -196,6 +203,45 @@ mod tests {
         assert!(json.get("rolled_from").is_none(), "{json}");
         assert_eq!(json["capture"]["writer"]["build"]["source"], "caller");
         assert_eq!(json["conn_seq"], 0);
+    }
+
+    #[test]
+    fn the_header_states_the_recording_s_device_state() {
+        let state = DeviceState::CutShort {
+            why: CutShortWhy::Stopped,
+            at: "audio_mgr_op_l".to_owned(),
+            detail: "the recorder was told to stop".to_owned(),
+            kind: "xvf3800".to_owned(),
+            begun_mono_us: 100,
+            ended_mono_us: 102,
+            wall_us: 1_794_000_000_000_100,
+            registers: [(
+                "version".to_owned(),
+                RegisterEntry {
+                    resid: 48,
+                    cmd: 0,
+                    reading: RegisterReading::Read {
+                        bytes: "020100".to_owned(),
+                        value: serde_json::json!([2, 1, 0]),
+                    },
+                },
+            )]
+            .into(),
+        };
+        let rec = Recording {
+            device_state: Some(state.clone()),
+            ..recording()
+        };
+        let meta = rec.meta(HostMicros(1234), None);
+        let capture = meta.capture.as_ref().unwrap();
+        assert_eq!(capture.device_state.as_ref(), Some(&state));
+        capture.validate().unwrap();
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(
+            json["capture"]["device_state"],
+            serde_json::to_value(&state).unwrap()
+        );
+        assert_eq!(json["capture"]["device_state"]["outcome"], "cut_short");
     }
 
     #[test]

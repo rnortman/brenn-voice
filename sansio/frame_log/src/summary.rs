@@ -175,6 +175,8 @@ pub struct EndSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TailSummary {
     /// `ended`, `unterminated`, `torn` or `corrupt`.
+    // TODO(frame-log-series-reader): a file of a series closed by a roll has
+    // no end and reads as `unterminated` here, as a file cut short does.
     pub verdict: &'static str,
     pub offset: u64,
     pub reason: String,

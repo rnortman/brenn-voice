@@ -14,9 +14,14 @@
 //! write implements [`ControlRead`] alone, which [`control_read`] accepts and
 //! [`control_write`] does not.
 //!
+//! [`state`] reads the chip's state in one pass: its firmware identity and the
+//! registers that decide what its outputs carry.
+//!
 //! `no_std` and dependency-free; every item here is host-testable.
 
 #![cfg_attr(not(test), no_std)]
+
+pub mod state;
 
 /// XVF3800 I2C control address (7-bit). Assumed to be exposed on the stock
 /// l16k2ch firmware image; not separately confirmed for other firmware images.

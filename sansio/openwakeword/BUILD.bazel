@@ -1,7 +1,8 @@
 """openWakeWord: a wake score per 1280-sample chunk of 16 kHz audio.
 
-A sans-I/O library: it is given its three graphs as bytes and audio as
-samples, and opens nothing. It needs a model runtime, ONNX Runtime, so it is
+A sans-I/O library and a stage on brenn-acoustics' brenn_stage protocol: it is
+given its three graphs as bytes and audio as a span of a stream, and opens
+nothing. It needs a model runtime, ONNX Runtime, so it is
 not front-end code and no front-end library depends on it.
 
 Every library that depends on ort lists //third_party/onnxruntime in its
@@ -21,6 +22,7 @@ rust_library(
     link_deps = ["//third_party/onnxruntime"],
     visibility = ["//visibility:public"],
     deps = [
+        "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:ort",
         "@brenn_voice_crates//:thiserror",
     ],

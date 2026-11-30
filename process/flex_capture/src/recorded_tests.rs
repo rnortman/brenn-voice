@@ -372,6 +372,13 @@ fn a_late_block_carries_its_backlog_and_each_late_run_is_announced_once() {
     assert_eq!(backlogs, [0, 0, 20, 60, 20, 0, 0, 40, 19]);
 }
 
+// Two assertions of this test as ported were not kept: that
+// `capture_started`'s `device.usb` is null exactly when the card is not on
+// USB, and that the header's `device` equals the line's `device`. They held
+// that the start line and the header state the same device record; this
+// process's `capture_started` states the device as the PCM's name only. In
+// their place the test holds that the header's `device.usb` is null exactly
+// when the reading has no location.
 #[test]
 fn the_header_and_capture_started_carry_the_same_device_state_for_each_outcome() {
     let unavailable = |why, kind: Option<&str>, begun: Option<u64>| DeviceState::Unavailable {

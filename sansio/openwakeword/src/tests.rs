@@ -1,6 +1,169 @@
 use std::sync::OnceLock;
 
+use brenn_stage::Planar;
+
 use super::*;
+
+/// The stream key the tests' sources carry.
+const KEY: StreamKey = StreamKey(7);
+
+/// A `Score` message as the tests read it: the score and its span's end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScoredChunk {
+    score: f32,
+    end_sample: u64,
+}
+
+/// A run of `Warmup` messages: how many, and where the first and last end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnscoredRun {
+    chunks: u32,
+    first_chunk_end: u64,
+    last_chunk_end: u64,
+}
+
+/// The messages of one call, folded: the scores in order and the leading run
+/// of warm-up chunks. No message at all is `Report::default()`.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Report {
+    scored: Vec<ScoredChunk>,
+    unscored: Option<UnscoredRun>,
+}
+
+impl Report {
+    /// Fold one call's messages, checking what every message must hold: the
+    /// source's key, a span of one chunk, and warm-up chunks only before
+    /// scores.
+    fn fold(messages: &[Message<ChunkScore>]) -> Report {
+        let mut report = Report::default();
+        for message in messages {
+            assert_eq!(message.stream, KEY, "stamped with the source's stream");
+            assert_eq!(message.span.len(), CHUNK as u64, "a message is one chunk");
+            let end = message.span.end();
+            match message.body {
+                ChunkScore::Warmup => {
+                    assert!(report.scored.is_empty(), "warm-up chunks lead");
+                    report.unscored = Some(match report.unscored {
+                        Some(run) => UnscoredRun {
+                            chunks: run.chunks + 1,
+                            last_chunk_end: end,
+                            ..run
+                        },
+                        None => UnscoredRun {
+                            chunks: 1,
+                            first_chunk_end: end,
+                            last_chunk_end: end,
+                        },
+                    });
+                }
+                ChunkScore::Score(score) => report.scored.push(ScoredChunk {
+                    score,
+                    end_sample: end,
+                }),
+            }
+        }
+        report
+    }
+}
+
+/// Score `span` of `source` into a vector of messages.
+fn score_into(
+    stream: &mut OwwStream,
+    models: &mut OwwModels,
+    source: &(impl FrameSource<i16> + ?Sized),
+    span: Span,
+) -> Result<Vec<Message<ChunkScore>>, OwwError> {
+    let mut messages = Vec::new();
+    let mut sink = |m: Message<ChunkScore>| messages.push(m);
+    stream.score(models, source, span, &mut sink)?;
+    Ok(messages)
+}
+
+/// The span `[start, end)`.
+fn span(start: u64, end: u64) -> Span {
+    Span::new(start, end).expect("an ordered span")
+}
+
+/// A stream and the frame its next span starts at: each `push` scores the
+/// whole of a one-channel [`Planar`] over `pcm` from that frame, and folds
+/// its messages into a [`Report`].
+#[derive(Clone)]
+struct Fed {
+    stream: OwwStream,
+    next: u64,
+}
+
+impl Fed {
+    /// A fresh stream whose first span will start at `start`.
+    fn new(start: u64) -> Fed {
+        Fed {
+            stream: OwwStream::new(),
+            next: start,
+        }
+    }
+
+    fn push(&mut self, models: &mut OwwModels, pcm: &[i16]) -> Result<Report, OwwError> {
+        let channels = [pcm];
+        let source = Planar::new(KEY, self.next, &channels).expect("a one-channel source");
+        let held = source.held();
+        let messages = score_into(&mut self.stream, models, &source, held)?;
+        self.next = held.end();
+        Ok(Report::fold(&messages))
+    }
+
+    fn flush(&mut self, models: &mut OwwModels) -> Result<Report, OwwError> {
+        let mut messages = Vec::new();
+        let mut sink = |m: Message<ChunkScore>| messages.push(m);
+        self.stream.flush(models, KEY, &mut sink)?;
+        Ok(Report::fold(&messages))
+    }
+
+    /// A reset, the next span starting at `start`.
+    fn reset(&mut self, start: u64) {
+        self.stream.reset();
+        self.next = start;
+    }
+
+    fn arm(&mut self, chunk: &ScoredChunk, threshold: f32) -> Option<WakeDetected> {
+        let chunk_span = span(chunk.end_sample - CHUNK as u64, chunk.end_sample);
+        self.stream.arm(chunk_span, chunk.score, threshold)
+    }
+
+    fn chunks_processed(&self) -> u64 {
+        self.stream.chunks_processed()
+    }
+
+    fn embedding_window(&self) -> Vec<[f32; EMB_DIM]> {
+        self.stream.embedding_window()
+    }
+}
+
+/// A source over another that hands out at most `most` frames per piece,
+/// breaking at multiples of `most` in the stream's indices, as a ring wraps.
+struct Pieces<'a> {
+    inner: Planar<'a, i16>,
+    most: u64,
+}
+
+impl FrameSource<i16> for Pieces<'_> {
+    fn stream(&self) -> StreamKey {
+        self.inner.stream()
+    }
+
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+
+    fn held(&self) -> Span {
+        self.inner.held()
+    }
+
+    fn chunk(&self, channel: usize, span: Span) -> &[i16] {
+        let piece = self.inner.chunk(channel, span);
+        let to_break = self.most - span.start() % self.most;
+        &piece[..piece.len().min(to_break as usize)]
+    }
+}
 
 /// Path of a file the test target supplies as data, from the variable its
 /// `BUILD.bazel` names it in.
@@ -217,7 +380,7 @@ fn whole_segment_max(models: &mut OwwModels, pcm: &[i16]) -> Option<f32> {
 /// Feed a whole clip through a fresh stream (push + flush)
 /// and return the maximum score — the batch verdict, derived from streaming.
 fn stream_max(models: &mut OwwModels, pcm: &[i16]) -> Option<f32> {
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let mut best: Option<f32> = None;
     let fold = |b: &mut Option<f32>, s: f32| *b = Some(b.map_or(s, |x: f32| x.max(s)));
     for sc in stream.push(models, pcm).unwrap().scored {
@@ -333,7 +496,7 @@ fn stream_matches_batch_on_noise() {
 #[test]
 fn push_scores_on_the_embedding_cadence() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let pcm = seeded_noise(2, 32_000);
     let report = stream.push(&mut models, &pcm).unwrap();
     assert_eq!(
@@ -374,7 +537,7 @@ fn push_scores_on_the_embedding_cadence() {
 #[test]
 fn first_score_waits_for_warmup() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let warmup = WARMUP_CHUNKS as usize;
 
     let warm = stream
@@ -512,7 +675,7 @@ fn cold_history_window_arithmetic_holds_at_its_boundaries() {
 fn first_step_installs_seed_history() {
     let mut models = test_models();
     let history = models.cold_history;
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     assert_eq!(stream.chunks_processed(), 0);
     assert!(
         stream.embedding_window().is_empty(),
@@ -527,7 +690,7 @@ fn first_step_installs_seed_history() {
     );
     assert_ne!(expected, history[0], "nor a copy of the displaced seed");
 
-    let check_one_step = |stream: &mut OwwStream, models: &mut OwwModels| {
+    let check_one_step = |stream: &mut Fed, models: &mut OwwModels| {
         stream.push(models, &pcm).unwrap();
         let window = stream.embedding_window();
         assert_eq!(
@@ -606,7 +769,7 @@ const SETTLED_SILENCE_SCORE: f32 = 0.000005037;
 #[test]
 fn python_per_step_scores_regression() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let mut pcm = vec![0_i16; 32_000];
     pcm.extend(wake_phrase_pcm());
     let mut scored = stream.push(&mut models, &pcm).unwrap().scored;
@@ -645,7 +808,7 @@ fn python_per_step_scores_regression() {
 #[test]
 fn python_silence_scores_regression() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     // Chunks 6..=25 are the shared cold start; 26..=50 are the settled tail
     // of a clip that is silence all the way through.
     let expected: Vec<(u64, f32)> = SILENT_PREFIX_SCORES
@@ -690,7 +853,7 @@ fn python_silence_scores_regression() {
 #[test]
 fn quiet_noise_never_arms() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let expected = [
         (7_680, 0.000003427),
         (8_960, 0.000012606),
@@ -784,7 +947,7 @@ fn quiet_noise_matches_pinned_digest() {
 #[test]
 fn first_arm_lands_inside_the_wake_phrase() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let lead = 32_000_usize;
     let phrase = wake_phrase_pcm();
     let phrase_end = lead + phrase.len();
@@ -818,11 +981,11 @@ fn first_arm_lands_inside_the_wake_phrase() {
 #[test]
 fn sub_chunk_does_not_score() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let pcm = seeded_noise(3, 100);
     assert_eq!(
         stream.push(&mut models, &pcm).unwrap(),
-        PushReport::default(),
+        Report::default(),
         "100 samples is under one chunk: nothing scored, nothing consumed"
     );
     let flushed = stream.flush(&mut models).unwrap();
@@ -835,10 +998,7 @@ fn sub_chunk_does_not_score() {
         Some(1),
         "and it is reported as consumed"
     );
-    assert_eq!(
-        stream.push(&mut models, &[]).unwrap(),
-        PushReport::default()
-    );
+    assert_eq!(stream.push(&mut models, &[]).unwrap(), Report::default());
 }
 
 /// Chunks feed identically whether delivered whole or split at ragged offsets:
@@ -848,10 +1008,10 @@ fn split_pushes_match_single_push() {
     let mut models = test_models();
     let pcm = seeded_noise(5, 4 * CHUNK);
 
-    let mut whole = OwwStream::new(0);
+    let mut whole = Fed::new(0);
     let one_shot = whole.push(&mut models, &pcm).unwrap().scored;
 
-    let mut split = OwwStream::new(0);
+    let mut split = Fed::new(0);
     let mut split_scores = Vec::new();
     for part in pcm.chunks(700) {
         split_scores.extend(split.push(&mut models, part).unwrap().scored);
@@ -869,12 +1029,12 @@ fn reset_restores_cold_start() {
     let a = seeded_noise(1, 3 * CHUNK);
     let b = seeded_noise(2, 3 * CHUNK);
 
-    let mut reused = OwwStream::new(0);
+    let mut reused = Fed::new(0);
     let _ = reused.push(&mut models, &a).unwrap();
     reused.reset(0);
     let after_reset = reused.push(&mut models, &b).unwrap();
 
-    let mut fresh = OwwStream::new(0);
+    let mut fresh = Fed::new(0);
     let fresh_scores = fresh.push(&mut models, &b).unwrap();
     assert_eq!(
         after_reset.unscored, fresh_scores.unscored,
@@ -889,7 +1049,7 @@ fn reset_restores_cold_start() {
 #[test]
 fn reset_clears_wake_readiness() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let warmup = WARMUP_CHUNKS as usize;
     assert_eq!(
         stream
@@ -928,7 +1088,7 @@ fn reset_clears_wake_readiness() {
 #[test]
 fn a_threshold_below_zero_still_cannot_wake_on_cold_silence() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let scored = stream
         .push(
             &mut models,
@@ -961,7 +1121,7 @@ fn a_threshold_below_zero_still_cannot_wake_on_cold_silence() {
 #[test]
 fn reset_discards_the_buffered_partial_chunk() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let stale = 700_usize;
     assert!(
         stream
@@ -991,7 +1151,7 @@ fn reset_discards_the_buffered_partial_chunk() {
 /// `REFRACTORY_SAMPLES`, then fires again once the window elapses.
 #[test]
 fn arm_enforces_threshold_and_refractory() {
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     assert_eq!(
         stream.arm(
             &ScoredChunk {
@@ -1042,7 +1202,7 @@ fn arm_enforces_threshold_and_refractory() {
 #[test]
 fn a_refractory_near_the_top_of_the_index_saturates() {
     let end = u64::MAX - CHUNK as u64;
-    let mut stream = OwwStream::new(end - 6 * CHUNK as u64);
+    let mut stream = Fed::new(end - 6 * CHUNK as u64);
     let fire = stream
         .arm(
             &ScoredChunk {
@@ -1105,6 +1265,7 @@ fn wake_error_display_names_the_cause() {
             .contains("session run")
     );
     assert!(OwwError::NonFiniteScore.to_string().contains("non-finite"));
+    assert!(OwwError::Failed.to_string().contains("reset"));
 }
 
 /// The same audio through a stream started at 0 and one started at
@@ -1118,7 +1279,7 @@ fn positions_are_counted_from_the_start_given() {
     let mut pcm = vec![0_i16; 32_000];
     pcm.extend(wake_phrase_pcm());
 
-    let run = |stream: &mut OwwStream, models: &mut OwwModels| {
+    let run = |stream: &mut Fed, models: &mut OwwModels| {
         let report = stream.push(models, &pcm).unwrap();
         let fire = report
             .scored
@@ -1128,9 +1289,9 @@ fn positions_are_counted_from_the_start_given() {
         (report, fire)
     };
 
-    let mut at_zero = OwwStream::new(0);
+    let mut at_zero = Fed::new(0);
     let (zero, zero_fire) = run(&mut at_zero, &mut models);
-    let mut offset = OwwStream::new(OFFSET);
+    let mut offset = Fed::new(OFFSET);
     let (moved, moved_fire) = run(&mut offset, &mut models);
     offset.reset(RE_ANCHOR);
     let (re_anchored, re_anchored_fire) = run(&mut offset, &mut models);
@@ -1158,7 +1319,7 @@ fn positions_are_counted_from_the_start_given() {
 /// threshold a later call is given.
 #[test]
 fn the_threshold_is_given_on_each_call() {
-    let mut stream = OwwStream::new(0);
+    let mut stream = Fed::new(0);
     let chunk = |n: u64, score: f32| ScoredChunk {
         score,
         end_sample: n * CHUNK as u64,
@@ -1188,11 +1349,392 @@ fn the_threshold_is_given_on_each_call() {
 #[test]
 fn flush_on_an_empty_buffer_reports_nothing() {
     let mut models = test_models();
-    let mut stream = OwwStream::new(0);
-    assert_eq!(stream.flush(&mut models).unwrap(), PushReport::default());
+    let mut stream = Fed::new(0);
+    assert_eq!(stream.flush(&mut models).unwrap(), Report::default());
     stream
         .push(&mut models, &seeded_noise(14, 2 * CHUNK))
         .unwrap();
-    assert_eq!(stream.flush(&mut models).unwrap(), PushReport::default());
+    assert_eq!(stream.flush(&mut models).unwrap(), Report::default());
     assert_eq!(stream.chunks_processed(), 2, "and steps nothing");
+}
+
+/// A clone taken with part of a chunk buffered continues exactly as the
+/// original: the same messages, the same scores to the bit.
+#[test]
+fn a_clone_taken_mid_chunk_continues_as_the_original() {
+    let mut models = test_models();
+    let pcm = seeded_noise(20, 9 * CHUNK + 300);
+    let cut = 3 * CHUNK + 500;
+    let mut original = Fed::new(40_000);
+    original.push(&mut models, &pcm[..cut]).unwrap();
+    let mut clone = original.clone();
+
+    let a = original.push(&mut models, &pcm[cut..]).unwrap();
+    let b = clone.push(&mut models, &pcm[cut..]).unwrap();
+    assert!(!a.scored.is_empty(), "the rest scores");
+    assert_eq!(a, b);
+    let bits = |r: &Report| {
+        r.scored
+            .iter()
+            .map(|s| s.score.to_bits())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(&a), bits(&b), "to the bit");
+}
+
+/// A source of two channels, a span that does not continue and a source that
+/// does not hold the span are each refused with their own error, emit
+/// nothing, and leave the stream scoring exactly as a clone taken before them.
+#[test]
+fn refused_spans_change_nothing() {
+    let mut models = test_models();
+    let mut fed = Fed::new(1_000);
+    fed.push(&mut models, &seeded_noise(23, 2 * CHUNK + 100))
+        .unwrap();
+    let next = fed.next;
+    let before = fed.clone();
+    let audio = seeded_noise(24, 6 * CHUNK);
+
+    let one = [audio.as_slice()];
+    let two = [audio.as_slice(), audio.as_slice()];
+    let stereo = Planar::new(KEY, next, &two).unwrap();
+    let late = Planar::new(KEY, next + 1, &one).unwrap();
+    let short = Planar::new(KEY, next, &one).unwrap();
+    let past = span(next, next + 6 * CHUNK as u64 + 1);
+
+    match score_into(&mut fed.stream, &mut models, &stereo, stereo.held()) {
+        Err(OwwError::Channels { got: 2 }) => {}
+        other => panic!("two channels: {other:?}"),
+    }
+    match score_into(&mut fed.stream, &mut models, &late, late.held()) {
+        Err(OwwError::NotContinuous { expected, got }) => {
+            assert_eq!((expected, got), (next, next + 1));
+        }
+        other => panic!("a span that does not continue: {other:?}"),
+    }
+    match score_into(&mut fed.stream, &mut models, &short, past) {
+        Err(OwwError::NotHeld { asked, held }) => {
+            assert_eq!((asked, held), (past, short.held()));
+        }
+        other => panic!("a span not held: {other:?}"),
+    }
+    assert_eq!(fed.chunks_processed(), before.chunks_processed());
+
+    let mut before = before;
+    let a = fed.push(&mut models, &audio).unwrap();
+    let b = before.push(&mut models, &audio).unwrap();
+    assert!(!a.scored.is_empty(), "the stream goes on scoring");
+    assert_eq!(a, b, "as the clone taken before the refusals does");
+}
+
+/// Models whose wake head is the embedding graph: they load, seed and run the
+/// five warm-up chunks, and fail in the wake head on the first chunk scored.
+fn models_failing_at_the_first_score() -> OwwModels {
+    let mut slots = graphs();
+    slots.wake_head = slots.embedding;
+    OwwModels::from_bytes(&slots).expect("the embedding graph loads in the wake head's slot")
+}
+
+/// Score `span` of `source`, returning the call's result and every message
+/// it emitted, the result an error or not.
+fn score_keeping(
+    stream: &mut OwwStream,
+    models: &mut OwwModels,
+    source: &(impl FrameSource<i16> + ?Sized),
+    span: Span,
+) -> (Result<(), OwwError>, Vec<Message<ChunkScore>>) {
+    let mut messages = Vec::new();
+    let mut sink = |m: Message<ChunkScore>| messages.push(m);
+    let result = stream.score(models, source, span, &mut sink);
+    (result, messages)
+}
+
+/// An inference failure part-way through a span returns that error, keeps the
+/// messages already emitted, and stops the stream: a span that continues and
+/// a `flush` are refused with `Failed`, an empty span is accepted, and after
+/// `reset` the stream scores again from cold.
+#[test]
+fn an_inference_failure_stops_the_stream_until_reset() {
+    let mut models = models_failing_at_the_first_score();
+    let mut stream = OwwStream::new();
+    let start = 3_000;
+    let audio = seeded_noise(30, 8 * CHUNK + 100);
+    let channels = [audio.as_slice()];
+    let source = Planar::new(KEY, start, &channels).unwrap();
+    let chunk = CHUNK as u64;
+
+    let (result, emitted) = score_keeping(
+        &mut stream,
+        &mut models,
+        &source,
+        span(start, start + 7 * chunk),
+    );
+    match result {
+        Err(OwwError::Inference(_)) => {}
+        other => panic!("the wake head fails on the first chunk scored: {other:?}"),
+    }
+    assert_eq!(
+        emitted.iter().map(|m| (m.span, m.body)).collect::<Vec<_>>(),
+        (0..WARMUP_CHUNKS)
+            .map(|n| (
+                span(start + n * chunk, start + (n + 1) * chunk),
+                ChunkScore::Warmup
+            ))
+            .collect::<Vec<_>>(),
+        "the warm-up messages emitted before the failure stand"
+    );
+
+    let rest = span(start + 7 * chunk, source.held().end());
+    let (result, emitted) = score_keeping(&mut stream, &mut models, &source, rest);
+    match result {
+        Err(OwwError::Failed) => {}
+        other => panic!("a span that continues after the failure: {other:?}"),
+    }
+    assert!(emitted.is_empty());
+    let mut flushed = Vec::new();
+    match stream.flush(&mut models, KEY, &mut |m: Message<ChunkScore>| {
+        flushed.push(m)
+    }) {
+        Err(OwwError::Failed) => {}
+        other => panic!("a flush after the failure: {other:?}"),
+    }
+    assert!(flushed.is_empty());
+    let empty = span(rest.start(), rest.start());
+    assert_eq!(
+        score_into(&mut stream, &mut models, &source, empty).unwrap(),
+        []
+    );
+
+    stream.reset();
+    let again = span(start, start + WARMUP_CHUNKS * chunk);
+    let warmed = score_into(&mut stream, &mut models, &source, again).unwrap();
+    assert_eq!(
+        warmed.len(),
+        WARMUP_CHUNKS as usize,
+        "after reset the stream runs again"
+    );
+}
+
+/// Inputs with two faults at once are refused with the first fault in the
+/// documented order, and a span of no frames is accepted before any check.
+#[test]
+fn refusals_come_in_the_documented_order() {
+    let mut models = test_models();
+    let audio = seeded_noise(31, 7 * CHUNK + 100);
+    let one = [audio.as_slice()];
+    let two = [audio.as_slice(), audio.as_slice()];
+
+    // Not continuous and not held: `NotContinuous`.
+    let mut fed = Fed::new(0);
+    fed.push(&mut models, &audio[..CHUNK + 10]).unwrap();
+    let next = fed.next;
+    let late = Planar::new(KEY, next + 1, &one).unwrap();
+    let past = span(next + 1, late.held().end() + 1);
+    match score_into(&mut fed.stream, &mut models, &late, past) {
+        Err(OwwError::NotContinuous { expected, got }) => {
+            assert_eq!((expected, got), (next, next + 1));
+        }
+        other => panic!("not continuous and not held: {other:?}"),
+    }
+
+    // Two channels and not continuous: `Channels`.
+    let late_stereo = Planar::new(KEY, next + 1, &two).unwrap();
+    match score_into(
+        &mut fed.stream,
+        &mut models,
+        &late_stereo,
+        late_stereo.held(),
+    ) {
+        Err(OwwError::Channels { got: 2 }) => {}
+        other => panic!("two channels and not continuous: {other:?}"),
+    }
+
+    // An empty span on a two-channel source at a start that does not continue.
+    let empty = span(next + 1, next + 1);
+    assert_eq!(
+        score_into(&mut fed.stream, &mut models, &late_stereo, empty).unwrap(),
+        []
+    );
+    assert_eq!(fed.chunks_processed(), 1, "and steps nothing");
+
+    // Ended and two channels: `Ended`.
+    let mut ended = Fed::new(0);
+    ended.push(&mut models, &audio[..CHUNK + 10]).unwrap();
+    ended.flush(&mut models).unwrap();
+    let stereo = Planar::new(KEY, ended.next, &two).unwrap();
+    match score_into(&mut ended.stream, &mut models, &stereo, stereo.held()) {
+        Err(OwwError::Ended) => {}
+        other => panic!("ended and two channels: {other:?}"),
+    }
+
+    // Stopped by a failure and two channels: `Failed`.
+    let mut failing = models_failing_at_the_first_score();
+    let mut stopped = Fed::new(0);
+    match stopped.push(&mut failing, &audio[..7 * CHUNK]) {
+        Err(OwwError::Inference(_)) => {}
+        other => panic!("the wake head fails: {other:?}"),
+    }
+    let stereo = Planar::new(KEY, 7 * CHUNK as u64, &two).unwrap();
+    match score_into(&mut stopped.stream, &mut failing, &stereo, stereo.held()) {
+        Err(OwwError::Failed) => {}
+        other => panic!("stopped and two channels: {other:?}"),
+    }
+
+    // Ended and stopped, by a padded flush whose chunk fails: `Ended`.
+    let mut both = Fed::new(0);
+    both.push(&mut failing, &audio[..WARMUP_CHUNKS as usize * CHUNK + 100])
+        .unwrap();
+    match both.flush(&mut failing) {
+        Err(OwwError::Inference(_)) => {}
+        other => panic!("the padded chunk fails in the wake head: {other:?}"),
+    }
+    match both.flush(&mut failing) {
+        Err(OwwError::Ended) => {}
+        other => panic!("ended and stopped: {other:?}"),
+    }
+}
+
+/// A source that hands out pieces of at most seven frames, over spans that
+/// cut chunks anywhere, gives exactly the messages one piece in one span does.
+#[test]
+fn a_source_in_small_pieces_gives_the_same_messages() {
+    let mut models = test_models();
+    let pcm = seeded_noise(21, 8 * CHUNK + 50);
+    let channels = [pcm.as_slice()];
+    let whole = Planar::new(KEY, 500, &channels).unwrap();
+    let held = whole.held();
+
+    let expected = score_into(&mut OwwStream::new(), &mut models, &whole, held).unwrap();
+    assert_eq!(expected.len(), 8, "one message per whole chunk");
+
+    let pieces = Pieces {
+        inner: Planar::new(KEY, 500, &channels).unwrap(),
+        most: 7,
+    };
+    let mut stream = OwwStream::new();
+    let mut got = Vec::new();
+    let mut start = held.start();
+    while start < held.end() {
+        let end = (start + 999).min(held.end());
+        got.extend(score_into(&mut stream, &mut models, &pieces, span(start, end)).unwrap());
+        start = end;
+    }
+    assert_eq!(got, expected);
+}
+
+/// A `flush` that scores a padded chunk ends the stream: its message's span
+/// ends past the audio given; a span that is not empty and a second `flush`
+/// are refused until `reset`; an empty span is accepted and emits nothing;
+/// after `reset` the stream scores again.
+#[test]
+fn a_padded_flush_ends_the_stream_until_reset() {
+    let mut models = test_models();
+    let mut fed = Fed::new(0);
+    fed.push(&mut models, &seeded_noise(25, 7 * CHUNK + 100))
+        .unwrap();
+    let flushed = fed.flush(&mut models).unwrap();
+    assert_eq!(
+        flushed
+            .scored
+            .iter()
+            .map(|s| s.end_sample)
+            .collect::<Vec<_>>(),
+        [8 * CHUNK as u64],
+        "the padded chunk's span ends past the {} frames given",
+        7 * CHUNK + 100
+    );
+
+    match fed.push(&mut models, &seeded_noise(26, CHUNK)) {
+        Err(OwwError::Ended) => {}
+        other => panic!("scoring after a padded flush: {other:?}"),
+    }
+    match fed.flush(&mut models) {
+        Err(OwwError::Ended) => {}
+        other => panic!("a second flush: {other:?}"),
+    }
+    assert_eq!(fed.push(&mut models, &[]).unwrap(), Report::default());
+
+    fed.reset(0);
+    let again = fed
+        .push(
+            &mut models,
+            &seeded_noise(27, WAKE_READINESS_SAMPLES as usize),
+        )
+        .unwrap();
+    assert_eq!(again.scored.len(), 1, "after reset the stream scores again");
+    assert_eq!(again.unscored.map(|run| run.chunks), Some(5));
+}
+
+/// A `flush` with nothing waiting, on a stream that has not ended, emits
+/// nothing and leaves the stream scoring exactly as a clone taken before it.
+#[test]
+fn a_flush_with_nothing_waiting_changes_nothing() {
+    let mut models = test_models();
+    let mut fed = Fed::new(0);
+    fed.push(&mut models, &seeded_noise(28, 2 * CHUNK)).unwrap();
+    let mut before = fed.clone();
+    assert_eq!(fed.flush(&mut models).unwrap(), Report::default());
+
+    let audio = seeded_noise(29, 5 * CHUNK);
+    let a = fed.push(&mut models, &audio).unwrap();
+    let b = before.push(&mut models, &audio).unwrap();
+    assert!(!a.scored.is_empty());
+    assert_eq!(a, b);
+}
+
+/// [`OWW_TIMING`]'s context, held: a stream anchored the context before a
+/// chunk, on the same chunk grid, scores that chunk and every later one bit
+/// for bit as a stream anchored much earlier does. Its earlier scores differ,
+/// so the comparison is not of two streams that agree everywhere.
+#[test]
+fn a_stream_anchored_the_context_before_a_chunk_scores_it_as_an_earlier_one() {
+    let mut models = test_models();
+    let chunk = CHUNK as u64;
+    let mut pcm = quiet_noise_pcm();
+    pcm.extend(wake_phrase_pcm());
+    let channels = [pcm.as_slice()];
+    let first = 100 * chunk;
+    let source = Planar::new(KEY, first, &channels).unwrap();
+    let whole_chunks = pcm.len() as u64 / chunk;
+
+    // The chunk whose score is held, 40th of the audio: the earlier stream
+    // has 39 chunks behind it.
+    let held_chunk_start = first + 39 * chunk;
+    let late_start = held_chunk_start - OWW_TIMING.context;
+    assert_eq!((late_start - first) % chunk, 0, "on the same chunk grid");
+
+    let scores = |start: u64, models: &mut OwwModels| -> Vec<(u64, u32)> {
+        let all = span(start, source.held().end());
+        score_into(&mut OwwStream::new(), models, &source, all)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match m.body {
+                ChunkScore::Score(s) => Some((m.span.start(), s.to_bits())),
+                ChunkScore::Warmup => None,
+            })
+            .collect()
+    };
+    let early = scores(first, &mut models);
+    let late = scores(late_start, &mut models);
+
+    let from = |list: &[(u64, u32)], at: u64| -> Vec<(u64, u32)> {
+        list.iter().copied().filter(|(s, _)| *s >= at).collect()
+    };
+    let compared = from(&late, held_chunk_start);
+    assert_eq!(
+        compared.len() as u64,
+        whole_chunks - 39,
+        "every chunk from the held one on is scored"
+    );
+    assert_eq!(compared, from(&early, held_chunk_start));
+
+    let (late_first_start, late_first) = late[0];
+    let early_same = early
+        .iter()
+        .find(|(s, _)| *s == late_first_start)
+        .expect("the earlier stream scores that chunk too");
+    assert_ne!(
+        late_first, early_same.1,
+        "the later stream's first score still reads its start"
+    );
 }

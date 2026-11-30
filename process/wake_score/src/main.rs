@@ -47,8 +47,9 @@ use std::ffi::OsString;
 use std::io::{self, BufWriter, Read, Write};
 use std::process::ExitCode;
 
+use brenn_stage::{FrameSource, Message, Planar, StreamKey};
 use frame_log::{AudioStep, Step, Walk};
-use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels, OwwStream, PushReport, UnscoredRun};
+use openwakeword::{ChunkScore, OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels, OwwStream};
 use serde::Serialize;
 use wire_frames::wide::LossCause;
 use wire_frames::wire::{ChannelSource, Codec, Hello};
@@ -126,8 +127,10 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         out,
         channels,
         channel,
-        stream: None,
-        next_frame: 0,
+        stream: OwwStream::new(),
+        next_frame: None,
+        samples: Vec::new(),
+        messages: Vec::new(),
         warmup: None,
         chunks_scored: 0,
         fires: 0,
@@ -239,7 +242,21 @@ struct Summary {
     tail: &'static str,
 }
 
-/// One channel's scoring, and the lines it prints.
+/// The stream key the scored channel's frames carry.
+const SCORED: StreamKey = StreamKey(0);
+
+/// A run of warm-up chunks not yet printed: how many, and where the first and
+/// last end.
+#[derive(Clone, Copy)]
+struct WarmupRun {
+    chunks: u32,
+    first_chunk_end: u64,
+    last_chunk_end: u64,
+}
+
+/// One channel's scoring, and the lines it prints: the glue between the frame
+/// log and the scorer. It owns the one buffer of samples the pipeline retains,
+/// holds the scorer's state and prints the scorer's messages.
 struct Scorer<W: Write> {
     models: OwwModels,
     threshold: f32,
@@ -251,12 +268,17 @@ struct Scorer<W: Write> {
     channels: usize,
     /// The index of the channel scored.
     channel: usize,
-    /// Started by the first audio, or by a loss before it.
-    stream: Option<OwwStream>,
-    /// The frame the stream expects next.
-    next_frame: u64,
+    /// The scorer's state; the first span after a start or a reset anchors it.
+    stream: OwwStream,
+    /// The frame the stream expects next; `None` before the first audio or
+    /// loss.
+    next_frame: Option<u64>,
+    /// The scored channel's samples of the current audio step, reused.
+    samples: Vec<i16>,
+    /// The scorer's messages for the current audio step, reused.
+    messages: Vec<Message<ChunkScore>>,
     /// Unscored chunks since the last start or reset, not yet printed.
-    warmup: Option<UnscoredRun>,
+    warmup: Option<WarmupRun>,
     chunks_scored: u64,
     fires: u64,
     /// The highest score and its chunk's end.
@@ -288,89 +310,94 @@ impl<W: Write> Scorer<W> {
     fn reset(&mut self, reset: Reset) -> Result<(), String> {
         self.print_warmup()?;
         self.line("reset", &reset)?;
-        match &mut self.stream {
-            Some(stream) => stream.reset(reset.resume_frame),
-            None => self.stream = Some(OwwStream::new(reset.resume_frame)),
-        }
-        self.next_frame = reset.resume_frame;
+        self.stream.reset();
+        self.next_frame = Some(reset.resume_frame);
         Ok(())
     }
 
     fn audio(&mut self, audio: &AudioStep) -> Result<(), String> {
         let (channels, channel) = (self.channels, self.channel);
-        match self.stream {
-            None => {
-                self.stream = Some(OwwStream::new(audio.first_frame));
-                self.next_frame = audio.first_frame;
-            }
-            Some(_) if audio.first_frame != self.next_frame => {
+        match self.next_frame {
+            Some(next) if audio.first_frame != next => {
                 let reason = audio.jump.map_or("index", |jump| jump.kind.name());
                 self.reset(Reset {
                     reason,
-                    at_frame: self.next_frame,
+                    at_frame: next,
                     resume_frame: audio.first_frame,
                     cause: None,
                     samples: None,
                 })?;
             }
-            Some(_) => {}
+            _ => {}
         }
-        let pcm: Vec<i16> = audio
-            .pcm
-            .chunks_exact(2 * channels)
-            .map(|frame| {
-                let at = 2 * channel;
-                let sample = i16::from_le_bytes([frame[at], frame[at + 1]]);
-                match self.gain {
-                    Some(factor) => gained(sample, factor, &mut self.samples_clipped),
-                    None => sample,
-                }
-            })
-            .collect();
-        // The walker refuses audio whose end overflows.
-        self.next_frame = audio.first_frame + audio.frames;
-        let stream = self.stream.as_mut().expect("started above");
-        let report = stream
-            .push(&mut self.models, &pcm)
-            .map_err(|e| format!("scoring: {e}"))?;
-        self.report(report)
-    }
-
-    fn report(&mut self, report: PushReport) -> Result<(), String> {
-        if let Some(run) = report.unscored {
-            self.warmup = Some(match self.warmup {
-                Some(before) => UnscoredRun {
-                    chunks: before.chunks + run.chunks,
-                    first_chunk_end: before.first_chunk_end,
-                    last_chunk_end: run.last_chunk_end,
-                },
-                None => run,
+        self.samples.clear();
+        for frame in audio.pcm.chunks_exact(2 * channels) {
+            let at = 2 * channel;
+            let sample = i16::from_le_bytes([frame[at], frame[at + 1]]);
+            self.samples.push(match self.gain {
+                Some(factor) => gained(sample, factor, &mut self.samples_clipped),
+                None => sample,
             });
         }
-        for chunk in report.scored {
-            self.print_warmup()?;
+        let one = [self.samples.as_slice()];
+        // The walker refuses audio whose end overflows.
+        let source = Planar::new(SCORED, audio.first_frame, &one)
+            .map_err(|e| format!("audio at frame {}: {e}", audio.first_frame))?;
+        let span = source.held();
+        self.next_frame = Some(span.end());
+        self.messages.clear();
+        let messages = &mut self.messages;
+        let mut sink = |m: Message<ChunkScore>| messages.push(m);
+        self.stream
+            .score(&mut self.models, &source, span, &mut sink)
+            .map_err(|e| format!("scoring: {e}"))?;
+        let messages = std::mem::take(&mut self.messages);
+        let printed = messages.iter().try_for_each(|m| self.message(m));
+        self.messages = messages;
+        printed
+    }
+
+    fn message(&mut self, message: &Message<ChunkScore>) -> Result<(), String> {
+        let end = message.span.end();
+        let score = match message.body {
+            ChunkScore::Warmup => {
+                self.warmup = Some(match self.warmup {
+                    Some(before) => WarmupRun {
+                        chunks: before.chunks + 1,
+                        last_chunk_end: end,
+                        ..before
+                    },
+                    None => WarmupRun {
+                        chunks: 1,
+                        first_chunk_end: end,
+                        last_chunk_end: end,
+                    },
+                });
+                return Ok(());
+            }
+            ChunkScore::Score(score) => score,
+        };
+        self.print_warmup()?;
+        self.line(
+            "score",
+            &Score {
+                end_frame: end,
+                score,
+            },
+        )?;
+        self.chunks_scored += 1;
+        if self.max.is_none_or(|(max, _)| score > max) {
+            self.max = Some((score, end));
+        }
+        if let Some(fire) = self.stream.arm(message.span, score, self.threshold) {
+            self.fires += 1;
             self.line(
-                "score",
-                &Score {
-                    end_frame: chunk.end_sample,
-                    score: chunk.score,
+                "fire",
+                &Fire {
+                    score: fire.score,
+                    wake_end_frame: fire.wake_end_sample,
                 },
             )?;
-            self.chunks_scored += 1;
-            if self.max.is_none_or(|(max, _)| chunk.score > max) {
-                self.max = Some((chunk.score, chunk.end_sample));
-            }
-            let stream = self.stream.as_mut().expect("a stream scored");
-            if let Some(fire) = stream.arm(&chunk, self.threshold) {
-                self.fires += 1;
-                self.line(
-                    "fire",
-                    &Fire {
-                        score: fire.score,
-                        wake_end_frame: fire.wake_end_sample,
-                    },
-                )?;
-            }
         }
         Ok(())
     }

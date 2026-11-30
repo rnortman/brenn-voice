@@ -225,6 +225,11 @@ mod tests {
         assert!(!of(false).device_control.performed);
     }
 
+    // This replaces the ported `a_device_with_no_serial_states_none`, which
+    // held the conversion of a USB device with no serial. That conversion is
+    // the device-state reader's, and `//io/xvf_device_state`'s
+    // `a_usb_card_of_another_id_is_not_attempted_and_keeps_its_location`
+    // holds it, asserting a serial of `None`.
     #[test]
     fn a_reading_with_no_location_states_no_usb_and_keeps_the_usb_id() {
         let r = recording(

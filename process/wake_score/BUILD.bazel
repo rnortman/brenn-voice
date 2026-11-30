@@ -2,8 +2,11 @@
 frame log and prints every score, every fire and every reset as event lines on
 stdout.
 
-A process: it wires //io/frame_log_file, //sansio/frame_log,
-//sansio/openwakeword and //io/event_lines together and owns the command line.
+A process and glue on brenn-acoustics' brenn_stage protocol: it wires
+//io/frame_log_file, //sansio/frame_log, //sansio/openwakeword and
+//io/event_lines together and owns the command line. It retains one buffer of
+the chosen channel's samples, holds the scorer's state, calls the scorer over
+each audio step's span and prints its messages.
 It embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see
 //sansio/openwakeword's README.md): the built binary carries them. Started
 with `bazel run //process/wake_score -- <args>` or from bazel-bin.
@@ -36,6 +39,7 @@ rust_binary(
         "//sansio/frame_log",
         "//sansio/openwakeword",
         "//sansio/wire_frames",
+        "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde",
         "@brenn_voice_crates//:serde_json",
     ],

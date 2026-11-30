@@ -42,9 +42,11 @@ Twenty-two libraries and three processes:
   samples, and returns the probability of speech per chunk. The model is
   bundled.
 - `//sansio/openwakeword`, a sans-I/O library: the openWakeWord wake-word
-  chain on ONNX Runtime. It is given its three graphs as bytes and audio as
-  samples, and returns a score per 1280-sample chunk and, as a separate step
-  given a threshold, a fire. The graphs are fetched, not bundled.
+  chain on ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is
+  given its three graphs as bytes and a span of a one-channel stream of
+  samples, and emits a message per 1280-sample chunk, warm-up or score,
+  stamped with the chunk's span; as a separate step given a threshold, a score
+  becomes a fire. The graphs are fetched, not bundled.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
   XVF3800, the chip on the reSpeaker Flex, over any transport, and the read
   of its state: firmware identity, routing and gains, seventeen registers in
@@ -136,7 +138,9 @@ There is no audio front end yet.
 
 Bazel is the build. On linux x86_64, the one platform the build is pinned for,
 a fresh clone needs bazelisk (as `bazel`), git and make, on a base system with
-`bash`, `grep`, `sed`, the coreutils, glibc 2.31 or newer and `libgcc_s`:
+`bash`, `grep`, `sed`, the coreutils, glibc 2.31 or newer and `libgcc_s`,
+and a checkout of brenn-acoustics beside this one, as `../brenn-acoustics`,
+at a commit that holds what this repository uses:
 
 ```sh
 make setup   # once per clone: wires the git hooks

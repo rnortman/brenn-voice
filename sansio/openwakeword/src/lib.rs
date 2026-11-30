@@ -1,20 +1,45 @@
-//! openWakeWord: a streaming wake-word scorer over 16 kHz mono audio.
+//! openWakeWord: a streaming wake-word scorer over 16 kHz mono audio, a stage
+//! on the `brenn_stage` protocol.
 //!
 //! The caller hands over the chain's three ONNX graphs as bytes
-//! ([`OwwModels::from_bytes`]) and audio as 16-bit samples of any length
-//! ([`OwwStream::push`]), and gets back one score per 1 280-sample chunk once
-//! the stream's warm-up has passed, with the warm-up itself reported. Deciding
-//! that a score is a wake is a separate step ([`OwwStream::arm`]), given a
-//! threshold on every call. The library opens no file, device or socket.
+//! ([`OwwModels::from_bytes`]) and audio as a span of a one-channel stream of
+//! 16-bit samples, read through a [`FrameSource`] ([`OwwStream::score`]). For
+//! every 1 280-sample chunk the span completes the stream emits one
+//! [`Message`], stamped with the source's stream and the chunk's span:
+//! [`ChunkScore::Warmup`] for the five chunks after a start or a reset,
+//! [`ChunkScore::Score`] after. Deciding that a score is a wake is a separate
+//! step ([`OwwStream::arm`]), given a threshold on every call. The library
+//! opens no file, device or socket.
 //!
 //! Two pieces, split so one set of loaded graphs serves any number of streams
 //! while the rolling windows stay per stream:
 //!
 //! - [`OwwModels`] owns the three ONNX sessions (mel, embedding, wake). Loaded
 //!   once. `run` needs `&mut`, so one owner drives them, one stream at a time.
-//! - [`OwwStream`] holds one stream's rolling state: the raw-PCM mel lookback,
-//!   the persistent 76-frame mel window, the 16-embedding window, the chunk
-//!   cursor, and the wake refractory. It borrows the models per step.
+//!   It is a resource passed in on every call, not state.
+//! - [`OwwStream`] is the stage's state, owned by the caller: the raw-PCM mel
+//!   lookback, the persistent 76-frame mel window, the 16-embedding window,
+//!   the chunk cursor, the next frame expected, and the wake refractory. It is
+//!   `Clone`, and a clone continues exactly as the original would.
+//!
+//! **Spans.** The first span after [`OwwStream::new`] or [`OwwStream::reset`]
+//! anchors the stream: its chunk grid starts at that span's first frame. Every
+//! later span must start where the last one ended; one that does not is
+//! refused, and a caller states a hole or a jump with `reset`. A span of no
+//! frames is accepted and does nothing. Refusals are decided before anything
+//! changes. An inference failure stops the stream until `reset`.
+//!
+//! **Timing** ([`OWW_TIMING`]). A chunk's message is emitted by the call that
+//! consumes its last frame, so the lag is `CHUNK - 1` frames. The context is
+//! 25 chunks, 32 000 frames: a stream anchored that many frames before a chunk,
+//! on the same chunk grid, scores that chunk and every later one exactly as a
+//! stream anchored earlier does. It is not [`WAKE_READINESS_SAMPLES`], which is
+//! when the first score is emitted: that score still reads eleven of the seed
+//! embeddings below. From the second chunk on, a mel pass reads the same
+//! samples in both streams; the 76-frame mel window holds a frame of the first
+//! chunk's shorter pass through chunk 10, so chunk 11's embedding is the first
+//! the two share, and a score reads sixteen embeddings, so chunk 26's score is
+//! the first that reads only shared ones.
 //!
 //! **Upstream parity is the governing constraint.** Every geometry choice here
 //! — the 480-sample raw lookback, the ones-filled mel window, one embedding per
@@ -43,7 +68,8 @@
 //! never sees a placeholder embedding — every window it scores is sixteen
 //! embeddings of real audio, seed or live. The first [`WARMUP_CHUNKS`] chunks
 //! after a start or a reset are not scored at all, which is where upstream
-//! zeroes its first five predictions; the first score lands at
+//! zeroes its first five predictions; they are emitted as
+//! [`ChunkScore::Warmup`], and the first score lands at
 //! [`WAKE_READINESS_SAMPLES`].
 //!
 //! **Input scale.** The mel model is fed the raw 16-bit sample magnitudes as
@@ -55,6 +81,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use brenn_stage::{FrameSource, Message, MessageSink, Span, StreamKey, Timing, chunks};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 
@@ -108,14 +135,15 @@ const MEL_COLD_FILL: f32 = 1.0;
 /// (~2 s at 16 kHz), so one spoken phrase fires once, not repeatedly.
 const REFRACTORY_SAMPLES: u64 = 32_000;
 
-/// Samples subtracted from the scoring cursor to place a detection's
+/// Samples subtracted from a scored chunk's end to place a detection's
 /// `wake_end_sample`.
 ///
-/// A step's `end_sample` is the exact end of the last mel frame that step fed:
-/// after `N` chunks the window holds `8N - 3` frames, the last of which ends at
-/// `(8N - 4) * 160 + 640 = N * 1280`. So `end_sample` is where the *audio the
-/// score saw* ends, not where the phrase ends — the wake head goes on climbing
-/// for several chunks after the phrase is over (see the tail of
+/// A chunk's end is the exact end of the last mel frame that step fed: after
+/// `N` chunks the window holds `8N - 3` frames, the last of which ends at
+/// `(8N - 4) * 160 + 640 = N * 1280` past the anchor. So the chunk's end is
+/// where the *audio the score saw* ends, not where the phrase ends — the wake
+/// head goes on climbing for several chunks after the phrase is over (see the
+/// tail of
 /// `python_per_step_scores_regression`, whose maximum lands past the end of the
 /// test phrase).
 ///
@@ -130,16 +158,27 @@ const WAKE_END_LAG_SAMPLES: u64 = CHUNK as u64;
 
 /// Chunks after a start or a reset whose scores are suppressed. openWakeWord
 /// 0.6.0's `Model.predict` zeroes a model's first five predictions after
-/// construction or `reset()`; we emit no [`ScoredChunk`] for them at all rather
+/// construction or `reset()`; we emit [`ChunkScore::Warmup`] for them rather
 /// than a fabricated zero, so nothing downstream can mistake a warm-up for a
 /// measurement.
 const WARMUP_CHUNKS: u64 = 5;
 
-/// The audio a stream must be given after a start or a reset before it
-/// produces its first score: the end of the first chunk past the five warm-up
-/// chunks, 7 680 samples, 0.48 s at 16 kHz. A stretch of audio shorter than
-/// this is never scored.
+/// The audio a stream must be given after a start or a reset before it emits
+/// its first score: the end of the first chunk past the five warm-up chunks,
+/// 7 680 samples, 0.48 s at 16 kHz. A stretch of audio shorter than this is
+/// never scored. It is when the first score is emitted, not when scores stop
+/// depending on where the stream started: that is [`OWW_TIMING`]'s context.
 pub const WAKE_READINESS_SAMPLES: u64 = (WARMUP_CHUNKS + 1) * CHUNK as u64;
+
+/// Chunks of context a score needs: see the module documentation, **Timing**.
+const CONTEXT_CHUNKS: u64 = 25;
+
+/// The stage's timing, in frames: lag `CHUNK - 1` (1 279), context 25 chunks
+/// (32 000), for a stream anchored on the same chunk grid.
+pub const OWW_TIMING: Timing = Timing {
+    lag: CHUNK as u64 - 1,
+    context: CONTEXT_CHUNKS * CHUNK as u64,
+};
 
 /// Samples of noise whose embeddings seed a cold stream's embedding history:
 /// 4 s at [`OWW_SAMPLE_RATE_HZ`], openWakeWord 0.6.0's `AudioFeatures.reset`
@@ -258,6 +297,40 @@ pub enum OwwError {
     /// error rather than left to compare false against a threshold.
     #[error("the openWakeWord wake head produced a non-finite score")]
     NonFiniteScore,
+    /// The source does not have the one channel the scorer reads.
+    #[error("the openWakeWord scorer reads a one-channel source, and this one has {got}")]
+    Channels { got: usize },
+    /// The span does not start where the last one ended, and no `reset` was
+    /// called between them.
+    #[error("the span starts at frame {got}, and the stream expects frame {expected}")]
+    NotContinuous { expected: u64, got: u64 },
+    /// The source does not hold the span asked for.
+    #[error(
+        "the span [{}, {}) is not held by the source, which holds [{}, {})",
+        asked.start(), asked.end(), held.start(), held.end()
+    )]
+    NotHeld { asked: Span, held: Span },
+    /// The stream was ended by a `flush` that scored a padded chunk; only a
+    /// `reset` starts it again.
+    #[error("the stream ended at a padded flush; reset it before scoring or flushing again")]
+    Ended,
+    /// An earlier call failed in inference part-way through a chunk, leaving
+    /// the windows out of step with the caller's stream; only a `reset` starts
+    /// it again.
+    #[error(
+        "an earlier inference failure stopped the stream; reset it before scoring or flushing again"
+    )]
+    Failed,
+}
+
+/// What the scorer says of one chunk, the body of the [`Message`] stamped with
+/// that chunk's span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChunkScore {
+    /// One of the five chunks after a start or a reset, which are not scored.
+    Warmup,
+    /// The wake head's score of the audio through the chunk's end, in `[0, 1]`.
+    Score(f32),
 }
 
 /// The bytes of the chain's three graphs, by name: three byte slices in a row
@@ -270,47 +343,6 @@ pub struct OwwGraphs<'a> {
     pub embedding: &'a [u8],
     /// The wake head graph.
     pub wake_head: &'a [u8],
-}
-
-/// One chunk's wake score and the position at which the audio it saw ends.
-///
-/// `end_sample` is an index in the caller's stream, counted from the start the
-/// [`OwwStream`] was given: the index of the sample after the last one the
-/// score saw.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScoredChunk {
-    pub score: f32,
-    pub end_sample: u64,
-}
-
-/// The leading run of chunks one [`push`](OwwStream::push) or
-/// [`flush`](OwwStream::flush) consumed without producing a score — the stream's
-/// warm-up, seen from the caller's side. Carries both ends of the run, so an
-/// observer reporting it names the span it actually covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnscoredRun {
-    /// Chunks in the run.
-    pub chunks: u32,
-    /// Index in the caller's stream at which the run's first chunk ends.
-    pub first_chunk_end: u64,
-    /// Index in the caller's stream at which the run's last chunk ends.
-    pub last_chunk_end: u64,
-}
-
-/// What one [`push`](OwwStream::push) or [`flush`](OwwStream::flush) did: the
-/// steps it scored, and the leading run it consumed without scoring.
-///
-/// The stream reports its own cursors rather than leaving a caller to rebuild
-/// them from a chunk length and a chunk count: the chunk-ordinal → sample-cursor
-/// mapping is this crate's, and a second copy of it elsewhere drifts silently
-/// the moment the cadence changes.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct PushReport {
-    /// One entry per chunk that scored, in order.
-    pub scored: Vec<ScoredChunk>,
-    /// The warm-up chunks this call consumed, if any. Readiness is monotone, so
-    /// these are always the leading chunks of the call.
-    pub unscored: Option<UnscoredRun>,
 }
 
 /// A threshold-crossing wake, fired outside the refractory window.
@@ -527,10 +559,10 @@ impl OwwModels {
 }
 
 /// One stream's rolling openWakeWord state. Drive it with
-/// [`push`](OwwStream::push) as audio arrives, [`flush`](OwwStream::flush) at a
-/// clip's trailing partial chunk, and [`reset`](OwwStream::reset) on a
+/// [`score`](OwwStream::score) as audio arrives, [`flush`](OwwStream::flush) at
+/// a clip's trailing partial chunk, and [`reset`](OwwStream::reset) on a
 /// discontinuity. [`arm`](OwwStream::arm) applies a threshold and the
-/// refractory to a scored step.
+/// refractory to a scored chunk.
 ///
 /// The invariant that keeps a placeholder out of the wake head: `emb_window` is
 /// either empty — no chunk stepped since the last start or reset — or a full
@@ -539,6 +571,7 @@ impl OwwModels {
 /// window is a state the type never enters, and
 /// [`run_wake`](OwwModels::run_wake) is reached only from
 /// [`step`](OwwStream::step), after that install.
+#[derive(Clone)]
 pub struct OwwStream {
     /// Last `MEL_LOOKBACK_SAMPLES` raw samples, prepended to the next chunk for
     /// mel left context. Empty at cold-start, so the first chunk is framed from
@@ -552,84 +585,151 @@ pub struct OwwStream {
     /// models' seed history in front of that step's own embedding; full from
     /// then on.
     emb_window: VecDeque<[f32; EMB_DIM]>,
-    /// Index in the caller's stream of the first sample pushed after the last
-    /// start or reset.
+    /// Frame index of the first frame of the anchoring span; the chunk grid
+    /// starts there. Meaningless while `next` is `None`.
     start: u64,
+    /// The frame the next span must start at; `None` until a span anchors the
+    /// stream after `new` or `reset`.
+    next: Option<u64>,
     /// Number of complete audio chunks processed since the last start or reset.
     total_chunks: u64,
-    /// No detection fires while `end_sample < refractory_until`.
+    /// No detection fires while a chunk's end is below this.
     refractory_until: u64,
+    /// Set by a `flush` that scored a padded chunk: the windows then hold audio
+    /// the caller's stream does not, and only `reset` clears it.
+    ended: bool,
+    /// Set by a `score` or `flush` whose chunk step failed: the step may have
+    /// consumed the chunk's samples without counting the chunk, or advanced
+    /// the windows without the lookback, and only `reset` clears it.
+    failed: bool,
+}
+
+impl Default for OwwStream {
+    fn default() -> OwwStream {
+        OwwStream::new()
+    }
 }
 
 impl OwwStream {
-    /// A fresh stream with cold rolling state. Takes no models: the embedding
-    /// history is installed by the first [`step`](OwwStream::step), which
-    /// already holds them.
-    ///
-    /// `start` is the index, in the caller's stream, of the first sample that
-    /// will be pushed. Every position the stream reports — a
-    /// [`ScoredChunk::end_sample`], both ends of an [`UnscoredRun`], a
-    /// [`WakeDetected::wake_end_sample`] — is an index in that same stream. The
-    /// stream is given one channel, so a sample index of what it is given is a
-    /// frame index of the multi-channel stream the channel was taken from: a
-    /// caller pushing one channel of an input block passes that block's
-    /// `InputBlock::first_frame` for the block it pushes first.
-    ///
-    /// Positions are `start` plus the samples pushed since, a plain `u64`
-    /// addition not checked for overflow: the caller keeps `start` plus every
-    /// sample it pushes within `u64`.
-    pub fn new(start: u64) -> OwwStream {
+    /// A fresh stream with cold rolling state, anchored by the first span it
+    /// is given. Takes no models: the embedding history is installed by the
+    /// first [`step`](OwwStream::step), which already holds them.
+    pub fn new() -> OwwStream {
         OwwStream {
             lookback: Vec::new(),
             pending: VecDeque::new(),
             mel_window: VecDeque::from(vec![[MEL_COLD_FILL; MEL_BINS]; EMB_WINDOW]),
             emb_window: VecDeque::new(),
-            start,
+            start: 0,
+            next: None,
             total_chunks: 0,
             refractory_until: 0,
+            ended: false,
+            failed: false,
         }
     }
 
-    /// Clear all rolling state back to cold-start — the buffered partial chunk,
-    /// the refractory, and the embedding window, so the next step re-installs
-    /// the seed history and the warm-up starts over — and anchor the stream at
-    /// `start`, the index in the caller's stream of the next sample it will
-    /// push.
+    /// State a discontinuity: clear all rolling state back to cold-start — the
+    /// buffered partial chunk, the refractory, the end set by a padded
+    /// `flush` or an inference failure, and the embedding window, so the next
+    /// step re-installs the seed history and the warm-up starts over. The next
+    /// span anchors the stream wherever it starts, below the last included.
     ///
-    /// The stream sees samples and no positions, so it cannot see a hole: a
-    /// caller that loses samples, or whose next block does not start where the
-    /// last one ended, resets the stream with the index of the next sample it
-    /// will push, and scoring starts over with the warm-up. A caller that pushes
-    /// across a hole without resetting gets scores over spliced audio, at
-    /// positions that are wrong from the hole on.
+    /// A caller that loses frames, or whose next span does not start where the
+    /// last one ended, resets the stream; without the reset such a span is
+    /// refused.
     ///
     /// Re-runs the constructor rather than clearing field by field: a field
     /// added to `OwwStream` cannot then be initialised in one place and
     /// forgotten in the other, which would leak state across a re-anchor.
-    pub fn reset(&mut self, start: u64) {
-        *self = OwwStream::new(start);
+    pub fn reset(&mut self) {
+        *self = OwwStream::new();
     }
 
-    /// Feed real PCM. Processes every whole chunk now available, reporting one
-    /// [`ScoredChunk`] per processed chunk from the first chunk past the five
-    /// warm-up chunks — the first [`WAKE_READINESS_SAMPLES`] after a start or a
-    /// reset score none and are reported as the run's
-    /// [`unscored`](PushReport::unscored) instead. A trailing partial chunk stays
-    /// buffered for the next `push` or a `flush`. Takes no position and checks
-    /// none: see [`reset`](OwwStream::reset).
-    pub fn push(&mut self, models: &mut OwwModels, pcm: &[i16]) -> Result<PushReport, OwwError> {
-        self.pending.extend(pcm.iter().map(|&s| f32::from(s)));
-        let mut report = PushReport::default();
+    /// Consume `span` of channel 0 of `audio`. Emits one message per chunk the
+    /// span completes, in order, stamped with `audio.stream()` and the chunk's
+    /// span: [`ChunkScore::Warmup`] for the first [`WARMUP_CHUNKS`] chunks
+    /// after a start or a reset, [`ChunkScore::Score`] after. A trailing
+    /// partial chunk stays buffered for the next span or a `flush`.
+    ///
+    /// A span of no frames returns `Ok` at once, checks nothing and emits
+    /// nothing. Otherwise refused before anything changes, in this order: a
+    /// stream ended by a padded `flush` ([`OwwError::Ended`]); a stream stopped
+    /// by an inference failure ([`OwwError::Failed`]); a source of other than
+    /// one channel ([`OwwError::Channels`]); a span that does not start where
+    /// the last ended ([`OwwError::NotContinuous`]); a source that does not
+    /// hold the span ([`OwwError::NotHeld`]).
+    ///
+    /// An inference failure part-way through the span returns that error and
+    /// stops the stream: the messages already emitted stand, and until
+    /// [`reset`](OwwStream::reset) every span that is not empty and every
+    /// `flush` is refused with [`OwwError::Failed`].
+    pub fn score(
+        &mut self,
+        models: &mut OwwModels,
+        audio: &(impl FrameSource<i16> + ?Sized),
+        span: Span,
+        messages: &mut impl MessageSink<Message<ChunkScore>>,
+    ) -> Result<(), OwwError> {
+        if span.is_empty() {
+            return Ok(());
+        }
+        if self.ended {
+            return Err(OwwError::Ended);
+        }
+        if self.failed {
+            return Err(OwwError::Failed);
+        }
+        if audio.channels() != 1 {
+            return Err(OwwError::Channels {
+                got: audio.channels(),
+            });
+        }
+        if let Some(expected) = self.next
+            && span.start() != expected
+        {
+            return Err(OwwError::NotContinuous {
+                expected,
+                got: span.start(),
+            });
+        }
+        let held = audio.held();
+        if !held.contains(&span) {
+            return Err(OwwError::NotHeld { asked: span, held });
+        }
+        if self.next.is_none() {
+            self.start = span.start();
+        }
+        self.next = Some(span.end());
+        for piece in chunks(audio, 0, span) {
+            self.pending.extend(piece.iter().map(|&s| f32::from(s)));
+        }
+        let stream = audio.stream();
         while self.pending.len() >= CHUNK {
             let chunk: Vec<f32> = self.pending.drain(..CHUNK).collect();
-            self.step(models, &chunk, &mut report)?;
+            self.step(models, &chunk, stream, messages)?;
         }
-        Ok(report)
+        Ok(())
+    }
+
+    /// [`step_inner`](OwwStream::step_inner), stopping the stream if it fails.
+    fn step(
+        &mut self,
+        models: &mut OwwModels,
+        chunk: &[f32],
+        stream: StreamKey,
+        messages: &mut impl MessageSink<Message<ChunkScore>>,
+    ) -> Result<(), OwwError> {
+        let stepped = self.step_inner(models, chunk, stream, messages);
+        if stepped.is_err() {
+            self.failed = true;
+        }
+        stepped
     }
 
     /// Whole chunks processed since the last start or reset. Test-only: the
-    /// cursors a caller needs come off [`PushReport`], so nothing outside
-    /// reconstructs them from a count.
+    /// positions a caller needs come stamped on the messages, so nothing
+    /// outside reconstructs them from a count.
     #[cfg(test)]
     fn chunks_processed(&self) -> u64 {
         self.total_chunks
@@ -643,22 +743,45 @@ impl OwwStream {
     }
 
     /// Score a clip's trailing partial chunk, zero-padded up to a whole chunk,
-    /// as upstream's chunked `predict` does at the end of a clip. Reports the
-    /// embedding step completed by the padded chunk; an empty report when the
-    /// buffer is empty. A caller scoring a continuous stream never calls it:
-    /// the padding is audio its stream does not hold.
-    pub fn flush(&mut self, models: &mut OwwModels) -> Result<PushReport, OwwError> {
-        let mut report = PushReport::default();
+    /// as upstream's chunked `predict` does at the end of a clip, and emit its
+    /// message stamped with `stream` and the padded chunk's span, which ends
+    /// past the audio given. A caller scoring a continuous stream never calls
+    /// it: the padding is audio its stream does not hold.
+    ///
+    /// A `flush` that scored a padded chunk ends the stream: until
+    /// [`reset`](OwwStream::reset), `score` refuses every span that is not
+    /// empty and `flush` refuses, both with [`OwwError::Ended`]. That refusal
+    /// is checked first, then the refusal of a stream stopped by an inference
+    /// failure ([`OwwError::Failed`]), so a `flush` of such a stream is
+    /// refused although nothing waits. On a stream neither ended nor stopped,
+    /// a `flush` with no partial chunk waiting emits nothing and changes
+    /// nothing. An inference failure in the padded chunk stops the stream as
+    /// one in `score` does.
+    ///
+    /// Panics if the padded chunk would end past `u64::MAX`.
+    pub fn flush(
+        &mut self,
+        models: &mut OwwModels,
+        stream: StreamKey,
+        messages: &mut impl MessageSink<Message<ChunkScore>>,
+    ) -> Result<(), OwwError> {
+        if self.ended {
+            return Err(OwwError::Ended);
+        }
+        if self.failed {
+            return Err(OwwError::Failed);
+        }
         if self.pending.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
         let mut chunk: Vec<f32> = self.pending.drain(..).collect();
         chunk.resize(CHUNK, 0.0);
-        self.step(models, &chunk, &mut report)?;
-        Ok(report)
+        self.ended = true;
+        self.step(models, &chunk, stream, messages)
     }
 
-    /// Decide whether a freshly-scored step is a wake, at `threshold`.
+    /// Decide whether a scored chunk is a wake, at `threshold`: `chunk` and
+    /// `score` are the span and score of a [`ChunkScore::Score`] message.
     ///
     /// This is where a caller applies what it knows from elsewhere: it chooses
     /// the threshold for this chunk, and may choose a different one for the
@@ -673,14 +796,15 @@ impl OwwStream {
     /// of the audio the score saw.
     ///
     /// Readiness is not re-checked here. [`step`](OwwStream::step) is the single
-    /// gate: no `ScoredChunk` exists at all for the warm-up chunks, so a second
-    /// guard on this side could only ever disagree with the first.
-    pub fn arm(&mut self, chunk: &ScoredChunk, threshold: f32) -> Option<WakeDetected> {
-        if chunk.score > threshold && chunk.end_sample >= self.refractory_until {
-            self.refractory_until = chunk.end_sample.saturating_add(REFRACTORY_SAMPLES);
+    /// gate: a warm-up chunk's message carries no score, so a second guard on
+    /// this side could only ever disagree with the first.
+    pub fn arm(&mut self, chunk: Span, score: f32, threshold: f32) -> Option<WakeDetected> {
+        let end = chunk.end();
+        if score > threshold && end >= self.refractory_until {
+            self.refractory_until = end.saturating_add(REFRACTORY_SAMPLES);
             Some(WakeDetected {
-                score: chunk.score,
-                wake_end_sample: chunk.end_sample.saturating_sub(WAKE_END_LAG_SAMPLES),
+                score,
+                wake_end_sample: end.saturating_sub(WAKE_END_LAG_SAMPLES),
             })
         } else {
             None
@@ -696,11 +820,12 @@ impl OwwStream {
     /// it contributes no complete frame of its own and only supplies left
     /// context. That is what makes the count 5 for the first chunk and
     /// [`EMB_STEP`] for every chunk after.
-    fn step(
+    fn step_inner(
         &mut self,
         models: &mut OwwModels,
         chunk: &[f32],
-        report: &mut PushReport,
+        stream: StreamKey,
+        messages: &mut impl MessageSink<Message<ChunkScore>>,
     ) -> Result<(), OwwError> {
         debug_assert_eq!(chunk.len(), CHUNK);
         if self.emb_window.is_empty() {
@@ -719,36 +844,24 @@ impl OwwStream {
         let emb = models.run_embedding(&self.mel_window)?;
         self.emb_window.pop_front();
         self.emb_window.push_back(emb);
-        let end_sample = self.start + self.total_chunks * CHUNK as u64;
-        if self.total_chunks > WARMUP_CHUNKS {
-            let score = models.run_wake(&self.emb_window)?;
-            report.scored.push(ScoredChunk { score, end_sample });
+        let chunk_start = (self.total_chunks - 1)
+            .checked_mul(CHUNK as u64)
+            .and_then(|offset| self.start.checked_add(offset))
+            .expect("a chunk starts within the frame index");
+        let span = chunk_start
+            .checked_add(CHUNK as u64)
+            .and_then(|end| Span::new(chunk_start, end))
+            .expect("a chunk ends within the frame index");
+        let body = if self.total_chunks > WARMUP_CHUNKS {
+            ChunkScore::Score(models.run_wake(&self.emb_window)?)
         } else {
-            report.note_unscored(end_sample);
-        }
+            ChunkScore::Warmup
+        };
 
         let keep = input.len().min(MEL_LOOKBACK_SAMPLES);
         self.lookback = input[input.len() - keep..].to_vec();
+        messages.emit(Message { stream, span, body });
         Ok(())
-    }
-}
-
-impl PushReport {
-    /// Extend the run of unscored chunks to one ending at `chunk_end`.
-    fn note_unscored(&mut self, chunk_end: u64) {
-        match &mut self.unscored {
-            Some(run) => {
-                run.chunks += 1;
-                run.last_chunk_end = chunk_end;
-            }
-            None => {
-                self.unscored = Some(UnscoredRun {
-                    chunks: 1,
-                    first_chunk_end: chunk_end,
-                    last_chunk_end: chunk_end,
-                });
-            }
-        }
     }
 }
 

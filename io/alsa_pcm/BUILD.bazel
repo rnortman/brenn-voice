@@ -40,10 +40,7 @@ alsa_rust_test(
 )
 
 # Captures from `null`, converts each block to planar f32 and hands the
-# microphones to brenn-acoustics' fixed beams. No library here depends on
-# brenn-acoustics yet, so this test also holds the pin: a pin that cannot be
-# fetched or no longer builds fails it. The first library that depends on
-# brenn-acoustics holds the pin after it.
+# microphones to brenn-acoustics' fixed beams.
 alsa_rust_test(
     name = "capture_to_acoustics_test",
     size = "small",

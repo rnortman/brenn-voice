@@ -38,10 +38,15 @@ it is a step towards.
 - **The audio front end must be able to run on a microcontroller.** `std` is
   available there; this is not a `no_std` rule. The working test for
   front-end code: buffers are supplied by the caller, no threads, no async
-  runtime, no allocation per block. Code that needs a model runtime does not
-  meet the test; it lives in its own library behind a seam and is never a
+  runtime, no allocation per block. The scorers on ONNX Runtime do not meet
+  the test; each lives in its own library behind a seam and is never a
   dependency of a front-end library. `//sansio/silero_vad` and
-  `//sansio/openwakeword` are such libraries.
+  `//sansio/openwakeword` are such libraries. A model runtime as such is not
+  excluded: one that meets the test's rules qualifies.
+- **Stages and glue.** A stage follows the conventions of brenn-acoustics'
+  `brenn_stage` crate, stated in its documentation. A pipeline is glue under
+  `process/`: it owns the frames it retains, holds the stages' states, calls
+  stages in a fixed order and holds no decision.
 - **The cut between device and host is not fixed.** Where capture runs and
   where processing runs is undecided, and the split into sans-I/O and I/O
   libraries exists to keep it open. Each stage is usable on its own. A stage
@@ -59,8 +64,8 @@ it is a step towards.
 
 ## Boundaries
 
-- Depends on: brenn-acoustics, for algorithms, pinned by commit on its public
-  remote; third-party crates through the one crate hub; ONNX Runtime's shared
+- Depends on: brenn-acoustics, for algorithms and the stage protocol crate,
+  taken from a checkout beside this one by a local overlay; third-party crates through the one crate hub; ONNX Runtime's shared
   library, taken by checksum from its pinned Maven Central artifact.
 - Must not depend on: Clockwork; brenn-pod, which is legacy, read to port from
   and never a dependency; brenn-lab, brenn-pod-experiments, brenn-reachy; any
@@ -88,14 +93,16 @@ runs `cargo`.
 
 - Host prerequisites on linux x86_64: bazelisk (as `bazel`), git and make, on a
   base system that has `bash`, `grep`, `sed`, the coreutils, glibc 2.31 or
-  newer and `libgcc_s`. linux x86_64 is the only platform the gate is pinned
-  for.
+  newer and `libgcc_s`; and a brenn-acoustics checkout beside this one, as
+  `../brenn-acoustics`, at a commit that holds what this repository uses.
+  linux x86_64 is the only platform the gate is pinned for.
 - What the gate pins and what it takes from the machine. Pinned in
   `MODULE.bazel` and fetched by checksum: every toolchain, every tool the gate
   runs, every crate, and every native library a build or a test links or
   loads — the sysroot the links resolve against, ONNX Runtime, and for tests
   the ALSA library and the C++ runtime. Taken from the machine: the base
-  system above, and nothing else; no sound card, no ALSA installation or
+  system above and the brenn-acoustics checkout beside this one, and nothing
+  else; no sound card, no ALSA installation or
   configuration, no C++ runtime. The pins are for linux x86_64, and that is a
   property of the pins and not of any library's source. A library target
   carries no run-time library of its own beyond what it pins for every
@@ -146,7 +153,7 @@ runs `cargo`.
   are ordinary dependencies and everything else is a dev dependency. A
   dependant brings its own C toolchain, whose sysroot holds libasound if it
   links `//io/alsa_pcm`, and states its own override for brenn-acoustics,
-  since a `git_override` takes effect only in the root module.
+  since an override of any kind takes effect only in the root module.
 - The repository's Rust is held to rustfmt by a test in the default check and
   to clippy, every warning an error, under `make check`'s lint config.
 - The two gate tools, `//tools/scrub` (the secret scanner) and

@@ -1,8 +1,12 @@
 # openWakeWord graphs
 
 `//sansio/openwakeword` runs openWakeWord's three-graph chain: raw audio → mel
-spectrogram → embedding → wake score. The library is given the graphs as bytes
-and names no wake phrase; this file is about the graphs this repository pins.
+spectrogram → embedding → wake score. It is a stage on brenn-acoustics'
+`brenn_stage` protocol: it reads a span of a one-channel stream through a
+`FrameSource` and emits a message per 1280-sample chunk, warm-up or score,
+stamped with the stream and the chunk's span. The library is given the graphs
+as bytes and names no wake phrase; this file is about the graphs this
+repository pins.
 
 **None of the three files is committed to this repository.** `MODULE.bazel`
 declares each as a repository Bazel fetches from upstream's release and checks

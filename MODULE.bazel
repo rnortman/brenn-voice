@@ -10,7 +10,7 @@ by checksum; AGENTS.md states what a build and its tests take from the machine.
 
 A module that depends on this one brings its own C toolchain, whose sysroot
 holds libasound if it links //io/alsa_pcm, and states its own override for
-brenn_acoustics: a git_override takes effect only in the root module.
+brenn_acoustics: an override of any kind takes effect only in the root module.
 """
 
 module(name = "brenn_voice")
@@ -23,16 +23,15 @@ bazel_dep(name = "buildifier_prebuilt", version = "10.1.0", dev_dependency = Tru
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
 
 # --- brenn-acoustics ------------------------------------------------------
-# Pinned by commit on its public remote. A dependant of this module states its
+# Taken from a checkout beside this one. A dependant of this module states its
 # own override.
-# TODO(acoustics-pin-to-kalman-canceller): this commit is older than
-# brenn-acoustics' Kalman echo canceller; the pin moves once the commit that
-# adds it is on the public remote.
+# TODO(acoustics-overlay-to-pin-before-release): a fresh clone of this
+# repository alone does not build; the overlay becomes a pin by commit on
+# brenn-acoustics' public remote before the first release.
 bazel_dep(name = "brenn_acoustics")
-git_override(
+local_path_override(
     module_name = "brenn_acoustics",
-    commit = "fcf014f38ac43c6bd81d48ecbb4ad5a756bb2c41",
-    remote = "https://github.com/rnortman/brenn-acoustics.git",
+    path = "../brenn-acoustics",
 )
 
 # --- Rust toolchain -------------------------------------------------------

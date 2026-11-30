@@ -81,7 +81,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use brenn_stage::{FrameSource, Message, MessageSink, Span, StreamKey, Timing, chunks};
+use brenn_stage::{
+    Cursor, FrameSource, Message, MessageSink, Span, SpanError, StreamKey, Timing, check_held,
+    chunks,
+};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 
@@ -301,15 +304,9 @@ pub enum OwwError {
     #[error("the openWakeWord scorer reads a one-channel source, and this one has {got}")]
     Channels { got: usize },
     /// The span does not start where the last one ended, and no `reset` was
-    /// called between them.
-    #[error("the span starts at frame {got}, and the stream expects frame {expected}")]
-    NotContinuous { expected: u64, got: u64 },
-    /// The source does not hold the span asked for.
-    #[error(
-        "the span [{}, {}) is not held by the source, which holds [{}, {})",
-        asked.start(), asked.end(), held.start(), held.end()
-    )]
-    NotHeld { asked: Span, held: Span },
+    /// called between them; or the source does not hold the span asked for.
+    #[error(transparent)]
+    Span(#[from] SpanError),
     /// The stream was ended by a `flush` that scored a padded chunk; only a
     /// `reset` starts it again.
     #[error("the stream ended at a padded flush; reset it before scoring or flushing again")]
@@ -586,11 +583,11 @@ pub struct OwwStream {
     /// then on.
     emb_window: VecDeque<[f32; EMB_DIM]>,
     /// Frame index of the first frame of the anchoring span; the chunk grid
-    /// starts there. Meaningless while `next` is `None`.
+    /// starts there. Meaningless while the cursor is unanchored.
     start: u64,
-    /// The frame the next span must start at; `None` until a span anchors the
+    /// Where the next span must start; unanchored until a span anchors the
     /// stream after `new` or `reset`.
-    next: Option<u64>,
+    cursor: Cursor,
     /// Number of complete audio chunks processed since the last start or reset.
     total_chunks: u64,
     /// No detection fires while a chunk's end is below this.
@@ -621,7 +618,7 @@ impl OwwStream {
             mel_window: VecDeque::from(vec![[MEL_COLD_FILL; MEL_BINS]; EMB_WINDOW]),
             emb_window: VecDeque::new(),
             start: 0,
-            next: None,
+            cursor: Cursor::new(),
             total_chunks: 0,
             refractory_until: 0,
             ended: false,
@@ -657,8 +654,9 @@ impl OwwStream {
     /// stream ended by a padded `flush` ([`OwwError::Ended`]); a stream stopped
     /// by an inference failure ([`OwwError::Failed`]); a source of other than
     /// one channel ([`OwwError::Channels`]); a span that does not start where
-    /// the last ended ([`OwwError::NotContinuous`]); a source that does not
-    /// hold the span ([`OwwError::NotHeld`]).
+    /// the last ended ([`SpanError::NotContinuous`]); a source that does not
+    /// hold the span ([`SpanError::NotHeld`]); both wrapped in
+    /// [`OwwError::Span`].
     ///
     /// An inference failure part-way through the span returns that error and
     /// stops the stream: the messages already emitted stand, and until
@@ -685,22 +683,12 @@ impl OwwStream {
                 got: audio.channels(),
             });
         }
-        if let Some(expected) = self.next
-            && span.start() != expected
-        {
-            return Err(OwwError::NotContinuous {
-                expected,
-                got: span.start(),
-            });
-        }
-        let held = audio.held();
-        if !held.contains(&span) {
-            return Err(OwwError::NotHeld { asked: span, held });
-        }
-        if self.next.is_none() {
+        self.cursor.check(span)?;
+        check_held(audio, span)?;
+        if !self.cursor.anchored() {
             self.start = span.start();
         }
-        self.next = Some(span.end());
+        self.cursor.advance(span);
         for piece in chunks(audio, 0, span) {
             self.pending.extend(piece.iter().map(|&s| f32::from(s)));
         }
@@ -848,10 +836,8 @@ impl OwwStream {
             .checked_mul(CHUNK as u64)
             .and_then(|offset| self.start.checked_add(offset))
             .expect("a chunk starts within the frame index");
-        let span = chunk_start
-            .checked_add(CHUNK as u64)
-            .and_then(|end| Span::new(chunk_start, end))
-            .expect("a chunk ends within the frame index");
+        let span =
+            Span::from_len(chunk_start, CHUNK as u64).expect("a chunk ends within the frame index");
         let body = if self.total_chunks > WARMUP_CHUNKS {
             ChunkScore::Score(models.run_wake(&self.emb_window)?)
         } else {

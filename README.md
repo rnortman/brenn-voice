@@ -134,6 +134,11 @@ Twenty-two libraries and three processes:
 
 There is no audio front end yet.
 
+`//sansio/audio_input`, `//sansio/audio_output` and `//sansio/xvf3800_ctrl`
+form the constrained tier, libraries fit to run on a microcontroller, and the
+build fails if one of them depends on anything but another member or
+brenn-acoustics' stage protocol crate.
+
 ## Building
 
 Bazel is the build. On linux x86_64, the one platform the build is pinned for,

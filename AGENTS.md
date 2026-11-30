@@ -43,6 +43,18 @@ it is a step towards.
   dependency of a front-end library. `//sansio/silero_vad` and
   `//sansio/openwakeword` are such libraries. A model runtime as such is not
   excluded: one that meets the test's rules qualifies.
+  - The constrained tier is the libraries that meet the working test, listed
+    as the `members` of `//tools/tier:constrained`; today
+    `//sansio/audio_input`, `//sansio/audio_output` and
+    `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
+    `proc_macro_deps` and `link_deps`, nothing but members and the stage
+    protocol crate, `@brenn_acoustics//brenn_stage`, and the gate fails at
+    analysis otherwise. The check does not follow `data` or `compile_data`,
+    and does not see allocation inside a member.
+  - A library joins by meeting the test, holding it with a no-allocation test
+    in a binary of its own or by being `no_std` without `alloc`, and being
+    added to `members`. Constrained is a property of a library and says
+    nothing of where it runs, nor of whether it is front-end code.
 - **Stages and glue.** A stage follows the conventions of brenn-acoustics'
   `brenn_stage` crate, stated in its documentation. A pipeline is glue under
   `process/`: it owns the frames it retains, holds the stages' states, calls
@@ -156,6 +168,13 @@ runs `cargo`.
   since an override of any kind takes effect only in the root module.
 - The repository's Rust is held to rustfmt by a test in the default check and
   to clippy, every warning an error, under `make check`'s lint config.
+- The constrained tier is checked at analysis by `//tools/tier:constrained`,
+  a Starlark rule and aspect that build nothing, so a member's forbidden
+  dependency fails `make build`, `make test` and `make check` before any
+  action runs. `//tools/tier:planted_dependency_test`, an analysis test on
+  bazel_skylib (a dev dependency), holds that the rule fails on a declared
+  member that reaches a forbidden crate; the target it analyses is `manual`,
+  so `//...` skips it.
 - The two gate tools, `//tools/scrub` (the secret scanner) and
   `//tools/allthechanges` (the changelog and TODO fragment tool), are built
   from their crates, each hub pinned by its own `Cargo.lock` and
@@ -166,7 +185,7 @@ runs `cargo`.
 
 | Command | What it does |
 |---|---|
-| `make check` | The gate: scrub kit check, fragment lint, build, every test, rustfmt, clippy, buildifier, tree scan |
+| `make check` | The gate: scrub kit check, fragment lint, constrained-tier check, build, every test, rustfmt, clippy, buildifier, tree scan |
 | `make build` | Build every target |
 | `make test` | Every test, without the lint aspect (the inner loop) |
 | `make fix` | rustfmt and buildifier the tree in place |

@@ -6,6 +6,7 @@ use alsa_pcm::{Capture, Captured};
 use audio_input::{ChannelRole, SampleFormat, StreamSpec};
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::FixedBeams;
+use brenn_stage::{Planar, PlanarMut, Span, StreamKey};
 
 const ROLES: &[ChannelRole] = &[
     ChannelRole::Beam { index: 0 },
@@ -31,12 +32,16 @@ fn captured_blocks_reach_the_fixed_beams_through_one_conversion() {
     let mut beams = FixedBeams::new(array, &[std::f32::consts::FRAC_PI_2]).expect("beams");
 
     let mut planar = vec![vec![0.0f32; period]; ROLES.len()];
+    // Room for one block's output: what a block's span writes is no longer
+    // than the block.
     let mut beam_out = vec![0.0f32; period];
 
     capture.start().expect("start");
     let mut blocks = 0;
-    let mut frames_in = 0;
-    let mut frames_out = 0;
+    let mut frames_in = 0u64;
+    let mut frames_out = 0u64;
+    // The frame the beams write next: the end of the span they last returned.
+    let mut written_to = 0u64;
     while blocks < BLOCKS {
         let block = match capture.turn().expect("turn") {
             Captured::Block { block, .. } => block,
@@ -47,15 +52,24 @@ fn captured_blocks_reach_the_fixed_beams_through_one_conversion() {
         let mut out: Vec<&mut [f32]> = planar.iter_mut().map(|c| &mut c[..frames]).collect();
         block.to_planar_f32(&mut out).expect("convert");
         let mics: Vec<&[f32]> = planar[2..].iter().map(|c| &c[..frames]).collect();
+        let source = Planar::new(StreamKey(0), frames_in, &mics).expect("source");
+        let span = Span::from_len(frames_in, frames as u64).expect("span");
         let mut beam: [&mut [f32]; 1] = [&mut beam_out[..frames]];
-        beams
-            .process(&mics, &mut beam)
+        let mut sink = PlanarMut::new(written_to, &mut beam).expect("sink");
+        let written = beams
+            .process(&source, span, &mut sink)
             .expect("the beams take the block");
-        frames_in += frames;
-        frames_out += beam[0].len();
+        written_to = written.end();
+        frames_in += frames as u64;
+        frames_out += written.len();
         blocks += 1;
     }
     capture.stop().expect("stop");
+    let mut beam: [&mut [f32]; 1] = [&mut beam_out[..]];
+    let tail = beams
+        .lost(&mut PlanarMut::new(written_to, &mut beam).expect("sink"))
+        .expect("the beams write the waiting frames");
+    frames_out += tail.len();
     assert_eq!(frames_out, frames_in, "one output frame per input frame");
-    assert_eq!(capture.position(), frames_in as u64);
+    assert_eq!(capture.position(), frames_in);
 }

@@ -50,6 +50,7 @@ alsa_rust_test(
         ":alsa_pcm",
         "//sansio/audio_input",
         "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
     ],
 )
 

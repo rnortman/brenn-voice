@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use brenn_stage::Planar;
+use brenn_stage::{Pieces, Planar};
 
 use super::*;
 
@@ -135,33 +135,6 @@ impl Fed {
 
     fn embedding_window(&self) -> Vec<[f32; EMB_DIM]> {
         self.stream.embedding_window()
-    }
-}
-
-/// A source over another that hands out at most `most` frames per piece,
-/// breaking at multiples of `most` in the stream's indices, as a ring wraps.
-struct Pieces<'a> {
-    inner: Planar<'a, i16>,
-    most: u64,
-}
-
-impl FrameSource<i16> for Pieces<'_> {
-    fn stream(&self) -> StreamKey {
-        self.inner.stream()
-    }
-
-    fn channels(&self) -> usize {
-        self.inner.channels()
-    }
-
-    fn held(&self) -> Span {
-        self.inner.held()
-    }
-
-    fn chunk(&self, channel: usize, span: Span) -> &[i16] {
-        let piece = self.inner.chunk(channel, span);
-        let to_break = self.most - span.start() % self.most;
-        &piece[..piece.len().min(to_break as usize)]
     }
 }
 
@@ -1407,13 +1380,13 @@ fn refused_spans_change_nothing() {
         other => panic!("two channels: {other:?}"),
     }
     match score_into(&mut fed.stream, &mut models, &late, late.held()) {
-        Err(OwwError::NotContinuous { expected, got }) => {
+        Err(OwwError::Span(SpanError::NotContinuous { expected, got })) => {
             assert_eq!((expected, got), (next, next + 1));
         }
         other => panic!("a span that does not continue: {other:?}"),
     }
     match score_into(&mut fed.stream, &mut models, &short, past) {
-        Err(OwwError::NotHeld { asked, held }) => {
+        Err(OwwError::Span(SpanError::NotHeld { asked, held })) => {
             assert_eq!((asked, held), (past, short.held()));
         }
         other => panic!("a span not held: {other:?}"),
@@ -1524,14 +1497,14 @@ fn refusals_come_in_the_documented_order() {
     let one = [audio.as_slice()];
     let two = [audio.as_slice(), audio.as_slice()];
 
-    // Not continuous and not held: `NotContinuous`.
+    // Not continuous and not held: `SpanError::NotContinuous`.
     let mut fed = Fed::new(0);
     fed.push(&mut models, &audio[..CHUNK + 10]).unwrap();
     let next = fed.next;
     let late = Planar::new(KEY, next + 1, &one).unwrap();
     let past = span(next + 1, late.held().end() + 1);
     match score_into(&mut fed.stream, &mut models, &late, past) {
-        Err(OwwError::NotContinuous { expected, got }) => {
+        Err(OwwError::Span(SpanError::NotContinuous { expected, got })) => {
             assert_eq!((expected, got), (next, next + 1));
         }
         other => panic!("not continuous and not held: {other:?}"),
@@ -1607,10 +1580,7 @@ fn a_source_in_small_pieces_gives_the_same_messages() {
     let expected = score_into(&mut OwwStream::new(), &mut models, &whole, held).unwrap();
     assert_eq!(expected.len(), 8, "one message per whole chunk");
 
-    let pieces = Pieces {
-        inner: Planar::new(KEY, 500, &channels).unwrap(),
-        most: 7,
-    };
+    let pieces = Pieces::new(Planar::new(KEY, 500, &channels).unwrap(), 7);
     let mut stream = OwwStream::new();
     let mut got = Vec::new();
     let mut start = held.start();

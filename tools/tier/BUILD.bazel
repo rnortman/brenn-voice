@@ -1,0 +1,46 @@
+"""The constrained tier: the libraries that meet the front end's working test.
+
+`:constrained` declares them. A member reaches, through `deps`,
+`proc_macro_deps` and `link_deps`, nothing but members and the stage protocol
+crate, and `bazel build //...` fails at analysis otherwise. A library joins by
+meeting the test and being added to `members`.
+
+`:planted` declares a library that does not meet the test, so its analysis
+fails; it is `manual`, which `//...` skips, and `:planted_dependency_test`
+holds that it fails and names what it reaches. It also declares
+`//sansio/xvf_routing`, whose dependencies are all members, and the test holds
+that neither that library nor the stage protocol crate is named.
+"""
+
+load(":defs.bzl", "constrained_tier")
+load(":planted_test.bzl", "planted_dependency_test")
+
+MEMBERS = [
+    "//sansio/audio_input",
+    "//sansio/audio_output",
+    "//sansio/xvf3800_ctrl",
+]
+
+ALLOWED = ["@brenn_acoustics//brenn_stage"]
+
+constrained_tier(
+    name = "constrained",
+    allowed = ALLOWED,
+    members = MEMBERS,
+)
+
+constrained_tier(
+    name = "planted",
+    allowed = ALLOWED,
+    members = MEMBERS + [
+        "//sansio/openwakeword",
+        "//sansio/xvf_routing",
+    ],
+    tags = ["manual"],
+)
+
+planted_dependency_test(
+    name = "planted_dependency_test",
+    size = "small",
+    target_under_test = ":planted",
+)

@@ -4,8 +4,8 @@ What a library in this repository needs to build is an ordinary dependency:
 rules_rust and the Rust toolchain, rules_cc and platforms, brenn-acoustics,
 the crate hub `brenn_voice_crates`, ONNX Runtime, and the native libraries the
 tests run on. Everything only the gate uses is a dev dependency: the LLVM C
-toolchain and its sysroot, the shell rules, buildifier, gitleaks and the two
-gate tools' crate hubs. Every toolchain, tool and crate is pinned and fetched
+toolchain and its sysroot, the shell rules, buildifier, skylib's analysis
+test, gitleaks and the two gate tools' crate hubs. Every toolchain, tool and crate is pinned and fetched
 by checksum; AGENTS.md states what a build and its tests take from the machine.
 
 A module that depends on this one brings its own C toolchain, whose sysroot
@@ -19,6 +19,7 @@ bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "platforms", version = "1.1.0")
 
+bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "10.1.0", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
 

@@ -46,7 +46,7 @@ it is a step towards.
   - The constrained tier is the libraries that meet the working test, listed
     as the `members` of `//tools/tier:constrained`; today
     `//sansio/audio_input`, `//sansio/audio_output`,
-    `//sansio/frame_retention` and `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
+    `//sansio/frame_retention`, `//sansio/wake_claim` and `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
     `proc_macro_deps` and `link_deps`, nothing but members and the stage
     protocol crate, `@brenn_acoustics//brenn_stage`, and the gate fails at
     analysis otherwise. The check does not follow `data` or `compile_data`,
@@ -178,8 +178,11 @@ runs `cargo`.
 - A pipeline that more than one process runs is a package of its own,
   `process/<name>_pipeline/`: one public `rust_library` named for its
   directory, with its sources listed by name, that names nothing under `io/`;
-  its tests are test targets of that package, a no-allocation test in a binary
-  of its own among them.
+  its tests are test targets of that package. A pipeline every stage of which
+  is in the constrained tier or in brenn-acoustics has a no-allocation test in
+  a binary of its own among them; a pipeline that calls a stage outside the
+  tier, such as a scorer on ONNX Runtime, states in its crate documentation
+  that it allocates, and has none.
 - Glue that more than one process runs around such a pipeline (its
   command-line flags, the consumer that turns what it says into lines and
   figures, a recording read back into it) is a package beside it,

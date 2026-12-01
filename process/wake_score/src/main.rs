@@ -135,6 +135,8 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         }
         _ => return Err(stopped("the log ends before its channels are named", &walk)),
     };
+    // TODO(replay-of-recordings-without-timebase): a recording made before
+    // the header stated its `timebase` is refused here, and nothing scores it.
     let timebase = walk
         .meta()
         .capture
@@ -1529,6 +1531,110 @@ mod tests {
                 "{line}: {}",
                 ran.err
             );
+        }
+    }
+
+    /// The scored chunks' ends and scores, and the samples clipped: of
+    /// `wake_score` over `mic0` of `files`, and of the replay scoring
+    /// microphone 0 of the same recording, both at `gain_db`.
+    fn both_scores(files: &[(String, Vec<u8>)], gain_db: &str) -> [(Vec<(Value, Value)>, u64); 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(&files[0].0);
+        fs::write(&log, &files[0].1).unwrap();
+        let lines = all_lines_of(
+            &log,
+            &[
+                "--channel",
+                "mic0",
+                "--threshold",
+                "0.5",
+                "--gain-db",
+                gain_db,
+            ],
+        );
+        let scored: Vec<(Value, Value)> = events(&lines, "score")
+            .into_iter()
+            .map(|l| (l["end_frame"].clone(), l["score"].clone()))
+            .collect();
+        let clipped = frame(&events(&lines, "summary")[0]["samples_clipped"]);
+
+        let front = aec_beams_front_end::parse(
+            [
+                "8", "9", "1", "0.99", "2", "1.0", "90", "40000", "summary", "unused",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap();
+        let wake =
+            wake_scoring_front_end::parse(["hey_jarvis", "0.5", gain_db, "0"].map(OsString::from))
+                .unwrap();
+        let models = OwwModels::from_bytes(&GRAPHS).unwrap();
+        let written = recorded_series::Shared::default();
+        let front_lines = event_lines::Lines::new("front", written.clone());
+        let mut out = event_lines::Lines::new("out", Vec::new());
+        let ended = aec_beams_front_end::replay::replay_with(
+            recorded_series::walk_of(files),
+            &mut out,
+            |recorded| wake_scoring_front_end::build(&front, &wake, models, recorded, front_lines),
+        );
+        match ended {
+            aec_beams_front_end::replay::ReplayEnd::Ended(ended) => {
+                assert!(ended.not_whole().is_empty(), "{:?}", ended.not_whole());
+            }
+            other => panic!("the replay did not run: {other:?}"),
+        }
+        let replayed = written.lines();
+        let of_mic = |event: &str| -> Vec<&Value> {
+            events(&replayed, event)
+                .into_iter()
+                .filter(|l| l["stream_key"] == recorded_series::STREAM_KEY)
+                .collect()
+        };
+        let replay_scored: Vec<(Value, Value)> = of_mic("wake_score")
+            .into_iter()
+            .filter(|l| !l["score"].is_null())
+            .map(|l| {
+                assert_eq!(l["channel"], 0);
+                (l["end_frame"].clone(), l["score"].clone())
+            })
+            .collect();
+        let replay_clipped = of_mic("wake_clipped")
+            .into_iter()
+            .map(|l| frame(&l["samples"]))
+            .sum();
+        [(scored, clipped), (replay_scored, replay_clipped)]
+    }
+
+    #[test]
+    fn the_replay_scores_a_microphone_as_wake_score_scores_its_channel() {
+        use recorded_series::{BLOCK, Capture, ROLES};
+        // The phrase on mic0 between silences, nothing on the reference or
+        // mic1; no loss of any kind.
+        let mut pcm = vec![0; LEAD];
+        pcm.extend(wake_phrase());
+        pcm.resize(
+            (pcm.len() + TAIL).div_ceil(BLOCK as usize) * BLOCK as usize,
+            0,
+        );
+        let mut c = Capture::new(&ROLES);
+        const FRAMES: usize = BLOCK as usize;
+        for block in pcm.as_chunks::<FRAMES>().0 {
+            let frames: Vec<i16> = block.iter().flat_map(|&s| [0, s, 0]).collect();
+            c.given(&frames);
+        }
+        let files = c.end();
+        assert_eq!(files.len(), 1);
+
+        for gain_db in ["0", "20"] {
+            let [(scored, clipped), (replayed, replay_clipped)] = both_scores(&files, gain_db);
+            assert!(scored.len() > 10, "{gain_db} dB: {} scores", scored.len());
+            assert_eq!(replayed, scored, "{gain_db} dB");
+            assert_eq!(replay_clipped, clipped, "{gain_db} dB");
+            if gain_db == "20" {
+                assert!(clipped > 0, "20 dB clips the phrase");
+            } else {
+                assert_eq!(clipped, 0);
+            }
         }
     }
 }

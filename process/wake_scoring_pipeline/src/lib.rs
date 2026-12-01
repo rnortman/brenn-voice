@@ -1,0 +1,807 @@
+//! Wake scoring as glue: openWakeWord scorers over every channel of a stream
+//! of beams and over one channel of a stream of microphones, with a
+//! [`WakeClaim`] for every fire on a beam.
+//!
+//! [`Scoring`] is glue in the sense of `brenn_stage`'s documentation: it holds
+//! one scorer's state per scored channel, calls them in a fixed order, and
+//! gives every message it passes on its full address. It holds no decision:
+//! the threshold is given to [`OwwStream::arm`], the level is
+//! [`mean_square`]'s, and the gain is applied by [`f32_to_s16`]. Every beam
+//! that fires claims; nothing picks among them. The single-microphone detector
+//! is scored and logged, and never claims.
+//!
+//! It is shown the streams through [`FrameSource<f32>`], whoever holds them,
+//! with [`Scoring::score`], and is told of what the sources do not show with
+//! [`Scoring::discontinuity`] and [`Scoring::epoch_began`]. Each channel's new
+//! frames are converted to 16 bits at the gain into a buffer the glue owns,
+//! and read from there by the scorer.
+//!
+//! **Allocation.** It allocates: the scorer does on every chunk, and the
+//! glue's two buffers grow to the longest span read. It is in no tier and has
+//! no no-allocation test.
+//!
+//! # What it says
+//!
+//! What it says is a function of the sequence of calls and their arguments;
+//! it reads no clock. How the frames are cut into calls is part of that
+//! sequence, and part of what it says depends on the cut.
+//!
+//! - **Does not depend on the cut.** For one scored channel taken alone: its
+//!   [`Said::Score`], [`Said::Claim`] and [`Said::Crossing`] messages, their
+//!   addresses and bodies, in their order; for one stream, its [`Said::Reset`]
+//!   messages and where they fall among each of its channels' scores; and the
+//!   count of samples saturated on one channel between two discontinuities,
+//!   the sum of its [`Said::Clipped`] messages' `samples`. Every scored chunk
+//!   is on a grid anchored where its stream first read after a start or a
+//!   discontinuity, and every frame is read.
+//! - **Depends on the cut.** The order of messages across channels and across
+//!   streams: one call finishes one channel's chunks before the next
+//!   channel's, so a call that completes two chunks says channel 0's two
+//!   before channel 1's, and two calls completing one chunk each alternate.
+//!   And each [`Said::Clipped`]'s span and count, which are of the span one
+//!   call read.
+//!
+//! A comparison of two runs that cut the same frames differently compares the
+//! first list, channel by channel; a comparison of two runs with the same cuts
+//! may compare every message in order.
+//!
+//! # Clocks
+//!
+//! Two streams, each registered on the clock its configuration names, which
+//! may be two clocks or one. Beside the table the glue holds one row per
+//! clock with the identity of its current epoch once [`Scoring::epoch_began`]
+//! has stated it, and it asks the table for a stream's clock before every
+//! call that names the stream. Every index it takes or says is a frame of the
+//! named stream's clock in that clock's stated epoch, and every message
+//! carries its stream, that epoch and its span. A source shows frames of the
+//! current epoch only. Where frames are missing the caller says so: a loss or
+//! a break with [`Scoring::discontinuity`], the end of an epoch with
+//! [`Scoring::epoch_began`]. No index crosses from one stream to another. A
+//! threshold, a gain, a score and a level are on no clock; the scorer's
+//! [`OWW_TIMING`] is in frames of the scored stream's clock.
+
+use audio_input::{ConvertError, f32_to_s16};
+use brenn_acoustics::level::{LevelError, mean_square};
+use brenn_stage::{
+    Address, Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message, MessageSink,
+    Planar, Span, SpanError, StreamClocks, StreamKey, Timing, chunks,
+};
+use openwakeword::{
+    ChunkScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwError, OwwModels, OwwStream, WakeDetected,
+};
+use wake_claim::{Direction, WakeClaim};
+
+/// A word scored, and the threshold its scores are armed at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Word<'a> {
+    /// The word's name: a label every message about it carries.
+    pub name: &'a str,
+    /// The threshold given to the scorer's `arm` on every scored chunk. On no
+    /// clock.
+    pub threshold: f32,
+}
+
+/// How a [`Scoring`] is built.
+///
+/// Each stream is registered on its clock, which must have a nominal rate of
+/// [`OWW_SAMPLE_RATE_HZ`]; the two may be one clock or two. The gain is on no
+/// clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Config<'a> {
+    /// The words scored. Exactly one is built today.
+    pub words: &'a [Word<'a>],
+    /// The factor every scored sample is multiplied by on its way to 16 bits.
+    pub gain: f64,
+    /// The beams' stream.
+    pub beams: StreamKey,
+    /// The beams' clock.
+    pub beams_clock: ClockSpec,
+    /// Where each of the beams' channels listens, in channel order: one
+    /// scored channel per entry.
+    pub beam_directions: &'a [Direction],
+    /// The single-microphone detector's stream: a stream of microphones.
+    pub mics: StreamKey,
+    /// The microphones' clock.
+    pub mics_clock: ClockSpec,
+    /// The channels of the microphones' stream.
+    pub mics_channels: usize,
+    /// The one channel of it that is scored.
+    pub mic: usize,
+}
+
+/// One chunk of one channel: its score, or a warm-up chunk. Addressed to the
+/// chunk's span.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scored<'w> {
+    /// The word scored.
+    pub word: &'w str,
+    /// The channel of the stream.
+    pub channel: usize,
+    /// The scorer's statement of the chunk.
+    pub score: ChunkScore,
+}
+
+/// The single microphone fired: logged, and never a claim. Addressed to the
+/// audio the firing score read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crossing<'w> {
+    /// The word scored.
+    pub word: &'w str,
+    /// The channel of the stream.
+    pub channel: usize,
+    /// The score that fired.
+    pub score: f32,
+    /// Where the scorer places the end of the word: an index of the stream's
+    /// clock in the envelope's epoch.
+    pub wake_end: u64,
+}
+
+/// Samples of one channel saturated under the gain, in the span one call of
+/// [`Scoring::score`] read, which is its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clipped {
+    /// The channel of the stream.
+    pub channel: usize,
+    /// How many of the span's samples of that channel saturated.
+    pub samples: u64,
+}
+
+/// A stream's scorers were reset: addressed to the span
+/// [`Scoring::discontinuity`] was given, or at a new epoch to the empty span
+/// at the index the stream had read to, in the epoch that ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reset;
+
+/// What the scoring says, each under its full address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Said<'w> {
+    /// One chunk of one channel: a score, or a warm-up chunk.
+    Score(Addressed<Scored<'w>>),
+    /// A beam fired, addressed to the audio the firing score read.
+    Claim(Addressed<WakeClaim<'w>>),
+    /// The single microphone fired: logged, and never a claim.
+    Crossing(Addressed<Crossing<'w>>),
+    /// Samples of one channel saturated under the gain, in the span one call
+    /// of [`Scoring::score`] read: the address is that span, which is the
+    /// caller's cut.
+    Clipped(Addressed<Clipped>),
+    /// A scored stream's scorers were told of a discontinuity.
+    Reset(Addressed<Reset>),
+}
+
+/// Why a [`Scoring`] refused its configuration or a call.
+///
+/// Its indices and spans are frames of the named stream's clock in that
+/// clock's stated epoch.
+#[derive(Debug, thiserror::Error)]
+pub enum ScoringError {
+    /// Not exactly one word: one wake head is loaded.
+    #[error("{got} words where one is scored")]
+    Words { got: usize },
+    /// A word's name is empty.
+    #[error("a word's name is empty")]
+    EmptyWord,
+    /// No beam's direction was given.
+    #[error("no beam is scored")]
+    NoBeams,
+    /// The microphone scored is not below the stream's channels.
+    #[error("microphone {mic} of a stream of {channels} channels")]
+    Mic { mic: usize, channels: usize },
+    /// A stream's clock does not run at the scorer's rate.
+    #[error(
+        "stream {} is on a clock of {clock_hz} Hz and the scorer takes {OWW_SAMPLE_RATE_HZ} Hz",
+        stream.0
+    )]
+    Rate { stream: StreamKey, clock_hz: u32 },
+    /// The gain is not finite or not above zero.
+    #[error("a gain of {gain} is not a finite factor above zero")]
+    Gain { gain: f64 },
+    /// The table of clocks refused: two equal keys, or one clock at two
+    /// rates.
+    #[error(transparent)]
+    Clock(#[from] ClockError),
+    /// The stream is neither of the two scored.
+    #[error("stream {} is not scored", stream.0)]
+    UnknownStream { stream: StreamKey },
+    /// No scored stream is on the clock.
+    #[error("no scored stream is on clock {}", clock.0)]
+    UnknownClock { clock: ClockId },
+    /// No epoch of the stream's clock has been stated.
+    #[error("no epoch of the clock of stream {} has been stated", stream.0)]
+    NoEpoch { stream: StreamKey },
+    /// The source has another channel count than the stream configured.
+    #[error("stream {} has {expected} channels and the source {got}", stream.0)]
+    Channels {
+        stream: StreamKey,
+        expected: usize,
+        got: usize,
+    },
+    /// The source does not hold the frame where reading goes on, or holds
+    /// frames before it that the stream has not read: frames went by unread,
+    /// or the source is behind where the stream goes on from.
+    #[error(
+        "stream {} reads on from frame {expected} and the source holds {held}",
+        stream.0
+    )]
+    Missed {
+        stream: StreamKey,
+        expected: u64,
+        held: Span,
+    },
+    /// A discontinuity stated behind frames already shown.
+    #[error(
+        "a discontinuity of stream {} at {span} is behind frame {read_to}, read already",
+        stream.0
+    )]
+    DiscontinuityBehind {
+        stream: StreamKey,
+        read_to: u64,
+        span: Span,
+    },
+    /// A discontinuity stated elsewhere than at the frame the stream goes on
+    /// from: where it read to, or the end of a discontinuity stated since.
+    /// Frames between were never shown, or were stated lost already.
+    #[error(
+        "a discontinuity of stream {} at {span} where the stream goes on from frame {next}",
+        stream.0
+    )]
+    DiscontinuityElsewhere {
+        stream: StreamKey,
+        next: u64,
+        span: Span,
+    },
+    /// A sample of a scored channel is not finite: `frame` is its index.
+    #[error("stream {} channel {channel}: frame {frame} is not finite", stream.0)]
+    NonFinite {
+        stream: StreamKey,
+        channel: usize,
+        frame: u64,
+    },
+    /// A scored channel's scorer failed.
+    #[error("stream {} channel {channel}: the scorer: {error}", stream.0)]
+    Scorer {
+        stream: StreamKey,
+        channel: usize,
+        error: OwwError,
+    },
+    /// The level of a claim's span was refused for another reason than the
+    /// span not being held, which is [`ScoringError::ClaimSpanNotHeld`].
+    #[error("the level: {0}")]
+    Level(LevelError),
+    /// A claim's span is no longer held by the source.
+    #[error(
+        "a claim of stream {} over {span} where the source holds {held}",
+        stream.0
+    )]
+    ClaimSpanNotHeld {
+        stream: StreamKey,
+        span: Span,
+        held: Span,
+    },
+    /// An earlier call failed part-way and the scoring is unusable.
+    #[error("an earlier call failed and the wake scoring is unusable")]
+    Unusable,
+}
+
+/// One scored channel: its scorer's state, and where it listens if it claims.
+#[derive(Clone)]
+struct Scorer {
+    channel: usize,
+    stream: OwwStream,
+    /// `Some` for a beam, which claims; `None` for the microphone, which
+    /// crosses.
+    direction: Option<Direction>,
+}
+
+/// One scored stream.
+#[derive(Clone)]
+struct StreamState {
+    key: StreamKey,
+    channels: usize,
+    scorers: Box<[Scorer]>,
+    /// The index after the last frame read in the current epoch; `None`
+    /// until a frame has been read in it.
+    read_to: Option<u64>,
+    /// The latest discontinuity stated since the last read: reading goes on
+    /// from its end.
+    pending: Option<Span>,
+}
+
+impl StreamState {
+    /// The frame the stream goes on from: the end of a discontinuity stated
+    /// since the last read, else where it read to; `None` if neither.
+    fn next(&self) -> Option<u64> {
+        self.pending.map(|d| d.end()).or(self.read_to)
+    }
+}
+
+/// One clock the streams are on, and its stated epoch.
+// TODO(reuse-clock-epoch-rows-copied-from-aec-pipeline): these rows, their
+// fill and their lookup repeat aec_beams_pipeline's beside its StreamClocks.
+#[derive(Clone, Copy, Debug)]
+struct ClockRow {
+    id: ClockId,
+    epoch: Option<EpochId>,
+}
+
+/// The streams scored, and so the most clocks the glue holds rows for.
+const STREAMS: usize = 2;
+
+/// Wake scorers over a stream of beams and one channel of a stream of
+/// microphones. The [crate documentation](crate) says what it says, what
+/// depends on how the frames are cut into calls, and its clocks.
+///
+/// A refusal documented as made before anything changes leaves the glue as
+/// it was and usable. A failure while a call reads, converts, scores or
+/// measures leaves it unusable: every later call answers
+/// [`ScoringError::Unusable`].
+pub struct Scoring {
+    models: OwwModels,
+    word: Box<str>,
+    threshold: f32,
+    gain: f64,
+    clocks: StreamClocks<STREAMS>,
+    rows: [Option<ClockRow>; STREAMS],
+    streams: [StreamState; STREAMS],
+    /// One channel's new frames, converted, for the scorer to read.
+    samples: Vec<i16>,
+    /// The scorer's messages of one channel in one call.
+    chunks: Vec<Message<ChunkScore>>,
+    usable: bool,
+}
+
+impl Scoring {
+    /// Scorers over `config`'s streams, on `models`; no epoch stated.
+    ///
+    /// Refuses, before anything is built: other than one word
+    /// ([`ScoringError::Words`]); a word with an empty name; no beam; a
+    /// microphone not below the microphones' channels; a clock whose nominal
+    /// rate is not [`OWW_SAMPLE_RATE_HZ`]; equal keys, or one clock offered at
+    /// two rates ([`ScoringError::Clock`]); a gain that is not finite or not
+    /// above zero.
+    pub fn new(config: Config<'_>, models: OwwModels) -> Result<Scoring, ScoringError> {
+        let [word] = config.words else {
+            return Err(ScoringError::Words {
+                got: config.words.len(),
+            });
+        };
+        if word.name.is_empty() {
+            return Err(ScoringError::EmptyWord);
+        }
+        if config.beam_directions.is_empty() {
+            return Err(ScoringError::NoBeams);
+        }
+        if config.mic >= config.mics_channels {
+            return Err(ScoringError::Mic {
+                mic: config.mic,
+                channels: config.mics_channels,
+            });
+        }
+        for (stream, clock) in [
+            (config.beams, config.beams_clock),
+            (config.mics, config.mics_clock),
+        ] {
+            if clock.nominal_hz.get() != OWW_SAMPLE_RATE_HZ {
+                return Err(ScoringError::Rate {
+                    stream,
+                    clock_hz: clock.nominal_hz.get(),
+                });
+            }
+        }
+        let mut clocks = StreamClocks::new();
+        clocks.register(config.beams, config.beams_clock)?;
+        clocks.register(config.mics, config.mics_clock)?;
+        if !(config.gain.is_finite() && config.gain > 0.0) {
+            return Err(ScoringError::Gain { gain: config.gain });
+        }
+
+        let mut rows = [None; STREAMS];
+        for clock in [config.beams_clock.id, config.mics_clock.id] {
+            if !rows.iter().flatten().any(|r: &ClockRow| r.id == clock) {
+                *rows
+                    .iter_mut()
+                    .find(|r| r.is_none())
+                    .expect("one row per stream at most") = Some(ClockRow {
+                    id: clock,
+                    epoch: None,
+                });
+            }
+        }
+        let beams = StreamState {
+            key: config.beams,
+            channels: config.beam_directions.len(),
+            scorers: config
+                .beam_directions
+                .iter()
+                .enumerate()
+                .map(|(channel, &direction)| Scorer {
+                    channel,
+                    stream: OwwStream::new(),
+                    direction: Some(direction),
+                })
+                .collect(),
+            read_to: None,
+            pending: None,
+        };
+        let mics = StreamState {
+            key: config.mics,
+            channels: config.mics_channels,
+            scorers: Box::new([Scorer {
+                channel: config.mic,
+                stream: OwwStream::new(),
+                direction: None,
+            }]),
+            read_to: None,
+            pending: None,
+        };
+        Ok(Scoring {
+            models,
+            word: word.name.into(),
+            threshold: word.threshold,
+            gain: config.gain,
+            clocks,
+            rows,
+            streams: [beams, mics],
+            samples: Vec::new(),
+            chunks: Vec::new(),
+            usable: true,
+        })
+    }
+
+    /// The scorer's timing, in frames of a scored stream's clock:
+    /// [`OWW_TIMING`].
+    pub fn timing(&self) -> Timing {
+        OWW_TIMING
+    }
+
+    /// States the epoch of `clock`.
+    ///
+    /// The first call for a clock sets its epoch, and a call with the identity
+    /// already stated does nothing. A call with another identity resets every
+    /// scored channel of every stream on that clock, forgets where each has
+    /// read to, and sets the new one. For each of those streams that read a
+    /// frame in the epoch that ended it says one [`Said::Reset`] under that
+    /// epoch, at the empty span at the index read to; of a stream that read no
+    /// frame of it nothing is said, as it has no index there to be addressed
+    /// at. A new epoch is itself the discontinuity: a caller does not also
+    /// state it with [`Scoring::discontinuity`].
+    ///
+    /// Refuses, before anything changes, a clock no scored stream is on.
+    pub fn epoch_began(
+        &mut self,
+        clock: ClockId,
+        epoch: EpochId,
+        said: &mut impl for<'w> MessageSink<Said<'w>>,
+    ) -> Result<(), ScoringError> {
+        self.check_usable()?;
+        let row = self
+            .rows
+            .iter_mut()
+            .flatten()
+            .find(|r| r.id == clock)
+            .ok_or(ScoringError::UnknownClock { clock })?;
+        let ended = match row.epoch {
+            None => {
+                row.epoch = Some(epoch);
+                return Ok(());
+            }
+            Some(stated) if stated == epoch => return Ok(()),
+            Some(ended) => ended,
+        };
+        row.epoch = Some(epoch);
+        for stream in &mut self.streams {
+            let on = self
+                .clocks
+                .shared(&[stream.key])
+                .expect("a scored stream is registered");
+            if on.id != clock {
+                continue;
+            }
+            for scorer in &mut stream.scorers {
+                scorer.stream.reset();
+            }
+            if let Some(at) = stream.read_to.take() {
+                said.emit(Said::Reset(Addressed {
+                    address: Address {
+                        stream: stream.key,
+                        epoch: ended,
+                        span: Span::new(at, at).expect("an empty span"),
+                    },
+                    body: Reset,
+                }));
+            }
+            stream.pending = None;
+        }
+        Ok(())
+    }
+
+    /// States a discontinuity of `stream`: `span` is the frames lost, or the
+    /// empty span at a break's index, in indices of the stream's clock in its
+    /// stated epoch, as the caller's source of the stream states it.
+    ///
+    /// Resets every scored channel of the stream and says one [`Said::Reset`]
+    /// addressed to the stream, the epoch and `span`, every time, whether or
+    /// not the stream has read a frame and whether or not it has read one
+    /// since its last reset. The stream goes on from the end of `span`: the
+    /// next [`Scoring::score`] reads from there, after a break where it
+    /// stopped and after a loss from the first frame after it.
+    ///
+    /// Refuses, before anything changes: a stream that is neither of the two;
+    /// a call before its clock's epoch is stated; a `span` that starts before
+    /// the index the stream has read to
+    /// ([`ScoringError::DiscontinuityBehind`]); and a `span` that starts
+    /// elsewhere than the frame the stream goes on from, where it read to or
+    /// the end of a discontinuity stated since
+    /// ([`ScoringError::DiscontinuityElsewhere`]): the caller shows a stream
+    /// every frame up to a discontinuity before stating it. Of a stream that
+    /// has read nothing and been told of no discontinuity in the epoch, any
+    /// `span` is taken.
+    pub fn discontinuity(
+        &mut self,
+        stream: StreamKey,
+        span: Span,
+        said: &mut impl for<'w> MessageSink<Said<'w>>,
+    ) -> Result<(), ScoringError> {
+        self.check_usable()?;
+        let (index, epoch) = self.stream_and_epoch(stream)?;
+        let scored = &mut self.streams[index];
+        if let Some(read_to) = scored.read_to
+            && span.start() < read_to
+        {
+            return Err(ScoringError::DiscontinuityBehind {
+                stream,
+                read_to,
+                span,
+            });
+        }
+        if let Some(next) = scored.next()
+            && span.start() != next
+        {
+            return Err(ScoringError::DiscontinuityElsewhere { stream, next, span });
+        }
+        for scorer in &mut scored.scorers {
+            scorer.stream.reset();
+        }
+        scored.pending = Some(span);
+        said.emit(Said::Reset(Addressed {
+            address: Address {
+                stream,
+                epoch,
+                span,
+            },
+            body: Reset,
+        }));
+        Ok(())
+    }
+
+    /// Scores the frames of `source` not yet read.
+    ///
+    /// Reads from the frame the stream goes on from, to the end of what the
+    /// source holds: the end of a discontinuity stated since the last read
+    /// (see [`Scoring::discontinuity`]), else where the stream read to. A
+    /// stream that has read nothing in this epoch and been told of no
+    /// discontinuity in it reads from the first frame the source holds. A
+    /// stream that has read nothing and holds nothing yet reads nothing and
+    /// changes nothing. For each scored channel, in channel order: the frames
+    /// are converted to 16 bits at the gain, with one [`Said::Clipped`]
+    /// addressed to the span read if any saturated; scored; each chunk the
+    /// span completes is said as a [`Said::Score`] in order, and each scored
+    /// chunk armed at the word's threshold. A beam's fire is one
+    /// [`Said::Claim`] addressed to the audio the firing score read, carrying
+    /// the channel's level over that span and its configured direction; the
+    /// microphone's fire is one [`Said::Crossing`] addressed the same way.
+    ///
+    /// `source`'s indices are frames of its stream's clock in that clock's
+    /// stated epoch.
+    ///
+    /// Refuses, before anything changes: a stream that is neither of the two;
+    /// a call before its clock's epoch is stated; a source of another channel
+    /// count than the stream's; a source that no longer holds the frame where
+    /// reading goes on, or holds nothing that far, and of a stream that has
+    /// read nothing a source that holds frames before it
+    /// ([`ScoringError::Missed`]): frames went by unread, which is never
+    /// papered over. Fails, leaving the glue unusable: a sample that is not
+    /// finite ([`ScoringError::NonFinite`], at its frame), a scorer's
+    /// inference failure ([`ScoringError::Scorer`]), both naming the stream
+    /// and channel, and a claim whose span the source no longer holds
+    /// ([`ScoringError::ClaimSpanNotHeld`]).
+    pub fn score(
+        &mut self,
+        source: &(impl FrameSource<f32> + ?Sized),
+        said: &mut impl for<'w> MessageSink<Said<'w>>,
+    ) -> Result<(), ScoringError> {
+        self.check_usable()?;
+        let stream = source.stream();
+        let (index, epoch) = self.stream_and_epoch(stream)?;
+        let scored = &self.streams[index];
+        if source.channels() != scored.channels {
+            return Err(ScoringError::Channels {
+                stream,
+                expected: scored.channels,
+                got: source.channels(),
+            });
+        }
+        let held = source.held();
+        if scored.read_to.is_none() && held.is_empty() {
+            return Ok(());
+        }
+        let from = scored.next().unwrap_or(held.start());
+        let missed = match scored.read_to {
+            Some(_) => from < held.start() || from > held.end(),
+            // Nothing held has been read, so nothing held may lie before it.
+            None => from != held.start(),
+        };
+        if missed {
+            return Err(ScoringError::Missed {
+                stream,
+                expected: from,
+                held,
+            });
+        }
+        let span = Span::new(from, held.end()).expect("from is within what is held");
+        if span.is_empty() {
+            let scored = &mut self.streams[index];
+            scored.read_to = Some(from);
+            scored.pending = None;
+            return Ok(());
+        }
+
+        self.usable = false;
+        let Scoring {
+            models,
+            word,
+            threshold,
+            gain,
+            streams,
+            samples,
+            chunks: messages,
+            ..
+        } = self;
+        let word: &str = word;
+        let scored = &mut streams[index];
+        for scorer in &mut scored.scorers {
+            let channel = scorer.channel;
+            samples.clear();
+            samples.resize(span.len() as usize, 0);
+            let mut at = 0;
+            let mut saturated = 0;
+            for piece in chunks(source, channel, span) {
+                let out = &mut samples[at..at + piece.len()];
+                saturated += f32_to_s16(piece, *gain, out).map_err(|e| match e {
+                    ConvertError::NonFinite { at: in_piece } => ScoringError::NonFinite {
+                        stream,
+                        channel,
+                        frame: from + (at + in_piece) as u64,
+                    },
+                    e => unreachable!("a gain checked by new, a buffer of the piece's length: {e}"),
+                })?;
+                at += piece.len();
+            }
+            if saturated > 0 {
+                said.emit(Said::Clipped(Addressed {
+                    address: Address {
+                        stream,
+                        epoch,
+                        span,
+                    },
+                    body: Clipped {
+                        channel,
+                        samples: saturated,
+                    },
+                }));
+            }
+            let one = [samples.as_slice()];
+            let converted =
+                Planar::new(stream, from, &one).expect("the span read ends within the index");
+            messages.clear();
+            scorer
+                .stream
+                .score(models, &converted, span, &mut |m| messages.push(m))
+                .map_err(|error| ScoringError::Scorer {
+                    stream,
+                    channel,
+                    error,
+                })?;
+            for m in messages.iter() {
+                said.emit(Said::Score(Addressed {
+                    address: Address {
+                        stream,
+                        epoch,
+                        span: m.span,
+                    },
+                    body: Scored {
+                        word,
+                        channel,
+                        score: m.body,
+                    },
+                }));
+                let ChunkScore::Score(score) = m.body else {
+                    continue;
+                };
+                let Some(fire) = scorer.stream.arm(m.span, score, *threshold) else {
+                    continue;
+                };
+                said.emit(fired(source, scorer, fire, word, stream, epoch)?);
+            }
+        }
+        scored.read_to = Some(span.end());
+        scored.pending = None;
+        self.usable = true;
+        Ok(())
+    }
+
+    fn check_usable(&self) -> Result<(), ScoringError> {
+        if self.usable {
+            Ok(())
+        } else {
+            Err(ScoringError::Unusable)
+        }
+    }
+
+    /// The position of `stream` among the scored streams, and its clock's
+    /// stated epoch, asked of the table.
+    fn stream_and_epoch(&self, stream: StreamKey) -> Result<(usize, EpochId), ScoringError> {
+        let index = self
+            .streams
+            .iter()
+            .position(|s| s.key == stream)
+            .ok_or(ScoringError::UnknownStream { stream })?;
+        let clock = self.clocks.shared(&[stream])?.id;
+        let epoch = self
+            .rows
+            .iter()
+            .flatten()
+            .find(|r| r.id == clock)
+            .expect("every clock in the table has a row")
+            .epoch
+            .ok_or(ScoringError::NoEpoch { stream })?;
+        Ok((index, epoch))
+    }
+}
+
+/// What a fire on `scorer`'s channel says: a claim for a beam, with its level
+/// over the span the score read, and a crossing for the microphone.
+fn fired<'w>(
+    source: &(impl FrameSource<f32> + ?Sized),
+    scorer: &Scorer,
+    fire: WakeDetected,
+    word: &'w str,
+    stream: StreamKey,
+    epoch: EpochId,
+) -> Result<Said<'w>, ScoringError> {
+    let address = Address {
+        stream,
+        epoch,
+        span: fire.heard,
+    };
+    let Some(direction) = scorer.direction else {
+        return Ok(Said::Crossing(Addressed {
+            address,
+            body: Crossing {
+                word,
+                channel: scorer.channel,
+                score: fire.score,
+                wake_end: fire.wake_end_sample,
+            },
+        }));
+    };
+    let level = mean_square(source, scorer.channel, fire.heard).map_err(|e| match e {
+        LevelError::Span(SpanError::NotHeld { asked, held }) => ScoringError::ClaimSpanNotHeld {
+            stream,
+            span: asked,
+            held,
+        },
+        e => ScoringError::Level(e),
+    })?;
+    Ok(Said::Claim(Addressed {
+        address,
+        body: WakeClaim {
+            word,
+            channel: scorer.channel,
+            score: fire.score,
+            level,
+            direction,
+            wake_end: fire.wake_end_sample,
+        },
+    }))
+}

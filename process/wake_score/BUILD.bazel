@@ -55,7 +55,10 @@ onnxruntime_rust_test(
     },
     deps = [
         "//io/capture_recorder",
+        "//process/aec_beams_front_end",
+        "//process/wake_scoring_front_end",
         "//sansio/audio_input",
+        "//tools/recorded_series",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:tempfile",
     ],

@@ -1,0 +1,55 @@
+"""openWakeWord's three graphs and the "Hey Jarvis" test phrase, for tests.
+
+Test-only: a test outside //sansio/openwakeword that scores audio takes its
+models and its phrase here in place of a loader of its own. The graphs and
+the phrase are embedded in the library. //sansio/openwakeword's own tests
+cannot: a crate's unit tests do not share types with a library built on that
+crate.
+
+The graphs are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md):
+a test binary built on this library carries them. Every test that links it is
+an onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "oww_test_data",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    compile_data = [
+        "//sansio/openwakeword:embedding_model",
+        "//sansio/openwakeword:hey_jarvis",
+        "//sansio/openwakeword:melspectrogram",
+        "//sansio/silero_vad:testdata/wake-phrase.wav",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
+        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
+        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
+        "WAKE_PHRASE_WAV": "$(execpath //sansio/silero_vad:testdata/wake-phrase.wav)",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/openwakeword",
+        "@brenn_voice_crates//:hound",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "oww_test_data_test",
+    size = "small",
+    crate = ":oww_test_data",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":oww_test_data",
+        ":oww_test_data_test",
+    ],
+)

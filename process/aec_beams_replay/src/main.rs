@@ -7,21 +7,47 @@
 //!     --canceller-partitions <N> --canceller-drift <F>
 //!     --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]>
 //!     --retain-frames <N> --front-end-lines <summary|messages>
-//!     --front-end-lines-out <PATH> [--run <N>] <dir | log...>
+//!     --front-end-lines-out <PATH>
+//!     [--wake-word <NAME> --wake-threshold <T> --wake-gain-db <DB>
+//!      --wake-mic <N>] [--run <N>] <dir | log...>
 //! ```
 //!
 //! The ten front-end flags are `aec_beams_front_end`'s, all required. The
-//! recording is a directory's only run, or its run `N`; one file of any name;
-//! or several files of one run in any order. `--front-end-lines-out` is
-//! opened for appending and created if absent, as `flex_capture` opens it:
-//! a comparison with a live run uses a fresh file.
+//! four wake flags are `wake_scoring_front_end`'s, given all or none: with
+//! them every beam is scored for the wake word and claims it, and microphone
+//! `--wake-mic` of the captured microphones is scored and never claims;
+//! without them the replay scores nothing and loads no graph, but the
+//! binary links ONNX Runtime either way, so it starts only where
+//! `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
+//! installed. The recording
+//! is a directory's only run, or its run `N`; one file of any name; or
+//! several files of one run in any order. `--front-end-lines-out` is opened
+//! for appending and created if absent, as `flex_capture` opens it: a
+//! comparison with a live run uses a fresh file.
+//!
+//! The binary embeds openWakeWord's three graphs, which are under CC
+//! BY-NC-SA 4.0 (see `//sansio/openwakeword`'s `README.md`).
+//!
+//! **Wake lines.** With the wake flags, `wake_scoring_started` follows
+//! `front_end_started` on stdout, and `--front-end-lines-out` carries
+//! `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped` and
+//! `wake_reset` among the front end's lines, in the order they were said:
+//! each `front_end_discontinuity` is followed by one `wake_reset` per
+//! scored stream over its span. `--front-end-lines` governs observation
+//! lines only; wake lines are always written. A claim's level is read from
+//! the beams' ring, so `--retain-frames` must be at least the stages' lags
+//! plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest block
+//! handed: a retention that takes no block is refused as a usage error, and
+//! a block too long for the retention ends the replay as refused. The
+//! front end's lines do not depend on the retention or on the wake flags.
 //!
 //! **Output.** The front end's per-frame lines go to `--front-end-lines-out`:
 //! `front_end_observation` (with `messages`), `front_end_depth` and
 //! `front_end_discontinuity`, written by the live consumer through the same
-//! functions, and nothing else. Stdout carries the replay's own lines:
-//! `replay_started` (the run, its files, its timebase, a missing prefix),
-//! `front_end_started` (the live line without `queue_blocks`), a
+//! functions, and nothing else but the wake lines below. Stdout carries the
+//! replay's own lines: `replay_started` (the run, its files, its timebase, a
+//! missing prefix), `front_end_started` (the live line without
+//! `queue_blocks`), `wake_scoring_started` with the wake flags, a
 //! `replay_limit` at each place the replay stops being the live run's, and
 //! `replay_ended` (what was handed, why it stopped, how the recording's last
 //! file ends). No `front_end_time` line is written: the live host's time is
@@ -61,6 +87,10 @@
 //!   on its discontinuity lines alone, the flushed spans left out at the
 //!   first discontinuity and at any before the replay's first audio.
 //!
+//! Where a replay stops being the live run's, its wake lines stop being
+//! what a live scoring would have written, for the same reasons. After a
+//! missing prefix the scorers are anchored at the first surviving index.
+//!
 //! A recording with files absent between two present ones is refused before
 //! anything is replayed; the files before the hole and the files after it
 //! are each a recording to replay.
@@ -70,20 +100,23 @@
 //! written. 1, with the reason on stderr, for a recording refused at start
 //! (files absent between, no `timebase`, channels that are not roles), a
 //! file that would not open, a lines file that will not open or stops taking
-//! writes, and a replay that stopped short (`refused`, `series_refused`,
+//! writes, graphs that will not load, and a replay that stopped short
+//! (`refused`, a wake scoring failure among them, `series_refused`,
 //! `read_failed`) or reached a corrupt record. A failed write is noted on
 //! stderr as `aec_beams_replay: stdout: …` or
 //! `aec_beams_replay: --front-end-lines-out: …`, naming the writer whose
 //! lines stop there. 2 for a command line or a
-//! selection of files this does not understand, and for a front end the
-//! pipeline refuses over the recorded stream.
+//! selection of files this does not understand, for a front end the
+//! pipeline refuses over the recorded stream, and for a wake configuration
+//! the scoring refuses over it.
 //!
 //! **Clocks.** One invocation replays one recording: one stream on one clock
 //! in one epoch, under the key, clock and epoch its first header's
 //! `timebase` states, at the indices its records state. Nothing here mints,
-//! reads or compares a clock; the pipeline's table is the only table, its
-//! three streams on the recorded clock and its epoch beside it. Indices of
-//! two recordings never meet.
+//! reads or compares a clock; the pipeline's table holds its three streams
+//! on the recorded clock and its epoch beside it, and the wake scoring's its
+//! two scored streams on the same clock and epoch. Indices of two
+//! recordings never meet.
 
 mod cli;
 
@@ -91,8 +124,19 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
-use aec_beams_front_end::replay::{ReplayEnd, replay};
+use aec_beams_front_end::replay::{ReplayEnd, replay, replay_with};
 use event_lines::Lines;
+use openwakeword::{OwwGraphs, OwwModels};
+
+/// openWakeWord's three graphs, embedded: loaded only with the wake flags.
+// TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
+// and its `compile_data`/`rustc_env` stanza are also in `wake_score` and
+// `oww_test_data`.
+const GRAPHS: OwwGraphs<'static> = OwwGraphs {
+    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
+    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
+    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
+};
 
 const PROGRAM: &str = "aec_beams_replay";
 /// The names the two writers of lines give in a note of a failed write.
@@ -120,6 +164,16 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
             return EXIT_USAGE;
         }
     };
+    let wake = match args.wake {
+        None => None,
+        Some(wake) => match OwwModels::from_bytes(&GRAPHS) {
+            Ok(models) => Some((wake, models)),
+            Err(e) => {
+                let _ = writeln!(err, "{PROGRAM}: loading the graphs: {e}");
+                return EXIT_FAILED;
+            }
+        },
+    };
     let selected = match frame_log_file::select(&args.paths, args.run) {
         Ok(selected) => selected,
         Err(e) => {
@@ -142,12 +196,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         }
     };
     let mut out = Lines::new(OUT_LINES, out);
-    match replay(
-        walk,
-        &args.front,
-        &mut out,
-        Lines::new(FRONT_LINES, front_lines),
-    ) {
+    let front_lines = Lines::new(FRONT_LINES, front_lines);
+    let ended = match wake {
+        Some((wake, models)) => replay_with(walk, &mut out, |recorded| {
+            wake_scoring_front_end::build(&args.front, &wake, models, recorded, front_lines)
+        }),
+        None => replay(walk, &args.front, &mut out, front_lines),
+    };
+    match ended {
         ReplayEnd::NotStarted(why) => {
             let _ = writeln!(err, "{PROGRAM}: {why}");
             EXIT_FAILED
@@ -173,3 +229,5 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake_tests;

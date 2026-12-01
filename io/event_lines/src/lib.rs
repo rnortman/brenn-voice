@@ -13,7 +13,7 @@ use std::fmt;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use brenn_stage::EpochId;
+use brenn_stage::{Address, EpochId};
 use serde::{Serialize, Serializer};
 
 /// The wire envelope: `ts_ms` and `event` first, then the caller's fields
@@ -121,6 +121,33 @@ pub fn epoch_id<S: Serializer>(epoch: &EpochId, s: S) -> Result<S::Ok, S::Error>
     s.collect_str(&format_args!("{:016x}", epoch.0))
 }
 
+/// A frame address as an event line's fields: `stream_key`, `epoch_id` (as
+/// [`epoch_id`] prints it), `start_frame` and `end_frame`, in that order, so
+/// every line about a span of frames names it alike. For
+/// `#[serde(flatten)]` in a line's fields.
+///
+/// **Clocks:** the frames are of the address's stream's clock in its epoch;
+/// nothing is re-stamped.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct AddressLine {
+    stream_key: u32,
+    #[serde(serialize_with = "epoch_id")]
+    epoch_id: EpochId,
+    start_frame: u64,
+    end_frame: u64,
+}
+
+impl AddressLine {
+    pub fn of(address: &Address) -> AddressLine {
+        AddressLine {
+            stream_key: address.stream.0,
+            epoch_id: address.epoch,
+            start_frame: address.span.start(),
+            end_frame: address.span.end(),
+        }
+    }
+}
+
 /// One line of prose on stderr, prefixed with `program`. A stderr that cannot be
 /// written (its reader gone) is ignored: prose never stops the program or costs
 /// it a line on stdout.
@@ -190,6 +217,33 @@ mod tests {
             },
         ));
         assert_eq!(line["pod_id"], "pod-a1b2c3");
+    }
+
+    #[test]
+    fn an_address_flattens_in_its_order_before_the_fields_after_it() {
+        #[derive(Serialize)]
+        struct Fields {
+            #[serde(flatten)]
+            at: AddressLine,
+            mic: usize,
+        }
+        let address = brenn_stage::Address {
+            stream: brenn_stage::StreamKey(3),
+            epoch: EpochId(0xab),
+            span: brenn_stage::Span::new(10, 20).unwrap(),
+        };
+        let line = format_line_at(
+            5,
+            "e",
+            &Fields {
+                at: AddressLine::of(&address),
+                mic: 1,
+            },
+        );
+        assert_eq!(
+            line,
+            r#"{"ts_ms":5,"event":"e","stream_key":3,"epoch_id":"00000000000000ab","start_frame":10,"end_frame":20,"mic":1}"#
+        );
     }
 
     #[test]

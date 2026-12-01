@@ -64,6 +64,7 @@
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
 
+use aec_beams_pipeline::PipelineError;
 use audio_input::{Gap, InputBlock, StreamSpec};
 use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, Span, StreamKey};
@@ -77,7 +78,7 @@ use serde::{Serialize, Serializer};
 use wire_frames::wide::LossCause;
 
 use crate::flags::FrontArgs;
-use crate::front::build;
+use crate::front::{Announcement, FrontEnd, build};
 
 /// The events of the front end's per-frame lines a replay reproduces: a
 /// replay's lines of these events are compared with a live run's, each
@@ -241,24 +242,106 @@ enum LimitKind {
     WriterBacklog,
 }
 
+/// The recorded stream a replay presents: its key, clock, spec and epoch,
+/// as the recording's first header and its `Describe` state them.
+///
+/// **Clocks.** `captured` is on `clock`, and `epoch` is that clock's epoch
+/// as the record states it, minted where the recording's counting started
+/// and nowhere here. One recording is one stream in one epoch.
+#[derive(Clone, Copy, Debug)]
+pub struct Recorded<'a> {
+    pub captured: StreamKey,
+    pub clock: ClockSpec,
+    pub spec: StreamSpec<'a>,
+    pub epoch: EpochId,
+}
+
+/// A consumer a replay can drive.
+pub trait Replayed: Consumer {
+    /// Its opening lines, written after `replay_started`.
+    fn started<W: Write>(&self, out: &mut Lines<W>);
+    /// A write to its own lines has failed.
+    fn lines_failed(&self) -> bool;
+}
+
+/// The front end with what `front_end_started` states of it: the consumer
+/// [`replay`] drives.
+struct Announced<F: Write> {
+    front: FrontEnd<F>,
+    announcement: Announcement,
+}
+
+impl<F: Write + Send + 'static> Consumer for Announced<F> {
+    type Error = PipelineError;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
+        self.front.handed(handed)
+    }
+
+    fn spent(&mut self, frames: u64, spent_us: u64) {
+        self.front.spent(frames, spent_us);
+    }
+
+    fn finish(&mut self) {
+        self.front.finish();
+    }
+}
+
+impl<F: Write + Send + 'static> Replayed for Announced<F> {
+    /// `front_end_started`, without `queue_blocks`: no queue stands between
+    /// a recording and its replay.
+    fn started<W: Write>(&self, out: &mut Lines<W>) {
+        front_end_lines::started(out, &self.announcement.started(None));
+    }
+
+    fn lines_failed(&self) -> bool {
+        self.front.lines_failed()
+    }
+}
+
 /// Replay the recording `walk` reads through the front end `front`
 /// configures, its per-frame lines on `front_lines` and the replay's own
 /// lines (`replay_started`, `front_end_started` without `queue_blocks`,
-/// `replay_limit`, `replay_ended`) on `out`.
-///
-/// In order: refuse a recording with files absent between two present ones,
-/// or whose first header states no capture or no `timebase`; take the hello
-/// and the `Describe` and rebuild the stream's spec; build the pipeline over
-/// the recorded key and clock and tell it the recorded epoch; write the
-/// opening lines; hand every step as the mapping says; finish the consumer
-/// unless it refused; write `replay_ended`. No `front_end_time` line is
-/// written: the live host's time is not the replay's. The [`Ended`] returned
-/// counts a failed write of `replay_ended` itself in `lines_failed`.
+/// `replay_limit`, `replay_ended`) on `out`: [`replay_with`] given the
+/// front end built over the recorded stream and told its epoch.
 pub fn replay<R: Read, O, W: Write, F: Write + Send + 'static>(
-    mut walk: SeriesWalk<R, O>,
+    walk: SeriesWalk<R, O>,
     front: &FrontArgs,
     out: &mut Lines<W>,
     front_lines: Lines<F>,
+) -> ReplayEnd
+where
+    O: FnMut(usize) -> Result<FrameLogReader<R>, FrameLogError>,
+{
+    replay_with(walk, out, |recorded| {
+        let built = build(front, recorded.captured, recorded.clock, recorded.spec)?;
+        let (front, announcement) = built.start(recorded.epoch, front_lines);
+        Ok(Announced {
+            front,
+            announcement,
+        })
+    })
+}
+
+/// Replay the recording `walk` reads through the consumer `start` makes of
+/// the recorded stream, the replay's own lines (`replay_started`, the
+/// consumer's opening lines, `replay_limit`, `replay_ended`) on `out`.
+///
+/// In order: refuse a recording with files absent between two present ones,
+/// or whose first header states no capture or no `timebase`; take the hello
+/// and the `Describe` and rebuild the stream's spec; make the consumer over
+/// the recorded key, clock, spec and epoch, `Err` from `start` being
+/// [`ReplayEnd::Unbuildable`] with its text and nothing written; write the
+/// opening lines; hand every step as the mapping says; finish the consumer
+/// unless it refused; write `replay_ended`. A refusal by the consumer is
+/// stated as "the front end refused: " and its text. No `front_end_time`
+/// line is written: the live host's time is not the replay's. The [`Ended`]
+/// returned counts a failed write of `replay_ended` itself in
+/// `lines_failed`.
+pub fn replay_with<R: Read, O, W: Write, K: Replayed>(
+    mut walk: SeriesWalk<R, O>,
+    out: &mut Lines<W>,
+    start: impl FnOnce(&Recorded<'_>) -> Result<K, String>,
 ) -> ReplayEnd
 where
     O: FnMut(usize) -> Result<FrameLogReader<R>, FrameLogError>,
@@ -269,6 +352,8 @@ where
     let Some(capture) = walk.meta().capture.clone() else {
         return ReplayEnd::NotStarted("the recording states no stream key, clock or epoch".into());
     };
+    // TODO(replay-of-recordings-without-timebase): a recording made before
+    // the header stated its `timebase` is refused here, and nothing replays it.
     let Some(timebase) = capture.timebase.clone() else {
         return ReplayEnd::NotStarted("the recording states no stream key, clock or epoch".into());
     };
@@ -305,11 +390,16 @@ where
             .id_bits()
             .expect("the reader refuses a header whose epoch is not 16 hex digits"),
     );
-    let built = match build(front, captured, clock, spec) {
-        Ok(built) => built,
+    let recorded = Recorded {
+        captured,
+        clock,
+        spec,
+        epoch,
+    };
+    let mut consumer = match start(&recorded) {
+        Ok(consumer) => consumer,
         Err(text) => return ReplayEnd::Unbuildable(text),
     };
-    let (mut consumer, announcement) = built.start(epoch, front_lines);
 
     let missing_prefix = walk.missing_prefix().cloned();
     out.emit(
@@ -325,7 +415,7 @@ where
             missing_prefix: missing_prefix.as_ref(),
         },
     );
-    front_end_lines::started(out, &announcement.started(None));
+    consumer.started(out);
 
     let mut replaying = Replaying {
         spec,

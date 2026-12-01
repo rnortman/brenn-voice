@@ -4,11 +4,11 @@
 
 mod signals;
 
-use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Ring, Said};
+use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Ring, Rings, Said, Tap};
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brenn_acoustics::beam::BeamError;
 use brenn_acoustics::kalman_echo::{KalmanConfig, KalmanError};
-use brenn_stage::{ClockError, EpochId, FrameSource, Span, StreamKey, chunks};
+use brenn_stage::{ClockError, EpochId, FrameSource, MessageSink, Span, StreamKey, chunks};
 use signals::*;
 
 const EPOCH: EpochId = EpochId(0x5eed_0000_0000_0001);
@@ -852,4 +852,171 @@ fn a_gap_before_the_first_block_sets_the_index() {
         pipeline.captured_mics().held(),
         Span::new(420, 740).unwrap()
     );
+}
+
+/// A tap that reads each ring at every `wrote` from where it last read to
+/// the ring's end, keeping every frame it reads as its epoch's ordinal, its
+/// index and its channels' bits; and at each discontinuity checks that it
+/// has already read through the flushed spans.
+struct Reader {
+    epoch: usize,
+    seen: [Option<u64>; 4],
+    frames: [Vec<(usize, u64, Vec<u32>)>; 4],
+    said: Vec<Said>,
+}
+
+impl Reader {
+    fn new() -> Reader {
+        Reader {
+            epoch: 0,
+            seen: [None; 4],
+            frames: Default::default(),
+            said: Vec::new(),
+        }
+    }
+
+    /// The pipeline was told another epoch: its indices count afresh.
+    fn next_epoch(&mut self) {
+        self.epoch += 1;
+        self.seen = [None; 4];
+    }
+}
+
+impl MessageSink<Said> for Reader {
+    fn emit(&mut self, said: Said) {
+        if let Said::Discontinuity(d) = said {
+            for (ring, flushed) in [(2, d.body.cancelled_flushed), (3, d.body.beams_flushed)] {
+                assert!(
+                    flushed.is_empty() || self.seen[ring].is_some_and(|s| s >= flushed.end()),
+                    "ring {ring} read to {:?} at a discontinuity that flushed {flushed:?}",
+                    self.seen[ring]
+                );
+            }
+        }
+        self.said.push(said);
+    }
+}
+
+impl Tap for Reader {
+    fn wrote(&mut self, rings: Rings<'_>) {
+        let rings = [
+            rings.captured_mics,
+            rings.captured_reference,
+            rings.cancelled,
+            rings.beams,
+        ];
+        for (i, ring) in rings.into_iter().enumerate() {
+            let held = ring.held();
+            let from = self.seen[i].map_or(held.start(), |s| s.max(held.start()));
+            if from < held.end() {
+                let span = Span::new(from, held.end()).unwrap();
+                let channels: Vec<Vec<f32>> = (0..ring.channels())
+                    .map(|c| chunks(ring, c, span).flatten().copied().collect())
+                    .collect();
+                for (k, index) in (from..held.end()).enumerate() {
+                    let bits = channels.iter().map(|c| c[k].to_bits()).collect();
+                    self.frames[i].push((self.epoch, index, bits));
+                }
+            }
+            self.seen[i] = Some(held.end().max(from));
+        }
+    }
+}
+
+/// A run read through a tap: blocks of 1 000 frames, a loss not taken, a
+/// capture's loss, a break, a second epoch, and a break to end it, through a
+/// pipeline of `retain` frames.
+fn tapped(retain: usize) -> Reader {
+    let scene = echo_scene(40_000);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let mut steps = blocks(0, 8_000, 1_000);
+    steps.push(Step::NotTaken(Span::new(8_000, 8_320).unwrap()));
+    steps.extend(blocks(8_320, 16_320, 1_000));
+    steps.push(Step::Gap(Gap {
+        at_frame: 16_320,
+        frames: Some(640),
+        cause: LossCause::Overrun,
+    }));
+    steps.extend(blocks(16_960, 24_960, 1_000));
+    steps.push(Step::Gap(Gap {
+        at_frame: 24_960,
+        frames: None,
+        cause: LossCause::Suspend,
+    }));
+    steps.extend(blocks(24_960, 32_000, 1_000));
+    // The second epoch counts from 0 over the scene's frames from 32 000.
+    let mut second: Vec<Step> = blocks(32_000, 40_000, 1_000)
+        .into_iter()
+        .map(|step| match step {
+            Step::Block { first, from, len } => Step::Block {
+                first: first - 32_000,
+                from,
+                len,
+            },
+            other => other,
+        })
+        .collect();
+    second.push(Step::Gap(Gap {
+        at_frame: 8_000,
+        frames: None,
+        cause: LossCause::Suspend,
+    }));
+
+    let spec = spec(&FLEX_ROLES);
+    let fb = spec.frame_bytes();
+    let mut pipeline = pipeline(retain, &FLEX_ROLES);
+    let mut reader = Reader::new();
+    pipeline.epoch_began(EPOCH, &mut reader).unwrap();
+    for (e, steps) in [steps, second].iter().enumerate() {
+        if e == 1 {
+            pipeline
+                .epoch_began(EpochId(0x5eed_0000_0000_0002), &mut reader)
+                .unwrap();
+            reader.next_epoch();
+        }
+        for step in steps {
+            match *step {
+                Step::Block { first, from, len } => {
+                    let block =
+                        InputBlock::new(spec, first, &bytes[from * fb..(from + len) * fb]).unwrap();
+                    pipeline.block(&block, &mut reader).unwrap();
+                }
+                Step::Gap(gap) => pipeline.gap(&gap, &mut reader).unwrap(),
+                Step::NotTaken(span) => pipeline.not_taken(span, &mut reader).unwrap(),
+            }
+        }
+    }
+    reader
+}
+
+/// A tap is shown every frame: with blocks many pieces long, a loss not
+/// taken, a capture's loss, a break and a new epoch, a reader that reads each
+/// ring at every `wrote` from where it last read ends with every frame of
+/// every handed block in every ring, once each, in order, and the same
+/// frames and messages as a reader of a pipeline whose pieces are whole
+/// blocks. The reader itself holds that each discontinuity's flushed spans
+/// were read before it was said.
+#[test]
+fn a_tap_is_shown_every_frame() {
+    // 300 frames less the stages' lags: a block of 1 000 is many pieces.
+    let cut = tapped(300);
+    let whole = tapped(RETAIN);
+
+    let handed: Vec<(usize, u64)> = [(0, 0..8_000), (0, 8_320..16_320), (0, 16_960..32_000)]
+        .into_iter()
+        .chain([(1, 0..8_000)])
+        .flat_map(|(e, r)| r.map(move |i| (e, i)))
+        .collect();
+    for (ring, frames) in cut.frames.iter().enumerate() {
+        let read: Vec<(usize, u64)> = frames.iter().map(|(e, i, _)| (*e, *i)).collect();
+        assert!(read == handed, "ring {ring} was not read whole");
+    }
+    assert!(cut.frames == whole.frames);
+    assert!(cut.said == whole.said);
+    let discontinuities = cut
+        .said
+        .iter()
+        .filter(|s| matches!(s, Said::Discontinuity(_)))
+        .count();
+    assert_eq!(discontinuities, 5);
 }

@@ -1,0 +1,54 @@
+"""wake_scoring_pipeline: openWakeWord scorers over every channel of a stream
+of beams and over one channel of a stream of microphones, with a wake claim
+for every fire on a beam.
+
+Glue, as a library: it holds one scorer's state per scored channel, calls
+them in a fixed order, and holds no decision. It names nothing under io/ and
+reads no clock. It calls a scorer on ONNX Runtime, which allocates on every
+chunk, so it has no no-allocation test and is in no tier.
+
+Every test that links it is an onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "wake_scoring_pipeline",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/openwakeword",
+        "//sansio/wake_claim",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:thiserror",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "scoring_test",
+    size = "small",
+    srcs = ["tests/scoring.rs"],
+    edition = "2024",
+    deps = [
+        ":wake_scoring_pipeline",
+        "//sansio/audio_input",
+        "//sansio/openwakeword",
+        "//sansio/wake_claim",
+        "//tools/oww_test_data",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":scoring_test",
+        ":wake_scoring_pipeline",
+    ],
+)

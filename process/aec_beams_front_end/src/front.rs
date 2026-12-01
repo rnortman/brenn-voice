@@ -7,12 +7,12 @@
 
 use std::io::Write;
 
-use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Said};
+use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Rings, Said, Tap};
 use audio_input::StreamSpec;
 use block_relay::{Consumer, Handed};
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::kalman_echo::KalmanConfig;
-use brenn_stage::{Addressed, ClockSpec, EpochId, StreamKey, Timing};
+use brenn_stage::{Addressed, ClockSpec, EpochId, MessageSink, StreamKey, Timing};
 use event_lines::Lines;
 use front_end_figures::{DepthMeter, IntervalDepth, SpendMeter};
 use front_end_lines::{Detail, Started};
@@ -203,15 +203,20 @@ impl<F: Write> FrontEnd<F> {
     }
 
     /// A write to its lines has failed, and no line after it was written.
-    pub(crate) fn lines_failed(&self) -> bool {
+    pub fn lines_failed(&self) -> bool {
         self.lines.failed()
     }
-}
 
-impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
-    type Error = PipelineError;
-
-    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
+    /// As [`Consumer::handed`], with `follow` behind the pipeline: shown the
+    /// rings wherever the pipeline wrote frames, and told each thing the
+    /// pipeline says after the front end has written its own line of it.
+    /// What the front end writes is what `handed` writes; the follower's
+    /// lines go among them, on the same writer.
+    pub fn handed_with(
+        &mut self,
+        handed: Handed<'_>,
+        follow: &mut impl Follow<F>,
+    ) -> Result<(), PipelineError> {
         let FrontEnd {
             pipeline,
             depth,
@@ -219,12 +224,68 @@ impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
             detail,
             ..
         } = self;
-        let mut said = |said: Said| say(lines, depth, *detail, said);
+        let mut tap = Followed {
+            lines,
+            depth,
+            detail: *detail,
+            follow,
+        };
         match handed {
-            Handed::Block(block) => pipeline.block(&block, &mut said),
-            Handed::Gap(gap) => pipeline.gap(&gap, &mut said),
-            Handed::NotTaken(span) => pipeline.not_taken(span, &mut said),
+            Handed::Block(block) => pipeline.block(&block, &mut tap),
+            Handed::Gap(gap) => pipeline.gap(&gap, &mut tap),
+            Handed::NotTaken(span) => pipeline.not_taken(span, &mut tap),
         }
+    }
+}
+
+/// What runs behind the front end's pipeline inside one
+/// [`FrontEnd::handed_with`]: shown the rings wherever frames were written,
+/// told each thing the pipeline says after the front end has written its own
+/// line of it, and given the front end's lines to write on.
+///
+/// **Clocks.** As [`Tap`]: each ring is frames of its stream's clock in the
+/// front end's one epoch, and what one call of `wrote` shows is of that
+/// epoch. The lines' `ts_ms` is the host's wall clock.
+pub trait Follow<F: Write> {
+    /// Frames were written to the rings and every one of them is held.
+    fn wrote(&mut self, rings: Rings<'_>, lines: &mut Lines<F>);
+    /// The pipeline said `said`, and the front end has written its line.
+    fn said(&mut self, said: &Said, lines: &mut Lines<F>);
+}
+
+/// The follower of [`Consumer::handed`]: it reads nothing and writes nothing.
+impl<F: Write> Follow<F> for () {
+    fn wrote(&mut self, _: Rings<'_>, _: &mut Lines<F>) {}
+    fn said(&mut self, _: &Said, _: &mut Lines<F>) {}
+}
+
+/// The pipeline's tap inside one [`FrontEnd::handed_with`]: the front end's
+/// lines and meters, then the follower.
+struct Followed<'a, F: Write, W: Follow<F>> {
+    lines: &'a mut Lines<F>,
+    depth: &'a mut DepthMeter,
+    detail: Detail,
+    follow: &'a mut W,
+}
+
+impl<F: Write, W: Follow<F>> MessageSink<Said> for Followed<'_, F, W> {
+    fn emit(&mut self, said: Said) {
+        say(self.lines, self.depth, self.detail, said);
+        self.follow.said(&said, self.lines);
+    }
+}
+
+impl<F: Write, W: Follow<F>> Tap for Followed<'_, F, W> {
+    fn wrote(&mut self, rings: Rings<'_>) {
+        self.follow.wrote(rings, self.lines);
+    }
+}
+
+impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
+    type Error = PipelineError;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
+        self.handed_with(handed, &mut ())
     }
 
     fn spent(&mut self, frames: u64, spent_us: u64) {

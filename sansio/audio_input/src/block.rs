@@ -369,6 +369,50 @@ impl<'a> InputBlock<'a> {
     }
 }
 
+/// Writes `input`, samples of full scale 1 as
+/// [`InputBlock::to_planar_f32`] scales S16, to `out` as S16 at `gain`: each
+/// sample times 32 768 times `gain`, in `f64`, rounded to nearest, saturated
+/// to the 16-bit range. Returns how many samples were saturated.
+///
+/// `f64::from(x) * 32768.0` is exact, so at a `gain` of 1 a sample that
+/// `to_planar_f32` made from S16 comes back to that S16 sample, and at any
+/// gain the result is `round(s16 * gain)`, saturated, of the original.
+///
+/// Refuses, before anything is written, an `out` of another length than
+/// `input`, a `gain` that is not finite and an input sample that is not
+/// finite. One pass after the check, no allocation.
+///
+/// It takes samples and no index: `out[i]` is `input[i]`, of whatever frame
+/// that is, and it assumes nothing of one call after another.
+pub fn f32_to_s16(input: &[f32], gain: f64, out: &mut [i16]) -> Result<u64, ConvertError> {
+    if out.len() != input.len() {
+        return Err(ConvertError::Lengths {
+            input: input.len(),
+            output: out.len(),
+        });
+    }
+    if !gain.is_finite() {
+        return Err(ConvertError::Gain);
+    }
+    if let Some(at) = input.iter().position(|x| !x.is_finite()) {
+        return Err(ConvertError::NonFinite { at });
+    }
+    let mut saturated = 0;
+    for (o, &x) in out.iter_mut().zip(input) {
+        let v = (f64::from(x) * SampleFormat::S16Le.full_scale() * gain).round();
+        *o = if v > f64::from(i16::MAX) {
+            saturated += 1;
+            i16::MAX
+        } else if v < f64::from(i16::MIN) {
+            saturated += 1;
+            i16::MIN
+        } else {
+            v as i16
+        };
+    }
+    Ok(saturated)
+}
+
 /// Calls `f(frame, channel, sample)` for every sample of `bytes`, in memory
 /// order. `bytes` is a whole number of frames of `channels` samples.
 pub(crate) fn for_each_sample(
@@ -417,12 +461,19 @@ impl fmt::Display for BlockError {
 impl std::error::Error for BlockError {}
 
 /// Why output buffers were refused by [`InputBlock::to_planar_f32`] or
-/// [`InputBlock::channel_to_f32`].
+/// [`InputBlock::channel_to_f32`], or samples by [`f32_to_s16`].
 ///
 /// Its frame counts are of the block's clock; `Range::from` is counted from
-/// the block's first frame and is not a stream index.
+/// the block's first frame and is not a stream index. `Lengths` and
+/// `NonFinite` count samples of one call's slices and are not indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvertError {
+    /// The output holds `output` samples for an input of `input`.
+    Lengths { input: usize, output: usize },
+    /// The gain is NaN or infinite.
+    Gain,
+    /// Input sample `at` is NaN or infinite.
+    NonFinite { at: usize },
     /// The number of output slices is not the block's channel count.
     Channels { expected: usize, got: usize },
     /// Output slice `channel` is not the block's frame count long.
@@ -444,6 +495,11 @@ pub enum ConvertError {
 impl fmt::Display for ConvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Lengths { input, output } => {
+                write!(f, "{output} output samples for {input} input samples")
+            }
+            Self::Gain => f.write_str("the gain is not finite"),
+            Self::NonFinite { at } => write!(f, "input sample {at} is not finite"),
             Self::Channels { expected, got } => {
                 write!(f, "{got} output channels for a block of {expected}")
             }
@@ -802,6 +858,101 @@ mod tests {
             }
             .to_string()
             .is_empty()
+        );
+    }
+
+    /// Every S16 value, converted by a one-channel block as `to_planar_f32`
+    /// converts it.
+    fn every_s16() -> (Vec<i16>, Vec<f32>) {
+        let samples: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        let roles = [ChannelRole::Microphone { index: 0 }];
+        let spec = StreamSpec::new(16000, SampleFormat::S16Le, &roles).unwrap();
+        let bytes = s16(&samples);
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let mut plane = vec![0.0f32; samples.len()];
+        block.to_planar_f32(&mut [&mut plane[..]]).unwrap();
+        (samples, plane)
+    }
+
+    #[test]
+    fn f32_to_s16_at_gain_1_inverts_the_block_conversion_for_every_value() {
+        let (samples, plane) = every_s16();
+        let mut back = vec![0i16; plane.len()];
+        assert_eq!(f32_to_s16(&plane, 1.0, &mut back), Ok(0));
+        assert_eq!(back, samples);
+    }
+
+    #[test]
+    fn f32_to_s16_is_the_rounded_product_saturated_at_any_gain() {
+        let (samples, plane) = every_s16();
+        let mut back = vec![0i16; plane.len()];
+        for gain in [0.5f64, 10f64.powf(10.0 / 20.0), 10.0, 0.0, -1.0] {
+            let saturated = f32_to_s16(&plane, gain, &mut back).unwrap();
+            let mut want_saturated = 0u64;
+            for (&s, &b) in samples.iter().zip(&back) {
+                let v = (f64::from(s) * gain).round();
+                let want = if v > 32767.0 {
+                    want_saturated += 1;
+                    i16::MAX
+                } else if v < -32768.0 {
+                    want_saturated += 1;
+                    i16::MIN
+                } else {
+                    v as i16
+                };
+                assert_eq!(b, want, "sample {s} at gain {gain}");
+            }
+            assert_eq!(saturated, want_saturated, "gain {gain}");
+        }
+    }
+
+    #[test]
+    fn f32_to_s16_counts_what_it_saturates() {
+        let input = [0.5f32, -0.5, 0.25, -0.75, 0.0];
+        let mut out = [0i16; 5];
+        assert_eq!(f32_to_s16(&input, 2.0, &mut out), Ok(2));
+        assert_eq!(out, [i16::MAX, i16::MIN, 16384, i16::MIN, 0]);
+        // Exactly full scale at 1 is one past i16::MAX.
+        let mut one = [0i16; 2];
+        assert_eq!(f32_to_s16(&[1.0, -1.0], 1.0, &mut one), Ok(1));
+        assert_eq!(one, [i16::MAX, i16::MIN]);
+    }
+
+    #[test]
+    fn f32_to_s16_refusals_write_nothing() {
+        let mut out = [7i16; 3];
+        assert_eq!(
+            f32_to_s16(&[0.1, 0.2], 1.0, &mut out),
+            Err(ConvertError::Lengths {
+                input: 2,
+                output: 3
+            })
+        );
+        for gain in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                f32_to_s16(&[0.1, 0.2, 0.3], gain, &mut out),
+                Err(ConvertError::Gain)
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                f32_to_s16(&[0.1, 0.2, bad], 1.0, &mut out),
+                Err(ConvertError::NonFinite { at: 2 })
+            );
+        }
+        assert_eq!(out, [7; 3]);
+        assert_eq!(
+            ConvertError::Lengths {
+                input: 2,
+                output: 3
+            }
+            .to_string(),
+            "3 output samples for 2 input samples"
+        );
+        assert_eq!(ConvertError::Gain.to_string(), "the gain is not finite");
+        assert_eq!(
+            ConvertError::NonFinite { at: 2 }.to_string(),
+            "input sample 2 is not finite"
         );
     }
 

@@ -38,6 +38,7 @@ exports_files(
         "//process/wake_score:__pkg__",
         "//sansio/openwakeword:__pkg__",
         "//sansio/wav_frames:__pkg__",
+        "//tools/oww_test_data:__pkg__",
     ],
 )
 

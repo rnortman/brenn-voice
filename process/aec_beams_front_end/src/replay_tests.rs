@@ -5,32 +5,25 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+use aec_beams_pipeline::{PipelineError, Rings, Said};
+use block_relay::{Consumer, Handed};
+use brenn_stage::{ClockId, EpochId, FrameSource, StreamKey};
 use event_lines::Lines;
 use frame_log::{FrameLogReader, LogMeta, Selection, series_walk, write_header};
 use front_end_lines::Detail;
 use recorded_series::{
-    BLOCK, CLOCK_ID, Capture, ID, RATE, ROLES, STREAM_KEY, name, of, parsed, walk_of,
+    BLOCK, CLOCK_ID, Capture, EPOCH, ID, RATE, ROLES, STREAM_KEY, Shared, name, of, parsed,
+    walk_of, without_ts,
 };
 use serde_json::Value;
 use wire_frames::wide::LossCause;
 
 use crate::flags::FrontArgs;
-use crate::replay::{EndKind, Ended, REPRODUCIBLE_EVENTS, ReplayEnd, replay};
-
-/// A buffer the front end's lines go to, readable once the replay is done.
-#[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+use crate::front::{Announcement, Follow, FrontEnd, build};
+use crate::replay::{
+    EndKind, Ended, REPRODUCIBLE_EVENTS, ReplayEnd, Replayed as ReplayedConsumer, replay,
+    replay_with,
+};
 
 fn args() -> FrontArgs {
     FrontArgs {
@@ -90,7 +83,7 @@ fn run_with(files: &[(String, Vec<u8>)], front: &FrontArgs) -> Replayed {
         &mut out,
         Lines::new("test", lines.clone()),
     );
-    let front = parsed(&lines.0.lock().unwrap());
+    let front = lines.lines();
     Replayed {
         end,
         out: parsed(&out.into_inner()),
@@ -279,6 +272,157 @@ fn a_recorded_jump_ends_the_replay_as_the_front_end_s_refusal() {
     assert!(detail.starts_with("the front end refused: "), "{detail}");
     // Not finished: no depth line closes an interval after a refusal.
     assert!(of(&r.front, "front_end_depth").is_empty(), "{:?}", r.front);
+}
+
+/// A follower that counts the beams' frames it is shown, reading each time
+/// from where it last read, and writes a `followed` line after each
+/// discontinuity's.
+/// What it counted, `wrote` calls and beams' frames, is shared with the test.
+#[derive(Default)]
+struct Counting {
+    beams_read_to: Option<u64>,
+    counted: Arc<Mutex<(u64, u64)>>,
+}
+
+impl Follow<Shared> for Counting {
+    fn wrote(&mut self, rings: Rings<'_>, _: &mut Lines<Shared>) {
+        let held = rings.beams.held();
+        let from = self
+            .beams_read_to
+            .map_or(held.start(), |s| s.max(held.start()));
+        let mut counted = self.counted.lock().unwrap();
+        counted.0 += 1;
+        counted.1 += held.end().saturating_sub(from);
+        self.beams_read_to = Some(held.end().max(from));
+    }
+
+    fn said(&mut self, said: &Said, lines: &mut Lines<Shared>) {
+        if let Said::Discontinuity(d) = said {
+            lines.emit(
+                "followed",
+                &serde_json::json!({ "start_frame": d.address.span.start() }),
+            );
+        }
+    }
+}
+
+/// The front end with a follower behind it, as a replay's consumer.
+struct Following {
+    front: FrontEnd<Shared>,
+    announcement: Announcement,
+    follow: Counting,
+}
+
+impl Consumer for Following {
+    type Error = PipelineError;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
+        self.front.handed_with(handed, &mut self.follow)
+    }
+
+    fn spent(&mut self, frames: u64, spent_us: u64) {
+        self.front.spent(frames, spent_us);
+    }
+
+    fn finish(&mut self) {
+        self.front.finish();
+    }
+}
+
+impl ReplayedConsumer for Following {
+    fn started<W: Write>(&self, out: &mut Lines<W>) {
+        front_end_lines::started(out, &self.announcement.started(None));
+    }
+
+    fn lines_failed(&self) -> bool {
+        self.front.lines_failed()
+    }
+}
+
+/// `replay_with` given the front end built and started as `replay` builds
+/// it, with a follower behind it, is `replay`: the same lines on both
+/// writers and the same end. The follower's lines sit among the front end's,
+/// each directly after the discontinuity it follows, and it was shown the
+/// beams.
+#[test]
+fn replay_with_a_follower_is_replay_and_the_follower_follows() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(4);
+    c.lost_block();
+    c.blocks(3);
+    c.gap(LossCause::Overrun, None);
+    c.blocks(3);
+    c.gap(LossCause::Suspend, Some(100));
+    c.blocks(3);
+    let files = c.end();
+    let plain = run(&files);
+
+    let mut out = Lines::new("test", Vec::new());
+    let lines = Shared::default();
+    let follow = Counting::default();
+    let counted = follow.counted.clone();
+    let end = replay_with(walk_of(&files), &mut out, |recorded| {
+        let built = build(&args(), recorded.captured, recorded.clock, recorded.spec)?;
+        let (front, announcement) = built.start(recorded.epoch, Lines::new("test", lines.clone()));
+        Ok(Following {
+            front,
+            announcement,
+            follow,
+        })
+    });
+    let front = lines.lines();
+    let out = parsed(&out.into_inner());
+
+    let strip = |l: &[Value]| -> Vec<Value> { l.iter().map(without_ts).collect() };
+    let own: Vec<Value> = front
+        .iter()
+        .filter(|l| l["event"] != "followed")
+        .cloned()
+        .collect();
+    assert_eq!(strip(&own), strip(&plain.front));
+    assert_eq!(strip(&out), strip(&plain.out));
+    assert_eq!(end, plain.end);
+
+    let followed: Vec<usize> = (0..front.len())
+        .filter(|&i| front[i]["event"] == "followed")
+        .collect();
+    assert_eq!(followed.len(), 3);
+    for i in followed {
+        let before = &front[i - 1];
+        assert_eq!(before["event"], "front_end_discontinuity");
+        assert_eq!(front[i]["start_frame"], before["at_frame"]);
+    }
+    // Thirteen blocks handed: every block and every discontinuity shows the
+    // rings at least once, and the beams' frames shown are at most those of
+    // the blocks.
+    let (wrote, beams_frames) = *counted.lock().unwrap();
+    assert!(wrote >= 13 + 3, "{wrote}");
+    assert!(
+        beams_frames > 0 && beams_frames <= 13 * BLOCK,
+        "{beams_frames}"
+    );
+}
+
+/// A consumer `start` refuses is unbuildable with the refusal's text, and
+/// nothing is written.
+#[test]
+fn replay_with_a_refused_start_is_unbuildable_and_writes_nothing() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(2);
+    let files = c.end();
+    let mut out = Lines::new("test", Vec::new());
+    let mut seen = None;
+    let end = replay_with(walk_of(&files), &mut out, |recorded| {
+        seen = Some((recorded.captured, recorded.clock, recorded.epoch));
+        Err::<Following, _>("no consumer".to_owned())
+    });
+    assert_eq!(end, ReplayEnd::Unbuildable("no consumer".to_owned()));
+    assert!(out.into_inner().is_empty());
+    let (captured, clock, epoch) = seen.unwrap();
+    assert_eq!(captured, StreamKey(STREAM_KEY));
+    assert_eq!(clock.id, ClockId(CLOCK_ID));
+    assert_eq!(clock.nominal_hz.get(), RATE);
+    assert_eq!(epoch, EpochId(EPOCH));
 }
 
 #[test]
@@ -553,7 +697,7 @@ fn run_failing_at(bytes: &[u8], fails_at: usize) -> Replayed {
     let mut out = Lines::new("test", Vec::new());
     let lines = Shared::default();
     let end = replay(walk, &args(), &mut out, Lines::new("test", lines.clone()));
-    let front = parsed(&lines.0.lock().unwrap());
+    let front = lines.lines();
     Replayed {
         end,
         out: parsed(&out.into_inner()),

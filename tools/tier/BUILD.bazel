@@ -19,6 +19,7 @@ MEMBERS = [
     "//sansio/audio_input",
     "//sansio/audio_output",
     "//sansio/frame_retention",
+    "//sansio/wake_claim",
     "//sansio/xvf3800_ctrl",
 ]
 

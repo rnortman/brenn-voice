@@ -1,0 +1,39 @@
+"""Wake lines: what a wake scoring said, as event lines.
+
+An I/O library: it writes the lines on the caller's writer, in the envelope
+of //io/event_lines. It takes the wake claim and plain types of its own, and
+names no pipeline and no scorer.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "wake_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//sansio/wake_claim",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "wake_lines_test",
+    size = "small",
+    crate = ":wake_lines",
+    deps = [
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_lines",
+        ":wake_lines_test",
+    ],
+)

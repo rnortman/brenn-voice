@@ -1,9 +1,11 @@
 //! Recordings written in memory for tests, through the capture stream's own
-//! writer and its roll: a capture of generated signal with the blocks, losses
+//! writer and its roll: a capture of generated signal, or of samples a test
+//! gives, with the blocks, losses
 //! and rolls a test asks for, named as a series, and a walk of such files as
 //! one recording. Beside them, the event lines a replay of one writes, read
 //! back and reduced to what a live run's lines are compared on
-//! ([`reproducible`]).
+//! ([`reproducible`]), and a writer they can be written to and read back
+//! from ([`Shared`]).
 //!
 //! **Clocks.** Every capture is one stream ([`STREAM_KEY`]) on one clock
 //! ([`CLOCK_ID`], [`RATE`] Hz nominal) in one epoch ([`EPOCH`]), counted from
@@ -18,6 +20,8 @@ use frame_log::{
     Selection, SeriesWalk, Timebase, WriterBuild, WriterInfo, series_walk,
 };
 use serde_json::Value;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 use wire_frames::wide::{LossCause, StreamEndReason};
 
 /// The capture's `record_id`.
@@ -141,7 +145,6 @@ impl Capture {
     /// A block at `first`: generated signal, the first channel loud and
     /// channel `c` carrying it at `1 / (c + 1)`.
     pub fn block_at(&mut self, first: u64, front_end_lost: bool) {
-        self.mono += self.block * 1_000_000 / u64::from(RATE);
         let channels = self.rec.layout.len();
         let mut pcm = Vec::with_capacity(self.block as usize * channels * 2);
         for i in first..first + self.block {
@@ -150,6 +153,26 @@ impl Capture {
                 pcm.extend_from_slice(&(x / (c as i16 + 1)).to_le_bytes());
             }
         }
+        self.write_block(first, pcm, front_end_lost);
+    }
+
+    /// A block of `samples` at the writer's position: one block's frames,
+    /// interleaved, one sample per channel of the layout in each frame.
+    /// Samples of another count than a block's are refused by a panic.
+    pub fn given(&mut self, samples: &[i16]) {
+        let channels = self.rec.layout.len();
+        assert_eq!(
+            samples.len(),
+            self.block as usize * channels,
+            "a given block is {} frames of {channels} channels",
+            self.block
+        );
+        let pcm = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.write_block(self.w.position(), pcm, false);
+    }
+
+    fn write_block(&mut self, first: u64, pcm: Vec<u8>, front_end_lost: bool) {
+        self.mono += self.block * 1_000_000 / u64::from(RATE);
         self.w
             .block(Block {
                 mono_us: self.mono,
@@ -247,6 +270,29 @@ pub fn parsed(written: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+/// A writer over a buffer the test keeps a clone of: event lines written by
+/// whatever owns the writer, read back by the test.
+#[derive(Clone, Default)]
+pub struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Shared {
+    /// Every line written so far, [`parsed`].
+    pub fn lines(&self) -> Vec<Value> {
+        parsed(&self.0.lock().unwrap())
+    }
+}
+
 /// The lines of `lines` whose `event` is `event`, in order.
 pub fn of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
     lines.iter().filter(|l| l["event"] == event).collect()
@@ -334,5 +380,37 @@ mod tests {
             })
             .collect();
         assert_eq!(audio, [(0, 320), (320, 320)]);
+    }
+
+    #[test]
+    fn a_given_block_reads_back_as_given() {
+        let mut c = Capture::with_block(&ROLES, 4);
+        c.blocks(1);
+        let samples: Vec<i16> = (0..12).map(|i| i * 1000 - 6000).collect();
+        c.given(&samples);
+        assert_eq!(c.position(), 8);
+        let files = c.end();
+        let audio: Vec<(u64, Vec<u8>)> = walk_of(&files)
+            .filter_map(|s| match s.unwrap() {
+                Step::Audio(a) => Some((a.first_frame, a.pcm)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audio.len(), 2);
+        assert_eq!(audio[1].0, 4);
+        let read: Vec<i16> = audio[1]
+            .1
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b))
+            .collect();
+        assert_eq!(read, samples);
+    }
+
+    #[test]
+    #[should_panic(expected = "a given block is 4 frames of 3 channels")]
+    fn a_given_block_of_another_length_is_refused() {
+        Capture::with_block(&ROLES, 4).given(&[0; 11]);
     }
 }

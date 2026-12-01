@@ -12,8 +12,11 @@
 //!
 //! It is fed what a capture produces, an [`InputBlock`] at a time, with the
 //! capture's [`Gap`]s between, and the frames the capture delivered that its
-//! driver did not hand over, with [`Pipeline::not_taken`]. Everything is
-//! allocated in [`Pipeline::new`]; no later call allocates.
+//! driver did not hand over, with [`Pipeline::not_taken`]. Each call is given
+//! a [`Tap`]: what the pipeline says goes to it, and it is shown the rings
+//! wherever frames were written, so that a reader inside the call misses no
+//! frame. Everything is allocated in [`Pipeline::new`]; no later call
+//! allocates.
 //!
 //! # Clocks
 //!
@@ -86,6 +89,48 @@ pub enum Said {
     /// stream: the lost frames, or the empty span at a break's index or at
     /// the end of an epoch, in the epoch that ended.
     Discontinuity(Addressed<Discontinuity>),
+}
+
+/// The four rings, as they stand at one call of [`Tap::wrote`].
+///
+/// Each ring is a [`FrameSource`] of its own stream: frames of that stream's
+/// clock in the pipeline's stated epoch. No index or epoch is carried beside
+/// them.
+#[derive(Clone, Copy, Debug)]
+pub struct Rings<'a> {
+    /// As [`Pipeline::captured_mics`].
+    pub captured_mics: &'a Ring,
+    /// As [`Pipeline::captured_reference`].
+    pub captured_reference: &'a Ring,
+    /// As [`Pipeline::cancelled`].
+    pub cancelled: &'a Ring,
+    /// As [`Pipeline::beams`].
+    pub beams: &'a Ring,
+}
+
+/// What a call of the pipeline's is given: where it says what it says, and
+/// where a reader of its rings is shown them.
+///
+/// Every frame written to any of the four rings is held at some call of
+/// [`Tap::wrote`]: a reader that at each call reads each ring from where it
+/// last read to its `held().end()` misses no frame. `wrote` is called after
+/// each piece of a block has been run through both stages, and at a
+/// discontinuity or a new epoch after the stages' flushed tails are written
+/// and before any ring restarts and before the [`Said::Discontinuity`] is
+/// said, whether or not anything was written. A piece is at most
+/// `retain_frames` less the stages' lags, so the frames written between two
+/// calls are all held at the second.
+///
+/// What is shown at one call is of one epoch, the stated one: `wrote` comes
+/// before the restart that a new epoch makes.
+pub trait Tap: MessageSink<Said> {
+    /// Frames were written and every one of them is held.
+    fn wrote(&mut self, rings: Rings<'_>);
+}
+
+/// A closure that takes what the pipeline says reads no frames.
+impl<F: FnMut(Said)> Tap for F {
+    fn wrote(&mut self, _: Rings<'_>) {}
 }
 
 /// A discontinuity the stages were told of.
@@ -231,6 +276,8 @@ impl From<ConvertError> for PipelineError {
 
 /// One clock the pipeline's streams are on: its description, its current
 /// epoch once stated, and the index of its latest break in that epoch.
+// TODO(reuse-clock-epoch-rows-copied-from-aec-pipeline): these rows, their
+// fill and their lookup are repeated in wake_scoring_pipeline.
 #[derive(Clone, Copy, Debug)]
 struct ClockRow {
     spec: ClockSpec,
@@ -415,7 +462,7 @@ impl Pipeline {
     pub fn epoch_began(
         &mut self,
         epoch: EpochId,
-        said: &mut impl MessageSink<Said>,
+        said: &mut impl Tap,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
         let id = self.clocks.shared(&[self.captured])?.id;
@@ -430,6 +477,7 @@ impl Pipeline {
                 self.usable = false;
                 if let Some(at) = self.expected {
                     let (cancelled_flushed, beams_flushed) = self.flush()?;
+                    said.wrote(self.rings());
                     said.emit(Said::Discontinuity(Addressed {
                         address: Address {
                             stream: self.captured,
@@ -482,7 +530,7 @@ impl Pipeline {
     pub fn block(
         &mut self,
         block: &InputBlock<'_>,
-        said: &mut impl MessageSink<Said>,
+        said: &mut impl Tap,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
         self.check_epoch()?;
@@ -533,11 +581,7 @@ impl Pipeline {
     /// Refuses, before anything changes: a call before
     /// [`Pipeline::epoch_began`], a gap not at the index expected, a loss of
     /// no frames and one ending past `u64::MAX`.
-    pub fn gap(
-        &mut self,
-        gap: &Gap,
-        said: &mut impl MessageSink<Said>,
-    ) -> Result<(), PipelineError> {
+    pub fn gap(&mut self, gap: &Gap, said: &mut impl Tap) -> Result<(), PipelineError> {
         self.discontinuity(gap.at_frame, gap.frames, Cause::Capture(gap.cause), said)
     }
 
@@ -545,11 +589,7 @@ impl Pipeline {
     /// did not hand over: a loss of known length, `span`, of the capture's
     /// indices in the stated epoch, with [`Cause::NotTaken`]. Otherwise as
     /// [`Pipeline::gap`] for a loss.
-    pub fn not_taken(
-        &mut self,
-        span: Span,
-        said: &mut impl MessageSink<Said>,
-    ) -> Result<(), PipelineError> {
+    pub fn not_taken(&mut self, span: Span, said: &mut impl Tap) -> Result<(), PipelineError> {
         self.discontinuity(span.start(), Some(span.len()), Cause::NotTaken, said)
     }
 
@@ -622,7 +662,7 @@ impl Pipeline {
         block: &InputBlock<'_>,
         from: usize,
         piece: Span,
-        said: &mut impl MessageSink<Said>,
+        said: &mut impl Tap,
     ) -> Result<(), PipelineError> {
         for (ring_channel, &channel) in self.mic_channels.iter().enumerate() {
             convert(
@@ -666,7 +706,17 @@ impl Pipeline {
                 .process(&self.cancelled, written, &mut self.beams_ring)?;
             self.beams_ring.wrote(beams)?;
         }
+        said.wrote(self.rings());
         Ok(())
+    }
+
+    fn rings(&self) -> Rings<'_> {
+        Rings {
+            captured_mics: &self.captured_mics,
+            captured_reference: &self.captured_reference,
+            cancelled: &self.cancelled,
+            beams: &self.beams_ring,
+        }
     }
 
     /// Tells both stages of a discontinuity, in the fixed order, and writes
@@ -701,7 +751,7 @@ impl Pipeline {
         at: u64,
         frames: Option<u64>,
         cause: Cause,
-        said: &mut impl MessageSink<Said>,
+        said: &mut impl Tap,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
         let epoch = self.check_epoch()?;
@@ -714,6 +764,7 @@ impl Pipeline {
 
         self.usable = false;
         let (cancelled_flushed, beams_flushed) = self.flush()?;
+        said.wrote(self.rings());
         let clock = self.clocks.shared(&[self.captured])?.id;
         match lost {
             None => {

@@ -1,5 +1,5 @@
-"""Recordings written in memory for tests: a capture of generated signal
-through the capture stream's own writer and its roll, named as a series, and
+"""Recordings written in memory for tests: a capture of generated signal, or
+of samples a test gives, through the capture stream's own writer and its roll, named as a series, and
 a walk of its files as one recording; and the event lines a replay writes,
 read back and reduced to what a live run's lines are compared on.
 

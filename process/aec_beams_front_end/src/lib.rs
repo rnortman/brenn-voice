@@ -3,9 +3,15 @@
 //! stream, and the consumer that hands the pipeline blocks, gaps and losses
 //! and turns what it says into interval figures and the front end's lines.
 //!
+//! A [`Follow`]er runs behind the pipeline inside
+//! [`FrontEnd::handed_with`]: shown the rings wherever frames were written
+//! and told what the pipeline says, on the front end's lines.
+//!
 //! Its [`replay`] module reads a recording back through the front end: the
 //! mapping from a recording's steps to the consumer's inputs, and
 //! [`replay::replay`], which is a replaying process after its command line.
+//! [`replay::replay_with`] drives any [`replay::Replayed`] consumer made over
+//! the recorded stream the same way.
 //!
 //! Glue as a library: it names nothing that opens a device or a file. The
 //! lines' writers and the recording's readers are its callers'.
@@ -28,5 +34,5 @@ pub use flags::{
     COUNT, FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse, parse_decimal,
 };
 pub use front::{
-    Announcement, Built, FIGURES_INTERVAL_SECONDS, FrontEnd, build, figures_interval_frames,
+    Announcement, Built, FIGURES_INTERVAL_SECONDS, Follow, FrontEnd, build, figures_interval_frames,
 };

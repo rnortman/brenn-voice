@@ -1,0 +1,59 @@
+"""wake_scoring_front_end: the glue every process that runs the wake scoring
+behind //process/aec_beams_front_end shares. The four wake flags and their
+usage text, and the consumer that runs the front end with
+//process/wake_scoring_pipeline's scoring over its rings and writes the
+scoring's lines among the front end's.
+
+Glue, as a library: it names libraries under io/ for the lines and the
+relay's consumer seam, and none that opens a device or a file; the lines'
+writer and the scorer's models are its callers'. It links ONNX Runtime
+through the scorer, so every test that links it is an onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "wake_scoring_front_end",
+    srcs = [
+        "src/flags.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+        "src/wake.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/block_relay",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/wake_lines",
+        "//process/aec_beams_front_end",
+        "//process/aec_beams_pipeline",
+        "//process/wake_scoring_pipeline",
+        "//sansio/openwakeword",
+        "//sansio/wake_claim",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "wake_scoring_front_end_test",
+    size = "small",
+    crate = ":wake_scoring_front_end",
+    deps = [
+        "//sansio/audio_input",
+        "//tools/oww_test_data",
+        "//tools/recorded_series",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_scoring_front_end",
+        ":wake_scoring_front_end_test",
+    ],
+)

@@ -1,12 +1,13 @@
 //! After construction the pipeline allocates nothing: a run of blocks with a
-//! break, a loss not taken and a capture's loss among them is counted by a
-//! global allocator that counts this thread's allocations.
+//! break, a loss not taken and a capture's loss among them, through a tap
+//! that reads the beams at each `wrote`, is counted by a global allocator
+//! that counts this thread's allocations.
 
 mod signals;
 
-use aec_beams_pipeline::Said;
+use aec_beams_pipeline::{Rings, Said, Tap};
 use audio_input::{Gap, InputBlock, LossCause};
-use brenn_stage::{EpochId, Span};
+use brenn_stage::{EpochId, FrameSource, MessageSink, Span, chunks};
 use counting_alloc::{Counting, allocations};
 use signals::*;
 
@@ -15,6 +16,38 @@ static GLOBAL: Counting = Counting;
 
 const FRAMES: usize = 32_000;
 const BLOCK: usize = 320;
+
+/// Keeps what is said in storage made before the count, and sums the beams'
+/// new frames at every `wrote`.
+struct Reading<'a> {
+    said: &'a mut Vec<Said>,
+    beams_read_to: u64,
+    sum: f64,
+    calls: usize,
+}
+
+impl MessageSink<Said> for Reading<'_> {
+    fn emit(&mut self, said: Said) {
+        self.said.push(said);
+    }
+}
+
+impl Tap for Reading<'_> {
+    fn wrote(&mut self, rings: Rings<'_>) {
+        self.calls += 1;
+        let held = rings.beams.held();
+        let from = self.beams_read_to.max(held.start());
+        if from < held.end() {
+            let span = Span::new(from, held.end()).unwrap();
+            for c in 0..rings.beams.channels() {
+                for piece in chunks(rings.beams, c, span) {
+                    self.sum += piece.iter().map(|v| f64::from(*v)).sum::<f64>();
+                }
+            }
+        }
+        self.beams_read_to = held.end().max(from);
+    }
+}
 
 #[test]
 fn a_run_with_discontinuities_allocates_nothing() {
@@ -27,13 +60,18 @@ fn a_run_with_discontinuities_allocates_nothing() {
     pipeline.epoch_began(EpochId(7), &mut |_| {}).unwrap();
     let mut said: Vec<Said> = Vec::with_capacity(4 * FRAMES);
     let mut discontinuities = 0;
+    let mut sink = Reading {
+        said: &mut said,
+        beams_read_to: 0,
+        sum: 0.0,
+        calls: 0,
+    };
 
     let ((), allocated) = allocations(|| {
         let mut at = 0;
         while at < FRAMES {
             let n = at / BLOCK;
             let first = at as u64;
-            let mut sink = |s: Said| said.push(s);
             match n {
                 20 => {
                     let gap = Gap {
@@ -72,6 +110,8 @@ fn a_run_with_discontinuities_allocates_nothing() {
 
     assert_eq!(allocated, 0);
     assert_eq!(discontinuities, 3);
+    assert!(sink.calls > FRAMES / BLOCK);
+    assert!(sink.sum != 0.0);
     let observed = said
         .iter()
         .filter(|s| matches!(s, Said::Observation(_)))

@@ -948,6 +948,55 @@ fn first_arm_lands_inside_the_wake_phrase() {
         "position {} runs past the phrase end {phrase_end}",
         first.wake_end_sample
     );
+    let chunk_end = first.wake_end_sample + CHUNK as u64;
+    assert_eq!(first.heard, span(chunk_end - WAKE_HEARD_SAMPLES, chunk_end));
+    assert!(first.heard.start() <= lead as u64);
+    assert!(first.heard.end() >= first.wake_end_sample);
+}
+
+/// A score reads 16 embeddings, the oldest fifteen chunks back, each over 76
+/// mel frames, the oldest of which reads one STFT window.
+#[test]
+fn a_score_hears_31_840_frames() {
+    assert_eq!(WAKE_HEARD_SAMPLES, 31_840);
+    assert_eq!(WAKE_HEARD_SAMPLES, 15 * 1280 + 75 * 160 + 640);
+}
+
+/// `heard` is clipped at the anchor: a fire before the look-back fits after
+/// the first frame given starts at that frame, before a reset and after it,
+/// and a fire late in the stream is the whole look-back.
+#[test]
+fn heard_is_clipped_at_the_anchor() {
+    const ANCHOR: u64 = 500_000;
+    const RE_ANCHOR: u64 = 9_000_000;
+    let mut models = test_models();
+    let mut stream = Fed::new(ANCHOR);
+    stream
+        .push(&mut models, &[0_i16; CHUNK])
+        .expect("one chunk anchors the stream");
+    let at = |end: u64| ScoredChunk {
+        score: 0.9,
+        end_sample: end,
+    };
+
+    let early = stream
+        .arm(&at(ANCHOR + 10 * CHUNK as u64), 0.5)
+        .expect("crossing arms");
+    assert_eq!(early.heard, span(ANCHOR, ANCHOR + 10 * CHUNK as u64));
+
+    let late_end = ANCHOR + 60 * CHUNK as u64;
+    let late = stream.arm(&at(late_end), 0.5).expect("past the refractory");
+    assert_eq!(late.heard, span(late_end - WAKE_HEARD_SAMPLES, late_end));
+    assert_eq!(late.heard.len(), WAKE_HEARD_SAMPLES);
+
+    stream.reset(RE_ANCHOR);
+    stream
+        .push(&mut models, &[0_i16; CHUNK])
+        .expect("one chunk anchors the stream again");
+    let after = stream
+        .arm(&at(RE_ANCHOR + 20 * CHUNK as u64), 0.5)
+        .expect("a reset clears the refractory");
+    assert_eq!(after.heard, span(RE_ANCHOR, RE_ANCHOR + 20 * CHUNK as u64));
 }
 
 /// A sub-chunk feed computes one embedding on flush but cannot be wake-scored.
@@ -1284,6 +1333,10 @@ fn positions_are_counted_from_the_start_given() {
         assert_eq!(r.last_chunk_end, z.last_chunk_end + base);
         assert_eq!(fire.score, zero_fire.score);
         assert_eq!(fire.wake_end_sample, zero_fire.wake_end_sample + base);
+        assert_eq!(
+            fire.heard,
+            span(zero_fire.heard.start() + base, zero_fire.heard.end() + base)
+        );
     }
 }
 

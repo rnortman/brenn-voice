@@ -3,12 +3,21 @@
 as the live front end wrote them, and the replay's own lines (what it
 replays, where it stops being the live run's, how it ended) on stdout.
 
+With the wake flags it also scores the beams and one microphone for the wake
+word through //process/wake_scoring_front_end, its lines among the front
+end's.
+
 A process: it wires //io/frame_log_file's selection and walk of a recording
-to //process/aec_beams_front_end's replay and owns the command line. Started
-with `bazel run //process/aec_beams_replay -- <args>` or from bazel-bin.
+to //process/aec_beams_front_end's replay, and to
+//process/wake_scoring_front_end's consumer with the wake flags, and owns the
+command line. It embeds openWakeWord's three graphs, which are under
+CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
+carries them. Started with `bazel run //process/aec_beams_replay -- <args>`
+or from bazel-bin.
 """
 
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test", "rustfmt_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
 
 rust_binary(
     name = "aec_beams_replay",
@@ -16,24 +25,39 @@ rust_binary(
         "src/cli.rs",
         "src/main.rs",
         "src/tests.rs",
+        "src/wake_tests.rs",
+    ],
+    compile_data = [
+        "//sansio/openwakeword:embedding_model",
+        "//sansio/openwakeword:hey_jarvis",
+        "//sansio/openwakeword:melspectrogram",
     ],
     edition = "2024",
+    rustc_env = {
+        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
+        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
+        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
+    },
     visibility = ["//visibility:public"],
     deps = [
         "//io/event_lines",
         "//io/frame_log_file",
         "//io/front_end_lines",
         "//process/aec_beams_front_end",
+        "//process/wake_scoring_front_end",
+        "//sansio/openwakeword",
     ],
 )
 
-rust_test(
+onnxruntime_rust_test(
     name = "aec_beams_replay_test",
     size = "small",
     crate = ":aec_beams_replay",
     deps = [
+        "//io/wake_lines",
         "//sansio/frame_log",
         "//sansio/wire_frames",
+        "//tools/oww_test_data",
         "//tools/recorded_series",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",

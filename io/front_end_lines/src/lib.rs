@@ -35,7 +35,7 @@ use audio_input::LossCause;
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::kalman_echo::{KalmanConfig, Observation};
 use brenn_stage::{Addressed, ClockSpec, EpochId, Span, StreamKey, Timing};
-use event_lines::Lines;
+use event_lines::{AddressLine, Lines};
 use front_end_figures::{IntervalDepth, IntervalSpend};
 use serde::{Serialize, Serializer};
 
@@ -202,11 +202,8 @@ struct StartedLine<'a> {
 
 #[derive(Serialize)]
 struct ObservationLine {
-    stream_key: u32,
-    #[serde(serialize_with = "event_lines::epoch_id")]
-    epoch_id: EpochId,
-    start_frame: u64,
-    end_frame: u64,
+    #[serde(flatten)]
+    at: AddressLine,
     mic: usize,
     held: bool,
     mic_power: f32,
@@ -223,11 +220,8 @@ struct Part {
 
 #[derive(Serialize)]
 struct DepthLine {
-    stream_key: u32,
-    #[serde(serialize_with = "event_lines::epoch_id")]
-    epoch_id: EpochId,
-    start_frame: u64,
-    end_frame: u64,
+    #[serde(flatten)]
+    at: AddressLine,
     mic: usize,
     adapting: Part,
     held: Part,
@@ -318,10 +312,7 @@ pub fn observation<W: Write>(lines: &mut Lines<W>, observation: &Addressed<Obser
     lines.emit(
         "front_end_observation",
         &ObservationLine {
-            stream_key: address.stream.0,
-            epoch_id: address.epoch,
-            start_frame: address.span.start(),
-            end_frame: address.span.end(),
+            at: AddressLine::of(address),
             mic: body.mic,
             held: body.held,
             mic_power: body.mic_power,
@@ -338,10 +329,7 @@ pub fn depth<W: Write>(lines: &mut Lines<W>, depth: &Addressed<IntervalDepth>) {
     lines.emit(
         "front_end_depth",
         &DepthLine {
-            stream_key: address.stream.0,
-            epoch_id: address.epoch,
-            start_frame: address.span.start(),
-            end_frame: address.span.end(),
+            at: AddressLine::of(address),
             mic: body.mic,
             adapting: Part {
                 blocks: body.adapting_blocks,

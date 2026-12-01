@@ -1,20 +1,27 @@
-//! The command line: the front end's ten flags, all required, `--run`
-//! optional, each at most once and in any order, and the recording's paths,
-//! one directory or one or more files. A word that starts with `--` is a
-//! flag; every other word not taken as a flag's value is a path.
+//! The command line: the front end's ten flags, all required; the four wake
+//! flags, all or none; `--run` optional; each at most once and in any order;
+//! and the recording's paths, one directory or one or more files. A word
+//! that starts with `--` is a flag; every other word not taken as a flag's
+//! value is a path.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use aec_beams_front_end::{FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse_decimal};
+use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
+use wake_scoring_front_end::WakeArgs;
 
-/// The usage text: the front end's flags, then the recording's.
+/// The usage text: the front end's flags, the wake flags, then the
+/// recording's.
 pub fn usage() -> String {
     format!(
-        "usage: aec_beams_replay {USAGE_FLAGS} [{RUN_FLAG} <N>] <dir | log...>\n\
-         Every front-end flag is required. A directory is replayed as its only \
-         run, or as run N with {RUN_FLAG}; files are one recording, given in any \
-         order. {USAGE_NOTES}"
+        "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{RUN_FLAG} <N>] <dir | log...>\n\
+         Every front-end flag is required. The wake flags are given all or none: \
+         with them the beams and one microphone are scored for the wake word. A \
+         directory is replayed as its only run, or as run N with {RUN_FLAG}; files \
+         are one recording, given in any order. {USAGE_NOTES} {}",
+        wake_scoring_front_end::USAGE_FLAGS,
+        wake_scoring_front_end::USAGE_NOTES,
     )
 }
 
@@ -25,6 +32,8 @@ const RUN_FLAG: &str = "--run";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub front: FrontArgs,
+    /// The wake scoring's configuration; `None` when no wake flag is given.
+    pub wake: Option<WakeArgs>,
     /// The run to replay of a directory holding several; `None` names none.
     pub run: Option<u32>,
     /// One directory, or the files of one recording, as given.
@@ -38,6 +47,7 @@ pub struct Args {
 /// with `--`; `--flag=value` is not a spelling this accepts.
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut front: [Option<OsString>; FLAGS.len()] = Default::default();
+    let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
     let mut run = None;
     let mut paths = Vec::new();
     let mut words = args.iter();
@@ -53,9 +63,13 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             .ok_or_else(|| format!("{word:?} is not a flag this understands"))?;
         let slot: &mut Option<OsString> = match flag {
             RUN_FLAG => &mut run,
-            other => match FLAGS.iter().position(|f| *f == other) {
-                Some(at) => &mut front[at],
-                None => return Err(format!("{other:?} is not a flag this understands")),
+            other => match (
+                FLAGS.iter().position(|f| *f == other),
+                WAKE_FLAGS.iter().position(|f| *f == other),
+            ) {
+                (Some(at), _) => &mut front[at],
+                (None, Some(at)) => &mut wake[at],
+                (None, None) => return Err(format!("{other:?} is not a flag this understands")),
             },
         };
         if slot.is_some() {
@@ -71,6 +85,18 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         return Err(format!("{} is required", FLAGS[missing]));
     }
     let front = aec_beams_front_end::parse(front.map(|v| v.expect("every flag is given")))?;
+    let wake = if wake.iter().all(Option::is_none) {
+        None
+    } else if let Some(missing) = wake.iter().position(Option::is_none) {
+        return Err(format!(
+            "{} is required: the wake flags are given all or none",
+            WAKE_FLAGS[missing]
+        ));
+    } else {
+        Some(wake_scoring_front_end::parse(
+            wake.map(|v| v.expect("every wake flag is given")),
+        )?)
+    };
     let run = match run {
         None => None,
         Some(n) => {
@@ -83,7 +109,12 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     if paths.is_empty() {
         return Err("no recording named: give a directory or one or more files".to_owned());
     }
-    Ok(Args { front, run, paths })
+    Ok(Args {
+        front,
+        wake,
+        run,
+        paths,
+    })
 }
 
 #[cfg(test)]
@@ -174,15 +205,97 @@ mod tests {
         );
     }
 
+    /// The four wake flags and their values, in [`WAKE_FLAGS`]' order.
+    fn wake() -> Vec<OsString> {
+        WAKE_FLAGS
+            .iter()
+            .zip(["hey_jarvis", "0.5", "20", "1"])
+            .flat_map(|(f, v)| [OsString::from(f), OsString::from(v)])
+            .collect()
+    }
+
     #[test]
-    fn the_usage_states_the_front_end_s_flags_then_the_recording() {
+    fn without_the_wake_flags_nothing_is_scored() {
+        assert_eq!(parse(&words(&["/rec"])).unwrap().wake, None);
+    }
+
+    #[test]
+    fn the_wake_flags_are_read_in_any_place() {
+        let mut w = wake();
+        w.extend(words(&["/rec"]));
+        let args = parse(&w).unwrap();
+        assert_eq!(
+            args.wake,
+            Some(WakeArgs {
+                word: "hey_jarvis".to_owned(),
+                threshold: 0.5,
+                gain_db: 20.0,
+                mic: 1,
+            })
+        );
+        assert_eq!(args.front.cancelled_stream_key, 8);
+        assert_eq!(args.paths, [PathBuf::from("/rec")]);
+    }
+
+    #[test]
+    fn the_wake_flags_are_given_all_or_none() {
+        for (i, flag) in WAKE_FLAGS.iter().enumerate() {
+            let mut w = words(&["/rec"]);
+            let mut given = wake();
+            given.drain(2 * i..2 * i + 2);
+            w.extend(given);
+            assert_eq!(
+                parse(&w),
+                Err(format!(
+                    "{flag} is required: the wake flags are given all or none"
+                ))
+            );
+        }
+        let mut w = words(&["/rec", "--wake-mic", "1"]);
+        w.extend(wake().drain(..2));
+        assert_eq!(
+            parse(&w),
+            Err("--wake-threshold is required: the wake flags are given all or none".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_wake_command_line_it_does_not_understand_is_refused_with_why() {
+        let mut twice = words(&["/rec", "--wake-word", "x"]);
+        twice.extend(wake());
+        assert_eq!(
+            parse(&twice),
+            Err("--wake-word is given more than once".to_owned())
+        );
+        let mut no_value = words(&["/rec"]);
+        no_value.extend(wake());
+        no_value.pop();
+        assert_eq!(parse(&no_value), Err("--wake-mic needs a value".to_owned()));
+        let mut refused = words(&["/rec"]);
+        refused.extend(wake());
+        let gain_db = refused.len() - 3;
+        refused[gain_db] = OsString::from("loud");
+        assert_eq!(
+            parse(&refused),
+            Err("--wake-gain-db \"loud\" is not a finite number of decibels".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_usage_states_the_front_end_s_flags_the_wake_flags_then_the_recording() {
         let usage = usage();
         assert!(
             usage.starts_with(&format!(
-                "usage: aec_beams_replay {USAGE_FLAGS} [--run <N>] <dir | log...>\n"
+                "usage: aec_beams_replay {USAGE_FLAGS} [{}] [--run <N>] <dir | log...>\n",
+                wake_scoring_front_end::USAGE_FLAGS
             )),
             "{usage}"
         );
-        assert!(usage.ends_with(USAGE_NOTES), "{usage}");
+        assert!(usage.contains(USAGE_NOTES), "{usage}");
+        assert!(
+            usage.ends_with(wake_scoring_front_end::USAGE_NOTES),
+            "{usage}"
+        );
+        assert!(usage.contains("given all or none"), "{usage}");
     }
 }

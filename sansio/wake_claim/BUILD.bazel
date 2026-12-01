@@ -1,0 +1,25 @@
+"""A wake claim: one scorer's statement that a word was heard on one channel of
+a stream, with the score, the level, where the channel listens and where the
+word ends. The body of an addressed message; the stream, epoch and span are
+its envelope's.
+
+A sans-I/O library of plain data with no dependency, `no_std` without `alloc`,
+and a member of the constrained tier: a lighter scorer on
+a microcontroller makes the same claim, and whatever takes claims names it
+without depending on a model runtime.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+
+rust_library(
+    name = "wake_claim",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":wake_claim"],
+)

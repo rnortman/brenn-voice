@@ -186,6 +186,14 @@ const WARMUP_CHUNKS: u64 = 5;
 /// depending on where the stream started: that is [`OWW_TIMING`]'s context.
 pub const WAKE_READINESS_SAMPLES: u64 = (WARMUP_CHUNKS + 1) * CHUNK as u64;
 
+/// The frames a score reads back from its chunk's end: 31 840. A score reads
+/// [`WAKE_WINDOW`] embeddings, the oldest fifteen chunks back, each over
+/// [`EMB_WINDOW`] mel frames, the oldest of which reads [`MEL_STFT_WINDOW`]
+/// samples. Frames of the scored stream's clock; a duration only at the
+/// nominal rate. [`WakeDetected::heard`] is this span, clipped at the anchor.
+pub const WAKE_HEARD_SAMPLES: u64 =
+    ((WAKE_WINDOW - 1) * CHUNK + (EMB_WINDOW - 1) * SAMPLES_PER_MEL_FRAME + MEL_STFT_WINDOW) as u64;
+
 /// Chunks of context a score needs: see the module documentation, **Timing**.
 const CONTEXT_CHUNKS: u64 = 25;
 
@@ -368,6 +376,15 @@ pub struct WakeDetected {
     /// frame index of the scored stream's clock, in the epoch of the chunk
     /// passed to `arm`; it names neither stream nor epoch.
     pub wake_end_sample: u64,
+    /// The audio the firing score read: `[max(anchor, end -
+    /// WAKE_HEARD_SAMPLES), end)` for a firing chunk ending at `end`, where
+    /// `anchor` is the first frame of the span that anchored the stream after
+    /// its start or last reset. Clipped at the anchor because nothing before
+    /// it was given; before a stream's 25th chunk part of what the score read
+    /// is the seed history, which is no frame of the stream. Frame indices of
+    /// the scored stream's clock, in the epoch of the chunk passed to `arm`;
+    /// it names neither stream nor epoch.
+    pub heard: Span,
 }
 
 /// The three openWakeWord ONNX sessions, loaded once. The rolling state that
@@ -815,7 +832,8 @@ impl OwwStream {
     /// the scored stream's clock, 2 s at a nominal 16 kHz) from the
     /// firing chunk's end and saturating at `u64::MAX`, whatever thresholds
     /// later calls are given; the detection is placed one chunk before the end
-    /// of the audio the score saw.
+    /// of the audio the score saw, and carries that audio's span as
+    /// [`WakeDetected::heard`].
     ///
     /// Readiness is not re-checked here. [`step`](OwwStream::step) is the single
     /// gate: a warm-up chunk's message carries no score, so a second guard on
@@ -824,9 +842,11 @@ impl OwwStream {
         let end = chunk.end();
         if score > threshold && end >= self.refractory_until {
             self.refractory_until = end.saturating_add(REFRACTORY_SAMPLES);
+            let from = end.saturating_sub(WAKE_HEARD_SAMPLES).max(self.start);
             Some(WakeDetected {
                 score,
                 wake_end_sample: end.saturating_sub(WAKE_END_LAG_SAMPLES),
+                heard: Span::new(from.min(end), end).expect("the start is clamped to the end"),
             })
         } else {
             None

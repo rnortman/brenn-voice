@@ -11,56 +11,72 @@ use frame_log::capture_stream::SeriesName;
 use frame_log::{FrameLogReader, HostMicros, write_header, write_record};
 use recorded_series::{BLOCK, Capture, ID, ROLES, STREAM_KEY, name, of, parsed, without_ts};
 use serde_json::Value;
+use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
 use wire_frames::wide::LossCause;
 
 use super::*;
 
 /// The front end's values, in [`FLAGS`]' order, but the lines file's.
-pub(crate) const FRONT: [&str; 9] = ["8", "9", "1", "0.99", "2", "1.0", "90", "1000", "messages"];
+pub(crate) const FRONT: [&str; FLAGS.len() - 1] =
+    ["8", "9", "1", "0.99", "2", "1.0", "90", "1000", "messages"];
 
-type Files = Vec<(String, Vec<u8>)>;
+pub(crate) type Files = Vec<(String, Vec<u8>)>;
 
 /// What a run of the process gave.
-struct Ran {
-    code: u8,
-    out: Vec<Value>,
-    err: String,
+pub(crate) struct Ran {
+    pub(crate) code: u8,
+    pub(crate) out: Vec<Value>,
+    pub(crate) err: String,
     /// The front end's lines file; `None` when it was never created.
-    front: Option<Vec<Value>>,
+    pub(crate) front: Option<Vec<Value>>,
 }
 
 impl Ran {
-    fn out_of(&self, event: &str) -> Vec<&Value> {
+    pub(crate) fn out_of(&self, event: &str) -> Vec<&Value> {
         of(&self.out, event)
     }
 
-    fn front(&self) -> &[Value] {
+    pub(crate) fn front(&self) -> &[Value] {
         self.front.as_deref().expect("the lines file was created")
     }
 
-    fn ended(&self) -> &Value {
+    pub(crate) fn ended(&self) -> &Value {
         let ended = self.out_of("replay_ended");
         assert_eq!(ended.len(), 1, "{:?}", self.out);
         ended[0]
     }
 }
 
-/// The front end's flags with the lines going to `lines_out` and `detail`,
-/// then `rest`.
-fn command(lines_out: &Path, detail: &str, rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Vec<OsString> {
-    let mut values: Vec<OsString> = FRONT.iter().map(OsString::from).collect();
-    values[8] = OsString::from(detail);
-    values.push(lines_out.as_os_str().to_owned());
+/// The front end's flags with `front`'s values and the lines going to
+/// `lines_out`, the wake flags with `wake`'s values when given, then `rest`.
+pub(crate) fn command(
+    front: &[&str; FLAGS.len() - 1],
+    wake: Option<&[&str; WAKE_FLAGS.len()]>,
+    lines_out: &Path,
+    rest: &[&dyn AsRef<std::ffi::OsStr>],
+) -> Vec<OsString> {
+    let values = front
+        .iter()
+        .map(OsString::from)
+        .chain([lines_out.as_os_str().to_owned()]);
     let mut args: Vec<OsString> = FLAGS
         .iter()
         .zip(values)
         .flat_map(|(f, v)| [OsString::from(f), v])
         .collect();
+    if let Some(wake) = wake {
+        args.extend(
+            WAKE_FLAGS
+                .iter()
+                .zip(wake)
+                .flat_map(|(f, v)| [OsString::from(f), OsString::from(v)]),
+        );
+    }
     args.extend(rest.iter().map(|a| a.as_ref().to_owned()));
     args
 }
 
-fn run_args(args: &[OsString], lines_out: &Path) -> Ran {
+pub(crate) fn run_args(args: &[OsString], lines_out: &Path) -> Ran {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = main_with(args, &mut out, &mut err);
@@ -78,18 +94,30 @@ fn replay_of(rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
 }
 
 fn replay_at(detail: &str, rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
+    let mut front = FRONT;
+    front[8] = detail;
+    replay_given(&front, None, rest)
+}
+
+/// Replay `rest` with [`command`]'s `front` and `wake`, the lines in a fresh
+/// file.
+pub(crate) fn replay_given(
+    front: &[&str; FLAGS.len() - 1],
+    wake: Option<&[&str; WAKE_FLAGS.len()]>,
+    rest: &[&dyn AsRef<std::ffi::OsStr>],
+) -> Ran {
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    run_args(&command(&lines_out, detail, rest), &lines_out)
+    run_args(&command(front, wake, &lines_out, rest), &lines_out)
 }
 
 /// The lines a replay can reproduce, without `ts_ms`.
-fn reproducible(lines: &[Value]) -> Vec<Value> {
+pub(crate) fn reproducible(lines: &[Value]) -> Vec<Value> {
     recorded_series::reproducible(lines, &REPRODUCIBLE_EVENTS)
 }
 
 /// `files` written into a fresh directory.
-fn written(files: &[(String, Vec<u8>)]) -> tempfile::TempDir {
+pub(crate) fn written(files: &[(String, Vec<u8>)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for (name, bytes) in files {
         fs::write(dir.path().join(name), bytes).unwrap();
@@ -433,7 +461,7 @@ fn a_front_end_the_pipeline_refuses_is_a_usage_error_and_writes_nothing() {
     let dir = written(&c.end());
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    let mut args = command(&lines_out, "messages", &[&dir.path()]);
+    let mut args = command(&FRONT, None, &lines_out, &[&dir.path()]);
     // The cancelled stream under the recorded stream's key.
     args[1] = OsString::from(STREAM_KEY.to_string());
     let r = run_args(&args, &lines_out);
@@ -501,7 +529,7 @@ fn a_corrupt_record_and_a_failed_write_are_both_stated() {
     let lines_out = scratch.path().join("front.jsonl");
     let mut err = Vec::new();
     let code = main_with(
-        &command(&lines_out, "messages", &[&dir.path()]),
+        &command(&FRONT, None, &lines_out, &[&dir.path()]),
         Fails,
         &mut err,
     );
@@ -535,7 +563,7 @@ fn a_stdout_that_fails_only_at_replay_ended_exits_1() {
     let lines_out = scratch.path().join("front.jsonl");
     let mut err = Vec::new();
     let code = main_with(
-        &command(&lines_out, "messages", &[&dir.path()]),
+        &command(&FRONT, None, &lines_out, &[&dir.path()]),
         FailsAtTheEnd,
         &mut err,
     );
@@ -601,7 +629,7 @@ fn the_front_end_started_line_is_the_live_one_without_a_queue() {
 fn a_command_line_it_does_not_understand_exits_2_with_usage() {
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    let mut args = command(&lines_out, "messages", &[&"/rec"]);
+    let mut args = command(&FRONT, None, &lines_out, &[&"/rec"]);
     args.drain(4..6);
     let r = run_args(&args, &lines_out);
     assert_eq!(r.code, 2);
@@ -626,7 +654,10 @@ fn a_file_that_will_not_open_and_a_lines_file_that_will_not_open_exit_1() {
 
     let dir = written(&series_a());
     let lines_out = dir.path().join("absent").join("front.jsonl");
-    let r = run_args(&command(&lines_out, "messages", &[&dir.path()]), &lines_out);
+    let r = run_args(
+        &command(&FRONT, None, &lines_out, &[&dir.path()]),
+        &lines_out,
+    );
     assert_eq!(r.code, 1);
     assert!(r.out.is_empty());
     assert!(

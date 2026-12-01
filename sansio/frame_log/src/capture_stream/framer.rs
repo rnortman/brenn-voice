@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! Hello, Capture(Describe)                         the prelude
-//! block            SegmentStart if none is open; Audio; Capture(Read)
+//! block            SegmentStart if none is open; Capture(FrontEndLoss) if the
+//!                  front end did not take it; Audio; Capture(Read)
 //! gap, measured    Capture(Loss{writer_backlog, Some(n)})
 //! gap, unmeasured  SegmentEnd{SourceLoss} if a segment is open; Capture(Loss{cause, None})
 //! end              SegmentEnd{StreamEnd} if a segment is open; Capture(End)
@@ -74,6 +75,10 @@ pub struct Block {
     pub backlog_frames: u32,
     /// Whole interleaved frames.
     pub pcm: Vec<u8>,
+    /// The capturing process's front end did not take this block: every one
+    /// of its frames, at its own indices of the capture clock in the
+    /// recording's epoch. The frames are recorded all the same.
+    pub front_end_lost: bool,
 }
 
 /// A frame and the stamp its record carries, the recording host's wall
@@ -212,7 +217,10 @@ impl Framer {
         self.frame_bytes
     }
 
-    /// The frames for one block. `device_ts_us` of its audio is its first
+    /// The frames for one block, at most four: a `SegmentStart` if none is
+    /// open, a `FrontEndLoss` naming the block if `b.front_end_lost`, the
+    /// `Audio` and its `Read`. The loss moves no position.
+    /// `device_ts_us` of its audio is its first
     /// frame's capture time, extrapolated at the nominal rate back from the
     /// read: `mono_us − (backlog_frames + frames) × 1 000 000 / rate`. That
     /// assumes the capture clock ran at its nominal rate against the host's
@@ -236,7 +244,7 @@ impl Framer {
         let device_ts_us = b
             .mono_us
             .saturating_sub(u64::try_from(behind).unwrap_or(u64::MAX));
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
         let mut open = match self.open {
             Some(open) => open,
             None => {
@@ -265,6 +273,15 @@ impl Framer {
         self.open = Some(open);
         let segment_id = open.id;
         self.position = Some(after);
+        if b.front_end_lost {
+            out.push((
+                stamp,
+                WideFrame::Capture(CaptureFrame::FrontEndLoss {
+                    first_sample_index: b.first_frame,
+                    samples: frames,
+                }),
+            ));
+        }
         out.push((
             stamp,
             WideFrame::Audio(WideAudio {
@@ -401,6 +418,7 @@ mod tests {
             first_frame,
             backlog_frames,
             pcm: vec![0; frames * 4],
+            front_end_lost: false,
         }
     }
 
@@ -436,6 +454,7 @@ mod tests {
                 WideFrame::Capture(CaptureFrame::Read { .. }) => "read",
                 WideFrame::Capture(CaptureFrame::Loss { .. }) => "loss",
                 WideFrame::Capture(CaptureFrame::End { .. }) => "capture_end",
+                WideFrame::Capture(CaptureFrame::FrontEndLoss { .. }) => "front_end_loss",
                 other => panic!("the framer made {other:?}"),
             })
             .collect()
@@ -545,6 +564,37 @@ mod tests {
                 backlog_frames: 5,
             })
         );
+    }
+
+    #[test]
+    fn a_block_the_front_end_lost_is_named_before_its_audio_and_moves_no_position() {
+        let mut f = Framer::new(&granted());
+        let lost = |first, frames| Block {
+            front_end_lost: true,
+            ..block(first, frames, 0)
+        };
+        let first = f.block(lost(0, 10));
+        assert_eq!(kinds(&first), ["start", "front_end_loss", "audio", "read"]);
+        assert!(first.iter().all(|(s, _)| *s == HostMicros(7_000_000)));
+        assert_eq!(
+            first[1].1,
+            WideFrame::Capture(CaptureFrame::FrontEndLoss {
+                first_sample_index: 0,
+                samples: 10,
+            })
+        );
+        assert_eq!(f.position(), 10);
+        let next = f.block(lost(10, 7));
+        assert_eq!(kinds(&next), ["front_end_loss", "audio", "read"]);
+        assert_eq!(
+            next[0].1,
+            WideFrame::Capture(CaptureFrame::FrontEndLoss {
+                first_sample_index: 10,
+                samples: 7,
+            })
+        );
+        assert_eq!(f.position(), 17);
+        assert_eq!(kinds(&f.block(block(17, 10, 0))), ["audio", "read"]);
     }
 
     #[test]

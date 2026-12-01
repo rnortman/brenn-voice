@@ -1,0 +1,46 @@
+"""Frame retention: a ring of one stream's frames in storage its caller
+supplies, read as a brenn_stage `FrameSource` and written as a `FrameSink`.
+
+A sans-I/O library and a member of the constrained tier: the storage is the
+caller's, and it starts no thread, reads no clock and allocates nothing.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "frame_retention",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_acoustics//brenn_stage"],
+)
+
+rust_test(
+    name = "frame_retention_test",
+    size = "small",
+    crate = ":frame_retention",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":frame_retention",
+        "//tools/counting_alloc",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":frame_retention",
+        ":frame_retention_test",
+        ":no_alloc_test",
+    ],
+)

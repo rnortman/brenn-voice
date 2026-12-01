@@ -29,7 +29,7 @@ use crate::run::{Record, run};
 use crate::scripted::{
     COMMIT, FakeOut, MemDest, OutWrite, PERIOD, POD_ID, RATE, RECORD_ID, SIX, Scripted, TWO, Turn,
     act, cut_short_state, die, dir_record, fake_out_opened, flex_location, late, loaded,
-    mem_record, overrun, periods, read_state, scripted,
+    mem_record, no_front, overrun, periods, read_state, scripted,
 };
 
 /// Runs `stream` to its end, recorded in a series whose one file is `dest`.
@@ -71,7 +71,15 @@ fn run_recorded<S: SeriesDir>(
     let channels = record.series.recording().granted.channels as usize;
     let mut levels = vec![ChannelLevel::default(); channels];
     let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
-    let status = run(stream, &mut levels, stop, &mut lines, record, plays);
+    let status = run(
+        stream,
+        &mut levels,
+        stop,
+        &mut lines,
+        record,
+        plays,
+        no_front(),
+    );
     let lines = std::str::from_utf8(&lines.into_inner())
         .unwrap()
         .lines()
@@ -142,7 +150,7 @@ fn file_steps(path: &Path) -> (Vec<Step>, &'static str) {
 }
 
 /// Every audio frame's bytes are the frames its index names.
-fn assert_blocks_are_the_delivered_frames(stream: &Scripted<'_>, path: &Path) {
+pub(crate) fn assert_blocks_are_the_delivered_frames(stream: &Scripted<'_>, path: &Path) {
     for step in &file_steps(path).0 {
         if let Step::Audio(a) = step {
             assert_eq!(
@@ -488,7 +496,7 @@ fn a_capture_told_to_stop_before_its_loop_is_an_empty_stopped_log() {
 /// is holding that block at the gate. The queue's two seconds (100 periods at
 /// these parameters) then fill from the next period on, so the first dropped
 /// block is period 101, at frame 2020.
-fn held_writer(dest: &MemDest) -> impl Iterator<Item = Turn> {
+pub(crate) fn held_writer(dest: &MemDest) -> impl Iterator<Item = Turn> {
     let (close, held) = (dest.clone(), dest.clone());
     [act(move || close.close())]
         .into_iter()

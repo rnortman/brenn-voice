@@ -254,7 +254,8 @@ struct StreamLine<'a> {
     stream_key: u32,
     clock_id: u32,
     nominal_rate_hz: u32,
-    epoch_id: String,
+    #[serde(serialize_with = "event_lines::epoch_id")]
+    epoch_id: EpochId,
     host_boot_id: &'a str,
     channel: &'a str,
 }
@@ -363,7 +364,7 @@ impl<W: Write> Scorer<W> {
             stream_key: self.key.0,
             clock_id: clock.id.0,
             nominal_rate_hz: clock.nominal_hz.get(),
-            epoch_id: format!("{:016x}", epoch.0),
+            epoch_id: epoch,
             host_boot_id,
             channel,
         };
@@ -626,6 +627,15 @@ mod tests {
 
     /// A 16 kHz, 16-bit recording of `items` in a file, ended as stopped.
     fn write_log(items: &[Item]) -> (tempfile::TempDir, PathBuf) {
+        write_log_with(items, |_| false)
+    }
+
+    /// As [`write_log`], each block whose first frame `front_end_lost` names
+    /// flagged as not taken by the capturing process's front end.
+    fn write_log_with(
+        items: &[Item],
+        front_end_lost: impl Fn(u64) -> bool,
+    ) -> (tempfile::TempDir, PathBuf) {
         let reference = reference();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.framelog");
@@ -649,12 +659,14 @@ mod tests {
                             .iter()
                             .flat_map(|s| s.to_le_bytes().into_iter().chain([0, 0]))
                             .collect();
+                        let first_frame = first_frame + (i * PERIOD) as u64;
                         w.block(Block {
                             mono_us: 1_020_000,
                             wall_us: HostMicros(5_020_000),
-                            first_frame: first_frame + (i * PERIOD) as u64,
+                            first_frame,
                             backlog_frames: 0,
                             pcm,
+                            front_end_lost: front_end_lost(first_frame),
                         })
                         .unwrap();
                     }
@@ -807,6 +819,36 @@ mod tests {
         assert!(summary["max_score"].as_f64().unwrap() > 0.5);
         assert_eq!(summary["samples_clipped"], 0);
         assert_eq!(summary["tail"], "ended");
+    }
+
+    /// A recording whose blocks the front end partly did not take is scored
+    /// as the same recording without the flags: the recorded channel is whole.
+    #[test]
+    fn a_front_end_loss_changes_no_line() {
+        let items = [Item::Audio {
+            first_frame: START,
+            from: 0,
+            frames: reference().len(),
+        }];
+        let lost = |first: u64| (first / PERIOD as u64).is_multiple_of(3);
+        let (_dir, flagged) = write_log_with(&items, lost);
+        let (_plain_dir, plain) = write_log(&items);
+        let summary = frame_log_file::summarize(&flagged).unwrap();
+        assert!(!summary.front_end_losses.is_empty());
+        let args = ["--channel", "reference", "--threshold", "0.5"];
+        let strip = |lines: Vec<Value>| -> Vec<Value> {
+            lines
+                .into_iter()
+                .map(|mut l| {
+                    l.as_object_mut().unwrap().remove("ts_ms");
+                    l
+                })
+                .collect()
+        };
+        let flagged_lines = strip(all_lines_of(&flagged, &args));
+        assert_eq!(flagged_lines, strip(all_lines_of(&plain, &args)));
+        assert_eq!(events(&flagged_lines, "fire").len(), 1);
+        assert!(events(&flagged_lines, "reset").is_empty());
     }
 
     #[test]
@@ -1097,6 +1139,7 @@ mod tests {
                         first_frame: START + (from + i * PERIOD) as u64,
                         backlog_frames: 0,
                         pcm,
+                        front_end_lost: false,
                     })
                     .unwrap();
                 }
@@ -1205,6 +1248,7 @@ mod tests {
             first_frame: 0,
             backlog_frames: 0,
             pcm: vec![0; bytes],
+            front_end_lost: false,
         })
         .unwrap();
         (dir, path)
@@ -1380,7 +1424,7 @@ mod tests {
         for i in 0..blocks {
             let block = InputBlock::new(spec, i * PERIOD as u64, &pcm).unwrap();
             assert_eq!(
-                recorder.block(&block, 0, pair(), &mut none),
+                recorder.block(&block, 0, pair(), false, &mut none),
                 capture_recorder::Offered::Queued
             );
         }

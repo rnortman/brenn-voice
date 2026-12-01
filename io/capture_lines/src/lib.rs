@@ -51,7 +51,8 @@ pub enum FailReason {
     Params,
     /// The recording's directory was refused or could not be listed, its
     /// first file could not be created or given its header, or it has no run
-    /// number left; `detail` says which.
+    /// number left; or the file a front end's lines go to would not open;
+    /// `detail` says which.
     Destination,
     /// The stream failed past recovery, would not start, or delivered nothing
     /// for too long. A recorded log ends with `End{stream_died}` where the

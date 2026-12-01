@@ -87,6 +87,16 @@ pub enum Step {
         detail: String,
         segment_id: Option<u32>,
     },
+    /// A capture's `FrontEndLoss`: the capturing process's front end did not
+    /// take the audio frame that follows, `frames` frames from `first_frame`.
+    /// That frame is the next step's [`Step::Audio`]; this is not a loss of
+    /// the record and moves no position. `stamp` is the record's, which is the
+    /// stamp of the block's item and not when the front end fell behind.
+    FrontEndLoss {
+        stamp: HostMicros,
+        first_frame: u64,
+        frames: u64,
+    },
     /// The open segment closed.
     SegmentClosed {
         stamp: HostMicros,
@@ -217,26 +227,58 @@ impl Tail {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CorruptReason {
     ZeroLength,
-    Undecodable { message: String },
+    Undecodable {
+        message: String,
+    },
     FirstNotHello,
-    Version { got: u8 },
-    Schema { got: u8 },
-    SampleFormat { bits: u8, codec: Codec },
+    Version {
+        got: u8,
+    },
+    Schema {
+        got: u8,
+    },
+    SampleFormat {
+        bits: u8,
+        codec: Codec,
+    },
     NoChannels,
     NoRate,
-    PartialFrame { bytes: usize, frame_bytes: usize },
+    PartialFrame {
+        bytes: usize,
+        frame_bytes: usize,
+    },
     AudioOutsideSegment,
-    WrongSegment { open: u32, found: u32 },
+    WrongSegment {
+        open: u32,
+        found: u32,
+    },
     SegmentEndOutsideSegment,
     SecondHello,
     HostFrame,
     CaptureWithoutDescribe,
     MisplacedDescribe,
     MissingDescribe,
-    ChannelNames { names: usize, channels: u8 },
+    ChannelNames {
+        names: usize,
+        channels: u8,
+    },
     AfterEnd,
-    ReadMismatch { found: u64 },
-    AtIndex { expected: u64, found: u64 },
+    ReadMismatch {
+        found: u64,
+    },
+    /// A `FrontEndLoss` of `frames` frames from `first_frame` whose next
+    /// record is not that audio frame. `found` is the first index and the
+    /// frames of the audio frame that followed instead, `None` when the next
+    /// record is no audio frame or the file ends.
+    FrontEndLossMismatch {
+        first_frame: u64,
+        frames: u64,
+        found: Option<(u64, u64)>,
+    },
+    AtIndex {
+        expected: u64,
+        found: u64,
+    },
     Overflow,
 }
 
@@ -286,6 +328,20 @@ impl fmt::Display for CorruptReason {
                 f,
                 "read names index {found}, which is not the audio frame before it"
             ),
+            FrontEndLossMismatch {
+                first_frame,
+                frames,
+                found,
+            } => {
+                write!(
+                    f,
+                    "front-end loss of {frames} frames at {first_frame} is followed by "
+                )?;
+                match found {
+                    Some((first, n)) => write!(f, "audio of {n} frames at {first}"),
+                    None => f.write_str("no audio frame"),
+                }
+            }
             AtIndex { expected, found } => {
                 write!(f, "at_index {found} where the position is {expected}")
             }
@@ -333,6 +389,9 @@ pub struct Walk<R: Read> {
     open: Option<OpenSegment>,
     /// The audio frame in the previous record: its index and frames.
     last_audio: Option<(u64, u64)>,
+    /// The audio frame the previous record, a `FrontEndLoss`, named: its
+    /// index and frames. The next record must be it.
+    front_end_loss: Option<(u64, u64)>,
     pending: VecDeque<Step>,
     tail: Option<Tail>,
     failed: bool,
@@ -351,6 +410,7 @@ pub fn walk<R: Read>(reader: FrameLogReader<R>) -> Walk<R> {
         frontier: None,
         open: None,
         last_audio: None,
+        front_end_loss: None,
         pending: VecDeque::new(),
         tail: None,
         failed: false,
@@ -412,6 +472,22 @@ impl<R: Read> Walk<R> {
             message: format!("{e:?}"),
         })?;
         let last_audio = self.last_audio.take();
+        if let Some((first_frame, frames)) = self.front_end_loss.take() {
+            let found = match &frame {
+                WideFrame::Audio(a) => Some((
+                    a.first_sample_index,
+                    (a.pcm.len() / self.frame_bytes) as u64,
+                )),
+                _ => None,
+            };
+            if found != Some((first_frame, frames)) {
+                return Err(CorruptReason::FrontEndLossMismatch {
+                    first_frame,
+                    frames,
+                    found,
+                });
+            }
+        }
         match self.phase {
             Phase::ExpectHello => {
                 let WideFrame::Hello(hello) = frame else {
@@ -656,6 +732,17 @@ impl<R: Read> Walk<R> {
                     segment_id,
                 })
             }
+            CaptureFrame::FrontEndLoss {
+                first_sample_index,
+                samples,
+            } => {
+                self.front_end_loss = Some((first_sample_index, samples));
+                self.step(Step::FrontEndLoss {
+                    stamp,
+                    first_frame: first_sample_index,
+                    frames: samples,
+                })
+            }
             CaptureFrame::End {
                 reason,
                 at_index,
@@ -691,7 +778,17 @@ impl<R: Read> Iterator for Walk<R> {
             let after_end = self.phase == Phase::AfterEnd;
             match self.reader.next() {
                 None if after_end => self.finish(Verdict::Ended, offset),
-                None => self.finish(Verdict::Unterminated, offset),
+                None => match self.front_end_loss.take() {
+                    Some((first_frame, frames)) => self.finish(
+                        Verdict::Corrupt(CorruptReason::FrontEndLossMismatch {
+                            first_frame,
+                            frames,
+                            found: None,
+                        }),
+                        offset,
+                    ),
+                    None => self.finish(Verdict::Unterminated, offset),
+                },
                 Some(Ok(_)) | Some(Err(FrameLogError::CorruptLength { .. })) if after_end => {
                     self.finish(Verdict::Corrupt(CorruptReason::AfterEnd), offset)
                 }

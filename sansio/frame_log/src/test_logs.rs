@@ -140,6 +140,11 @@ pub struct Cap {
 
 impl Cap {
     pub fn new(channels: u8, bits: u8) -> Self {
+        Cap::with_schema(channels, bits, CAPTURE_SCHEMA_VERSION)
+    }
+
+    /// A capture whose `Describe` states `schema`.
+    pub fn with_schema(channels: u8, bits: u8, schema: u8) -> Self {
         let codec = if bits == 16 {
             Codec::S16Le
         } else {
@@ -153,7 +158,7 @@ impl Cap {
         log.frame(
             START_MONO + WALL_OFFSET,
             WideFrame::Capture(CaptureFrame::Describe {
-                schema: CAPTURE_SCHEMA_VERSION,
+                schema,
                 channel_names: (0..channels).map(|c| format!("ch{c}")).collect(),
                 period_frames: PERIOD,
                 mono_us: START_MONO,
@@ -177,6 +182,16 @@ impl Cap {
 
     /// A block of `frames`, read `backlog` frames behind the source.
     pub fn block(&mut self, frames: u32, backlog: u32) {
+        self.block_with(frames, backlog, false);
+    }
+
+    /// A block of `frames` the front end did not take: its `FrontEndLoss`
+    /// directly before its audio.
+    pub fn lost_block(&mut self, frames: u32) {
+        self.block_with(frames, 0, true);
+    }
+
+    fn block_with(&mut self, frames: u32, backlog: u32, front_end_lost: bool) {
         self.mono += u64::from(frames) * 1_000_000 / u64::from(RATE);
         let mono = self.mono + u64::from(backlog) * 1_000_000 / u64::from(RATE);
         let ts = mono - u64::from(backlog + frames) * 1_000_000 / u64::from(RATE);
@@ -196,6 +211,15 @@ impl Cap {
         self.pcm.extend_from_slice(&pcm);
         let first = self.pos;
         let stamp = mono + self.wall_offset;
+        if front_end_lost {
+            self.log.frame(
+                stamp,
+                WideFrame::Capture(CaptureFrame::FrontEndLoss {
+                    first_sample_index: first,
+                    samples: u64::from(frames),
+                }),
+            );
+        }
         self.log.frame(stamp, audio(id, first, ts, pcm));
         self.log.frame(
             stamp,

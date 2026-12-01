@@ -1,0 +1,855 @@
+//! The pipeline on generated blocks: cancellation from its own observations,
+//! the same output for any cut and any retention, discontinuities, the
+//! beams' direction, roles in any order, determinism, and its refusals.
+
+mod signals;
+
+use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Ring, Said};
+use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use brenn_acoustics::beam::BeamError;
+use brenn_acoustics::kalman_echo::{KalmanConfig, KalmanError};
+use brenn_stage::{ClockError, EpochId, FrameSource, Span, StreamKey, chunks};
+use signals::*;
+
+const EPOCH: EpochId = EpochId(0x5eed_0000_0000_0001);
+const SECOND: usize = RATE as usize;
+
+/// One input to the pipeline: a block of the scene's frames `from .. from +
+/// len` at stream index `first`, a capture's gap, or frames not taken.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Block { first: u64, from: usize, len: usize },
+    Gap(Gap),
+    NotTaken(Span),
+}
+
+/// Blocks of `len` frames over the scene's frames `from .. to`, at their own
+/// indices; the last block is shorter if `len` does not divide the range.
+fn blocks(from: usize, to: usize, len: usize) -> Vec<Step> {
+    (from..to)
+        .step_by(len)
+        .map(|at| Step::Block {
+            first: at as u64,
+            from: at,
+            len: len.min(to - at),
+        })
+        .collect()
+}
+
+/// What a run said, and every frame its rings held at any point, by index:
+/// the captured microphones, the captured reference, the cancelled
+/// microphones and the beams, NaN where a ring never held the frame.
+struct Run {
+    said: Vec<Said>,
+    rings: [Vec<Vec<f32>>; 4],
+    seen: [u64; 4],
+}
+
+fn rings(pipeline: &Pipeline) -> [&Ring; 4] {
+    [
+        pipeline.captured_mics(),
+        pipeline.captured_reference(),
+        pipeline.cancelled(),
+        pipeline.beams(),
+    ]
+}
+
+impl Run {
+    fn new(pipeline: &Pipeline, frames: usize) -> Run {
+        let rings = rings(pipeline).map(|r| vec![vec![f32::NAN; frames]; r.channels()]);
+        Run {
+            said: Vec::new(),
+            rings,
+            seen: [0; 4],
+        }
+    }
+
+    /// Copies what each ring holds that this run has not seen yet.
+    fn collect(&mut self, pipeline: &Pipeline) {
+        for (i, ring) in rings(pipeline).into_iter().enumerate() {
+            let held = ring.held();
+            let from = self.seen[i].max(held.start());
+            if from >= held.end() {
+                continue;
+            }
+            let span = Span::new(from, held.end()).unwrap();
+            for (c, out) in self.rings[i].iter_mut().enumerate() {
+                let mut at = from as usize;
+                for piece in chunks(ring, c, span) {
+                    out[at..at + piece.len()].copy_from_slice(piece);
+                    at += piece.len();
+                }
+            }
+            self.seen[i] = held.end();
+        }
+    }
+
+    /// The ring contents as bits, so that NaN compares equal to NaN.
+    fn bits(&self) -> Vec<Vec<Vec<u32>>> {
+        self.rings
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| c.iter().map(|v| v.to_bits()).collect())
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// Feeds `steps` over `bytes`, interleaved in the order of `roles`, calling
+/// `after` after each step.
+fn feed(
+    pipeline: &mut Pipeline,
+    bytes: &[u8],
+    roles: &[ChannelRole],
+    steps: &[Step],
+    said: &mut Vec<Said>,
+    mut after: impl FnMut(&Pipeline, usize),
+) {
+    let spec = spec(roles);
+    let fb = spec.frame_bytes();
+    for (i, step) in steps.iter().enumerate() {
+        match *step {
+            Step::Block { first, from, len } => {
+                let block =
+                    InputBlock::new(spec, first, &bytes[from * fb..(from + len) * fb]).unwrap();
+                pipeline.block(&block, &mut |s| said.push(s)).unwrap();
+            }
+            Step::Gap(gap) => pipeline.gap(&gap, &mut |s| said.push(s)).unwrap(),
+            Step::NotTaken(span) => pipeline.not_taken(span, &mut |s| said.push(s)).unwrap(),
+        }
+        after(pipeline, i);
+    }
+}
+
+/// A run of `steps` over `scene` through a fresh pipeline of `retain` frames,
+/// its roles in the order `roles`, collecting every ring after each step.
+fn run(scene: &Scene, roles: &[ChannelRole], retain: usize, steps: &[Step]) -> Run {
+    let bytes = interleave(scene, roles);
+    let mut pipeline = pipeline(retain, roles);
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut run = Run::new(&pipeline, scene.channels[0].len());
+    let mut said = Vec::new();
+    feed(&mut pipeline, &bytes, roles, steps, &mut said, |p, _| {
+        run.collect(p)
+    });
+    run.said = said;
+    run
+}
+
+/// The cancellation depth of microphone `mic`, in dB, over the observations
+/// whose block ends within `[from, to)`: mean square in over mean square
+/// out.
+fn depth(said: &[Said], mic: usize, from: u64, to: u64) -> f64 {
+    let (mut input, mut output, mut blocks) = (0.0f64, 0.0f64, 0);
+    for s in said {
+        if let Said::Observation(o) = s {
+            let end = o.address.span.end();
+            if o.body.mic == mic && (from..to).contains(&end) {
+                input += f64::from(o.body.mic_power);
+                output += f64::from(o.body.output_power);
+                blocks += 1;
+            }
+        }
+    }
+    assert!(
+        blocks > 0,
+        "no block of mic {mic} ends within [{from}, {to})"
+    );
+    10.0 * (input / output).log10()
+}
+
+/// 12 s of 320-frame blocks; from the pipeline's own observations,
+/// every microphone's depth over the blocks ending in `[10 s, 12 s)` is at
+/// least 15 dB. Every observation's address is the captured key, the epoch
+/// stated and a 256-frame span.
+#[test]
+fn a_the_canceller_converges_through_the_pipeline() {
+    let frames = A_FRAMES;
+    let (_, run) = scene_a();
+    for mic in 0..MICS {
+        let late = depth(&run.said, mic, 10 * SECOND as u64, 12 * SECOND as u64);
+        assert!(late >= 15.0, "mic {mic}: {late} dB over [10 s, 12 s)");
+    }
+    let mut count = 0;
+    for s in &run.said {
+        let Said::Observation(o) = s else {
+            panic!("a discontinuity in a run without one: {s:?}");
+        };
+        assert_eq!(o.address.stream, CAPTURED);
+        assert_eq!(o.address.epoch, EPOCH);
+        assert_eq!(o.address.span.len(), 256);
+        assert_eq!(o.address.span.start() % 256, 0);
+        count += 1;
+    }
+    assert_eq!(count, MICS * frames / 256);
+    // Every cancelled frame of every completed canceller block reached the
+    // beams, but for the beams' lag.
+    let beams_end = run.seen[3];
+    assert_eq!(run.seen[2], (frames / 256 * 256) as u64);
+    assert_eq!(beams_end, run.seen[2] - 19);
+    assert!(
+        run.rings[3][0][..beams_end as usize]
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+const A_FRAMES: usize = 12 * SECOND;
+
+/// The convergence test's scene and its run in 320-frame blocks: what the
+/// cuts, the retentions and the role orders are held equal to.
+fn scene_a() -> (Scene, Run) {
+    let scene = echo_scene(A_FRAMES);
+    let run = run(&scene, &FLEX_ROLES, RETAIN, &blocks(0, A_FRAMES, 320));
+    (scene, run)
+}
+
+/// the same input cut into blocks of 1, 77, 256, 320
+/// and 1000 frames gives the same cancelled frames, beam frames and
+/// observations.
+#[test]
+fn b_any_cut_gives_the_same_frames_and_messages() {
+    let (scene, reference) = scene_a();
+    for len in [1, 77, 256, 320, 1000] {
+        let cut = run(&scene, &FLEX_ROLES, RETAIN, &blocks(0, A_FRAMES, len));
+        assert!(
+            cut.said == reference.said,
+            "blocks of {len}: messages differ"
+        );
+        assert!(
+            cut.bits() == reference.bits(),
+            "blocks of {len}: frames differ"
+        );
+    }
+}
+
+/// a retention one frame above the lags, and one of
+/// 300 frames, both shorter than a block, give the same observations, and
+/// after each block every ring holds the reference run's frames at those
+/// indices.
+#[test]
+fn b_a_retention_shorter_than_a_block_gives_the_same_frames_and_messages() {
+    let (scene, reference) = scene_a();
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let steps = blocks(0, A_FRAMES, 320);
+    let lags = {
+        let p = pipeline(RETAIN, &FLEX_ROLES);
+        (p.canceller_timing().lag + p.beams_timing().lag) as usize
+    };
+    assert_eq!(lags, 274);
+    for retain in [lags + 1, 300] {
+        let mut pipeline = pipeline(retain, &FLEX_ROLES);
+        pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+        let mut said = Vec::new();
+        feed(
+            &mut pipeline,
+            &bytes,
+            &FLEX_ROLES,
+            &steps,
+            &mut said,
+            |p, _| {
+                for (i, ring) in rings(p).into_iter().enumerate() {
+                    let held = ring.held();
+                    assert!(held.len() <= retain as u64);
+                    for c in 0..ring.channels() {
+                        let mut at = held.start() as usize;
+                        for piece in chunks(ring, c, held) {
+                            let expected = &reference.rings[i][c][at..at + piece.len()];
+                            assert!(
+                                piece
+                                    .iter()
+                                    .zip(expected)
+                                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "retention {retain}: ring {i} channel {c} differs within {held}"
+                            );
+                            at += piece.len();
+                        }
+                    }
+                }
+            },
+        );
+        assert!(
+            said == reference.said,
+            "retention {retain}: messages differ"
+        );
+    }
+}
+
+/// a break in the middle of a block of the canceller's. Each stage
+/// is told and what each flushed is in the rings at its own indices; the
+/// block after is accepted at the same index; `unbroken` of each stream
+/// starts at the break; and the depth from 0.5 s to 2.5 s after the break is
+/// within 3 dB of the two seconds before it.
+#[test]
+fn c_a_break_tells_each_stage_and_keeps_what_it_learned() {
+    let frames = 9 * SECOND;
+    let scene = echo_scene(frames);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    // 301 blocks of 320: 96 320 frames, 64 into a block of the canceller's.
+    let at = 301 * 320;
+    let mut steps = blocks(0, at, 320);
+    steps.push(Step::Gap(Gap {
+        at_frame: at as u64,
+        frames: None,
+        cause: LossCause::Suspend,
+    }));
+    steps.extend(blocks(at, frames, 320));
+    let gap_step = 301;
+
+    let mut pipeline = pipeline(RETAIN, &FLEX_ROLES);
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    let at = at as u64;
+    feed(
+        &mut pipeline,
+        &bytes,
+        &FLEX_ROLES,
+        &steps,
+        &mut said,
+        |p, i| {
+            if i == gap_step {
+                assert_eq!(p.cancelled().held().end(), at);
+                assert_eq!(p.beams().held().end(), at);
+                for key in [CAPTURED, CANCELLED, BEAMS] {
+                    assert_eq!(p.unbroken(key).unwrap(), Span::new(at, at).unwrap());
+                }
+                assert!(p.captured_mics().held().start() < at);
+            }
+            if i == gap_step + 1 {
+                assert_eq!(
+                    p.unbroken(CAPTURED).unwrap(),
+                    Span::new(at, at + 320).unwrap()
+                );
+                assert_eq!(
+                    p.unbroken(CANCELLED).unwrap(),
+                    Span::new(at, at + 256).unwrap()
+                );
+                assert_eq!(
+                    p.unbroken(BEAMS).unwrap(),
+                    Span::new(at, at + 256 - 19).unwrap()
+                );
+            }
+        },
+    );
+
+    let discontinuities: Vec<_> = said
+        .iter()
+        .filter_map(|s| match s {
+            Said::Discontinuity(d) => Some(*d),
+            Said::Observation(_) => None,
+        })
+        .collect();
+    assert_eq!(discontinuities.len(), 1);
+    let d = discontinuities[0];
+    assert_eq!(d.address.stream, CAPTURED);
+    assert_eq!(d.address.epoch, EPOCH);
+    assert_eq!(d.address.span, Span::new(at, at).unwrap());
+    assert_eq!(d.body.cause, Cause::Capture(LossCause::Suspend));
+    assert_eq!(d.body.frames, None);
+    assert_eq!(d.body.cancelled_flushed, Span::new(at - 64, at).unwrap());
+    assert_eq!(d.body.beams_flushed, Span::new(at - 64 - 19, at).unwrap());
+
+    let s = SECOND as u64;
+    for mic in 0..MICS {
+        let before = depth(&said, mic, at - 2 * s, at);
+        let after = depth(&said, mic, at + s / 2, at + 5 * s / 2);
+        assert!(
+            (before - after).abs() <= 3.0,
+            "mic {mic}: {before} dB before the break, {after} dB after"
+        );
+    }
+}
+
+/// A loss of known length: the stages flush before it, every ring holds
+/// nothing before the index after it, and the next block is accepted there
+/// and refused at the loss's own index.
+#[test]
+fn a_loss_empties_the_rings_and_moves_the_index() {
+    let frames = 3 * SECOND;
+    let scene = echo_scene(frames);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let spec = spec(&FLEX_ROLES);
+    let fb = spec.frame_bytes();
+    let mut pipeline = pipeline(RETAIN, &FLEX_ROLES);
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    feed(
+        &mut pipeline,
+        &bytes,
+        &FLEX_ROLES,
+        &blocks(0, 32_000, 320),
+        &mut said,
+        |_, _| {},
+    );
+    said.clear();
+    let gap = Gap {
+        at_frame: 32_000,
+        frames: Some(640),
+        cause: LossCause::Overrun,
+    };
+    pipeline.gap(&gap, &mut |s| said.push(s)).unwrap();
+    let after = Span::new(32_640, 32_640).unwrap();
+    for ring in rings(&pipeline) {
+        assert_eq!(ring.held(), after);
+    }
+    let [Said::Discontinuity(d)] = said[..] else {
+        panic!("one discontinuity: {said:?}");
+    };
+    assert_eq!(d.address.span, Span::new(32_000, 32_640).unwrap());
+    assert_eq!(d.body.frames, Some(640));
+    assert_eq!(d.body.cause, Cause::Capture(LossCause::Overrun));
+    // 32 000 is 125 blocks of the canceller's: nothing waited in it.
+    assert_eq!(d.body.cancelled_flushed, Span::new(32_000, 32_000).unwrap());
+    assert_eq!(
+        d.body.beams_flushed,
+        Span::new(32_000 - 19, 32_000).unwrap()
+    );
+
+    let early = InputBlock::new(spec, 32_000, &bytes[32_000 * fb..32_320 * fb]).unwrap();
+    assert_eq!(
+        pipeline.block(&early, &mut |_| {}),
+        Err(PipelineError::NotContinuous {
+            expected: 32_640,
+            got: 32_000
+        })
+    );
+    let next = InputBlock::new(spec, 32_640, &bytes[32_640 * fb..32_960 * fb]).unwrap();
+    pipeline.block(&next, &mut |s| said.push(s)).unwrap();
+    assert_eq!(
+        pipeline.captured_mics().held(),
+        Span::new(32_640, 32_960).unwrap()
+    );
+    assert_eq!(
+        pipeline.cancelled().held(),
+        Span::new(32_640, 32_896).unwrap()
+    );
+}
+
+/// a plane wave from 30 degrees on four microphones and a silent
+/// reference; the beam at 30 degrees carries it at least 15 dB above the
+/// beam at 150 degrees. At 0.1 cycles per frame the delay-and-sum response
+/// of the 150-degree beam to it is about -23 dB.
+#[test]
+fn d_the_beam_on_the_source_is_the_loudest() {
+    let frames = 2 * SECOND;
+    let scene = plane_wave_scene(frames, 0.1, std::f64::consts::FRAC_PI_6);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let angles = [
+        std::f32::consts::FRAC_PI_6,
+        5.0 * std::f32::consts::FRAC_PI_6,
+    ];
+    let mut pipeline = Pipeline::new(config(&angles, RETAIN), signals::spec(&FLEX_ROLES)).unwrap();
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    feed(
+        &mut pipeline,
+        &bytes,
+        &FLEX_ROLES,
+        &blocks(0, frames, 320),
+        &mut said,
+        |_, _| {},
+    );
+    let ring = pipeline.beams();
+    let held = ring.held();
+    assert_eq!(held.len(), RETAIN as u64);
+    let power = |beam: usize| {
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        for piece in chunks(ring, beam, held) {
+            sum += piece.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+            n += piece.len();
+        }
+        sum / n as f64
+    };
+    let on = power(0);
+    let off = power(1);
+    let margin = 10.0 * (on / off).log10();
+    assert!(
+        margin >= 15.0,
+        "the source's beam is {margin} dB above the other"
+    );
+    // A plane wave on its own beam passes at gain 1: a mean square of
+    // 0.3^2 / 2.
+    assert!((on - 0.045).abs() < 0.002, "the source's beam: {on}");
+}
+
+/// the roles in another channel order, with the samples moved to
+/// match, give the same frames and messages.
+#[test]
+fn e_roles_are_taken_by_role_not_position() {
+    let (scene, reference) = scene_a();
+    let roles = [
+        ChannelRole::Microphone { index: 3 },
+        ChannelRole::Beam { index: 1 },
+        ChannelRole::Microphone { index: 1 },
+        ChannelRole::PlaybackReference,
+        ChannelRole::Microphone { index: 2 },
+        ChannelRole::Microphone { index: 0 },
+    ];
+    let moved = run(&scene, &roles, RETAIN, &blocks(0, A_FRAMES, 320));
+    assert!(moved.said == reference.said, "messages differ");
+    assert!(moved.bits() == reference.bits(), "frames differ");
+}
+
+/// the same blocks, gaps and losses fed to two pipelines give the
+/// same ring contents and the same messages; a run with one block replaced
+/// by `not_taken` differs.
+#[test]
+fn g_the_output_is_a_function_of_the_calls() {
+    let frames = 3 * SECOND;
+    let scene = echo_scene(frames);
+    let mut steps = blocks(0, 16_000, 320);
+    steps.push(Step::Gap(Gap {
+        at_frame: 16_000,
+        frames: None,
+        cause: LossCause::TransferError,
+    }));
+    steps.extend(blocks(16_000, 24_000, 320));
+    steps.push(Step::Gap(Gap {
+        at_frame: 24_000,
+        frames: Some(320),
+        cause: LossCause::Overrun,
+    }));
+    steps.extend(blocks(24_320, frames, 320));
+    let one = run(&scene, &FLEX_ROLES, RETAIN, &steps);
+    let two = run(&scene, &FLEX_ROLES, RETAIN, &steps);
+    assert!(one.said == two.said);
+    assert!(one.bits() == two.bits());
+
+    let mut other = steps.clone();
+    let i = other
+        .iter()
+        .position(|s| matches!(s, Step::Block { first: 32_000, .. }))
+        .unwrap();
+    other[i] = Step::NotTaken(Span::new(32_000, 32_320).unwrap());
+    let three = run(&scene, &FLEX_ROLES, RETAIN, &other);
+    assert!(three.said != one.said);
+    assert!(three.bits() != one.bits());
+    let not_taken: Vec<_> = three
+        .said
+        .iter()
+        .filter_map(|s| match s {
+            Said::Discontinuity(d) if d.body.cause == Cause::NotTaken => Some(*d),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(not_taken.len(), 1);
+    assert_eq!(
+        not_taken[0].address.span,
+        Span::new(32_000, 32_320).unwrap()
+    );
+    assert_eq!(not_taken[0].body.frames, Some(320));
+}
+
+/// A second epoch empties the rings, forgets the index expected next and
+/// keeps the canceller's depth: the room is the same, so what was learned
+/// still cancels.
+#[test]
+fn a_second_epoch_empties_the_rings_and_keeps_the_depth() {
+    let frames = 8 * SECOND;
+    let scene = echo_scene(frames);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let mut pipeline = pipeline(RETAIN, &FLEX_ROLES);
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    let split = 6 * SECOND;
+    feed(
+        &mut pipeline,
+        &bytes,
+        &FLEX_ROLES,
+        &blocks(0, split, 320),
+        &mut said,
+        |_, _| {},
+    );
+    let s = SECOND as u64;
+    let before: Vec<f64> = (0..MICS).map(|m| depth(&said, m, 5 * s, 6 * s)).collect();
+
+    said.clear();
+    pipeline.epoch_began(EPOCH, &mut |s| said.push(s)).unwrap();
+    assert!(said.is_empty());
+    assert!(!pipeline.captured_mics().held().is_empty());
+
+    let next = EpochId(0x5eed_0000_0000_0002);
+    pipeline.epoch_began(next, &mut |s| said.push(s)).unwrap();
+    let [Said::Discontinuity(d)] = said.as_slice() else {
+        panic!("one discontinuity is said for a new epoch: {said:?}");
+    };
+    let at = split as u64;
+    assert_eq!(d.address.stream, CAPTURED);
+    assert_eq!(d.address.epoch, EPOCH);
+    assert_eq!(d.address.span, Span::new(at, at).unwrap());
+    assert_eq!(d.body.cause, Cause::EpochEnded);
+    assert_eq!(d.body.frames, None);
+    // 6 s is a whole number of the canceller's blocks: it holds nothing to
+    // flush, and the beams flush their own tail.
+    assert!(d.body.cancelled_flushed.is_empty());
+    assert_eq!(d.body.beams_flushed, Span::new(at - 19, at).unwrap());
+    for ring in rings(&pipeline) {
+        assert!(ring.held().is_empty());
+    }
+
+    // A third identity before any input in the second says nothing.
+    let mut quiet = Vec::new();
+    pipeline
+        .epoch_began(EpochId(0x5eed_0000_0000_0003), &mut |s| quiet.push(s))
+        .unwrap();
+    assert!(quiet.is_empty());
+    pipeline.epoch_began(next, &mut |s| quiet.push(s)).unwrap();
+    assert!(quiet.is_empty());
+    // The new epoch counts from 0; the scene carries on from 6 s.
+    let steps: Vec<Step> = blocks(split, frames, 320)
+        .into_iter()
+        .map(|step| match step {
+            Step::Block { first, from, len } => Step::Block {
+                first: first - split as u64,
+                from,
+                len,
+            },
+            other => other,
+        })
+        .collect();
+    said.clear();
+    feed(
+        &mut pipeline,
+        &bytes,
+        &FLEX_ROLES,
+        &steps,
+        &mut said,
+        |_, _| {},
+    );
+    for s in &said {
+        let Said::Observation(o) = s else {
+            panic!("no discontinuity is said for a new epoch: {s:?}");
+        };
+        assert_eq!(o.address.epoch, next);
+    }
+    for (m, before) in before.into_iter().enumerate() {
+        let after = depth(&said, m, s / 4, s + s / 4);
+        assert!(
+            after >= before - 3.0,
+            "mic {m}: {before} dB before the new epoch, {after} dB after"
+        );
+    }
+}
+
+/// Construction's refusals, one each.
+#[test]
+fn construction_refuses_what_cannot_run() {
+    let flex = signals::spec(&FLEX_ROLES);
+    let no_reference = [
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::Microphone { index: 1 },
+        ChannelRole::Microphone { index: 2 },
+        ChannelRole::Microphone { index: 3 },
+    ];
+    assert_eq!(
+        Pipeline::new(config(&ANGLES, RETAIN), signals::spec(&no_reference)).err(),
+        Some(PipelineError::NoReference)
+    );
+    let no_mic2 = [
+        ChannelRole::PlaybackReference,
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::Microphone { index: 1 },
+        ChannelRole::Beam { index: 2 },
+        ChannelRole::Microphone { index: 3 },
+    ];
+    assert_eq!(
+        Pipeline::new(config(&ANGLES, RETAIN), signals::spec(&no_mic2)).err(),
+        Some(PipelineError::NoMicrophone { index: 2 })
+    );
+    let fast = StreamSpec::new(48_000, SampleFormat::S16Le, &FLEX_ROLES).unwrap();
+    assert_eq!(
+        Pipeline::new(config(&ANGLES, RETAIN), fast).err(),
+        Some(PipelineError::RateDiffers {
+            spec_hz: 48_000,
+            clock_hz: RATE
+        })
+    );
+    let same_keys = Config {
+        beams: CAPTURED,
+        ..config(&ANGLES, RETAIN)
+    };
+    assert_eq!(
+        Pipeline::new(same_keys, flex).err(),
+        Some(PipelineError::Clock(ClockError::StreamRegistered {
+            stream: CAPTURED
+        }))
+    );
+    let no_partitions = Config {
+        canceller_partitions: 0,
+        ..config(&ANGLES, RETAIN)
+    };
+    assert_eq!(
+        Pipeline::new(no_partitions, flex).err(),
+        Some(PipelineError::Kalman(KalmanError::PartitionsOutOfRange {
+            partitions: 0
+        }))
+    );
+    let bad_angle = [0.5, 4.0];
+    assert_eq!(
+        Pipeline::new(config(&bad_angle, RETAIN), flex).err(),
+        Some(PipelineError::Beam(BeamError::AngleOutOfRange { index: 1 }))
+    );
+    assert_eq!(
+        Pipeline::new(config(&[], RETAIN), flex).err(),
+        Some(PipelineError::Beam(BeamError::NoBeams))
+    );
+    assert_eq!(
+        Pipeline::new(config(&ANGLES, 274), flex).err(),
+        Some(PipelineError::RetentionTooShort {
+            retain_frames: 274,
+            lags: 274
+        })
+    );
+    assert_eq!(
+        Pipeline::new(config(&ANGLES, usize::MAX), flex).err(),
+        Some(PipelineError::RetentionTooLarge {
+            retain_frames: usize::MAX
+        })
+    );
+    assert!(Pipeline::new(config(&ANGLES, 275), flex).is_ok());
+}
+
+/// The canceller's configuration is reported as the pipeline was configured,
+/// with a partition count and a drift that are not the canceller's usual.
+#[test]
+fn the_canceller_s_configuration_is_reported_as_configured() {
+    let config = Config {
+        canceller_partitions: 2,
+        canceller_drift: 0.99,
+        ..config(&ANGLES, RETAIN)
+    };
+    let pipeline = Pipeline::new(config, signals::spec(&FLEX_ROLES)).unwrap();
+    assert_eq!(
+        pipeline.canceller_config(),
+        KalmanConfig {
+            mics: MICS,
+            partitions: 2,
+            drift: 0.99,
+        }
+    );
+}
+
+/// The calls' refusals, each leaving the pipeline usable.
+#[test]
+fn calls_refuse_what_was_not_promised() {
+    let scene = echo_scene(2048);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let spec = signals::spec(&FLEX_ROLES);
+    let fb = spec.frame_bytes();
+    let block = |first: u64, from: usize| {
+        InputBlock::new(spec, first, &bytes[from * fb..(from + 320) * fb]).unwrap()
+    };
+    let gap = |at: u64, frames| Gap {
+        at_frame: at,
+        frames,
+        cause: LossCause::Overrun,
+    };
+    let mut pipeline = pipeline(RETAIN, &FLEX_ROLES);
+    let mut said = Vec::new();
+
+    assert_eq!(
+        pipeline.block(&block(0, 0), &mut |s| said.push(s)),
+        Err(PipelineError::NoEpoch)
+    );
+    assert_eq!(
+        pipeline.gap(&gap(0, None), &mut |s| said.push(s)),
+        Err(PipelineError::NoEpoch)
+    );
+    assert_eq!(
+        pipeline.not_taken(Span::new(0, 320).unwrap(), &mut |s| said.push(s)),
+        Err(PipelineError::NoEpoch)
+    );
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    pipeline.block(&block(0, 0), &mut |s| said.push(s)).unwrap();
+
+    let other_roles = [
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::PlaybackReference,
+        ChannelRole::Beam { index: 1 },
+        ChannelRole::Microphone { index: 1 },
+        ChannelRole::Microphone { index: 2 },
+        ChannelRole::Microphone { index: 3 },
+    ];
+    let other_spec = signals::spec(&other_roles);
+    let other = InputBlock::new(other_spec, 320, &bytes[320 * fb..640 * fb]).unwrap();
+    assert_eq!(
+        pipeline.block(&other, &mut |s| said.push(s)),
+        Err(PipelineError::SpecDiffers)
+    );
+    assert_eq!(
+        pipeline.block(&block(640, 640), &mut |s| said.push(s)),
+        Err(PipelineError::NotContinuous {
+            expected: 320,
+            got: 640
+        })
+    );
+    assert_eq!(
+        pipeline.gap(&gap(321, None), &mut |s| said.push(s)),
+        Err(PipelineError::NotContinuous {
+            expected: 320,
+            got: 321
+        })
+    );
+    assert_eq!(
+        pipeline.gap(&gap(320, Some(0)), &mut |s| said.push(s)),
+        Err(PipelineError::NoFrames)
+    );
+    assert_eq!(
+        pipeline.not_taken(Span::new(320, 320).unwrap(), &mut |s| said.push(s)),
+        Err(PipelineError::NoFrames)
+    );
+    assert_eq!(
+        pipeline.gap(&gap(320, Some(u64::MAX)), &mut |s| said.push(s)),
+        Err(PipelineError::LossPastEnd)
+    );
+    assert_eq!(
+        pipeline.unbroken(StreamKey(99)),
+        Err(PipelineError::Clock(ClockError::UnknownStream {
+            stream: StreamKey(99)
+        }))
+    );
+    assert!(said.iter().all(|s| matches!(s, Said::Observation(_))));
+    // Still usable: the next block is taken.
+    pipeline
+        .block(&block(320, 320), &mut |s| said.push(s))
+        .unwrap();
+    assert_eq!(pipeline.captured_mics().held(), Span::new(0, 640).unwrap());
+}
+
+/// A gap or a loss before the first block: nothing is flushed, a
+/// discontinuity is still said, and the index expected next is set.
+#[test]
+fn a_gap_before_the_first_block_sets_the_index() {
+    let scene = echo_scene(2048);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let spec = signals::spec(&FLEX_ROLES);
+    let fb = spec.frame_bytes();
+    let mut pipeline = pipeline(RETAIN, &FLEX_ROLES);
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    pipeline
+        .not_taken(Span::new(100, 420).unwrap(), &mut |s| said.push(s))
+        .unwrap();
+    let [Said::Discontinuity(d)] = said[..] else {
+        panic!("one discontinuity: {said:?}");
+    };
+    assert!(d.body.cancelled_flushed.is_empty());
+    assert!(d.body.beams_flushed.is_empty());
+    assert_eq!(d.body.cause, Cause::NotTaken);
+    let at_100 = InputBlock::new(spec, 100, &bytes[..320 * fb]).unwrap();
+    assert_eq!(
+        pipeline.block(&at_100, &mut |_| {}),
+        Err(PipelineError::NotContinuous {
+            expected: 420,
+            got: 100
+        })
+    );
+    let at_420 = InputBlock::new(spec, 420, &bytes[..320 * fb]).unwrap();
+    pipeline.block(&at_420, &mut |_| {}).unwrap();
+    assert_eq!(
+        pipeline.captured_mics().held(),
+        Span::new(420, 740).unwrap()
+    );
+}

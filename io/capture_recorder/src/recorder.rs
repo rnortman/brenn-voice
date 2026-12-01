@@ -269,6 +269,13 @@ impl Recorder {
     /// The block's own `first_frame` is its index; `read_at` is the pair read
     /// after it.
     ///
+    /// `front_end_lost` says the capturing process's front end did not take
+    /// this block: every one of its frames, at its own indices of the capture
+    /// clock in the recording's epoch. The record then names the block as such
+    /// in the same item as its audio; it is not a loss of the record and moves
+    /// no position. A process with no front end passes `false`. A block the
+    /// recorder drops takes the flag with it.
+    ///
     /// # Panics
     ///
     /// If the block's rate, sample format or channel count is not the
@@ -279,6 +286,7 @@ impl Recorder {
         block: &InputBlock<'_>,
         backlog_frames: u32,
         read_at: ClockPair,
+        front_end_lost: bool,
         queued: &mut dyn FnMut(&BacklogGap),
     ) -> Offered {
         let spec = block.spec();
@@ -307,6 +315,7 @@ impl Recorder {
                 first_frame: block.first_frame(),
                 backlog_frames,
                 pcm: block.bytes().to_vec(),
+                front_end_lost,
             });
             match self.tx.try_send(item) {
                 Ok(()) => return Offered::Queued,

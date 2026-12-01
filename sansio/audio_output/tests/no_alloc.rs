@@ -2,48 +2,8 @@
 //! seam that takes short writes, underruns and drains is counted by a global
 //! allocator that counts the measuring thread's allocations.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
 use audio_output::{Drained, FramesOut, Play, PlayTurn, PlaybackFault, expand_mono_to_stereo};
-
-struct Counting;
-
-thread_local! {
-    static MEASURING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
-}
-
-fn count() {
-    // A thread being torn down has no thread-locals left; it is not measured.
-    let _ = MEASURING.try_with(|m| {
-        if m.get() {
-            ALLOCATIONS.with(|a| a.set(a.get() + 1));
-        }
-    });
-}
-
-// SAFETY: every call is passed to the system allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
+use counting_alloc::{Counting, allocations};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -93,19 +53,20 @@ fn a_whole_play_allocates_nothing() {
         drains: 0,
     };
 
-    MEASURING.with(|m| m.set(true));
-    expand_mono_to_stereo(&mono, &mut stereo);
-    let mut play = Play::new(&stereo, 2).unwrap();
-    while play.turn(&mut out).unwrap() != PlayTurn::Ended {}
-    let first_writes = out.writes;
-    let mut second = Play::new(&stereo[..2 * PERIOD], 2).unwrap();
-    second.turn(&mut out).unwrap();
-    second.stop(&mut out).unwrap();
-    MEASURING.with(|m| m.set(false));
+    let ((frames_taken, underruns, first_writes), allocated) = allocations(|| {
+        expand_mono_to_stereo(&mono, &mut stereo);
+        let mut play = Play::new(&stereo, 2).unwrap();
+        while play.turn(&mut out).unwrap() != PlayTurn::Ended {}
+        let first_writes = out.writes;
+        let mut second = Play::new(&stereo[..2 * PERIOD], 2).unwrap();
+        second.turn(&mut out).unwrap();
+        second.stop(&mut out).unwrap();
+        (play.frames_taken(), play.underruns(), first_writes)
+    });
 
-    assert_eq!(ALLOCATIONS.with(Cell::get), 0);
-    assert_eq!(play.frames_taken(), 1000 * PERIOD);
+    assert_eq!(allocated, 0);
+    assert_eq!(frames_taken, 1000 * PERIOD);
     assert_eq!(out.drains, 3);
-    assert_eq!(play.underruns(), (first_writes / 97) as u64);
-    assert!(play.underruns() > 0);
+    assert_eq!(underruns, (first_writes / 97) as u64);
+    assert!(underruns > 0);
 }

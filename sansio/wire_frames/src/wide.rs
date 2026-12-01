@@ -26,7 +26,7 @@ use crate::wire::{
 };
 
 /// The version of the capture schema a [`CaptureFrame::Describe`] states.
-pub const CAPTURE_SCHEMA_VERSION: u8 = 1;
+pub const CAPTURE_SCHEMA_VERSION: u8 = 2;
 
 /// The most postcard bytes one wide frame holds: `u16::MAX` less the 2-byte length
 /// prefix, so one framed frame is one frame-log record.
@@ -140,6 +140,16 @@ pub enum CaptureFrame {
         mono_us: u64,
         /// The source's or the destination's own error text.
         detail: String,
+    },
+    /// The capturing process's front end did not take the audio frame that follows:
+    /// `samples` frames from `first_sample_index`, indices of the capture clock in the
+    /// recording's epoch. The frames are in the record; this is not a loss of the
+    /// recording and moves no position.
+    FrontEndLoss {
+        /// The `first_sample_index` of the audio frame after it.
+        first_sample_index: u64,
+        /// The frames of that audio frame, all of them.
+        samples: u64,
     },
 }
 
@@ -460,7 +470,7 @@ mod tests {
 
     #[test]
     fn capture_bodies_golden_bytes() {
-        let cases: [(CaptureFrame, &[u8]); 4] = [
+        let cases: [(CaptureFrame, &[u8]); 5] = [
             (
                 CaptureFrame::Describe {
                     schema: CAPTURE_SCHEMA_VERSION,
@@ -468,9 +478,9 @@ mod tests {
                     period_frames: 320,
                     mono_us: 5,
                 },
-                // tag 64, Describe 0, schema 1, two names, period 320 = 0xC0 0x02, mono 5
+                // tag 64, Describe 0, schema 2, two names, period 320 = 0xC0 0x02, mono 5
                 &[
-                    0x40, 0x00, 0x01, 0x02, 0x01, b'a', 0x02, b'b', b'c', 0xC0, 0x02, 0x05,
+                    0x40, 0x00, 0x02, 0x02, 0x01, b'a', 0x02, b'b', b'c', 0xC0, 0x02, 0x05,
                 ],
             ),
             (
@@ -499,6 +509,13 @@ mod tests {
                     detail: String::new(),
                 },
                 &[0x40, 0x03, 0x03, 0x0B, 0x0C, 0x00],
+            ),
+            (
+                CaptureFrame::FrontEndLoss {
+                    first_sample_index: 320,
+                    samples: 13,
+                },
+                &[0x40, 0x04, 0xC0, 0x02, 0x0D],
             ),
         ];
         for (body, payload) in cases {
@@ -627,7 +644,7 @@ mod tests {
         );
         // Tag 64 with a nested tag no capture body has.
         assert_eq!(
-            decode_wide(&[0x02, 0x00, 0x40, 0x04]),
+            decode_wide(&[0x02, 0x00, 0x40, 0x05]),
             Err(DecodeError::PostcardError)
         );
     }

@@ -45,8 +45,8 @@ it is a step towards.
   excluded: one that meets the test's rules qualifies.
   - The constrained tier is the libraries that meet the working test, listed
     as the `members` of `//tools/tier:constrained`; today
-    `//sansio/audio_input`, `//sansio/audio_output` and
-    `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
+    `//sansio/audio_input`, `//sansio/audio_output`,
+    `//sansio/frame_retention` and `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
     `proc_macro_deps` and `link_deps`, nothing but members and the stage
     protocol crate, `@brenn_acoustics//brenn_stage`, and the gate fails at
     analysis otherwise. The check does not follow `data` or `compile_data`,
@@ -166,13 +166,20 @@ runs `cargo`.
 - Layout: a library's sources are listed by name in its `BUILD.bazel`; the
   gate's targets live under `tools/`; pinned native dependencies under
   `third_party/`. A package that holds a library names nothing that is a dev
-  dependency, so a dependant can load it.
+  dependency, so a dependant can load it. Every no-allocation test counts
+  with `//tools/counting_alloc`, a test-only library its binary declares its
+  global allocator.
 - A process lives at `process/<name>/` and is one public `rust_binary` named
   for its directory, with its sources listed by name; it carries no run-time
   library. Its unit tests are a test target with `crate = ":<name>"`, declared
   with `alsa_rust_test` when they open a PCM, and they open only `null`. A
   process is started with `bazel run //process/<name> -- <args>` or from
   `bazel-bin`.
+- A pipeline that more than one process runs is a package of its own,
+  `process/<name>_pipeline/`: one public `rust_library` named for its
+  directory, with its sources listed by name, that names nothing under `io/`;
+  its tests are test targets of that package, a no-allocation test in a binary
+  of its own among them.
 - A check that needs a real device is run by hand from the built binary and
   recorded outside the tree. No target in the tree needs a device, and none is
   tagged to be skipped.

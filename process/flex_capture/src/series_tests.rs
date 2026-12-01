@@ -243,7 +243,15 @@ fn record(stream: &mut Scripted<'_>, stop: &AtomicBool, bench: &Bench) -> (u8, V
         Ok(record) => {
             let mut levels = vec![ChannelLevel::default(); SIX.len()];
             let no_play: Option<&mut crate::play::Plays<'_, crate::scripted::FakeOut>> = None;
-            run::run(stream, &mut levels, stop, &mut lines, record, no_play)
+            run::run(
+                stream,
+                &mut levels,
+                stop,
+                &mut lines,
+                record,
+                no_play,
+                crate::scripted::no_front(),
+            )
         }
         Err(status) => status,
     };

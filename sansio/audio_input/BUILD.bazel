@@ -35,7 +35,10 @@ rust_test(
     size = "small",
     srcs = ["tests/no_alloc.rs"],
     edition = "2024",
-    deps = [":audio_input"],
+    deps = [
+        ":audio_input",
+        "//tools/counting_alloc",
+    ],
 )
 
 rustfmt_test(

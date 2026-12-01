@@ -1,0 +1,908 @@
+//! The front end's first pipeline: the capture's microphones and playback
+//! reference, an echo canceller, and fixed beams over the cancelled
+//! microphones.
+//!
+//! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation: it
+//! owns the frames it retains, in four rings, holds the canceller's and the
+//! beams' states, calls them in a fixed order, and gives every message it
+//! passes on its full address. It holds no decision: no threshold, timer or
+//! average. It reads no clock and finds no loss for itself, so the frames in
+//! its rings and the sequence of what it says are a function of the sequence
+//! of calls and their arguments.
+//!
+//! It is fed what a capture produces, an [`InputBlock`] at a time, with the
+//! capture's [`Gap`]s between, and the frames the capture delivered that its
+//! driver did not hand over, with [`Pipeline::not_taken`]. Everything is
+//! allocated in [`Pipeline::new`]; no later call allocates.
+//!
+//! # Clocks
+//!
+//! Three streams: the capture's, the cancelled microphones' and the beams'.
+//! Each is registered in a table of which clock each stream is on, and each
+//! stage call asks the table which clock its streams share before it is made.
+//! The pipeline holds, beside the table, one row per clock: its description,
+//! the identity of its current epoch once [`Pipeline::epoch_began`] has
+//! stated it, and the index of its latest break. Every index the pipeline
+//! takes or returns is a frame of the capture's clock in the stated epoch,
+//! and nothing of an earlier epoch is held once a new one is stated.
+
+use std::fmt;
+
+use audio_input::{
+    ChannelRole, ConvertError, Gap, InputBlock, LossCause, SampleFormat, StreamSpec,
+};
+use brenn_acoustics::array::LineArray;
+use brenn_acoustics::beam::{BeamError, FixedBeams};
+use brenn_acoustics::kalman_echo::{KalmanCanceller, KalmanConfig, KalmanError, Observation};
+use brenn_stage::{
+    Address, ClockError, ClockId, ClockSpec, EpochId, FrameSink, FrameSource, Message, MessageSink,
+    Span, StreamClocks, StreamKey, Timing,
+};
+use frame_retention::{Retention, RetentionError};
+
+/// A ring of the pipeline's: `f32` frames in storage the pipeline allocated.
+pub type Ring = Retention<f32, Box<[f32]>>;
+
+/// How a [`Pipeline`] is built.
+///
+/// The three streams are registered on `clock`, the capture's. The cancelled
+/// microphones and the beams are on it because the canceller and the beams
+/// keep their input's clock, epoch and indices; that is a fact about those
+/// two stages, and nothing else in the pipeline assumes the streams share a
+/// clock. `retain_frames`, each ring's capacity, is a length in frames of
+/// that clock and the only one here; `canceller_drift` is per block of the
+/// canceller's, and `array`'s spacing and `beam_angles` are the stages' own.
+#[derive(Clone, Copy, Debug)]
+pub struct Config<'a> {
+    /// The capture stream's key.
+    pub captured: StreamKey,
+    /// The cancelled microphones' key.
+    pub cancelled: StreamKey,
+    /// The beams' key.
+    pub beams: StreamKey,
+    /// The capture's clock.
+    pub clock: ClockSpec,
+    /// The canceller's partitions, as `KalmanConfig::partitions`.
+    pub canceller_partitions: usize,
+    /// The canceller's drift, as `KalmanConfig::drift`.
+    pub canceller_drift: f32,
+    /// The line of microphones the beams are steered on; its count is the
+    /// microphones the pipeline takes from the capture.
+    pub array: LineArray,
+    /// One beam per angle, in radians, in the beams' channel order.
+    pub beam_angles: &'a [f32],
+    /// Each ring's capacity, in frames of the capture's clock.
+    pub retain_frames: usize,
+}
+
+/// A body with its full address: stream, epoch of that stream's clock, and
+/// span in that epoch.
+// TODO(quality-addressed-envelope-local-to-one-pipeline): belongs in
+// `brenn_stage` beside `Message` and `Address`, taken by the depth meter and
+// the front end's lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Addressed<B> {
+    /// Where the body is about.
+    pub address: Address,
+    /// What is said.
+    pub body: B,
+}
+
+/// What the pipeline says, each under its full address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Said {
+    /// The canceller's, one per microphone per block it completes, addressed
+    /// to the stream the canceller stamps it with, the capture's, and the
+    /// block's span.
+    Observation(Addressed<Observation>),
+    /// A discontinuity stated to the stages, addressed to the capture's
+    /// stream: the lost frames, or the empty span at a break's index or at
+    /// the end of an epoch, in the epoch that ended.
+    Discontinuity(Addressed<Discontinuity>),
+}
+
+/// A discontinuity the stages were told of.
+///
+/// `frames` is a count of the capture's clock. The flushed spans are of the
+/// cancelled stream and of the beams, on that clock in the stated epoch, and
+/// lie before the discontinuity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Discontinuity {
+    /// Why the frames are missing.
+    pub cause: Cause,
+    /// `None`: a break of the capture's clock, or the end of its epoch.
+    /// `Some(n)`: a loss of `n` frames, of known length.
+    pub frames: Option<u64>,
+    /// What the canceller wrote when told.
+    pub cancelled_flushed: Span,
+    /// What the beams wrote when told.
+    pub beams_flushed: Span,
+}
+
+/// Why frames did not reach the stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// The capture lost them.
+    Capture(LossCause),
+    /// The capture delivered them and whatever drives the pipeline did not
+    /// hand them over.
+    NotTaken,
+    /// The capture clock's epoch ended: the frames after it count in
+    /// another epoch.
+    EpochEnded,
+}
+
+/// Why a [`Pipeline`] refused its configuration or a call.
+///
+/// Its indices are frames of the capture's clock in the stated epoch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PipelineError {
+    /// The stream's spec has no playback reference.
+    NoReference,
+    /// The stream's spec has no `Microphone { index }` for this index below
+    /// the array's count.
+    NoMicrophone { index: usize },
+    /// The stream's rate is not the clock's nominal rate.
+    RateDiffers { spec_hz: u32, clock_hz: u32 },
+    /// The table of clocks refused: two equal keys, or a stream not on it.
+    Clock(ClockError),
+    /// The canceller refused.
+    Kalman(KalmanError),
+    /// The beams refused.
+    Beam(BeamError),
+    /// `retain_frames` is not above the sum of the stages' lags, so no frame
+    /// fits.
+    RetentionTooShort { retain_frames: usize, lags: u64 },
+    /// `retain_frames` times a ring's channels does not fit in memory's
+    /// indices.
+    RetentionTooLarge { retain_frames: usize },
+    /// No epoch has been stated with [`Pipeline::epoch_began`].
+    NoEpoch,
+    /// A block's spec is not the one the pipeline was built for.
+    SpecDiffers,
+    /// A block, gap or loss does not start at the index expected next.
+    NotContinuous { expected: u64, got: u64 },
+    /// A loss of no frames.
+    NoFrames,
+    /// A loss that ends past `u64::MAX`.
+    LossPastEnd,
+    /// A ring refused.
+    Retention(RetentionError),
+    /// The conversion of a block refused.
+    Convert(ConvertError),
+    /// An earlier call failed part-way and the pipeline is unusable.
+    Unusable,
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoReference => f.write_str("the stream has no playback reference"),
+            Self::NoMicrophone { index } => write!(f, "the stream has no channel mic{index}"),
+            Self::RateDiffers { spec_hz, clock_hz } => write!(
+                f,
+                "the stream's rate is {spec_hz} Hz and its clock's nominal rate {clock_hz} Hz"
+            ),
+            Self::Clock(error) => error.fmt(f),
+            Self::Kalman(error) => write!(f, "the canceller: {error}"),
+            Self::Beam(error) => write!(f, "the beams: {error}"),
+            Self::RetentionTooShort {
+                retain_frames,
+                lags,
+            } => write!(
+                f,
+                "a retention of {retain_frames} frames is not above the stages' lags, {lags} frames"
+            ),
+            Self::RetentionTooLarge { retain_frames } => {
+                write!(f, "a retention of {retain_frames} frames is too large")
+            }
+            Self::NoEpoch => f.write_str("no epoch has been stated"),
+            Self::SpecDiffers => f.write_str("a block of another stream spec"),
+            Self::NotContinuous { expected, got } => {
+                write!(f, "frames from {got} where frame {expected} is next")
+            }
+            Self::NoFrames => f.write_str("a loss of no frames"),
+            Self::LossPastEnd => f.write_str("a loss that ends past the last index"),
+            Self::Retention(error) => write!(f, "a ring: {error}"),
+            Self::Convert(error) => write!(f, "the conversion: {error}"),
+            Self::Unusable => f.write_str("an earlier call failed and the pipeline is unusable"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
+impl From<ClockError> for PipelineError {
+    fn from(error: ClockError) -> Self {
+        Self::Clock(error)
+    }
+}
+
+impl From<KalmanError> for PipelineError {
+    fn from(error: KalmanError) -> Self {
+        Self::Kalman(error)
+    }
+}
+
+impl From<BeamError> for PipelineError {
+    fn from(error: BeamError) -> Self {
+        Self::Beam(error)
+    }
+}
+
+impl From<RetentionError> for PipelineError {
+    fn from(error: RetentionError) -> Self {
+        Self::Retention(error)
+    }
+}
+
+impl From<ConvertError> for PipelineError {
+    fn from(error: ConvertError) -> Self {
+        Self::Convert(error)
+    }
+}
+
+/// One clock the pipeline's streams are on: its description, its current
+/// epoch once stated, and the index of its latest break in that epoch.
+#[derive(Clone, Copy, Debug)]
+struct ClockRow {
+    spec: ClockSpec,
+    epoch: Option<EpochId>,
+    last_break: Option<u64>,
+}
+
+/// The streams the pipeline registers, and so the most clocks it holds rows
+/// for.
+const STREAMS: usize = 3;
+
+/// The echo canceller ahead of fixed beams, over a capture stream's
+/// microphones and playback reference. The [crate documentation](crate) says
+/// what it is and its clocks.
+///
+/// A refusal documented as made "before anything changes" leaves the
+/// pipeline as it was and usable. Any other error is a stage or a ring
+/// refusing in the middle of a call, which would be a defect in this code;
+/// it leaves the pipeline unusable, and every later call answers
+/// [`PipelineError::Unusable`], [`Pipeline::epoch_began`] included: nothing
+/// makes it usable again.
+#[derive(Debug)]
+pub struct Pipeline {
+    captured: StreamKey,
+    cancelled_key: StreamKey,
+    beams_key: StreamKey,
+    clocks: StreamClocks<STREAMS>,
+    rows: [Option<ClockRow>; STREAMS],
+    rate_hz: u32,
+    format: SampleFormat,
+    roles: Box<[ChannelRole]>,
+    /// The capture channel of each microphone of the array, in index order.
+    mic_channels: Box<[usize]>,
+    reference_channel: usize,
+    /// The configuration `canceller` was built from.
+    canceller_config: KalmanConfig,
+    canceller: KalmanCanceller,
+    beams: FixedBeams,
+    captured_mics: Ring,
+    captured_reference: Ring,
+    cancelled: Ring,
+    beams_ring: Ring,
+    /// The most frames of a block handed to the stages at once.
+    piece_frames: usize,
+    /// The capture index the next block, gap or loss starts at, once known.
+    expected: Option<u64>,
+    /// The next block restarts the rings at its first index.
+    restart_pending: bool,
+    usable: bool,
+}
+
+impl Pipeline {
+    /// A pipeline over the capture stream `spec`, nothing held, no epoch
+    /// stated.
+    ///
+    /// The stream's rate is taken only to refuse a spec whose rate is not
+    /// `config.clock`'s nominal rate; nothing here reads a clock. Roles are
+    /// taken by [`ChannelRole`], never by position: the reference and
+    /// `Microphone { index }` for each index below `config.array`'s count. A
+    /// channel with any other role is not read.
+    ///
+    /// Refuses, before anything is built: a rate not the clock's
+    /// ([`PipelineError::RateDiffers`]); a spec without a playback reference
+    /// or without one of the microphones; two equal keys among the three
+    /// ([`ClockError::StreamRegistered`]); a canceller or beam configuration
+    /// its stage refuses; and a `retain_frames` not above the sum of the two
+    /// stages' lags. A block of any length is taken later.
+    pub fn new(config: Config<'_>, spec: StreamSpec<'_>) -> Result<Pipeline, PipelineError> {
+        let clock_hz = config.clock.nominal_hz.get();
+        if spec.rate_hz() != clock_hz {
+            return Err(PipelineError::RateDiffers {
+                spec_hz: spec.rate_hz(),
+                clock_hz,
+            });
+        }
+        let roles = spec.roles();
+        let reference_channel = roles
+            .iter()
+            .position(|r| *r == ChannelRole::PlaybackReference)
+            .ok_or(PipelineError::NoReference)?;
+        let mics = config.array.mics();
+        let mut mic_channels = Vec::with_capacity(mics);
+        for index in 0..mics {
+            let role = u8::try_from(index)
+                .ok()
+                .map(|index| ChannelRole::Microphone { index });
+            let channel = roles
+                .iter()
+                .position(|r| Some(*r) == role)
+                .ok_or(PipelineError::NoMicrophone { index })?;
+            mic_channels.push(channel);
+        }
+
+        let mut clocks = StreamClocks::new();
+        clocks.register(config.captured, config.clock)?;
+        clocks.register(config.cancelled, config.clock)?;
+        clocks.register(config.beams, config.clock)?;
+        let mut rows = [None; STREAMS];
+        for key in [config.captured, config.cancelled, config.beams] {
+            let spec = clocks.shared(&[key])?;
+            if !rows
+                .iter()
+                .flatten()
+                .any(|r: &ClockRow| r.spec.id == spec.id)
+            {
+                let free = rows
+                    .iter_mut()
+                    .find(|r| r.is_none())
+                    .expect("one row per stream at most");
+                *free = Some(ClockRow {
+                    spec,
+                    epoch: None,
+                    last_break: None,
+                });
+            }
+        }
+
+        let canceller_config = KalmanConfig {
+            mics,
+            partitions: config.canceller_partitions,
+            drift: config.canceller_drift,
+        };
+        let canceller = KalmanCanceller::new(canceller_config)?;
+        let beams = FixedBeams::new(config.array, config.beam_angles)?;
+        let lags = canceller.timing().lag + beams.timing().lag;
+        let retain_frames = config.retain_frames;
+        if retain_frames as u64 <= lags {
+            return Err(PipelineError::RetentionTooShort {
+                retain_frames,
+                lags,
+            });
+        }
+        let ring = |stream: StreamKey, channels: usize| -> Result<Ring, PipelineError> {
+            let len = retain_frames
+                .checked_mul(channels)
+                .ok_or(PipelineError::RetentionTooLarge { retain_frames })?;
+            Ok(Retention::new(
+                stream,
+                channels,
+                vec![0.0; len].into_boxed_slice(),
+                0,
+            )?)
+        };
+        Ok(Pipeline {
+            captured: config.captured,
+            cancelled_key: config.cancelled,
+            beams_key: config.beams,
+            clocks,
+            rows,
+            rate_hz: spec.rate_hz(),
+            format: spec.format(),
+            roles: roles.into(),
+            captured_mics: ring(config.captured, mics)?,
+            captured_reference: ring(config.captured, 1)?,
+            cancelled: ring(config.cancelled, mics)?,
+            beams_ring: ring(config.beams, beams.beams())?,
+            mic_channels: mic_channels.into_boxed_slice(),
+            reference_channel,
+            canceller_config,
+            canceller,
+            beams,
+            piece_frames: retain_frames - lags as usize,
+            expected: None,
+            restart_pending: true,
+            usable: true,
+        })
+    }
+
+    /// States the epoch of the capture's clock.
+    ///
+    /// The first call sets it, and a call with the identity already stated
+    /// does nothing. A call with another identity, once the old epoch has had
+    /// a block, gap or loss, tells each stage of a discontinuity, in the
+    /// fixed order, writes what they flush, and says one
+    /// [`Said::Discontinuity`] of cause [`Cause::EpochEnded`] under the
+    /// capture's key, the old epoch and the empty span at the index expected
+    /// next; an epoch that had none leaves the stages nothing to flush and
+    /// says nothing. Either way it then restarts all four rings so that
+    /// nothing of the old epoch is held, and forgets the index expected next
+    /// and the clock's latest break. The stages' learned state is kept across
+    /// it: a filter learned in one epoch is a valid prior in another.
+    pub fn epoch_began(
+        &mut self,
+        epoch: EpochId,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let id = self.clocks.shared(&[self.captured])?.id;
+        let row = self.row(id);
+        match row.epoch {
+            None => {
+                self.row_mut(id).epoch = Some(epoch);
+                Ok(())
+            }
+            Some(stated) if stated == epoch => Ok(()),
+            Some(ended) => {
+                self.usable = false;
+                if let Some(at) = self.expected {
+                    let (cancelled_flushed, beams_flushed) = self.flush()?;
+                    said.emit(Said::Discontinuity(Addressed {
+                        address: Address {
+                            stream: self.captured,
+                            epoch: ended,
+                            span: Span::new(at, at).expect("an empty span"),
+                        },
+                        body: Discontinuity {
+                            cause: Cause::EpochEnded,
+                            frames: None,
+                            cancelled_flushed,
+                            beams_flushed,
+                        },
+                    }));
+                }
+                for ring in self.rings_mut() {
+                    ring.restart(0);
+                }
+                let row = self.row_mut(id);
+                row.epoch = Some(epoch);
+                row.last_break = None;
+                self.expected = None;
+                self.restart_pending = true;
+                self.usable = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes one block of the capture stream: converts its microphones and
+    /// reference into the captured rings, hands them to the canceller and
+    /// what the canceller writes to the beams. Each observation leaves
+    /// through `said` as [`Said::Observation`], under the capture's key, the
+    /// stated epoch and the block's span of the canceller.
+    ///
+    /// The block's index is of the capture's clock in the stated epoch.
+    /// Blocks follow one another with nothing unstated between: a block that
+    /// does not start where the last block, gap or loss left off is refused,
+    /// not coerced into a discontinuity. A block holds no break and no loss.
+    /// A block of any length is taken, cut from its start into pieces of at
+    /// most `retain_frames` less the two stages' lags; the stages' output is
+    /// the same for any cut, so the cut changes no frame and no message, and
+    /// a block longer than a piece leaves only its tail in the rings. The
+    /// first block since construction, a new epoch or a loss of known length
+    /// restarts the rings at its first index. The table of clocks is asked
+    /// before each stage call.
+    ///
+    /// Refuses, before anything changes: a call before
+    /// [`Pipeline::epoch_began`], a block of another spec, and a block that
+    /// does not start at the index expected.
+    pub fn block(
+        &mut self,
+        block: &InputBlock<'_>,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        self.check_epoch()?;
+        let spec = block.spec();
+        if spec.rate_hz() != self.rate_hz
+            || spec.format() != self.format
+            || spec.roles() != &*self.roles
+        {
+            return Err(PipelineError::SpecDiffers);
+        }
+        let first = block.first_frame();
+        self.check_position(first)?;
+
+        self.usable = false;
+        if self.restart_pending {
+            for ring in self.rings_mut() {
+                ring.restart(first);
+            }
+            self.restart_pending = false;
+        }
+        let frames = block.frames();
+        let mut from = 0;
+        while from < frames {
+            let len = self.piece_frames.min(frames - from);
+            let piece = Span::from_len(first + from as u64, len as u64)
+                .expect("a piece of a block ends where the block does or before");
+            self.take(block, from, piece, said)?;
+            from += len;
+        }
+        self.expected = Some(block.end_frame());
+        self.usable = true;
+        Ok(())
+    }
+
+    /// States a gap the capture reported: `frames: None` is a break of the
+    /// capture's clock at `at_frame`, `Some(n)` a loss of `n` frames from it,
+    /// of known length.
+    ///
+    /// Each stage is told, in the fixed order, and what it flushes is written
+    /// at its own indices, before the discontinuity. At a break the rings are
+    /// untouched, the index expected next stays, and the clock's latest break
+    /// becomes `at_frame`. At a loss the rings restart at the index after it,
+    /// which becomes the index expected next: a loss empties what is held, a
+    /// break does not. One [`Said::Discontinuity`] follows, under the
+    /// capture's key, the stated epoch and the lost frames, or the empty span
+    /// at the break.
+    ///
+    /// Refuses, before anything changes: a call before
+    /// [`Pipeline::epoch_began`], a gap not at the index expected, a loss of
+    /// no frames and one ending past `u64::MAX`.
+    pub fn gap(
+        &mut self,
+        gap: &Gap,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), PipelineError> {
+        self.discontinuity(gap.at_frame, gap.frames, Cause::Capture(gap.cause), said)
+    }
+
+    /// States frames the capture delivered that whatever drives the pipeline
+    /// did not hand over: a loss of known length, `span`, of the capture's
+    /// indices in the stated epoch, with [`Cause::NotTaken`]. Otherwise as
+    /// [`Pipeline::gap`] for a loss.
+    pub fn not_taken(
+        &mut self,
+        span: Span,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), PipelineError> {
+        self.discontinuity(span.start(), Some(span.len()), Cause::NotTaken, said)
+    }
+
+    /// The captured microphones, one channel per microphone of the array in
+    /// index order, under the capture's key: frames of the capture's clock in
+    /// the stated epoch.
+    pub fn captured_mics(&self) -> &Ring {
+        &self.captured_mics
+    }
+
+    /// The captured playback reference, one channel, under the capture's key:
+    /// frames of the capture's clock in the stated epoch.
+    pub fn captured_reference(&self) -> &Ring {
+        &self.captured_reference
+    }
+
+    /// The cancelled microphones, one channel per microphone: frames of the
+    /// cancelled stream's clock in the stated epoch.
+    pub fn cancelled(&self) -> &Ring {
+        &self.cancelled
+    }
+
+    /// The beams, one channel per angle: frames of the beams' clock in the
+    /// stated epoch.
+    pub fn beams(&self) -> &Ring {
+        &self.beams_ring
+    }
+
+    /// The part of `stream`'s held frames at or after its clock's latest
+    /// break: the frames a stage may be handed as one span. Only the latest
+    /// break is kept, so frames held before it are not offered. A span of
+    /// the stream's clock in the stated epoch.
+    ///
+    /// Refuses a stream that is not one of the pipeline's three.
+    pub fn unbroken(&self, stream: StreamKey) -> Result<Span, PipelineError> {
+        let clock = self.clocks.shared(&[stream])?;
+        let held = if stream == self.captured {
+            self.captured_mics.held()
+        } else if stream == self.cancelled_key {
+            self.cancelled.held()
+        } else {
+            self.beams_ring.held()
+        };
+        let from = self.row(clock.id).last_break.unwrap_or(0);
+        let start = held.start().max(from).min(held.end());
+        Ok(Span::new(start, held.end()).expect("the start is at or before the end"))
+    }
+
+    /// The configuration the canceller was built from: one channel per
+    /// microphone of the array, the partitions and the drift as configured.
+    /// No frame, index or clock reading passes through it.
+    pub fn canceller_config(&self) -> KalmanConfig {
+        self.canceller_config
+    }
+
+    /// The canceller's lag and context, in frames of the capture's clock.
+    pub fn canceller_timing(&self) -> Timing {
+        self.canceller.timing()
+    }
+
+    /// The beams' lag and context, in frames of the capture's clock.
+    pub fn beams_timing(&self) -> Timing {
+        self.beams.timing()
+    }
+
+    /// Converts `piece` of `block`, starting `from` frames into it, into the
+    /// captured rings and runs the stages over it.
+    fn take(
+        &mut self,
+        block: &InputBlock<'_>,
+        from: usize,
+        piece: Span,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), PipelineError> {
+        for (ring_channel, &channel) in self.mic_channels.iter().enumerate() {
+            convert(
+                block,
+                channel,
+                from,
+                piece,
+                &mut self.captured_mics,
+                ring_channel,
+            )?;
+        }
+        convert(
+            block,
+            self.reference_channel,
+            from,
+            piece,
+            &mut self.captured_reference,
+            0,
+        )?;
+        self.captured_mics.wrote(piece)?;
+        self.captured_reference.wrote(piece)?;
+
+        let clock = self.clocks.shared(&[self.captured, self.cancelled_key])?;
+        let epoch = self.row(clock.id).epoch.ok_or(PipelineError::NoEpoch)?;
+        // TODO(front-end-zero-run-costs-cancellation): a run of frames zero in
+        // every channel reaches the canceller as audio.
+        // TODO(front-end-mic-level-step-costs-cancellation): a step in the
+        // microphones' level at a constant reference costs a re-convergence.
+        let written = self.canceller.process(
+            &self.captured_reference,
+            &self.captured_mics,
+            piece,
+            &mut self.cancelled,
+            &mut |m: Message<Observation>| {
+                said.emit(Said::Observation(Addressed {
+                    address: Address {
+                        stream: m.stream,
+                        epoch,
+                        span: m.span,
+                    },
+                    body: m.body,
+                }))
+            },
+        )?;
+        self.cancelled.wrote(written)?;
+        if !written.is_empty() {
+            self.clocks.shared(&[self.cancelled_key, self.beams_key])?;
+            let beams = self
+                .beams
+                .process(&self.cancelled, written, &mut self.beams_ring)?;
+            self.beams_ring.wrote(beams)?;
+        }
+        Ok(())
+    }
+
+    /// Tells both stages of a discontinuity, in the fixed order, and writes
+    /// what they flush: the canceller's tail, the beams over it, the beams'
+    /// tail. Returns the cancelled span and the beams' span flushed.
+    fn flush(&mut self) -> Result<(Span, Span), PipelineError> {
+        self.clocks.shared(&[self.captured, self.cancelled_key])?;
+        let cancelled = self.canceller.lost(&mut self.cancelled)?;
+        self.cancelled.wrote(cancelled)?;
+        self.clocks.shared(&[self.cancelled_key, self.beams_key])?;
+        let over = if cancelled.is_empty() {
+            None
+        } else {
+            let over = self
+                .beams
+                .process(&self.cancelled, cancelled, &mut self.beams_ring)?;
+            self.beams_ring.wrote(over)?;
+            Some(over)
+        };
+        let tail = self.beams.lost(&mut self.beams_ring)?;
+        self.beams_ring.wrote(tail)?;
+        let beams = match over {
+            Some(over) => Span::new(over.start(), tail.end())
+                .expect("the beams' tail follows what they wrote over the flush"),
+            None => tail,
+        };
+        Ok((cancelled, beams))
+    }
+
+    fn discontinuity(
+        &mut self,
+        at: u64,
+        frames: Option<u64>,
+        cause: Cause,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let epoch = self.check_epoch()?;
+        self.check_position(at)?;
+        let lost = match frames {
+            Some(0) => return Err(PipelineError::NoFrames),
+            Some(n) => Some(Span::from_len(at, n).ok_or(PipelineError::LossPastEnd)?),
+            None => None,
+        };
+
+        self.usable = false;
+        let (cancelled_flushed, beams_flushed) = self.flush()?;
+        let clock = self.clocks.shared(&[self.captured])?.id;
+        match lost {
+            None => {
+                self.row_mut(clock).last_break = Some(at);
+                self.expected = Some(at);
+            }
+            Some(lost) => {
+                for ring in self.rings_mut() {
+                    ring.restart(lost.end());
+                }
+                self.restart_pending = false;
+                self.expected = Some(lost.end());
+            }
+        }
+        said.emit(Said::Discontinuity(Addressed {
+            address: Address {
+                stream: self.captured,
+                epoch,
+                span: lost.unwrap_or(Span::new(at, at).expect("an empty span")),
+            },
+            body: Discontinuity {
+                cause,
+                frames,
+                cancelled_flushed,
+                beams_flushed,
+            },
+        }));
+        self.usable = true;
+        Ok(())
+    }
+
+    fn check_usable(&self) -> Result<(), PipelineError> {
+        if self.usable {
+            Ok(())
+        } else {
+            Err(PipelineError::Unusable)
+        }
+    }
+
+    /// The capture clock's stated epoch.
+    fn check_epoch(&self) -> Result<EpochId, PipelineError> {
+        let id = self.clocks.shared(&[self.captured])?.id;
+        self.row(id).epoch.ok_or(PipelineError::NoEpoch)
+    }
+
+    fn check_position(&self, at: u64) -> Result<(), PipelineError> {
+        match self.expected {
+            Some(expected) if expected != at => {
+                Err(PipelineError::NotContinuous { expected, got: at })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn rings_mut(&mut self) -> [&mut Ring; 4] {
+        [
+            &mut self.captured_mics,
+            &mut self.captured_reference,
+            &mut self.cancelled,
+            &mut self.beams_ring,
+        ]
+    }
+
+    fn row(&self, id: ClockId) -> &ClockRow {
+        self.rows
+            .iter()
+            .flatten()
+            .find(|r| r.spec.id == id)
+            .expect("every clock in the table has a row")
+    }
+
+    fn row_mut(&mut self, id: ClockId) -> &mut ClockRow {
+        self.rows
+            .iter_mut()
+            .flatten()
+            .find(|r| r.spec.id == id)
+            .expect("every clock in the table has a row")
+    }
+}
+
+/// Converts frames `from ..` of `block`'s `channel`, as many as `piece`
+/// holds, into channel `ring_channel` of `ring` at `piece`'s indices, through
+/// the ring's pieces: each sample read once and written once.
+fn convert(
+    block: &InputBlock<'_>,
+    channel: usize,
+    from: usize,
+    piece: Span,
+    ring: &mut Ring,
+    ring_channel: usize,
+) -> Result<(), ConvertError> {
+    let mut rest = piece;
+    let mut at = from;
+    while !rest.is_empty() {
+        let out = ring.chunk_mut(ring_channel, rest);
+        let len = out.len();
+        block.channel_to_f32(channel, at, out)?;
+        at += len;
+        rest = Span::new(rest.start() + len as u64, rest.end()).expect("a piece within the rest");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+
+    const ROLES: [ChannelRole; 3] = [
+        ChannelRole::PlaybackReference,
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::Microphone { index: 1 },
+    ];
+
+    /// No failure in the middle of a call is reachable through the public
+    /// interface, so the state one leaves is set here: every call refuses,
+    /// `epoch_began` with a new identity included, and nothing is said.
+    #[test]
+    fn an_unusable_pipeline_refuses_every_call() {
+        let spec = StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap();
+        let config = Config {
+            captured: StreamKey(1),
+            cancelled: StreamKey(2),
+            beams: StreamKey(3),
+            clock: ClockSpec {
+                id: ClockId(1),
+                nominal_hz: NonZeroU32::new(16_000).unwrap(),
+            },
+            canceller_partitions: 1,
+            canceller_drift: 0.99999,
+            array: LineArray::new(2, 1.0).unwrap(),
+            beam_angles: &[std::f32::consts::FRAC_PI_2],
+            retain_frames: 4_096,
+        };
+        let mut pipeline = Pipeline::new(config, spec).unwrap();
+        pipeline.epoch_began(EpochId(1), &mut |_| {}).unwrap();
+        pipeline.usable = false;
+
+        let bytes = vec![0; 320 * spec.frame_bytes()];
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let gap = Gap {
+            at_frame: 0,
+            frames: None,
+            cause: LossCause::Overrun,
+        };
+        let mut said = Vec::new();
+        assert_eq!(
+            pipeline.block(&block, &mut |s| said.push(s)),
+            Err(PipelineError::Unusable)
+        );
+        assert_eq!(
+            pipeline.gap(&gap, &mut |s| said.push(s)),
+            Err(PipelineError::Unusable)
+        );
+        assert_eq!(
+            pipeline.not_taken(Span::new(0, 320).unwrap(), &mut |s| said.push(s)),
+            Err(PipelineError::Unusable)
+        );
+        assert_eq!(
+            pipeline.epoch_began(EpochId(2), &mut |s| said.push(s)),
+            Err(PipelineError::Unusable)
+        );
+        assert_eq!(
+            pipeline.block(&block, &mut |s| said.push(s)),
+            Err(PipelineError::Unusable)
+        );
+        assert!(said.is_empty());
+    }
+}

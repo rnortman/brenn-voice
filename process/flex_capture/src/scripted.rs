@@ -29,7 +29,8 @@ use wav_frames::WavFrames;
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
-use crate::cli::{Args, RecordArgs};
+use crate::cli::{Args, FrontArgs, RecordArgs};
+use crate::front::{Front, FrontEnd};
 use crate::play::Loaded;
 use crate::recording;
 use crate::run::{Record, Stream};
@@ -104,16 +105,105 @@ pub fn act(f: impl FnMut() + 'static) -> Turn {
     Turn::Act(Box::new(f))
 }
 
+/// A stream the front end can run on: the reference and two microphones.
+pub const FRONT_ROLES: [ChannelRole; 3] = [
+    ChannelRole::PlaybackReference,
+    ChannelRole::Microphone { index: 0 },
+    ChannelRole::Microphone { index: 1 },
+];
+
+/// The cancelled microphones' and the beams' keys of [`front`].
+pub const CANCELLED_KEY: u32 = 8;
+pub const BEAMS_KEY: u32 = 9;
+
+/// The front end over a [`scripted`] stream of [`FRONT_ROLES`] at [`RATE`],
+/// in the epoch [`EPOCH_ID`]: two microphones, one partition, one beam, a
+/// retention of 1000 frames, a queue of `queue_blocks`, `detail`'s lines on
+/// `lines`, its figures over the process's level interval.
+pub fn front(
+    queue_blocks: usize,
+    detail: front_end_lines::Detail,
+    lines: SharedBuf,
+) -> Front<FrontEnd<SharedBuf>> {
+    let front = FrontArgs {
+        cancelled_stream_key: CANCELLED_KEY,
+        beams_stream_key: BEAMS_KEY,
+        canceller_partitions: 1,
+        canceller_drift: 0.99,
+        array_mics: 2,
+        array_spacing_frames: 1.0,
+        beam_angles_deg: vec![90.0],
+        retain_frames: 1000,
+        queue_blocks,
+        lines: detail,
+        lines_out: "scripted.jsonl".to_owned(),
+    };
+    let args = Args {
+        card: "scripted".to_owned(),
+        rate_hz: RATE,
+        format: SampleFormat::S16Le,
+        roles: FRONT_ROLES.to_vec(),
+        op_all: None,
+        record: RecordArgs {
+            dir: MEM_DIR.to_owned(),
+            limits: unreached(),
+            pod_id: POD_ID.to_owned(),
+            build_commit: COMMIT.to_owned(),
+            stream_key: STREAM_KEY,
+            clock_id: CLOCK_ID,
+        },
+        play: None,
+        front: Some(front.clone()),
+    };
+    let built = crate::front::build(&args, &front).expect("the scripted front end builds");
+    Front::new(
+        built,
+        brenn_stage::EpochId(EPOCH_ID),
+        u64::from(RATE) * crate::run::LEVEL_INTERVAL_SECONDS,
+        event_lines::Lines::new("flex_capture", lines),
+    )
+}
+
+/// A capture with no front end behind it.
+pub fn no_front() -> Option<Front<FrontEnd<io::Sink>>> {
+    None
+}
+
+/// A writer over a buffer the test keeps a handle to: the front end's lines,
+/// written on the relay's thread and read by the test after the run.
+#[derive(Clone, Default)]
+pub struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl SharedBuf {
+    /// Everything written so far.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A stream that turns its script in order through a [`CaptureAccounting`]
 /// of the granted period, and sets `stop` once the script is spent. Every
 /// delivered byte is its index in the delivered stream modulo 251, so a
-/// block's bytes say which frames they are.
+/// block's bytes say which frames they are. `on_stop`, when set, is called
+/// once, when the stream is stopped.
 pub struct Scripted<'a> {
     accounting: CaptureAccounting<'static>,
     opened: Opened,
     pub start_fails: bool,
     pub stop_fails: bool,
     pub stopped: bool,
+    pub on_stop: Option<Box<dyn FnOnce()>>,
     script: VecDeque<Turn>,
     stop: &'a AtomicBool,
     buf: Vec<u8>,
@@ -143,6 +233,7 @@ pub fn scripted<'a>(
         start_fails: false,
         stop_fails: false,
         stopped: false,
+        on_stop: None,
         script: script.into_iter().collect(),
         stop,
         buf: Vec::new(),
@@ -293,6 +384,7 @@ pub fn recording_read_as(
             clock_id: CLOCK_ID,
         },
         play: None,
+        front: None,
     };
     let card = CardInfo {
         index: 0,
@@ -400,6 +492,9 @@ impl<'s> Stream<'s> for Scripted<'_> {
     }
     fn stop(&mut self) -> Result<(), CaptureError> {
         self.stopped = true;
+        if let Some(on_stop) = self.on_stop.take() {
+            on_stop();
+        }
         if self.stop_fails {
             return Err(CaptureError::Stream {
                 reason: "scripted: the stream would not stop".to_owned(),

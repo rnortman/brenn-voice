@@ -5,8 +5,8 @@
 //! ```
 //!
 //! Prints one JSON object on stdout, the log's summary: its header, hello,
-//! segments, losses and breaks, blocks, late runs, wall-clock steps, end and
-//! tail. Exit status 0 when the summary was printed, whatever the log's tail
+//! segments, losses and breaks, the blocks the capturing process's front end
+//! did not take, blocks, late runs, wall-clock steps, end and tail. Exit status 0 when the summary was printed, whatever the log's tail
 //! says; 1, with the reason on stderr and nothing on stdout, when the header is
 //! unreadable, the log has no hello, or a read or a write failed; 2 for a
 //! command line this does not understand.
@@ -135,6 +135,11 @@ mod tests {
 
     /// A two-channel capture of one period, ended as stopped, in a file.
     fn capture() -> (tempfile::TempDir, PathBuf) {
+        capture_with(false)
+    }
+
+    /// As [`capture`], its one block marked `front_end_lost` as given.
+    fn capture_with(front_end_lost: bool) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.framelog");
         let mut w = recording()
@@ -150,6 +155,7 @@ mod tests {
             first_frame: 0,
             backlog_frames: 0,
             pcm: vec![0; PERIOD * 4],
+            front_end_lost,
         })
         .unwrap();
         w.event(
@@ -188,6 +194,7 @@ mod tests {
             first_frame: at,
             backlog_frames: 0,
             pcm: vec![0; PERIOD * 4],
+            front_end_lost: false,
         };
         w.block(block(0)).unwrap();
         rec.roll(
@@ -253,6 +260,28 @@ mod tests {
                           "first_seen_wall_us": 1_794_000_000_000_000_u64},
                 "host_boot_id": "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0"
             })
+        );
+    }
+
+    #[test]
+    fn a_front_end_loss_is_printed_and_is_no_discontinuity() {
+        let (_dir, log) = capture_with(true);
+        let ran = summary(&[&log]);
+        assert_eq!(ran.code, 0);
+        assert!(ran.err.is_empty(), "{}", ran.err);
+        let s = json(&ran);
+        assert_eq!(s["tail"]["verdict"], "ended");
+        assert_eq!(s["capture"]["schema"], 2);
+        assert_eq!(
+            s["front_end_losses"],
+            serde_json::json!([{"at_frame": 0, "frames": PERIOD}])
+        );
+        assert_eq!(s["discontinuities"], serde_json::json!([]));
+        assert_eq!(s["frames_recorded"], PERIOD);
+        let (_dir, log) = capture();
+        assert_eq!(
+            json(&summary(&[&log]))["front_end_losses"],
+            serde_json::json!([])
         );
     }
 

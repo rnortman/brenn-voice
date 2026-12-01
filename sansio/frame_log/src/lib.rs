@@ -42,9 +42,9 @@ pub use header::{
 pub use log::{FrameLogError, FrameLogReader, LogItem, write_header, write_record};
 pub use stamp::HostMicros;
 pub use summary::{
-    CaptureSummary, Cause, ClockPair, Discontinuity, EndSummary, LateRun, OtherFrames,
-    SegmentSummary, ShortBlock, Summary, SummaryError, TailSummary, WALL_STEP_THRESHOLD_US,
-    WallStep, summarize,
+    CaptureSummary, Cause, ClockPair, Discontinuity, EndSummary, FrontEndLoss, LateRun,
+    OtherFrames, SegmentSummary, ShortBlock, Summary, SummaryError, TailSummary,
+    WALL_STEP_THRESHOLD_US, WallStep, summarize,
 };
 pub use walk::{
     AudioStep, CorruptReason, Description, Jump, JumpKind, Step, Tail, Verdict, Walk, walk,

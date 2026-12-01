@@ -57,10 +57,16 @@ pub const FLOOR_EXTRA_BYTES: u64 = 1 << 20;
 const QUEUE_SECONDS: u64 = 2;
 
 /// Periods the queue holds: two seconds of them at the granted nominal rate,
-/// at least one.
+/// at least two.
+///
+/// A block is queued only when nothing is pending before it. With one place,
+/// a gap left pending by a dropped block would fill that place on the next
+/// offer and the block would find it full, leaving a gap pending again: a
+/// writer that fell behind once would drop every later block. With two or
+/// more the pending gap is queued and the block after it is taken.
 pub fn queue_capacity(granted: &Granted) -> usize {
     let periods = QUEUE_SECONDS * u64::from(granted.rate_hz) / u64::from(granted.period_frames);
-    usize::try_from(periods).unwrap_or(usize::MAX).max(1)
+    usize::try_from(periods).unwrap_or(usize::MAX).max(2)
 }
 
 /// Free bytes under which the writer ends the log with `destination_full`:

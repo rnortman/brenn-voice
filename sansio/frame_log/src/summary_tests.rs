@@ -44,6 +44,7 @@ fn a_clean_six_channel_capture() {
     assert_eq!(json["end"]["reason"], "stopped");
     assert_eq!(json["segments"][0]["end"], "stream_end");
     assert_eq!(json["discontinuities"], serde_json::json!([]));
+    assert_eq!(json["front_end_losses"], serde_json::json!([]));
 }
 
 #[test]
@@ -314,6 +315,83 @@ fn torn_and_unterminated_tails_keep_what_precedes_them() {
     assert_eq!(s.frames_recorded, 320);
 }
 
+fn front_end_loss(first: u64, frames: u64) -> WideFrame {
+    WideFrame::Capture(CaptureFrame::FrontEndLoss {
+        first_sample_index: first,
+        samples: frames,
+    })
+}
+
+#[test]
+fn front_end_losses_are_listed_and_are_no_discontinuity() {
+    let mut cap = Cap::new(2, 16);
+    cap.lost_block(PERIOD);
+    cap.block(PERIOD, 0);
+    cap.lost_block(PERIOD);
+    cap.lost_block(100);
+    let written = cap.pcm.clone();
+    let log = cap.end(StreamEndReason::Stopped);
+
+    let mut read = Vec::new();
+    let mut order = Vec::new();
+    for step in walk(log.reader()) {
+        match step.unwrap() {
+            Step::FrontEndLoss {
+                first_frame,
+                frames,
+                ..
+            } => order.push(("front_end_loss", first_frame, frames)),
+            Step::Audio(a) => {
+                order.push(("audio", a.first_frame, a.frames));
+                read.extend(a.pcm);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(read, written);
+    assert_eq!(
+        order,
+        vec![
+            ("front_end_loss", 0, 320),
+            ("audio", 0, 320),
+            ("audio", 320, 320),
+            ("front_end_loss", 640, 320),
+            ("audio", 640, 320),
+            ("front_end_loss", 960, 100),
+            ("audio", 960, 100),
+        ]
+    );
+
+    let s = log.summary();
+    assert_eq!(s.tail.verdict, "ended");
+    assert!(s.discontinuities.is_empty(), "{:?}", s.discontinuities);
+    assert_eq!(s.frames_delivered, 1060);
+    assert_eq!(s.frames_recorded, 1060);
+    assert_eq!(s.blocks, Some(4));
+    let losses: Vec<_> = s
+        .front_end_losses
+        .iter()
+        .map(|l| (l.at_frame, l.frames))
+        .collect();
+    assert_eq!(losses, vec![(0, 320), (640, 320), (960, 100)]);
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(
+        json["front_end_losses"][1],
+        serde_json::json!({"at_frame": 640, "frames": 320})
+    );
+}
+
+#[test]
+fn a_schema_1_capture_is_still_read() {
+    let mut cap = Cap::with_schema(1, 16, 1);
+    cap.block(PERIOD, 0);
+    let s = cap.end(StreamEndReason::Stopped).summary();
+    assert_eq!(s.tail.verdict, "ended");
+    assert_eq!(s.capture.unwrap().schema, 1);
+    assert_eq!(s.frames_recorded, 320);
+    assert!(s.front_end_losses.is_empty());
+}
+
 fn corrupt_reason(build: impl FnOnce(&mut Log)) -> String {
     let mut log = Log::new();
     build(&mut log);
@@ -379,10 +457,56 @@ fn each_corrupt_reason() {
             }),
         ),
         (
-            "capture schema 2",
+            "capture schema 3",
+            Box::new(move |l| {
+                l.frame(0, described());
+                l.frame(0, describe(3, 1));
+            }),
+        ),
+        (
+            "capture schema 0",
+            Box::new(move |l| {
+                l.frame(0, described());
+                l.frame(0, describe(0, 1));
+            }),
+        ),
+        (
+            "front-end loss of 1 frames at 0 is followed by no audio frame",
             Box::new(move |l| {
                 l.frame(0, described());
                 l.frame(0, describe(2, 1));
+                l.frame(0, start(0, 0, 0));
+                l.frame(0, front_end_loss(0, 1));
+                l.frame(0, start(1, 0, 0));
+            }),
+        ),
+        (
+            "front-end loss of 1 frames at 0 is followed by audio of 1 frames at 1",
+            Box::new(move |l| {
+                l.frame(0, described());
+                l.frame(0, describe(2, 1));
+                l.frame(0, start(0, 0, 0));
+                l.frame(0, front_end_loss(0, 1));
+                l.frame(0, audio(0, 1, 0, vec![0; 2]));
+            }),
+        ),
+        (
+            "front-end loss of 2 frames at 0 is followed by audio of 1 frames at 0",
+            Box::new(move |l| {
+                l.frame(0, described());
+                l.frame(0, describe(2, 1));
+                l.frame(0, start(0, 0, 0));
+                l.frame(0, front_end_loss(0, 2));
+                l.frame(0, audio(0, 0, 0, vec![0; 2]));
+            }),
+        ),
+        (
+            "front-end loss of 1 frames at 0 is followed by no audio frame",
+            Box::new(move |l| {
+                l.frame(0, described());
+                l.frame(0, describe(2, 1));
+                l.frame(0, start(0, 0, 0));
+                l.frame(0, front_end_loss(0, 1));
             }),
         ),
         (

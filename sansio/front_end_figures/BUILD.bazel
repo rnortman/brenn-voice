@@ -1,0 +1,34 @@
+"""front_end_figures: figures over an interval from what the front end says.
+
+Two accumulators, each a value its caller owns: the canceller's depth from its
+observations, and the time spent per block. Sans-I/O: each reads no clock and
+allocates nothing after construction.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "front_end_figures",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "front_end_figures_test",
+    size = "small",
+    crate = ":front_end_figures",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":front_end_figures",
+        ":front_end_figures_test",
+    ],
+)

@@ -1,0 +1,79 @@
+"""aec_beams_pipeline: the front end's first pipeline. The capture's
+microphones and playback reference, retained in rings, an echo canceller over
+them, and fixed beams over the cancelled microphones; blocks, gaps and losses
+in, retained streams and addressed messages out.
+
+Glue, as a library: it owns the frames it retains, holds the stages' states,
+calls them in a fixed order and holds no decision. Every process that runs
+the pipeline depends on this target. It names nothing under io/, reads no
+clock, and allocates nothing after construction.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "aec_beams_pipeline",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/audio_input",
+        "//sansio/frame_retention",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "aec_beams_pipeline_test",
+    size = "small",
+    crate = ":aec_beams_pipeline",
+)
+
+rust_test(
+    name = "pipeline_test",
+    size = "medium",
+    srcs = [
+        "tests/pipeline.rs",
+        "tests/signals/mod.rs",
+    ],
+    crate_root = "tests/pipeline.rs",
+    edition = "2024",
+    deps = [
+        ":aec_beams_pipeline",
+        "//sansio/audio_input",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+# Its own binary: the counting global allocator would count the other tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = [
+        "tests/no_alloc.rs",
+        "tests/signals/mod.rs",
+    ],
+    crate_root = "tests/no_alloc.rs",
+    edition = "2024",
+    deps = [
+        ":aec_beams_pipeline",
+        "//sansio/audio_input",
+        "//tools/counting_alloc",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":aec_beams_pipeline",
+        ":aec_beams_pipeline_test",
+        ":no_alloc_test",
+        ":pipeline_test",
+    ],
+)

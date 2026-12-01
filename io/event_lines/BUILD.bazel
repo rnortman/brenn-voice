@@ -12,6 +12,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde",
         "@brenn_voice_crates//:serde_json",
     ],

@@ -18,13 +18,14 @@ use crate::header::{RECORD_ID_DIGITS, is_record_id};
 /// The longest record the container can hold.
 pub const MAX_RECORD_BYTES: u64 = (RECORD_HEADER_BYTES + MAX_PAYLOAD) as u64;
 
-/// The room a file keeps after an item: an item is at most three records (a
-/// block's `SegmentStart`, `Audio` and `Read`) and an end at most two
-/// (`SegmentEnd`, `End`).
+/// The room a file keeps after an item, which holds the largest item and the
+/// largest end together: an item is a block's `Audio` record and at most
+/// three short records (`SegmentStart`, `FrontEndLoss`, `Read`), and an end at
+/// most two records (`SegmentEnd`, `End`).
 pub const ROLL_RESERVE_BYTES: u64 = 5 * MAX_RECORD_BYTES;
 
 /// The least file size: a file's head (its header, hello and `Describe`, less
-/// than three records), an item and the reserve.
+/// than three records) and the reserve, which holds an item and its end.
 pub const MIN_FILE_BYTES: u64 = 8 * MAX_RECORD_BYTES;
 
 /// The file size and the budget of a series, both in bytes.
@@ -371,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_block_and_the_largest_end_fit_their_bounds() {
+    fn the_largest_block_and_the_largest_end_fit_the_reserve() {
         // 255 channels of 16 bits, as many whole frames as an audio frame holds.
         let channels = 255;
         let layout: Vec<String> = (0..channels).map(|i| format!("c{i}")).collect();
@@ -385,10 +386,10 @@ mod tests {
             first_frame: u64::MAX / 2,
             backlog_frames: u32::MAX,
             pcm: vec![0xff; pcm],
+            front_end_lost: true,
         })
         .unwrap();
         let block = w.bytes() - before;
-        assert!(block <= 3 * MAX_RECORD_BYTES, "{block}");
 
         let before = w.bytes();
         w.event(
@@ -402,7 +403,7 @@ mod tests {
         )
         .unwrap();
         let end = w.bytes() - before;
-        assert!(end <= 2 * MAX_RECORD_BYTES, "{end}");
+        assert!(block + end <= ROLL_RESERVE_BYTES, "{block} + {end}");
     }
 
     #[test]

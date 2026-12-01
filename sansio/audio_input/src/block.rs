@@ -318,6 +318,55 @@ impl<'a> InputBlock<'a> {
         );
         Ok(())
     }
+
+    /// Writes frames `from .. from + out.len()` of channel `channel` to `out`,
+    /// scaled as [`to_planar_f32`](Self::to_planar_f32) scales, to the bit.
+    ///
+    /// A channel not below the block's count and a range that ends past the
+    /// block are refused before anything is written. One strided pass over
+    /// the bytes of the range, no allocation.
+    ///
+    /// `from` and `out.len()` count frames of the block's clock from the
+    /// block's first frame; `from` is not a stream index. The output carries
+    /// no index: `out[i]` is frame `first_frame + from + i` of the block's
+    /// stream, on its clock, and placing it there is the caller's.
+    pub fn channel_to_f32(
+        &self,
+        channel: usize,
+        from: usize,
+        out: &mut [f32],
+    ) -> Result<(), ConvertError> {
+        let channels = self.spec.channels();
+        if channel >= channels {
+            return Err(ConvertError::NoChannel { channel, channels });
+        }
+        let frames = self.frames();
+        let len = out.len();
+        let to = match from.checked_add(len) {
+            Some(to) if to <= frames => to,
+            _ => return Err(ConvertError::Range { from, len, frames }),
+        };
+        let frame_bytes = self.spec.frame_bytes();
+        let rows = self.bytes[from * frame_bytes..to * frame_bytes].chunks_exact(frame_bytes);
+        let scale = (1.0 / self.spec.format.full_scale()) as f32;
+        match self.spec.format {
+            SampleFormat::S16Le => {
+                let at = 2 * channel;
+                for (o, row) in out.iter_mut().zip(rows) {
+                    let v = i32::from(i16::from_le_bytes([row[at], row[at + 1]]));
+                    *o = v as f32 * scale;
+                }
+            }
+            SampleFormat::S32Le => {
+                let at = 4 * channel;
+                for (o, row) in out.iter_mut().zip(rows) {
+                    let v = i32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
+                    *o = v as f32 * scale;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Calls `f(frame, channel, sample)` for every sample of `bytes`, in memory
@@ -367,7 +416,11 @@ impl fmt::Display for BlockError {
 
 impl std::error::Error for BlockError {}
 
-/// Why output buffers were refused by [`InputBlock::to_planar_f32`].
+/// Why output buffers were refused by [`InputBlock::to_planar_f32`] or
+/// [`InputBlock::channel_to_f32`].
+///
+/// Its frame counts are of the block's clock; `Range::from` is counted from
+/// the block's first frame and is not a stream index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvertError {
     /// The number of output slices is not the block's channel count.
@@ -377,6 +430,14 @@ pub enum ConvertError {
         channel: usize,
         expected: usize,
         got: usize,
+    },
+    /// The channel asked for is not below the block's count.
+    NoChannel { channel: usize, channels: usize },
+    /// `len` frames from frame `from` of the block end past its `frames`.
+    Range {
+        from: usize,
+        len: usize,
+        frames: usize,
     },
 }
 
@@ -393,6 +454,13 @@ impl fmt::Display for ConvertError {
             } => write!(
                 f,
                 "output channel {channel} holds {got} frames for a block of {expected}"
+            ),
+            Self::NoChannel { channel, channels } => {
+                write!(f, "channel {channel} of a block of {channels} channels")
+            }
+            Self::Range { from, len, frames } => write!(
+                f,
+                "{len} frames from frame {from} end past a block of {frames}"
             ),
         }
     }
@@ -648,6 +716,93 @@ mod tests {
         assert_eq!(a, [7.0; 2]);
         assert_eq!(b, [7.0; 2]);
         assert_eq!(short, [7.0]);
+    }
+
+    /// Each channel of `block` converted whole by `to_planar_f32`.
+    fn planes(block: &InputBlock<'_>) -> Vec<Vec<f32>> {
+        let mut planes = vec![vec![0.0f32; block.frames()]; block.spec().channels()];
+        let mut out: Vec<&mut [f32]> = planes.iter_mut().map(|p| &mut p[..]).collect();
+        block.to_planar_f32(&mut out).unwrap();
+        planes
+    }
+
+    #[test]
+    fn one_channel_over_a_range_is_to_planar_f32s_channel_in_s16_and_s32() {
+        let frames = 7;
+        let s16_bytes = s16(&(0..frames * SIX.len())
+            .map(|i| (i as i16).wrapping_mul(4099))
+            .chain([i16::MIN, i16::MAX].into_iter().cycle().take(SIX.len()))
+            .collect::<Vec<_>>());
+        let s32_bytes = s32(&(0..frames * TWO.len())
+            .map(|i| (i as i32).wrapping_mul(0x2468_ACE1))
+            .chain([i32::MIN, i32::MAX])
+            .collect::<Vec<_>>());
+        let s16_spec = StreamSpec::new(16000, SampleFormat::S16Le, &SIX).unwrap();
+        let s32_spec = StreamSpec::new(16000, SampleFormat::S32Le, &TWO).unwrap();
+        for block in [
+            InputBlock::new(s16_spec, 40, &s16_bytes).unwrap(),
+            InputBlock::new(s32_spec, 40, &s32_bytes).unwrap(),
+        ] {
+            let whole = planes(&block);
+            let n = block.frames();
+            for (channel, plane) in whole.iter().enumerate() {
+                let mut out = vec![9.0f32; n];
+                block.channel_to_f32(channel, 0, &mut out).unwrap();
+                let bits = |p: &[f32]| p.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&out), bits(plane), "channel {channel}");
+                for from in 0..=n {
+                    for len in 0..=n - from {
+                        let mut out = vec![9.0f32; len];
+                        block.channel_to_f32(channel, from, &mut out).unwrap();
+                        assert_eq!(out[..], plane[from..from + len], "{channel} {from} {len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_channel_refuses_a_channel_and_a_range_and_writes_nothing() {
+        let spec = StreamSpec::new(16000, SampleFormat::S16Le, &TWO).unwrap();
+        let bytes = s16(&[100, 200, 300, 400, 500, 600]);
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        let mut out = [7.0f32; 2];
+        assert_eq!(
+            block.channel_to_f32(2, 0, &mut out),
+            Err(ConvertError::NoChannel {
+                channel: 2,
+                channels: 2
+            })
+        );
+        assert_eq!(
+            block.channel_to_f32(1, 2, &mut out),
+            Err(ConvertError::Range {
+                from: 2,
+                len: 2,
+                frames: 3
+            })
+        );
+        assert_eq!(
+            block.channel_to_f32(0, usize::MAX, &mut out),
+            Err(ConvertError::Range {
+                from: usize::MAX,
+                len: 2,
+                frames: 3
+            })
+        );
+        assert_eq!(out, [7.0; 2]);
+        block.channel_to_f32(1, 1, &mut out).unwrap();
+        let s = 1.0 / 32768.0;
+        assert_eq!(out, [400.0 * s, 600.0 * s]);
+        assert!(
+            !ConvertError::Range {
+                from: 2,
+                len: 2,
+                frames: 3
+            }
+            .to_string()
+            .is_empty()
+        );
     }
 
     #[test]

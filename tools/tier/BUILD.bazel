@@ -18,6 +18,7 @@ load(":planted_test.bzl", "planted_dependency_test")
 MEMBERS = [
     "//sansio/audio_input",
     "//sansio/audio_output",
+    "//sansio/frame_retention",
     "//sansio/xvf3800_ctrl",
 ]
 

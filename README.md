@@ -21,14 +21,24 @@ them together on a particular platform.
 
 ## Status
 
-Twenty-two libraries and three processes:
+Twenty-seven libraries and three processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
   and says what each channel is and where in the stream the block starts;
   lost samples are reported as gaps beside the blocks. It also counts a
   capture stream's position, gaps, late blocks and stalls, converts blocks to
-  planar `f32`, and reads each channel's level.
+  planar `f32`, whole or one channel over a range, and reads each channel's
+  level.
+- `//sansio/frame_retention`, a sans-I/O library: a ring of one stream's
+  frames in storage its caller supplies, read and written through
+  brenn-acoustics' stage protocol. Handing out room ends the holding of the
+  frames it overwrites, so what it says it holds is always true; at a loss or
+  a new epoch its owner restarts it.
+- `//sansio/front_end_figures`, a sans-I/O library: figures over an interval
+  from what the front end says: the echo canceller's depth per microphone
+  from its observations, the blocks it adapted on apart from those it held
+  on, and the time spent per block with the slowest.
 - `//sansio/audio_output`, a sans-I/O library: the seam frames are written
   through to a device, which never waits; one channel put on both of a
   frame; and one play of frames the caller holds, turned one call to the seam
@@ -100,6 +110,11 @@ Twenty-two libraries and three processes:
   event lines.
 - `//io/playback_lines`, an I/O library: the plays of a file through a
   playback stream as event lines, each placed by the capture's position.
+- `//io/front_end_lines`, an I/O library: what a front end did as event
+  lines: its configuration, the canceller's observations, depth and time
+  over intervals, each discontinuity the stages were told of with what they
+  flushed, and how it ended. Every line about frames carries stream, epoch
+  and span.
 - `//io/pcm_lines`, an I/O library: the grant of a stream of either
   direction, as `capture_started` and `playback_started` both carry it.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
@@ -112,6 +127,12 @@ Twenty-two libraries and three processes:
   a roll costs measured gaps in the log and never a held-up capture; it ends
   the log itself when the destination runs low, a write fails, or a roll or a
   deletion fails. A directory is held by one recorder at a time.
+- `//io/block_relay`, an I/O library: hands a capture's blocks and gaps to a
+  consumer on a thread of its own and never waits for it. A block the bounded
+  queue cannot take, or that would overtake an event still waiting, is not
+  taken, and the consumer is handed a loss of exactly its frames in its place;
+  a consumer that fails or never returns ends the relay and is reported, and
+  the capture goes on.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
@@ -127,7 +148,21 @@ Twenty-two libraries and three processes:
   it mints a new epoch identity at each start and reads the host's boot
   identity, and every header states all four. Given a WAV file, it plays it through the card it
   captures from, once or at stated times, and reports each play as event
-  lines. Its account
+  lines. Given the front-end flags, all eleven or none, it runs
+  `//process/aec_beams_pipeline` behind the capture through
+  `//io/block_relay`, on a thread of its own that the capture never waits
+  for: `--cancelled-stream-key` and `--beams-stream-key`,
+  `--canceller-partitions` and `--canceller-drift`, `--array-mics` and
+  `--array-spacing-frames`, `--beam-angles-deg`, `--retain-frames`,
+  `--front-end-queue-blocks` (at least 2), `--front-end-lines summary|messages` and
+  `--front-end-lines-out`. A block the front end did not take is recorded
+  with a front-end loss beside its audio. `front_end_started`,
+  `front_end_failed` and `front_end_stopped` go to stdout with the capture's
+  lines; `front_end_depth`, `front_end_discontinuity`, `front_end_time` and,
+  with `messages`, a `front_end_observation` per microphone per block go to
+  the file `--front-end-lines-out` names, appended to. A front end that fails
+  or stalls leaves the capture and its record running and makes the exit
+  status 1. Its account
   must be able to open the Flex's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
 - `//process/frame_log_summary`, a process: prints what one frame log holds
@@ -141,11 +176,19 @@ Twenty-two libraries and three processes:
   channel scored, so the lines together give the full address of what was
   scored; a recording whose header states no `timebase` is refused. It embeds
   the three openWakeWord graphs.
+- `//process/aec_beams_pipeline`, glue as a library: the front end's first
+  pipeline. It retains a capture stream's microphones and playback reference
+  in rings, runs brenn-acoustics' echo canceller over them and fixed beams
+  over the cancelled microphones, and retains both outputs. Blocks, the
+  capture's gaps and frames its driver did not hand over go in; the four
+  retained streams and the canceller's observations and each discontinuity,
+  under stream, epoch and span, come out. It reads no clock and allocates
+  nothing after construction.
 
-There is no audio front end yet.
+`//process/flex_capture` runs the front end when given its flags.
 
-`//sansio/audio_input`, `//sansio/audio_output` and `//sansio/xvf3800_ctrl`
-form the constrained tier, libraries fit to run on a microcontroller, and the
+`//sansio/audio_input`, `//sansio/audio_output`, `//sansio/frame_retention`
+and `//sansio/xvf3800_ctrl` form the constrained tier, libraries fit to run on a microcontroller, and the
 build fails if one of them depends on anything but another member or
 brenn-acoustics' stage protocol crate.
 

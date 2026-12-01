@@ -1,0 +1,39 @@
+"""Front-end lines: what a capturing process's front end did, as event lines.
+
+An I/O library: it writes the lines on the caller's writer, in the envelope
+of //io/event_lines. It takes the capture's loss causes, the stage
+protocol's and the stages' types, and names no pipeline.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "front_end_lines",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//sansio/audio_input",
+        "//sansio/front_end_figures",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "front_end_lines_test",
+    size = "small",
+    crate = ":front_end_lines",
+    deps = ["@brenn_voice_crates//:serde_json"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":front_end_lines",
+        ":front_end_lines_test",
+    ],
+)

@@ -115,6 +115,7 @@ mod tests {
             op_all: op_all.then_some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]),
             record: record(),
             play: None,
+            front: None,
         }
     }
 

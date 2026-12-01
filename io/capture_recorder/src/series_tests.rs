@@ -20,8 +20,8 @@ use audio_input::{InputBlock, SampleFormat, StreamSpec};
 
 use crate::series::{RollError, SeriesWriter};
 use crate::tests::{
-    BOUND, RATE, RECORD_ID, ROLES, StepClock, assert_blocks_are_the_delivered_frames,
-    expected_bytes, recording, summary_of,
+    RATE, RECORD_ID, ROLES, StepClock, assert_blocks_are_the_delivered_frames, expected_bytes,
+    recording, summary_of,
 };
 use crate::{
     BacklogGap, Destination, DestinationError, Offered, RecordDir, RecordEnd, RecordFailure,
@@ -249,6 +249,7 @@ fn write_block<S: SeriesDir>(
             first_frame: *position,
             backlog_frames: 0,
             pcm: expected_bytes(*position, BLOCK_FRAMES),
+            front_end_lost: false,
         })
         .unwrap();
     *position += BLOCK_FRAMES;
@@ -971,7 +972,19 @@ struct Ran {
 /// capture loop feeds it, draining the series' events after each, then
 /// stopped as a capture loop stops it.
 fn record(series: Series<MemDir>, clock: &StepClock, blocks: usize) -> Ran {
-    let mut rec = Recorder::start(series, clock.pair(), BOUND).unwrap();
+    record_with(series, clock, blocks, false)
+}
+
+/// As [`record`], every block flagged `front_end_lost` as given.
+fn record_with(
+    series: Series<MemDir>,
+    clock: &StepClock,
+    blocks: usize,
+    front_end_lost: bool,
+) -> Ran {
+    // These runs expect no stall, so they stop under the recorder's own bound;
+    // `BOUND` is short for the tests that wait a stall out.
+    let mut rec = Recorder::start(series, clock.pair(), crate::STOP_BOUND).unwrap();
     let spec = StreamSpec::new(RATE, SampleFormat::S16Le, &ROLES).unwrap();
     let mut events = Vec::new();
     let mut position = 0;
@@ -979,7 +992,8 @@ fn record(series: Series<MemDir>, clock: &StepClock, blocks: usize) -> Ran {
     for _ in 0..blocks {
         let bytes = expected_bytes(position, BLOCK_FRAMES);
         let block = InputBlock::new(spec, position, &bytes).unwrap();
-        if rec.block(&block, 0, clock.pair(), &mut no_backlog) == Offered::Queued {
+        let offered = rec.block(&block, 0, clock.pair(), front_end_lost, &mut no_backlog);
+        if offered == Offered::Queued {
             position += BLOCK_FRAMES;
         }
         rec.series_events(&mut |e| events.push(e.clone()));
@@ -1095,6 +1109,41 @@ fn a_recorder_rolls_its_series_within_the_budget_and_reports_each_roll_and_delet
     }
     assert_eq!(next_first, ran.position);
     assert_eq!(dir.bytes("notes.txt"), b"kept");
+}
+
+#[test]
+fn a_roll_never_separates_a_front_end_loss_from_its_block() {
+    let dir = MemDir::default();
+    let clock = StepClock::new();
+    let ran = record_with(opened(&dir, limits(3), &clock), &clock, 30, true);
+    assert_eq!(ran.end, RecordEnd::Ended);
+    assert_eq!(ran.position, 30 * BLOCK_FRAMES);
+    assert!(!rolls(&ran.events).is_empty());
+    let files: Vec<_> = dir
+        .names()
+        .into_iter()
+        .filter(|n| SeriesName::parse(n).is_some())
+        .collect();
+    assert!(files.len() > 1, "{files:?}");
+    for file in &files {
+        let bytes = dir.bytes(file);
+        assert!(bytes.len() as u64 <= MIN_FILE_BYTES, "{file}");
+        let (first, last, _, _) = read_back(&bytes);
+        let s = summary_of(&bytes);
+        assert!(s.discontinuities.is_empty(), "{file}");
+        // Every block in the file is named by a loss in the same file, and
+        // nothing else is.
+        let losses: Vec<(u64, u64)> = s
+            .front_end_losses
+            .iter()
+            .map(|l| (l.at_frame, l.frames))
+            .collect();
+        let blocks: Vec<(u64, u64)> = (first..last)
+            .step_by(BLOCK_FRAMES as usize)
+            .map(|at| (at, BLOCK_FRAMES))
+            .collect();
+        assert_eq!(losses, blocks, "{file}");
+    }
 }
 
 /// The single end the file holds: its reason and index, and its detail.

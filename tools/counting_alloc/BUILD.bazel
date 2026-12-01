@@ -1,0 +1,34 @@
+"""A global allocator that counts this thread's allocations, shared by every
+no-allocation test binary in the repository.
+
+Test-only: a library's no-allocation test declares it its global allocator in
+a binary of its own.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "counting_alloc",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+# Its own binary: it declares the counting allocator its global allocator.
+rust_test(
+    name = "counts_test",
+    size = "small",
+    srcs = ["tests/counts.rs"],
+    edition = "2024",
+    deps = [":counting_alloc"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":counting_alloc",
+        ":counts_test",
+    ],
+)

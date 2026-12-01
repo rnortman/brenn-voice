@@ -13,7 +13,8 @@ use std::fmt;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use brenn_stage::EpochId;
+use serde::{Serialize, Serializer};
 
 /// The wire envelope: `ts_ms` and `event` first, then the caller's fields
 /// flattened in. `fields` must serialize to a JSON object.
@@ -106,6 +107,14 @@ impl<W: Write> Lines<W> {
     }
 }
 
+/// Serializes an epoch's identity as an event line's `epoch_id`: 16
+/// lowercase hex digits, the form a frame log's header gives it, so a line
+/// and a record name one epoch alike. For
+/// `#[serde(serialize_with = "event_lines::epoch_id")]`.
+pub fn epoch_id<S: Serializer>(epoch: &EpochId, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(&format_args!("{:016x}", epoch.0))
+}
+
 /// One line of prose on stderr, prefixed with `program`. A stderr that cannot be
 /// written (its reader gone) is ignored: prose never stops the program or costs
 /// it a line on stdout.
@@ -173,6 +182,30 @@ mod tests {
         let line = parsed(&format_line_at(0, "stt_failed", &AlwaysErr));
         assert_eq!(line["event"], "jsonl_encode_error");
         assert_eq!(line["target"], "stt_failed");
+    }
+
+    #[test]
+    fn an_epoch_id_is_sixteen_lowercase_hex_digits() {
+        #[derive(Serialize)]
+        struct Fields {
+            #[serde(serialize_with = "epoch_id")]
+            epoch_id: EpochId,
+        }
+        for (id, text) in [
+            (0, "0000000000000000"),
+            (0xab, "00000000000000ab"),
+            (0x0123_4567_89ab_cdef, "0123456789abcdef"),
+            (u64::MAX, "ffffffffffffffff"),
+        ] {
+            let line = parsed(&format_line_at(
+                0,
+                "e",
+                &Fields {
+                    epoch_id: EpochId(id),
+                },
+            ));
+            assert_eq!(line["epoch_id"], text);
+        }
     }
 
     #[test]

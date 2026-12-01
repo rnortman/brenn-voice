@@ -302,6 +302,7 @@ mod tests {
             first_frame,
             backlog_frames: 0,
             pcm: vec![3; 320 * 4],
+            front_end_lost: false,
         }
     }
 

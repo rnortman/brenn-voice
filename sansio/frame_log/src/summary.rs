@@ -76,6 +76,10 @@ pub struct Summary {
     /// Every loss and every break inside a segment. Empty states that there
     /// were none.
     pub discontinuities: Vec<Discontinuity>,
+    /// Every block the capturing process's front end did not take, in file
+    /// order. Not a discontinuity: the frames are recorded and no position
+    /// moves. Empty states that there were none.
+    pub front_end_losses: Vec<FrontEndLoss>,
     /// `None` for a log with no `Describe`, which does not measure them.
     pub blocks: Option<u64>,
     pub short_blocks: Option<Vec<ShortBlock>>,
@@ -144,6 +148,14 @@ pub struct Discontinuity {
     /// The record's stamp.
     pub wall_us: u64,
     pub detail: String,
+}
+
+/// A block the capturing process's front end did not take: `frames` frames
+/// from `at_frame`, all of them in the record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FrontEndLoss {
+    pub at_frame: u64,
+    pub frames: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -264,6 +276,7 @@ struct Acc {
     clock_start_us: Option<f64>,
     segments: Vec<SegmentSummary>,
     discontinuities: Vec<Discontinuity>,
+    front_end_losses: Vec<FrontEndLoss>,
     unmeasured: Unmeasured,
     /// Unmeasured discontinuities since the last audio frame.
     awaiting_estimate: Vec<usize>,
@@ -533,6 +546,14 @@ impl Acc {
                     detail,
                 });
             }
+            Step::FrontEndLoss {
+                first_frame,
+                frames,
+                ..
+            } => self.front_end_losses.push(FrontEndLoss {
+                at_frame: first_frame,
+                frames,
+            }),
             Step::Telemetry { .. } => self.other.telemetry += 1,
             Step::Status { .. } => self.other.status += 1,
         }
@@ -572,6 +593,7 @@ pub fn summarize<R: Read>(reader: FrameLogReader<R>) -> Result<Summary, SummaryE
         clock_start_us: None,
         segments: Vec::new(),
         discontinuities: Vec::new(),
+        front_end_losses: Vec::new(),
         unmeasured: Unmeasured::new(rate),
         awaiting_estimate: Vec::new(),
         other: OtherFrames::default(),
@@ -611,6 +633,7 @@ pub fn summarize<R: Read>(reader: FrameLogReader<R>) -> Result<Summary, SummaryE
         duration_clock_s,
         segments: acc.segments,
         discontinuities: acc.discontinuities,
+        front_end_losses: acc.front_end_losses,
         blocks,
         short_blocks,
         late,

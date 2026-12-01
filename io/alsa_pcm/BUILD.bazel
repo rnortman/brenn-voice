@@ -39,27 +39,11 @@ alsa_rust_test(
     deps = ["@brenn_voice_crates//:tempfile"],
 )
 
-# Captures from `null`, converts each block to planar f32 and hands the
-# microphones to brenn-acoustics' fixed beams.
-alsa_rust_test(
-    name = "capture_to_acoustics_test",
-    size = "small",
-    srcs = ["tests/capture_to_acoustics.rs"],
-    edition = "2024",
-    deps = [
-        ":alsa_pcm",
-        "//sansio/audio_input",
-        "@brenn_acoustics",
-        "@brenn_acoustics//brenn_stage",
-    ],
-)
-
 rustfmt_test(
     name = "rustfmt_test",
     size = "small",
     targets = [
         ":alsa_pcm",
         ":alsa_pcm_test",
-        ":capture_to_acoustics_test",
     ],
 )

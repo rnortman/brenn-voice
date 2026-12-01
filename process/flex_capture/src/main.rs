@@ -9,7 +9,34 @@
 //!     --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N>
 //!     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]
 //!     [--play <WAV> [--play-at <S[,S...]>]]
+//!     [--cancelled-stream-key <N> --beams-stream-key <N>
+//!      --canceller-partitions <N> --canceller-drift <F>
+//!      --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]>
+//!      --retain-frames <N> --front-end-queue-blocks <N>
+//!      --front-end-lines <summary|messages> --front-end-lines-out <PATH>]
 //! ```
+//!
+//! With the front-end flags, all eleven or none, the echo canceller and the
+//! fixed beams run behind the capture: the reference and `mic0` to the
+//! array's last microphone are taken by role, the canceller and the beams are
+//! configured as the flags say (angles in degrees within `[0, 180]`, each
+//! ring holding `--retain-frames` frames), and the cancelled microphones and
+//! the beams are streams of their own keys on the capture's clock. A front
+//! end the pipeline refuses (a role missing, equal keys, a stage's refusal,
+//! a retention not above the stages' lags) is a command-line error. The file
+//! `--front-end-lines-out` is opened for appending, created if absent,
+//! before the card; one that will not open is `capture_failed`, reason
+//! `destination`. The front end runs on a thread of its own, behind a queue
+//! of `--front-end-queue-blocks` blocks, at least 2, that the capture offers each block
+//! to and never waits on; a block the queue does not take is handed to the
+//! front end as a loss of its frames and recorded with a front-end loss
+//! beside its audio. `front_end_started`, `front_end_failed` and
+//! `front_end_stopped` go to stdout; the front end's per-frame lines
+//! (`front_end_depth`, `front_end_discontinuity`, `front_end_time`, and with
+//! `messages` about 250 `front_end_observation` lines a second at 16 kHz
+//! with four microphones) go to the file, which is never rotated and must not
+//! be stdout. A front end that fails or stalls leaves the capture and its
+//! record running, and a run that otherwise stops cleanly then exits 1.
 //!
 //! With `--play`, the file, which must be UTF-8 in its name, 16-bit integer
 //! PCM at `--rate`, and of one or two channels, is played through the card's
@@ -104,6 +131,9 @@
 //! ignored.
 
 mod cli;
+mod front;
+#[cfg(test)]
+mod front_tests;
 mod play;
 #[cfg(test)]
 mod recorded_tests;
@@ -115,6 +145,7 @@ mod scripted;
 mod series_tests;
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -122,11 +153,13 @@ use std::sync::atomic::AtomicBool;
 
 use alsa_pcm::{Capture, PROC, Playback, SYS, clock_pair};
 use audio_input::{ChannelLevel, ClockPair};
+use brenn_stage::EpochId;
 use capture_lines::{CaptureLines, FailReason};
 use capture_recorder::{DestinationError, RecordDir};
 use cli::{Args, RecordArgs};
 use event_lines::{Lines, note};
 use frame_log::{DeviceState, Epoch, Timebase};
+use front::{Front, FrontEnd};
 use play::Plays;
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
@@ -154,6 +187,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
             return USAGE_ERROR;
         }
     };
+    let built = match args.front.as_ref().map(|front| front::build(&args, front)) {
+        None => None,
+        Some(Ok(built)) => Some(built),
+        Some(Err(why)) => {
+            note(PROGRAM, format_args!("{why}\n{}", cli::USAGE));
+            return USAGE_ERROR;
+        }
+    };
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
     let loaded = match args.play.as_ref().map(|p| play::load(p, args.rate_hz)) {
         None => None,
@@ -165,6 +206,17 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     let record_dir = match RecordDir::open(Path::new(&args.record.dir)) {
         Ok(dir) => dir,
         Err(e) => return destination_failed(&mut lines, &e),
+    };
+    let front_lines = match &args.front {
+        None => None,
+        Some(front) => match open_front_lines(Path::new(&front.lines_out)) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                let detail = format!("{} cannot take the front end's lines: {e}", front.lines_out);
+                lines.failed_as(FailReason::Destination, &detail, None, clock_pair());
+                return run::FAILED;
+            }
+        },
     };
     let stop = stop_signal::install();
     let spec = args.spec();
@@ -179,6 +231,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     };
     let epoch_id = capture_recorder::epoch_id();
     let first_seen = clock_pair();
+    let front = built.zip(front_lines).map(|(built, file)| {
+        Front::new(
+            built,
+            EpochId(epoch_id),
+            u64::from(args.rate_hz) * run::LEVEL_INTERVAL_SECONDS,
+            Lines::new(PROGRAM, file),
+        )
+    });
     let mut capture = match run::opened(Capture::open_card(&args.card, spec), &mut lines) {
         Ok(capture) => capture,
         Err(status) => return status,
@@ -223,6 +283,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
             &mut lines,
             plays.as_mut(),
             timebase,
+            front,
         );
     };
     let mut writer = match xvf_route::open_writer(&device, dev_bus_usb) {
@@ -250,6 +311,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
         &mut lines,
         plays.as_mut(),
         timebase,
+        front,
     );
     if route_lines::restore(routed, unrestored, lines.lines()) {
         status
@@ -280,9 +342,9 @@ fn timebase(
 /// `timebase` (the epoch minted directly before the capture's PCM was opened,
 /// first seen at the wall reading taken directly after it was minted, and the
 /// boot of this host), its series opened, each deletion that makes as
-/// `capture_pruned`, then the stream run. Returns the exit status; a
-/// recording refused is `capture_failed` and [`run::FAILED`] before the
-/// stream starts.
+/// `capture_pruned`, then the stream run, with `front` behind it when given.
+/// Returns the exit status; a recording refused is `capture_failed` and
+/// [`run::FAILED`] before the stream starts.
 #[allow(clippy::too_many_arguments)]
 fn captured<'s, W: Write>(
     args: &Args,
@@ -294,6 +356,7 @@ fn captured<'s, W: Write>(
     lines: &mut CaptureLines<W>,
     plays: Option<&mut Plays<'_, Playback>>,
     timebase: Timebase,
+    front: Option<Front<FrontEnd<File>>>,
 ) -> u8 {
     let record = &args.record;
     let card = capture
@@ -332,9 +395,18 @@ fn captured<'s, W: Write>(
         capture_recorder::STOP_BOUND,
         lines,
     ) {
-        Ok(record) => run::run(capture, levels, stop, lines, record, plays),
+        Ok(record) => run::run(capture, levels, stop, lines, record, plays, front),
         Err(status) => status,
     }
+}
+
+/// The front end's lines file at `path`, opened for appending and created if
+/// absent.
+fn open_front_lines(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
 }
 
 /// A device state that could not be read, or whose read was cut short: one
@@ -811,6 +883,185 @@ mod tests {
         let (status, lines) = recorded_to(&link);
         assert_refused_as_destination(status, &lines, &link, "no directory is there");
         assert!(!target.exists(), "the link's target was created");
+    }
+
+    /// The bench's front-end flags, the lines going to `lines_out`.
+    fn front_flags(lines_out: &Path) -> Vec<OsString> {
+        [
+            "--cancelled-stream-key",
+            "8",
+            "--beams-stream-key",
+            "9",
+            "--canceller-partitions",
+            "16",
+            "--canceller-drift",
+            "0.99999",
+            "--array-mics",
+            "4",
+            "--array-spacing-frames",
+            "1.54",
+            "--beam-angles-deg",
+            "30,90,150",
+            "--retain-frames",
+            "16000",
+            "--front-end-queue-blocks",
+            "100",
+            "--front-end-lines",
+            "summary",
+            "--front-end-lines-out",
+            lines_out.to_str().unwrap(),
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect()
+    }
+
+    /// A whole command line with the front end, on a card no name matches,
+    /// roles `roles`, `flag` given `value`.
+    fn fronted(dir: &Path, roles: &str, flag: &str, value: &str) -> Vec<OsString> {
+        let mut args: Vec<OsString> = [
+            "--card",
+            "no card is named this",
+            "--rate",
+            "16000",
+            "--format",
+            "s16_le",
+            "--roles",
+            roles,
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        args.extend(record_flags(dir));
+        let mut front = front_flags(&dir.join("front.jsonl"));
+        if let Some(at) = front.iter().position(|w| w == flag) {
+            front[at + 1] = value.into();
+        }
+        args.extend(front);
+        args
+    }
+
+    const REFERENCE_ROLES: &str = "reference,beam1,mic0,mic1,mic2,mic3";
+
+    #[test]
+    fn a_front_end_its_pipeline_refuses_exits_2_before_the_directory_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        for (roles, flag, value, why) in [
+            (
+                "beam0,beam1,mic0,mic1,mic2,mic3",
+                "",
+                "",
+                "the front end: the stream has no playback reference",
+            ),
+            (
+                REFERENCE_ROLES,
+                "--array-mics",
+                "5",
+                "the front end: the stream has no channel mic4",
+            ),
+            (
+                REFERENCE_ROLES,
+                "--cancelled-stream-key",
+                "7",
+                "the front end: ",
+            ),
+            (
+                REFERENCE_ROLES,
+                "--retain-frames",
+                "274",
+                "the front end: a retention of 274 frames is not above the stages' lags, 274 frames",
+            ),
+            (
+                REFERENCE_ROLES,
+                "--array-spacing-frames",
+                "0",
+                "--array-mics 4 --array-spacing-frames 0: ",
+            ),
+            (
+                REFERENCE_ROLES,
+                "--canceller-partitions",
+                "0",
+                "the front end: the canceller: ",
+            ),
+            (
+                REFERENCE_ROLES,
+                "--beam-angles-deg",
+                "181",
+                "--beam-angles-deg ",
+            ),
+        ] {
+            let args = fronted(dir.path(), roles, flag, value);
+            let mut out = Vec::new();
+            assert_eq!(
+                main_with(&args, &mut out, Path::new(PROC)),
+                USAGE_ERROR,
+                "{why}"
+            );
+            assert!(out.is_empty(), "{why}");
+            let built =
+                cli::parse(&args).map(|a| front::build(&a, a.front.as_ref().unwrap()).err());
+            let refusal = match built {
+                Ok(Some(refusal)) | Err(refusal) => refusal,
+                Ok(None) => panic!("{why}: the front end was built"),
+            };
+            assert!(refusal.starts_with(why), "{refusal}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_retention_one_above_the_lags_is_taken_and_the_lines_file_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = fronted(dir.path(), REFERENCE_ROLES, "--retain-frames", "275");
+        let mut written = Vec::new();
+        let status = main_with(&args, &mut written, Path::new(PROC));
+        assert_eq!(status, run::FAILED);
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "capture_failed");
+        assert_ne!(lines[0]["reason"], "destination");
+        let front_lines = dir.path().join("front.jsonl");
+        assert_eq!(
+            std::fs::read(&front_lines).unwrap(),
+            b"",
+            "created, nothing written"
+        );
+    }
+
+    #[test]
+    fn a_lines_file_that_will_not_open_is_a_destination_failure_before_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = fronted(
+            dir.path(),
+            REFERENCE_ROLES,
+            "--front-end-lines-out",
+            dir.path().to_str().unwrap(),
+        );
+        let mut written = Vec::new();
+        let status = main_with(&args, &mut written, Path::new(PROC));
+        assert_eq!(status, run::FAILED);
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "capture_failed");
+        assert_eq!(lines[0]["reason"], "destination");
+        assert!(lines[0].get("cards").is_none(), "{}", lines[0]);
+        let detail = lines[0]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with(&format!(
+                "{} cannot take the front end's lines: ",
+                dir.path().display()
+            )),
+            "{detail}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

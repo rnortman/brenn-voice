@@ -9,11 +9,13 @@ use std::time::Duration;
 use alsa_pcm::{Capture, CaptureError, Captured, ClockPair, Opened, clock_pair};
 use audio_input::{ChannelLevel, LevelMeter, StreamSpec};
 use audio_output::FramesOut;
+use block_relay::{Consumer, End, Finished, Relay};
 use capture_lines::{CaptureLines, FailReason, Recorded};
 use capture_recorder::{Offered, Recorder, Series, SeriesDir, StreamEnd, open_series};
 use frame_log::capture_stream::{Limits, Recording};
 use wire_frames::wide::StreamEndReason;
 
+use crate::front::Front;
 use crate::play::Plays;
 
 /// What [`run`] uses of a capture stream: [`Capture`]'s own methods.
@@ -107,17 +109,31 @@ pub fn open_record<S: SeriesDir, W: Write>(
 /// whose rolls and deletions are written to `lines` once per turn and after
 /// the finish, and the log is ended after the stream is stopped. Given `plays`, one
 /// playback step runs after each turn has gone to the recorder, the lines and
-/// the meter, and a running play is stopped before the capture is. Returns the
-/// exit status: [`STOPPED`] after `capture_stopped`, [`FAILED`] after
-/// `capture_failed` or `playback_failed`. The streams stay open for the
+/// the meter, and a running play is stopped before the capture is.
+///
+/// Given `front`, a block relay runs its consumer on a thread of its own,
+/// started after `capture_started` and announced as `front_end_started`.
+/// Each block is offered to the relay before the recorder, and recorded as
+/// not taken by the front end when the relay did not take it; each gap is
+/// offered after the recorder. Neither offer waits for the front end. The
+/// first turn after the front end has ended writes `front_end_failed` and the
+/// capture goes on; after the capture is stopped the relay is finished within
+/// the record's stop bound and `front_end_stopped` written, before the
+/// capture's own end, with `front_end_failed` first for a failure no turn
+/// found.
+///
+/// Returns the exit status: [`STOPPED`] after `capture_stopped`, [`FAILED`]
+/// after `capture_failed` or `playback_failed`, and after `capture_stopped`
+/// when the front end did not end `stopped`. The streams stay open for the
 /// caller.
-pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
+pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut, K: Consumer>(
     capture: &mut C,
     levels: &mut [ChannelLevel],
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
     record: Record<S>,
     mut plays: Option<&mut Plays<'_, O>>,
+    front: Option<Front<K>>,
 ) -> u8 {
     let spec = capture.spec();
     let interval_frames = u64::from(spec.rate_hz()) * LEVEL_INTERVAL_SECONDS;
@@ -142,7 +158,8 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
         found_bytes: series.found_bytes(),
         device_state: device_state.as_ref(),
     };
-    let mut recorder = match Recorder::start(record.series, started_at, record.stop_bound) {
+    let stop_bound = record.stop_bound;
+    let mut recorder = match Recorder::start(record.series, started_at, stop_bound) {
         Ok(recorder) => {
             lines.started(capture.opened(), &spec, started_at, Some(recorded));
             recorder
@@ -155,16 +172,21 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
             return FAILED;
         }
     };
+    let mut front = front.map(|front| FrontRun::start(front, &spec, lines));
     let mut turn_failed = None;
     let mut play_died = false;
     while !stop.load(Ordering::SeqCst) && !recorder.writer_ended() {
+        let relay = front.as_mut().and_then(FrontRun::relay);
         let interval_done = match capture.turn() {
-            Ok(captured) => turned(&captured, &mut recorder, lines, &mut meter),
+            Ok(captured) => turned(&captured, &mut recorder, relay, lines, &mut meter),
             Err(e) => {
                 turn_failed = Some(e);
                 break;
             }
         };
+        if let Some(front) = front.as_mut() {
+            front.check(capture.position(), lines);
+        }
         recorder.series_events(&mut |event| lines.series(event));
         if let Some((backlog_frames, read_at)) = interval_done {
             lines.level(
@@ -198,6 +220,8 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
         }
         None => capture.stop(),
     };
+    let front_failed =
+        front.is_some_and(|front| !front.finish(stop_bound, capture.position(), lines));
     let position = capture.position();
     let gaps = capture.gaps() + recorder.backlog_gaps();
     let end = (!recorder.writer_ended()).then(|| match &ended {
@@ -236,20 +260,138 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut>(
     match ended {
         Ok(()) => {
             lines.stopped(position, gaps, clock_pair());
-            if play_died { FAILED } else { STOPPED }
+            if play_died || front_failed {
+                FAILED
+            } else {
+                STOPPED
+            }
         }
         Err(e) => failed(lines, &e, Some(position)),
     }
 }
 
-/// One turn's lines, its offer to the recorder and its levels. A block the
-/// recorder dropped is shown to `lines` as dropped; one it could no longer
-/// take, after the writer ended the log, is shown to neither. Every block is
-/// metered: the levels are the stream's. Returns the backlog and time of a
-/// block that completes an interval.
+/// A front end behind the capture.
+enum FrontRun {
+    /// Its relay, and whether `front_end_failed` has been said of it.
+    Running { relay: Relay, failure_said: bool },
+    /// The thread that would not start, as `front_end_failed` said it.
+    NotStarted(String),
+}
+
+impl FrontRun {
+    /// `front_end_started` on `lines`, then `front`'s consumer started behind
+    /// a relay of `spec`. A thread that will not start is `front_end_failed`
+    /// at frame 0, and the capture goes on without a front end.
+    fn start<K: Consumer, W: Write>(
+        front: Front<K>,
+        spec: &StreamSpec<'_>,
+        lines: &mut CaptureLines<W>,
+    ) -> FrontRun {
+        front_end_lines::started(lines.lines(), &front.started());
+        match Relay::start(
+            spec.rate_hz(),
+            spec.format(),
+            spec.roles(),
+            front.queue_blocks(),
+            front.consumer,
+        ) {
+            Ok(relay) => FrontRun::Running {
+                relay,
+                failure_said: false,
+            },
+            Err(e) => {
+                let detail = format!("the front end's thread would not start: {e}");
+                front_end_lines::failed(lines.lines(), 0, &detail);
+                FrontRun::NotStarted(detail)
+            }
+        }
+    }
+
+    /// The relay, while there is one.
+    fn relay(&mut self) -> Option<&mut Relay> {
+        match self {
+            FrontRun::Running { relay, .. } => Some(relay),
+            FrontRun::NotStarted(_) => None,
+        }
+    }
+
+    /// `front_end_failed` at the capture's position `at_frame`, the first
+    /// time the relay is found ended.
+    fn check<W: Write>(&mut self, at_frame: u64, lines: &mut CaptureLines<W>) {
+        let FrontRun::Running {
+            relay,
+            failure_said: failure_said @ false,
+        } = self
+        else {
+            return;
+        };
+        if let Some(end) = relay.ended() {
+            let detail = match end {
+                End::Failed(detail) => detail.as_str(),
+                End::Stopped | End::Stalled => {
+                    unreachable!("a relay ends stopped or stalled only when finished")
+                }
+            };
+            front_end_lines::failed(lines.lines(), at_frame, &detail);
+            *failure_said = true;
+        }
+    }
+
+    /// The relay finished within `bound` and `front_end_stopped` written; a
+    /// failure no turn found is `front_end_failed` at `at_frame`, the
+    /// capture's position, first. Whether the front end ended `stopped`.
+    fn finish<W: Write>(self, bound: Duration, at_frame: u64, lines: &mut CaptureLines<W>) -> bool {
+        let (finished, failure_said) = match self {
+            FrontRun::Running {
+                relay,
+                failure_said,
+            } => (relay.finish(bound), failure_said),
+            FrontRun::NotStarted(detail) => (
+                Finished {
+                    end: End::Failed(detail),
+                    blocks_offered: 0,
+                    blocks_not_taken: 0,
+                    frames_not_taken: 0,
+                },
+                true,
+            ),
+        };
+        if let End::Failed(detail) = &finished.end
+            && !failure_said
+        {
+            front_end_lines::failed(lines.lines(), at_frame, detail);
+        }
+        let (end, detail) = match &finished.end {
+            End::Stopped => (front_end_lines::End::Stopped, None),
+            End::Failed(detail) => (front_end_lines::End::Failed, Some(detail.as_str())),
+            End::Stalled => (front_end_lines::End::Stalled, None),
+        };
+        front_end_lines::stopped(
+            lines.lines(),
+            &front_end_lines::Stopped {
+                blocks_offered: finished.blocks_offered,
+                blocks_not_taken: finished.blocks_not_taken,
+                frames_not_taken: finished.frames_not_taken,
+                end,
+                detail,
+            },
+        );
+        end == front_end_lines::End::Stopped
+    }
+}
+
+/// One turn's lines, its offers to the front end's relay and the recorder,
+/// and its levels. A block is offered to `relay` first, and recorded as lost
+/// to the front end when the relay did not take it; a gap goes to the
+/// recorder and then to `relay`. A block the recorder dropped is shown to
+/// `lines` as dropped; one it could no longer take, after the writer ended
+/// the log, is shown to neither. Every block is metered: the levels are the
+/// stream's. Returns the backlog and time of a block that completes an
+/// interval.
 fn turned<W: Write>(
     captured: &Captured<'_>,
     recorder: &mut Recorder,
+    relay: Option<&mut Relay>,
     lines: &mut CaptureLines<W>,
     meter: &mut LevelMeter<'_>,
 ) -> Option<(u32, ClockPair)> {
@@ -260,9 +402,15 @@ fn turned<W: Write>(
             read_at,
             ..
         } => {
-            let offered = recorder.block(block, *backlog_frames, *read_at, &mut |gap| {
-                lines.backlog_gap(gap)
-            });
+            let front_end_lost =
+                relay.is_some_and(|relay| relay.block(block) == block_relay::Offered::NotTaken);
+            let offered = recorder.block(
+                block,
+                *backlog_frames,
+                *read_at,
+                front_end_lost,
+                &mut |gap| lines.backlog_gap(gap),
+            );
             match offered {
                 Offered::Queued => lines.captured(captured),
                 Offered::Dropped => lines.dropped(),
@@ -276,6 +424,9 @@ fn turned<W: Write>(
         Captured::Gap { gap, detail, at } => {
             lines.captured(captured);
             recorder.gap(gap, detail, *at, &mut |gap| lines.backlog_gap(gap));
+            if let Some(relay) = relay {
+                relay.gap(gap);
+            }
             None
         }
         Captured::Idle => {
@@ -297,16 +448,23 @@ fn failed<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{Args, FrontArgs, RecordArgs};
+    use crate::scripted::{BEAMS_KEY, CANCELLED_KEY, FRONT_ROLES, SharedBuf};
     use crate::scripted::{
         BOOT_ID, CLOCK_ID, EPOCH_ID, FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, STREAM_KEY,
         Scripted, TWO, Turn, cut_short_state, die, dir_record, fake_out_opened, flex_location,
-        loaded, mem_record, overrun, recording_for, recording_read_as,
+        loaded, mem_record, no_front, overrun, recording_for, recording_read_as,
     };
+    use crate::scripted::{COMMIT, MEM_DIR, POD_ID, unreached};
+    use std::sync::mpsc;
+
     use audio_input::{ChannelRole, SampleFormat};
+    use block_relay::Handed;
     use capture_recorder::{RecordDir, STOP_BOUND};
     use event_lines::Lines;
     use frame_log::CutShortWhy;
     use frame_log::capture_stream::{MIN_FILE_BYTES, Recording};
+    use front_end_lines::Detail;
     use serde_json::Value;
     use xvf_device_state::DeviceReading;
 
@@ -401,6 +559,7 @@ mod tests {
             &mut lines,
             record,
             no_play(),
+            no_front(),
         );
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner().written);
@@ -475,6 +634,7 @@ mod tests {
             &mut lines,
             record,
             no_play(),
+            no_front(),
         );
         assert_eq!(status, 0);
         let lines = parsed(&lines.into_inner());
@@ -523,6 +683,7 @@ mod tests {
             &mut lines,
             record,
             no_play(),
+            no_front(),
         );
         (status, parsed(&lines.into_inner()))
     }
@@ -621,6 +782,7 @@ mod tests {
             &mut lines,
             record,
             no_play(),
+            no_front(),
         );
         let lines = parsed(&lines.into_inner());
 
@@ -718,6 +880,7 @@ mod tests {
             &mut lines,
             record,
             Some(plays),
+            no_front(),
         );
         (status, parsed(&lines.into_inner()))
     }
@@ -870,6 +1033,7 @@ mod tests {
             &mut lines,
             record,
             Some(&mut plays),
+            no_front(),
         );
         let lines = parsed(&lines.into_inner());
         assert_eq!(status, FAILED);
@@ -947,6 +1111,7 @@ mod tests {
             &mut lines,
             record,
             Some(&mut plays),
+            no_front(),
         );
         assert_eq!(status, STOPPED);
         let lines = parsed(&lines.into_inner().written);
@@ -981,5 +1146,538 @@ mod tests {
             summary.frames_delivered,
             kept[3]["frames"].as_u64().unwrap()
         );
+    }
+
+    const NULL_FRONT_ROLES: [ChannelRole; 3] = [
+        ChannelRole::PlaybackReference,
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::Microphone { index: 1 },
+    ];
+
+    #[test]
+    fn the_front_end_runs_on_a_real_pcm_s_blocks_into_its_lines_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines_out = dir.path().join("front.jsonl");
+        let front_args = FrontArgs {
+            cancelled_stream_key: CANCELLED_KEY,
+            beams_stream_key: BEAMS_KEY,
+            canceller_partitions: 1,
+            canceller_drift: 0.99999,
+            array_mics: 2,
+            array_spacing_frames: 1.54,
+            beam_angles_deg: vec![30.0, 150.0],
+            retain_frames: 16_000,
+            // `null` delivers without pacing: a queue longer than the run
+            // holds every block, so none is not taken.
+            queue_blocks: 2000,
+            lines: Detail::Summary,
+            lines_out: lines_out.to_str().unwrap().to_owned(),
+        };
+        let args = Args {
+            card: "null".to_owned(),
+            rate_hz: 16_000,
+            format: SampleFormat::S16Le,
+            roles: NULL_FRONT_ROLES.to_vec(),
+            op_all: None,
+            record: RecordArgs {
+                dir: MEM_DIR.to_owned(),
+                limits: unreached(),
+                pod_id: POD_ID.to_owned(),
+                build_commit: COMMIT.to_owned(),
+                stream_key: STREAM_KEY,
+                clock_id: CLOCK_ID,
+            },
+            play: None,
+            front: Some(front_args.clone()),
+        };
+        let built = crate::front::build(&args, &front_args).expect("the front end builds");
+        let file = crate::open_front_lines(&lines_out).expect("the lines file opens");
+        let front = Front::new(
+            built,
+            brenn_stage::EpochId(EPOCH_ID),
+            16_000 * LEVEL_INTERVAL_SECONDS,
+            Lines::new("flex_capture", file),
+        );
+        let stop = AtomicBool::new(false);
+        let mut lines = CaptureLines::new(Lines::new(
+            "flex_capture",
+            StopAfter {
+                written: Vec::new(),
+                event: "capture_level",
+                count: 1,
+                stop: &stop,
+            },
+        ));
+        let mut levels = [ChannelLevel::default(); NULL_FRONT_ROLES.len()];
+        let mut capture = Capture::open_device("null", args.spec()).expect("null opens");
+        let record = in_memory(recording_for(capture.opened(), &NULL_FRONT_ROLES));
+        let status = run(
+            &mut capture,
+            &mut levels,
+            &stop,
+            &mut lines,
+            record,
+            no_play(),
+            Some(front),
+        );
+        assert_eq!(status, STOPPED);
+        let lines = parsed(&lines.into_inner().written);
+
+        let started = of(&lines, "front_end_started");
+        assert_eq!(started.len(), 1, "{lines:?}");
+        let started = started[0];
+        assert_eq!(started["clock_id"], CLOCK_ID);
+        assert_eq!(started["nominal_rate_hz"], 16_000);
+        assert_eq!(started["epoch_id"], EPOCH_HEX);
+        assert_eq!(
+            started["streams"],
+            serde_json::json!({"captured": STREAM_KEY, "cancelled": CANCELLED_KEY,
+                               "beams": BEAMS_KEY})
+        );
+        assert_eq!(started["canceller"]["mics"], 2);
+        assert_eq!(started["canceller"]["partitions"], 1);
+        assert_eq!(started["canceller"]["drift"], 0.99999);
+        assert_eq!(started["array"]["mics"], 2);
+        assert_eq!(
+            started["beams"]["angles_deg"],
+            serde_json::json!([30.0, 150.0])
+        );
+        assert_eq!(started["retain_frames"], 16_000);
+        assert_eq!(started["queue_blocks"], 2000);
+        assert_eq!(started["lines_out"], lines_out.to_str().unwrap());
+        assert!(of(&lines, "front_end_failed").is_empty(), "{lines:?}");
+        let stopped = of(&lines, "front_end_stopped");
+        assert_eq!(stopped.len(), 1, "{lines:?}");
+        assert_eq!(stopped[0]["end"], "stopped");
+        assert_eq!(stopped[0]["blocks_not_taken"], 0);
+        assert_eq!(stopped[0]["frames_not_taken"], 0);
+        let captured_frames = lines.last().unwrap()["frames"].as_u64().unwrap();
+        assert!(captured_frames >= 160_000, "{captured_frames}");
+
+        let front_lines = parsed(&std::fs::read(&lines_out).unwrap());
+        let times = of(&front_lines, "front_end_time");
+        assert!(!times.is_empty(), "{front_lines:?}");
+        for t in &times {
+            assert_eq!(t["stream_key"], STREAM_KEY);
+            assert_eq!(t["epoch_id"], EPOCH_HEX);
+        }
+        let blocks: u64 = times.iter().map(|t| t["blocks"].as_u64().unwrap()).sum();
+        let frames: u64 = times.iter().map(|t| t["frames"].as_u64().unwrap()).sum();
+        assert_eq!(blocks, stopped[0]["blocks_offered"].as_u64().unwrap());
+        assert_eq!(frames, captured_frames, "every frame captured reached it");
+        assert!(of(&front_lines, "front_end_discontinuity").is_empty());
+        let depths = of(&front_lines, "front_end_depth");
+        assert!(!depths.is_empty(), "{front_lines:?}");
+        for d in &depths {
+            assert_eq!(d["stream_key"], STREAM_KEY);
+            assert_eq!(d["epoch_id"], EPOCH_HEX);
+        }
+    }
+
+    fn front_scripted<'a>(stop: &'a AtomicBool, script: Vec<Turn>) -> Scripted<'a> {
+        crate::scripted::scripted(stop, &FRONT_ROLES, SampleFormat::S16Le, script)
+    }
+
+    /// Runs `stream` with `front` behind it into `record`; returns the exit
+    /// status and the process's lines.
+    fn run_fronted<S: SeriesDir, K: Consumer>(
+        stream: &mut Scripted<'_>,
+        stop: &AtomicBool,
+        record: Record<S>,
+        front: Front<K>,
+    ) -> (u8, Vec<Value>) {
+        let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
+        let mut levels = [ChannelLevel::default(); FRONT_ROLES.len()];
+        let status = run(
+            stream,
+            &mut levels,
+            stop,
+            &mut lines,
+            record,
+            no_play(),
+            Some(front),
+        );
+        (status, parsed(&lines.into_inner()))
+    }
+
+    fn of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
+        lines.iter().filter(|l| l["event"] == event).collect()
+    }
+
+    const EPOCH_HEX: &str = "0123456789abcdef";
+
+    #[test]
+    fn a_front_end_runs_behind_the_capture_and_writes_its_lines_to_its_own_writer() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(60));
+        let record = in_memory(stream.recording());
+        let out = SharedBuf::default();
+        let front = crate::scripted::front(100, Detail::Messages, out.clone());
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        assert_eq!(status, STOPPED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "front_end_started",
+                "front_end_stopped",
+                "capture_stopped"
+            ]
+        );
+        let started = &lines[1];
+        assert_eq!(started["clock_id"], CLOCK_ID);
+        assert_eq!(started["nominal_rate_hz"], 1000);
+        assert_eq!(started["epoch_id"], EPOCH_HEX);
+        assert_eq!(
+            started["streams"],
+            serde_json::json!({"captured": STREAM_KEY, "cancelled": CANCELLED_KEY,
+                               "beams": BEAMS_KEY})
+        );
+        assert_eq!(started["canceller"]["mics"], 2);
+        assert_eq!(started["canceller"]["partitions"], 1);
+        assert_eq!(started["canceller"]["drift"], 0.99);
+        assert_eq!(started["array"]["mics"], 2);
+        assert_eq!(started["beams"]["angles_deg"], serde_json::json!([90.0]));
+        assert_eq!(started["retain_frames"], 1000);
+        assert_eq!(started["queue_blocks"], 100);
+        assert_eq!(started["lines"], "messages");
+        assert_eq!(started["lines_out"], "scripted.jsonl");
+        let stopped = &lines[2];
+        assert_eq!(stopped["blocks_offered"], 60);
+        assert_eq!(stopped["blocks_not_taken"], 0);
+        assert_eq!(stopped["frames_not_taken"], 0);
+        assert_eq!(stopped["end"], "stopped");
+        assert!(stopped["detail"].is_null());
+
+        let front_lines = parsed(&out.bytes());
+        let observations = of(&front_lines, "front_end_observation");
+        // 1200 frames hold four of the canceller's blocks of 256.
+        assert_eq!(observations.len(), 4 * 2, "{front_lines:?}");
+        for (i, o) in observations.iter().enumerate() {
+            assert_eq!(o["stream_key"], STREAM_KEY);
+            assert_eq!(o["epoch_id"], EPOCH_HEX);
+            assert_eq!(o["mic"], i % 2);
+            assert_eq!(o["start_frame"], 256 * (i / 2) as u64);
+            assert_eq!(o["end_frame"], 256 * (i / 2 + 1) as u64);
+        }
+        let depths = of(&front_lines, "front_end_depth");
+        assert_eq!(depths.len(), 2, "one interval, closed at the finish");
+        for (mic, d) in depths.iter().enumerate() {
+            assert_eq!(d["mic"], mic);
+            assert_eq!(d["stream_key"], STREAM_KEY);
+            assert_eq!(d["epoch_id"], EPOCH_HEX);
+            assert_eq!(
+                (d["start_frame"].as_u64(), d["end_frame"].as_u64()),
+                (Some(0), Some(1024))
+            );
+        }
+        let times = of(&front_lines, "front_end_time");
+        assert_eq!(times.len(), 1, "{front_lines:?}");
+        assert_eq!(times[0]["stream_key"], STREAM_KEY);
+        assert_eq!(times[0]["epoch_id"], EPOCH_HEX);
+        assert_eq!(times[0]["blocks"], 60);
+        assert_eq!(times[0]["frames"], 1200);
+        assert!(of(&front_lines, "front_end_discontinuity").is_empty());
+        assert!(
+            front_lines
+                .iter()
+                .all(|l| !l["event"].as_str().unwrap().starts_with("capture_")),
+            "the capture's lines are not the front end's"
+        );
+    }
+
+    #[test]
+    fn summary_lines_leave_out_the_observations() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(60));
+        let record = in_memory(stream.recording());
+        let out = SharedBuf::default();
+        let front = crate::scripted::front(100, Detail::Summary, out.clone());
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        assert_eq!(status, STOPPED);
+        assert_eq!(of(&lines, "front_end_started")[0]["lines"], "summary");
+        let front_lines = parsed(&out.bytes());
+        assert!(of(&front_lines, "front_end_observation").is_empty());
+        assert_eq!(of(&front_lines, "front_end_depth").len(), 2);
+        assert_eq!(of(&front_lines, "front_end_time").len(), 1);
+    }
+
+    #[test]
+    fn a_capture_gap_reaches_the_front_end_with_its_address_and_cause() {
+        let stop = AtomicBool::new(false);
+        let mut script = blocks(10);
+        script.push(overrun());
+        script.extend(blocks(10));
+        let mut stream = front_scripted(&stop, script);
+        let record = in_memory(stream.recording());
+        let out = SharedBuf::default();
+        let front = crate::scripted::front(100, Detail::Summary, out.clone());
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        assert_eq!(status, STOPPED);
+        assert_eq!(of(&lines, "capture_gap").len(), 1);
+        let front_lines = parsed(&out.bytes());
+        let breaks = of(&front_lines, "front_end_discontinuity");
+        assert_eq!(breaks.len(), 1, "{front_lines:?}");
+        let d = breaks[0];
+        assert_eq!(d["stream_key"], STREAM_KEY);
+        assert_eq!(d["epoch_id"], EPOCH_HEX);
+        assert_eq!(d["at_frame"], 200);
+        assert!(d["frames"].is_null(), "an overrun is a break: {d}");
+        assert_eq!(d["cause"], "overrun");
+        assert_eq!(of(&lines, "front_end_stopped")[0]["blocks_offered"], 20);
+    }
+
+    /// A consumer that fails on the block after `blocks` blocks.
+    struct FailAfter<K> {
+        inner: K,
+        blocks: u64,
+    }
+
+    impl<K: Consumer> Consumer for FailAfter<K> {
+        type Error = String;
+
+        fn handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
+            if matches!(handed, Handed::Block(_)) {
+                if self.blocks == 0 {
+                    return Err("scripted: the front end failed".to_owned());
+                }
+                self.blocks -= 1;
+            }
+            self.inner.handed(handed).map_err(|e| e.to_string())
+        }
+
+        fn spent(&mut self, frames: u64, spent_us: u64) {
+            self.inner.spent(frames, spent_us);
+        }
+
+        fn finish(&mut self) {
+            self.inner.finish();
+        }
+    }
+
+    #[test]
+    fn a_front_end_that_fails_does_not_stop_the_capture_or_its_record_and_exits_1() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(30));
+        let dir = tempfile::tempdir().unwrap();
+        let (record, path) = dir_record(dir.path(), stream.recording());
+        let out = SharedBuf::default();
+        let front = crate::scripted::front(100, Detail::Summary, out.clone())
+            .wrapped(|inner| FailAfter { inner, blocks: 3 });
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        assert_eq!(status, FAILED);
+        let kept: Vec<&str> = events(&lines)
+            .into_iter()
+            .filter(|e| *e != "front_end_failed")
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "capture_started",
+                "front_end_started",
+                "front_end_stopped",
+                "capture_stopped"
+            ]
+        );
+        let failed = of(&lines, "front_end_failed");
+        assert_eq!(failed.len(), 1, "{lines:?}");
+        assert_eq!(failed[0]["detail"], "scripted: the front end failed");
+        let at = failed[0]["at_frame"].as_u64().unwrap();
+        assert!(
+            (80..=600).contains(&at),
+            "seen after the failing block: {at}"
+        );
+        let stopped = of(&lines, "front_end_stopped")[0];
+        assert_eq!(stopped["end"], "failed");
+        assert_eq!(stopped["detail"], "scripted: the front end failed");
+        assert_eq!(stopped["blocks_offered"], 30);
+        assert_eq!(lines.last().unwrap()["frames"], 600);
+
+        let summary = frame_log_file::summarize(&path).unwrap();
+        assert_eq!(summary.frames_recorded, 600);
+        assert_eq!(summary.blocks, Some(30));
+        assert!(
+            summary.front_end_losses.is_empty(),
+            "{:?}",
+            summary.front_end_losses
+        );
+        let end = summary.end.unwrap();
+        assert_eq!(end.reason, StreamEndReason::Stopped);
+        assert_eq!(end.detail, "told to stop");
+        assert_eq!(summary.tail.verdict, "ended");
+    }
+
+    /// Asserts that the recording at `path` holds every one of `blocks`
+    /// blocks of 20 frames, no loss, and its end as told to stop.
+    fn assert_recorded_whole(path: &std::path::Path, blocks: u64) {
+        let summary = frame_log_file::summarize(path).unwrap();
+        assert_eq!(summary.frames_recorded, 20 * blocks);
+        assert_eq!(summary.blocks, Some(blocks));
+        assert!(summary.discontinuities.is_empty(), "{summary:?}");
+        assert!(
+            summary.front_end_losses.is_empty(),
+            "{:?}",
+            summary.front_end_losses
+        );
+        let end = summary.end.unwrap();
+        assert_eq!(end.reason, StreamEndReason::Stopped);
+        assert_eq!(end.detail, "told to stop");
+        assert_eq!(summary.tail.verdict, "ended");
+    }
+
+    #[test]
+    fn a_front_end_that_will_not_start_is_said_once_and_the_capture_goes_on_and_exits_1() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(30));
+        let dir = tempfile::tempdir().unwrap();
+        let (record, path) = dir_record(dir.path(), stream.recording());
+        let out = SharedBuf::default();
+        // The relay refuses a queue below its least, whatever that is.
+        let front = crate::scripted::front(
+            block_relay::MIN_QUEUE_BLOCKS - 1,
+            Detail::Summary,
+            out.clone(),
+        );
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        assert_eq!(status, FAILED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "front_end_started",
+                "front_end_failed",
+                "front_end_stopped",
+                "capture_stopped"
+            ]
+        );
+        let failed = &lines[2];
+        assert_eq!(failed["at_frame"], 0);
+        let detail = failed["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("the front end's thread would not start: "),
+            "{detail}"
+        );
+        let stopped = &lines[3];
+        assert_eq!(stopped["end"], "failed");
+        assert_eq!(stopped["detail"], detail);
+        assert_eq!(stopped["blocks_offered"], 0);
+        assert_eq!(stopped["blocks_not_taken"], 0);
+        assert_eq!(stopped["frames_not_taken"], 0);
+        assert_eq!(lines[4]["frames"], 600);
+        assert!(out.bytes().is_empty(), "no consumer ran");
+        assert_recorded_whole(&path, 30);
+    }
+
+    /// A consumer that holds the block after `blocks` blocks until the sender
+    /// of `release` is dropped, then fails on it when `fails`.
+    struct HeldAt<K> {
+        inner: K,
+        blocks: u64,
+        release: mpsc::Receiver<()>,
+        fails: bool,
+    }
+
+    impl<K: Consumer> Consumer for HeldAt<K> {
+        type Error = String;
+
+        fn handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
+            if matches!(handed, Handed::Block(_)) {
+                if self.blocks == 0 {
+                    let _ = self.release.recv();
+                    if self.fails {
+                        return Err("scripted: the front end failed".to_owned());
+                    }
+                }
+                self.blocks = self.blocks.saturating_sub(1);
+            }
+            self.inner.handed(handed).map_err(|e| e.to_string())
+        }
+
+        fn spent(&mut self, frames: u64, spent_us: u64) {
+            self.inner.spent(frames, spent_us);
+        }
+
+        fn finish(&mut self) {
+            self.inner.finish();
+        }
+    }
+
+    #[test]
+    fn a_front_end_that_never_returns_is_stopped_stalled_and_the_capture_exits_1() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(10));
+        let dir = tempfile::tempdir().unwrap();
+        let (mut record, path) = dir_record(dir.path(), stream.recording());
+        record.stop_bound = Duration::from_secs(1);
+        let out = SharedBuf::default();
+        let (release, held) = mpsc::channel();
+        let front =
+            crate::scripted::front(100, Detail::Summary, out.clone()).wrapped(|inner| HeldAt {
+                inner,
+                blocks: 0,
+                release: held,
+                fails: false,
+            });
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        // The consumer's thread, left to itself, ends.
+        drop(release);
+        assert_eq!(status, FAILED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "front_end_started",
+                "front_end_stopped",
+                "capture_stopped"
+            ]
+        );
+        let stopped = &lines[2];
+        assert_eq!(stopped["end"], "stalled");
+        assert!(stopped["detail"].is_null());
+        assert_eq!(stopped["blocks_offered"], 10);
+        assert_eq!(stopped["blocks_not_taken"], 0);
+        assert_eq!(lines[3]["frames"], 200);
+        assert_recorded_whole(&path, 10);
+    }
+
+    #[test]
+    fn a_front_end_failure_first_seen_at_the_finish_is_said_once_at_the_capture_s_end() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(30));
+        let (release, held) = mpsc::channel();
+        // The last block's failure is let go only once the capture is
+        // stopped, after the last turn's look at the relay.
+        stream.on_stop = Some(Box::new(move || drop(release)));
+        let dir = tempfile::tempdir().unwrap();
+        let (record, path) = dir_record(dir.path(), stream.recording());
+        let out = SharedBuf::default();
+        let front =
+            crate::scripted::front(100, Detail::Summary, out.clone()).wrapped(|inner| HeldAt {
+                inner,
+                blocks: 29,
+                release: held,
+                fails: true,
+            });
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        assert_eq!(status, FAILED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "front_end_started",
+                "front_end_failed",
+                "front_end_stopped",
+                "capture_stopped"
+            ]
+        );
+        let failed = &lines[2];
+        assert_eq!(failed["at_frame"], 600);
+        assert_eq!(failed["detail"], "scripted: the front end failed");
+        let stopped = &lines[3];
+        assert_eq!(stopped["end"], "failed");
+        assert_eq!(stopped["detail"], "scripted: the front end failed");
+        assert_eq!(stopped["blocks_offered"], 30);
+        assert_eq!(lines[4]["frames"], 600);
+        assert_recorded_whole(&path, 30);
     }
 }

@@ -706,6 +706,7 @@ mod tests {
                 first_frame: i * 10,
                 backlog_frames: 0,
                 pcm: vec![0; 20],
+                front_end_lost: false,
             })
             .unwrap();
         }

@@ -62,7 +62,9 @@ pub enum ChannelRole {
     Microphone { index: u8 },
     /// A signal that processing upstream of the source produced.
     Beam { index: u8 },
-    /// What the device is playing, on the capture clock.
+    /// What the device is playing, as a channel of the capture stream: on the
+    /// capture clock and index for index with the microphones, which is what
+    /// a canceller needs of its reference.
     PlaybackReference,
 }
 
@@ -132,6 +134,10 @@ impl std::error::Error for ParseError {}
 
 /// What a stream's samples are: their rate, their format, and one role per
 /// channel in interleave order. The channel count is the number of roles.
+///
+/// Every channel of a spec is one stream on one clock. `rate_hz` is that
+/// clock's nominal rate: what the device was asked for and granted, not a
+/// measurement against any other clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSpec<'a> {
     rate_hz: u32,
@@ -140,7 +146,7 @@ pub struct StreamSpec<'a> {
 }
 
 impl<'a> StreamSpec<'a> {
-    /// Refuses a rate of 0, no roles, and a role named twice.
+    /// Refuses a nominal rate of 0, no roles, and a role named twice.
     pub fn new(
         rate_hz: u32,
         format: SampleFormat,
@@ -164,6 +170,7 @@ impl<'a> StreamSpec<'a> {
         })
     }
 
+    /// The nominal rate of the stream's clock, in frames per second.
     pub fn rate_hz(&self) -> u32 {
         self.rate_hz
     }
@@ -210,6 +217,12 @@ impl std::error::Error for SpecError {}
 /// One stretch of a stream: the source's own samples, interleaved, in the
 /// format the source delivered them, borrowed from the buffer they were
 /// captured into, and where in the stream they start.
+///
+/// Its indices are frames of the capture stream's clock, counted from 0 at
+/// the capture's open, in the epoch the capturing process is in. A block
+/// carries no stream key, no epoch and no clock reading; [`new`](Self::new)
+/// takes any index and its caller vouches for it. Its frames follow one
+/// another with none lost between: no break and no loss lies inside a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputBlock<'a> {
     spec: StreamSpec<'a>,
@@ -246,11 +259,12 @@ impl<'a> InputBlock<'a> {
     }
 
     /// The stream index of the block's first frame, counted from the stream's
-    /// start.
+    /// start: a count of the capture clock in its epoch.
     pub fn first_frame(&self) -> u64 {
         self.first_frame
     }
 
+    /// The number of frames the block holds, a count of the capture clock.
     pub fn frames(&self) -> usize {
         self.bytes.len() / self.spec.frame_bytes()
     }
@@ -274,6 +288,9 @@ impl<'a> InputBlock<'a> {
     /// output is in `[-1, 1]`: the sample is rounded to the nearest `f32`, which
     /// holds 24 bits, so samples from 2147483584 up to `i32::MAX` come out as
     /// exactly `1.0`. One pass over the bytes, no allocation.
+    ///
+    /// The output carries no index: `out[c][i]` is frame `first_frame + i` of
+    /// the block's stream, on its clock, and placing it there is the caller's.
     pub fn to_planar_f32(&self, out: &mut [&mut [f32]]) -> Result<(), ConvertError> {
         let channels = self.spec.channels();
         if out.len() != channels {
@@ -413,10 +430,15 @@ impl fmt::Display for LossCause {
 
 /// Samples a stream lost, reported between the blocks around it.
 ///
-/// `at_frame` is the stream index of the first missing frame. `frames: None`
-/// is a loss whose length is not known: the stream's index does not advance
-/// over it, and the next block starts at `at_frame`. `frames: Some(n)` is a
-/// measured loss: the next block starts at `at_frame + n`.
+/// `at_frame` is the stream index of the first missing frame, a count of the
+/// capture clock in its epoch. `frames: None` is a loss whose length is not
+/// known, a break of the capture clock: the stream's index does not advance
+/// over it, and the next block starts at `at_frame`. The epoch does not
+/// change and every index stays unique, but across a break the index no
+/// longer measures elapsed time, so an offset to any other clock has to be
+/// found again; the rate is not affected. `frames: Some(n)` is a measured
+/// loss, of known length: the next block starts at `at_frame + n`, and the
+/// index still tracks time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gap {
     pub at_frame: u64,

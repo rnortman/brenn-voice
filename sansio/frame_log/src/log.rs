@@ -28,7 +28,8 @@ const FORMAT_VERSION: u16 = 1;
 /// One item yielded while reading a frame log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogItem {
-    /// A complete record.
+    /// A complete record. `host_rx` is the writing host's wall clock, on no
+    /// stream's clock.
     Record {
         host_rx: HostMicros,
         payload: Vec<u8>,
@@ -144,6 +145,7 @@ pub fn write_header(w: &mut impl Write, meta: &LogMeta) -> io::Result<u64> {
 
 /// Write one record in one `write_all`. Returns the bytes written. A payload
 /// outside `1..=65535` bytes is `InvalidInput` and nothing is written.
+/// `stamp` is the writing host's wall clock; nothing here checks it.
 pub fn write_record(w: &mut impl Write, stamp: HostMicros, payload: &[u8]) -> io::Result<u64> {
     container::write_record(w, stamp.0, payload)
 }

@@ -22,17 +22,22 @@ pub const WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 /// the count.
 pub const STALL_TIMEOUTS: u32 = 20;
 
-/// Periods in the device's buffer.
+/// Periods in the device's buffer: a count, so the buffer's length in frames
+/// is this many periods.
 pub const BUFFER_PERIODS: u32 = 16;
 
-/// The period demanded of a device at `rate_hz`: a 20 ms slice. `None` under
-/// 50 Hz, where that is no frames.
+/// The period demanded of a device at `rate_hz`: a 20 ms slice at that
+/// nominal rate, in frames. `None` under 50 Hz, where that is no frames.
 pub fn period_frames(rate_hz: u32) -> Option<u32> {
     let period = rate_hz / 50;
     (period > 0).then_some(period)
 }
 
 /// What one turn of a capture stream came to.
+///
+/// Indices are frames of the capture stream's clock, counted from 0 at the
+/// capture's open, in the epoch that open began; readings are this host's
+/// `CLOCK_MONOTONIC` and `CLOCK_REALTIME`, read after the event they date.
 #[derive(Debug)]
 pub enum Captured<'a> {
     /// The frames one read delivered, borrowed from the capture's buffer.
@@ -41,14 +46,19 @@ pub enum Captured<'a> {
         lateness: Lateness,
         /// Frames waiting in the device's buffer when the read returned.
         backlog_frames: u32,
-        /// The clocks, read directly after the read returned.
+        /// The clocks, read directly after the read returned: the block's
+        /// last frame was captured `backlog_frames` frames before them, and
+        /// its first the block's length before that.
         read_at: ClockPair,
     },
     /// The stream failed and was recovered; the frames it lost are not counted.
+    /// Always a break of the capture clock: `gap.frames` is `None`, the index
+    /// carries on and the epoch does not change.
     Gap {
         gap: Gap,
         /// ALSA's text for the failure.
         detail: String,
+        /// The first reading after the break.
         at: ClockPair,
     },
     /// Nothing was delivered: the wait timed out, a signal woke it, or the read
@@ -147,6 +157,15 @@ fn loss_cause(errno: i32) -> LossCause {
 ///
 /// One turn is one wait of at most [`WAIT_TIMEOUT`] and at most one read. The
 /// caller looks at its stop flag between turns.
+///
+/// A `Capture` is one stream on one clock in one epoch, from open to drop:
+/// its indices count frames of the capture clock from 0 at the open, and
+/// nothing restarts the count. It names no stream key and no epoch; the
+/// process that opens it holds them, and every open, a reopen of the same
+/// device included, starts a new epoch whose identity the opener mints
+/// afresh. The spec's rate is nominal.
+// TODO(epoch-identity-not-tied-to-the-capture-it-names): tie an epoch's
+// identity to the open that starts its count.
 pub struct Capture<'s> {
     opened: Opened,
     turns: Turns<'s, ByteCapture>,
@@ -210,7 +229,8 @@ impl<'s> Capture<'s> {
         &self.opened
     }
 
-    /// Trigger the stream. The clocks are read directly after.
+    /// Trigger the stream. The clocks are read directly after: that pair
+    /// anchors index 0.
     pub fn start(&mut self) -> Result<ClockPair, CaptureError> {
         self.turns.start()
     }
@@ -233,7 +253,7 @@ impl<'s> Capture<'s> {
         self.turns.accounting.position()
     }
 
-    /// Gaps since the stream opened.
+    /// Gaps since the stream opened: each a break of the capture clock.
     pub fn gaps(&self) -> u64 {
         self.turns.accounting.gaps()
     }

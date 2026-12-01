@@ -17,7 +17,8 @@ use crate::cli::PlayArgs;
 pub const PLAYBACK_CHANNELS: u16 = 2;
 
 /// The playback stream the process demands at `rate_hz`, the capture's rate:
-/// the same card on the same clock.
+/// the same card: a second clock, the playback device's, at the capture's
+/// nominal rate.
 pub fn spec(rate_hz: u32) -> PlaybackSpec {
     PlaybackSpec {
         rate_hz,
@@ -31,8 +32,9 @@ pub struct Loaded {
     pub path: String,
     /// Its frames for the stream.
     pub wav: WavFrames,
-    /// When each play starts, in frames the capture has delivered; strictly
-    /// increasing.
+    /// When each play starts, in frames the capture has delivered: frame
+    /// indices of the capture clock, from 0 at the capture's open, in the
+    /// epoch the process minted; strictly increasing.
     pub starts: Vec<u64>,
 }
 

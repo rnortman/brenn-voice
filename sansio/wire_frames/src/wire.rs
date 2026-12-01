@@ -26,6 +26,13 @@
 //! connection schema.  It carries a capture stream's own frames, encoded and decoded by
 //! the `wide` module; no connection peer sends it, and [`decode_frame`] refuses it as an
 //! unknown tag.
+//!
+//! **Clocks:** every sample index is the producer's count on its capture clock, in one
+//! epoch of the producer, and every `device_ts_us` is the producer's monotonic clock in
+//! one boot of it. No frame names the clock, the epoch or the boot: a frame log's header
+//! does. Mapping one to the other, `offset = (ts − base) × rate / 1 000 000`, assumes the
+//! sample clock runs at its nominal rate, `Hello::sample_rate_hz`, against that monotonic
+//! clock over a segment.
 
 use heapless::{String as HString, Vec as HVec};
 use serde::{Deserialize, Serialize};
@@ -63,7 +70,8 @@ pub const AUDIO_PROTOCOL_MIN_READABLE: u8 = 3;
 /// connection.  It is not a limit of the frame-log format.
 pub const MAX_FRAME_BYTES: usize = 4096;
 
-/// PCM samples per `AudioFrame`, per channel.  20 ms @ 16 kHz.
+/// PCM samples per `AudioFrame`, per channel: frames of the producer's capture clock,
+/// 20 ms at a nominal 16 kHz.
 pub const AUDIO_SAMPLES_PER_FRAME: usize = 320;
 
 /// Maximum raw PCM payload in bytes: 320 samples × 2 bytes × 2 channels.
@@ -108,13 +116,18 @@ pub enum StreamFrame {
 pub const POD_ID_MAX_BYTES: usize = 32;
 
 /// Connection handshake.  Sent once immediately after TCP connect.
+///
+/// It names no stream key, clock identity or epoch of the producer's capture clock.
+// TODO(received-stream-adapter-and-epoch-on-the-wire): what a connection sends once.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Hello {
     /// Must equal `AUDIO_PROTOCOL_VERSION`.  Receiver rejects mismatches.
     pub version: u8,
     /// DHCP hostname, e.g. `"pod-aabbcc"`.
     pub pod_id: HString<POD_ID_MAX_BYTES>,
-    /// I2S sample rate in Hz, e.g. 16 000.
+    /// I2S sample rate in Hz, e.g. 16 000: the nominal rate of the stream's clock,
+    /// what the device was asked for and granted and not a measurement against any
+    /// other clock. The one place a record states it.
     pub sample_rate_hz: u32,
     /// Bits per sample, e.g. 16 (S16_LE).
     pub bits_per_sample: u8,
@@ -209,9 +222,12 @@ pub struct SegmentStart {
     pub base_sample_index: u64,
     /// Device monotonic µs at the moment `base_sample_index` was captured.
     /// Clock-mapping anchor: telemetry timestamps resolve to sample offsets via
-    /// `offset = (ts_us − base_device_ts_us) × sample_rate / 1_000_000`.
+    /// `offset = (ts_us − base_device_ts_us) × sample_rate / 1_000_000`, which
+    /// assumes the sample clock runs at its nominal rate against the device's
+    /// monotonic clock over the segment.
     pub base_device_ts_us: u64,
-    /// Number of leading samples in this segment that predate VAD onset (pre-roll).
+    /// Number of leading samples in this segment that predate VAD onset (pre-roll):
+    /// a count of frames of the producer's capture clock.
     pub preroll_samples: u32,
 }
 
@@ -220,9 +236,10 @@ pub struct SegmentStart {
 pub struct AudioFrame {
     /// Must match the enclosing segment's `segment_id`.
     pub segment_id: u32,
-    /// Absolute sample index of `pcm[0]`.
+    /// Absolute sample index of `pcm[0]`, in the producer's capture clock and epoch.
     pub first_sample_index: u64,
-    /// Device monotonic µs when this frame's first sample was captured.
+    /// Device monotonic µs when this frame's first sample was captured, in one boot
+    /// of the device.
     pub device_ts_us: u64,
     /// Raw PCM bytes.  S16_LE, little-endian.  Interleaved channels if `channels > 1`.
     /// Capacity `MAX_AUDIO_PAYLOAD` = 1280 bytes (320 samples × 2 ch × 2 B).
@@ -237,7 +254,7 @@ const _: () = assert!(
 /// One XVF3800 telemetry reading, in-band within a segment.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Telemetry {
-    /// Device monotonic µs when the control read completed.
+    /// Device monotonic µs when the control read completed, in one boot of the device.
     pub device_ts_us: u64,
     /// The specific register values read.
     pub kind: TelemetryKind,
@@ -259,7 +276,8 @@ pub enum TelemetryKind {
     /// reported. NaN is valid on indices 0, 1 and 3 when nothing is tracked.
     ///
     /// Polled at 10 Hz on the device, and sent only while a device-VAD segment
-    /// is open.
+    /// is open. A reading is placed on the capture clock only through its
+    /// `Telemetry::device_ts_us` and the segment's clock-mapping anchor.
     Azimuths { values: [f32; 4] },
     /// AEC_SPENERGY_VALUES (resid 33, cmd 80): four beam speech-energy readings.
     SpEnergy { values: [f32; 4] },
@@ -270,11 +288,12 @@ pub enum TelemetryKind {
 pub struct SegmentEnd {
     /// Must match the opened segment's `segment_id`.
     pub segment_id: u32,
-    /// Device monotonic µs at close.
+    /// Device monotonic µs at close, in one boot of the device.
     pub device_ts_us: u64,
     /// Total `AudioFrame`s sent in this segment.
     pub frames_sent: u32,
     /// Total PCM samples sent per channel; receiver cross-checks against .wav length.
+    /// A count of frames of the producer's capture clock.
     pub samples_sent: u64,
     /// Why the segment ended.
     pub reason: EndReason,
@@ -287,6 +306,7 @@ pub enum EndReason {
     /// VAD hangover expired — normal end of utterance.
     VadRelease,
     /// Ring buffer write-head lapped the read cursor — audio lost, stream truncated.
+    /// A loss whose length the next segment's base shows.
     Overrun,
     /// Segment ended by an internal firmware fault (e.g. telemetry channel
     /// disconnect), not by audio conditions.
@@ -295,7 +315,8 @@ pub enum EndReason {
     /// at the end and existing tags never move.
     InternalError,
     /// The capture source lost audio of unknown length here; the sample index does not
-    /// advance across the loss.  Capture extension only.
+    /// advance across the loss.  A break of the capture clock: the epoch does not change,
+    /// and across it the index no longer measures elapsed time.  Capture extension only.
     SourceLoss,
     /// The producer ended its stream while the segment was open; why is in the
     /// stream's capture `End` frame.  Capture extension only.
@@ -317,13 +338,14 @@ pub struct EndOfAudio {}
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct FlushPlayback {}
 
-/// Samples per level block: 100 ms at 16 kHz.
+/// Samples per level block: frames of the producer's capture clock, 100 ms at a nominal
+/// 16 kHz.
 pub const LEVEL_BLOCK_SAMPLES: u32 = 1_600;
 
-/// Level blocks the device holds and can re-send: 30 s.
+/// Level blocks the device holds and can re-send: 30 s at a nominal 16 kHz.
 pub const LEVEL_HISTORY_BLOCKS: usize = 300;
 
-/// Device µs between status frames.
+/// Device µs between status frames, on the device's monotonic clock.
 pub const STATUS_PERIOD_US: u64 = 1_000_000;
 
 /// [`LevelBlock::flags`] bit: audio was handed to the device's speaker output during
@@ -337,14 +359,18 @@ pub const LEVEL_FLAG_PLAYING: u8 = 1 << 0;
 /// A receiver may conclude from a `Status` that the device was alive and capturing at
 /// `device_ts_us`. Every counter is cumulative since boot, so a lost frame loses no
 /// count, and a total lower than an earlier frame's means the device rebooted.
+///
+/// Indices and block numbers are in the producer's capture clock and epoch. "Since boot"
+/// is one epoch: a total lower than an earlier one is a new epoch seen. Durations in
+/// milliseconds are at a nominal 16 kHz.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
 pub struct Status {
-    /// Device monotonic µs when the frame was built.
+    /// Device monotonic µs when the frame was built, in one boot of the device.
     pub device_ts_us: u64,
     /// The capture ring's write head when the frame was built: the absolute index of
     /// the next sample to be captured, in the `SegmentStart.base_sample_index` domain.
     pub capture_head: u64,
-    /// Device µs at which sample `capture_head - 1` was captured.
+    /// Device monotonic µs at which sample `capture_head - 1` was captured.
     pub capture_head_ts_us: u64,
     /// Finished level blocks the receiver has not yet been sent on this connection
     /// (the whole held history on the first frame after `Hello`).
@@ -366,7 +392,8 @@ pub struct Status {
 }
 
 /// Consecutive level blocks. Block `n` covers samples
-/// `[n * LEVEL_BLOCK_SAMPLES, (n + 1) * LEVEL_BLOCK_SAMPLES)`.
+/// `[n * LEVEL_BLOCK_SAMPLES, (n + 1) * LEVEL_BLOCK_SAMPLES)` of the producer's capture
+/// clock, in its epoch.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Default)]
 pub struct LevelRun {
     /// Block index of `blocks[0]`.
@@ -411,12 +438,22 @@ impl LevelBlock {
     /// - A receiver that needs blocks free of the device's output applies its own tail
     ///   after the last flagged block; that tail is what covers both of the above.
     /// - Neither state says anything about the DAC or the amplifier.
+    ///
+    /// The block is a span of the producer's capture clock; the hand-over it marks is
+    /// on the device's playback clock and is placed on the capture clock only to within
+    /// the block and the hold.
     pub fn playing(self) -> bool {
         self.flags & LEVEL_FLAG_PLAYING != 0
     }
 }
 
 /// Cumulative counts since boot, each wrapping at `u32::MAX`.
+///
+/// "Since boot" is one epoch of the producer's capture clock: a total lower than an
+/// earlier one is a new epoch seen. `capture_deficit_frames` counts frames of that
+/// clock; `capture_xruns` counts its breaks. `playback_underruns` and
+/// `playback_discards` are of the device's playback, a clock of its own, and count no
+/// frame of the capture clock.
 ///
 /// A count one device has no source for is `None` from that device: "this device does
 /// not measure it" never reads as "it measured none".
@@ -425,7 +462,7 @@ pub struct PodCounters {
     /// Capture frames the I2S clock produced and the reader did not get.
     pub capture_deficit_frames: Option<u32>,
     /// Capture overruns the driver reported and the reader recovered from; each one is
-    /// a hole of unknown length in the captured audio.
+    /// a hole of unknown length in the captured audio, a break of the capture clock.
     pub capture_xruns: Option<u32>,
     /// Times playback ran dry mid-stream.
     pub playback_underruns: u32,

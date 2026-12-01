@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 use crate::{
     CaptureGranted, CaptureMeta, Clocks, Device, DeviceControl, DeviceState, HostMicros, LogMeta,
-    WriterInfo,
+    Timebase, WriterInfo,
 };
 
 use super::framer::{Framer, Stamped, prelude};
@@ -28,6 +28,11 @@ pub struct Recording {
     /// What the writer read of the device's state, stated in every file's
     /// header; `None` for a writer that reads none.
     pub device_state: Option<DeviceState>,
+    /// The recorded stream's key, its clock, the epoch its indices count in
+    /// and the host's boot, stated in every file's header: a series is one
+    /// stream in one epoch across its files, so a rolled file repeats the
+    /// first file's, `first_seen_wall_us` included.
+    pub timebase: Timebase,
 }
 
 /// Why a capture's log could not be opened.
@@ -45,7 +50,8 @@ pub enum OpenError {
 impl Recording {
     /// The header metadata of one file of the recording: `created_wall_us` is
     /// the wall reading taken when the file was created, and `rolled_from`
-    /// names the file before it in the series, `None` for the first.
+    /// names the file before it in the series, `None` for the first. Every
+    /// file's header states the same `timebase`.
     pub fn meta(&self, created_wall_us: HostMicros, rolled_from: Option<&str>) -> LogMeta {
         LogMeta {
             build_id: self.writer.build.commit.clone(),
@@ -63,6 +69,7 @@ impl Recording {
                 clocks: Clocks::v1(),
                 device_control: self.device_control.clone(),
                 device_state: self.device_state.clone(),
+                timebase: Some(self.timebase.clone()),
             }),
         }
     }
@@ -172,6 +179,7 @@ mod tests {
             layout: vec!["mic0".to_owned(), "mic1".to_owned()],
             device_control: DeviceControl { performed: true },
             device_state: None,
+            timebase: crate::header::tests::timebase(),
         }
     }
 
@@ -197,9 +205,14 @@ mod tests {
         assert_eq!(capture.clocks, Clocks::v1());
         assert_eq!(capture.device_control, DeviceControl { performed: true });
         assert_eq!(capture.device_state, None);
+        assert_eq!(capture.timebase.as_ref(), Some(&rec.timebase));
         capture.validate().unwrap();
         let json = serde_json::to_value(&meta).unwrap();
         assert!(json["capture"].get("device_state").is_none(), "{json}");
+        assert_eq!(
+            json["capture"]["timebase"]["epoch"]["id"],
+            "0123456789abcdef"
+        );
         assert!(json.get("rolled_from").is_none(), "{json}");
         assert_eq!(json["capture"]["writer"]["build"]["source"], "caller");
         assert_eq!(json["conn_seq"], 0);
@@ -359,6 +372,20 @@ mod tests {
         let b = summarize(FrameLogReader::new(&second[..]).unwrap()).unwrap();
         let meta = FrameLogReader::new(&second[..]).unwrap().meta().clone();
         assert_eq!(meta, rec.meta(HostMicros(9000), Some("the-first.flog")));
+        assert_eq!(
+            meta.capture.as_ref().unwrap().timebase.as_ref(),
+            Some(&rec.timebase)
+        );
+        assert_eq!(
+            FrameLogReader::new(&first[..])
+                .unwrap()
+                .meta()
+                .capture
+                .as_ref()
+                .unwrap()
+                .timebase,
+            meta.capture.as_ref().unwrap().timebase
+        );
         assert_eq!(b.record_id, a.record_id);
         assert!(meta.created_epoch_us > HostMicros(1234));
         assert_eq!(records(&second)[..2], records(&first)[..2]);

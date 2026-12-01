@@ -18,11 +18,21 @@
 //!
 //! Inference allocates on every chunk and runs a model runtime: this is not
 //! front-end code that can run on a microcontroller.
+//!
+//! # Clocks
+//!
+//! A chunk carries no index, stream key or stamp: consecutive chunks pushed
+//! into one [`SileroVad`] are taken as consecutive frames of one stream on
+//! one clock, at a nominal 16 kHz, which the caller checks. The library
+//! reads no clock and no rate. [`SileroVad::reset`] is its discontinuity
+//! operation, for any frames it will not be given: a loss of known length, a
+//! break of the clock or a new epoch alike.
 
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 
-/// Audio samples per Silero chunk (32 ms at 16 kHz). This is the *hop*: the
+/// Audio samples per Silero chunk (32 ms at a nominal 16 kHz), frames of the
+/// stream's clock. This is the *hop*: the
 /// caller feeds exactly this many new samples per step; other lengths are an
 /// error.
 pub const SILERO_CHUNK: usize = 512;
@@ -30,9 +40,12 @@ pub const SILERO_CHUNK: usize = 512;
 /// model is fed `SILERO_CONTEXT + SILERO_CHUNK` samples per step even though it
 /// advances by `SILERO_CHUNK`; without the carried context it scores speech as
 /// confident non-speech. The graph's `input` dims are dynamic, so a
-/// context-less tensor is accepted silently rather than rejected.
+/// context-less tensor is accepted silently rather than rejected. A count of
+/// frames of the stream's clock.
 pub const SILERO_CONTEXT: usize = 64;
-/// Audio sample rate the model is fed, in Hz.
+/// Audio sample rate the model is fed, in Hz: the nominal rate the stream's
+/// clock must have. The library cannot see the stream's rate; the caller
+/// checks it.
 pub const SILERO_SAMPLE_RATE: i64 = 16_000;
 /// Flattened length of the recurrent state tensor (`[2, 1, 128]`).
 pub const SILERO_STATE_LEN: usize = 2 * 128;
@@ -157,6 +170,10 @@ impl SileroVad {
     /// For a discontinuity in the stream: the context is audio from before the
     /// hole, so carrying it across would prepend unrelated samples to the first
     /// chunk after it.
+    ///
+    /// The discontinuity operation, for any frames the classifier will not be
+    /// given: a loss of known length, a break of the stream's clock, or a new
+    /// epoch. It takes no index and returns nothing.
     pub fn reset(&mut self) {
         self.state.iter_mut().for_each(|s| *s = 0.0);
         self.context.iter_mut().for_each(|s| *s = 0.0);
@@ -169,6 +186,10 @@ impl SileroVad {
     /// prepended before inference: the model reads
     /// `SILERO_CONTEXT + SILERO_CHUNK` samples per step while advancing by
     /// `SILERO_CHUNK`.
+    ///
+    /// The chunk carries no index: it is taken as the frames of one stream's
+    /// clock directly after the previous chunk pushed, with none lost
+    /// between, unless [`reset`](Self::reset) was called.
     pub fn push(&mut self, model: &mut SileroModel, chunk: &[i16]) -> Result<f32, SileroError> {
         if chunk.len() != SILERO_CHUNK {
             return Err(inference(

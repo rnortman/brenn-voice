@@ -9,6 +9,14 @@
 //! with a length advances it; at a `SegmentStart` the base is compared with it
 //! and the difference is the new segment's audio not sent or resent. A jump of
 //! the index is reported, never corrupt.
+//!
+//! **Clocks.** The walker reads one file and so one epoch. Every index and
+//! count of frames is of the recorded stream's clock in the file's epoch,
+//! which [`Walk::meta`]'s `timebase` names; every `stamp` is the writing
+//! host's `CLOCK_REALTIME`; every `mono_us` and `device_ts_us` its
+//! `CLOCK_MONOTONIC`, in the boot the header names. A [`Step::Loss`] with
+//! `samples: None` is a break of the stream's clock; with `Some`, a loss of
+//! known length. A [`Jump`] is a loss or a repeat of known length.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -68,6 +76,8 @@ pub enum Step {
         backlog_frames: u32,
     },
     /// A capture's `Loss`. `segment_id` is the segment open at it, if any.
+    /// `samples: None` is a break of the stream's clock: the index carries on
+    /// and the epoch does not change. `Some(n)` is a loss of known length.
     Loss {
         stamp: HostMicros,
         cause: LossCause,
@@ -127,7 +137,8 @@ pub struct AudioStep {
     pub jump: Option<Jump>,
 }
 
-/// An index jump inside a segment.
+/// An index jump inside a segment: a loss or a repeat of known length, in
+/// frames of the stream's clock, and not a break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Jump {
     pub kind: JumpKind,
@@ -303,6 +314,9 @@ struct OpenSegment {
 
 /// Walks one frame log. Iterating yields its steps; once iteration has ended
 /// without an I/O error, [`Walk::tail`] holds the verdict.
+///
+/// One file is one epoch of the recorded stream's clock; the walker compares
+/// indices within it and reads no clock.
 pub struct Walk<R: Read> {
     reader: FrameLogReader<R>,
     phase: Phase,
@@ -344,6 +358,8 @@ pub fn walk<R: Read>(reader: FrameLogReader<R>) -> Walk<R> {
 }
 
 impl<R: Read> Walk<R> {
+    /// The header's metadata; for a capture its `timebase` names the stream,
+    /// clock and epoch every index of the walk is in.
     pub fn meta(&self) -> &LogMeta {
         self.reader.meta()
     }

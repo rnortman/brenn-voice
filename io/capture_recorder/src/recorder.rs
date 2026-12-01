@@ -48,17 +48,23 @@ impl std::error::Error for StartError {}
 /// Blocks the queue did not take: delivered by the source, dropped before the
 /// log. Handed to the caller once, when the gap enters the queue and its
 /// length is final.
+///
+/// A loss of known length and not a break: the index skips `frames` and
+/// still tracks time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacklogGap {
+    /// A frame index of the capture clock in the recording's epoch.
     pub at_frame: u64,
+    /// A count of frames of that clock.
     pub frames: u64,
-    /// When its first block was read.
+    /// When its first block was read, on this host's clocks.
     pub at: ClockPair,
     pub detail: &'static str,
 }
 
 /// The end the caller hands the recorder: why the stream ended, at which
-/// index, and when.
+/// index, and when. `at_frame` is a frame index of the capture clock in the
+/// recording's epoch; `at` is this host's pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamEnd {
     pub reason: StreamEndReason,
@@ -72,7 +78,7 @@ pub struct StreamEnd {
 pub enum Offered {
     /// In the queue: the log will hold it, if the writer writes it.
     Queued,
-    /// Its frames are in a `writer_backlog` gap.
+    /// Its frames are in a `writer_backlog` gap, a loss of known length.
     Dropped,
     /// The writer ended the log; the block is in neither.
     WriterGone,
@@ -260,6 +266,9 @@ impl Recorder {
     /// it. Its bytes are copied only if the queue may take it. `queued` is
     /// handed each `writer_backlog` gap as it enters the queue.
     ///
+    /// The block's own `first_frame` is its index; `read_at` is the pair read
+    /// after it.
+    ///
     /// # Panics
     ///
     /// If the block's rate, sample format or channel count is not the
@@ -344,7 +353,8 @@ impl Recorder {
     }
 
     /// A gap the source reported, at `at`, with the source's own `detail`.
-    /// It is queued behind every pending event.
+    /// It is queued behind every pending event, and recorded as reported: a
+    /// break of the capture clock when its length is `None`.
     pub fn gap(
         &mut self,
         gap: &audio_input::Gap,
@@ -370,7 +380,8 @@ impl Recorder {
         self.writer_gone
     }
 
-    /// `writer_backlog` gaps made so far, queued or not.
+    /// `writer_backlog` gaps made so far, queued or not: losses of known
+    /// length, no break among them.
     pub fn backlog_gaps(&self) -> u64 {
         self.backlog_gaps
     }

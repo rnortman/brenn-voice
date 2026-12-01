@@ -2,6 +2,13 @@
 //! capture's description, segments with what lies between them, every loss
 //! and every break inside a segment, a capture's blocks, late runs and wall
 //! steps, the end and the tail.
+//!
+//! **Clocks.** A summary is of one file, so of one epoch: every index and
+//! count of frames is of the recorded stream's clock in the epoch the
+//! header's `timebase` names, counted from 0 at the capture's open. Every
+//! `mono_us` is `CLOCK_MONOTONIC` microseconds of the recording host, in the
+//! boot the header names, and every `wall_us` its `CLOCK_REALTIME`. A
+//! discontinuity with `frames: None` is a break of the stream's clock.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -57,11 +64,13 @@ pub struct Summary {
     pub frames_delivered: u64,
     /// Frames held in audio frames.
     pub frames_recorded: u64,
-    /// `frames_delivered` at the hello's rate, in seconds.
+    /// `frames_delivered` at the hello's rate, in seconds: at the nominal
+    /// rate, not measured.
     pub duration_frames_s: f64,
     /// From the start pair (or, with no `Describe`, the first segment's base
     /// time) to the end of the last audio frame, on the frames'
-    /// `device_ts_us`; `None` with no audio.
+    /// `device_ts_us`, the recording host's monotonic clock; `None` with no
+    /// audio.
     pub duration_clock_s: Option<f64>,
     pub segments: Vec<SegmentSummary>,
     /// Every loss and every break inside a segment. Empty states that there
@@ -86,6 +95,9 @@ pub struct CaptureSummary {
     pub started: ClockPair,
 }
 
+/// A monotonic and a wall reading of the recording host taken as a pair, as
+/// `audio_input::ClockPair` is: `CLOCK_MONOTONIC` and `CLOCK_REALTIME`
+/// microseconds, neither the stream's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ClockPair {
     pub mono_us: u64,
@@ -120,7 +132,8 @@ pub struct Discontinuity {
     /// The length; `None` where it was not measured.
     pub frames: Option<u64>,
     /// For an unmeasured loss: the hole's length from `device_ts_us` on either
-    /// side at the nominal rate, less the index's advance across it. Where
+    /// side at the nominal rate, less the index's advance across it: an
+    /// estimate across two clocks, the monotonic and the stream's. Where
     /// several lie between the same two audio frames the first carries it and
     /// the others 0. `None` with no audio after it. Can be negative: the
     /// clock's error is not hidden.
@@ -148,6 +161,8 @@ pub struct LateRun {
     pub max_backlog_frames: u32,
 }
 
+/// A break of the recording host's wall clock, found afterwards from the
+/// record stamps against `mono_us`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WallStep {
     pub at_frame: u64,
@@ -538,7 +553,8 @@ fn first_hello<R: Read>(walk: &mut Walk<R>) -> Result<Hello, SummaryError> {
 }
 
 /// Summarise the frame log `reader` reads, whose header it read when it was
-/// made.
+/// made. One file, so one epoch; a later file of a series is summarised
+/// alone.
 pub fn summarize<R: Read>(reader: FrameLogReader<R>) -> Result<Summary, SummaryError> {
     let mut walk = walk(reader);
     let header: serde_json::Value = serde_json::from_slice(walk.raw_meta())

@@ -29,6 +29,12 @@ pub enum Waited {
 /// One capture stream's position, gaps, late runs and timeouts.
 ///
 /// Two streams are two values: nothing here is shared between them.
+///
+/// This value is where the count starts: its positions are frames of the
+/// capture stream's clock from 0 at [`new`](Self::new), so one value is one
+/// epoch of one clock. It names no stream key and no epoch, which the glue
+/// holding it and a recording's header hold. It reads no clock;
+/// `period_frames` and every backlog are counts of frames.
 #[derive(Debug, Clone)]
 pub struct CaptureAccounting<'s> {
     spec: StreamSpec<'s>,
@@ -108,6 +114,10 @@ impl<'s> CaptureAccounting<'s> {
     /// The source failed and recovered: a gap of unknown length at the current
     /// position. The position does not advance, a late run ends, and the
     /// timeout count is left as it was.
+    ///
+    /// The gap is a break of the capture clock: the epoch does not change and
+    /// the index carries on, but across it the index no longer measures
+    /// elapsed time.
     pub fn recovered(&mut self, cause: LossCause) -> Gap {
         self.late = false;
         self.gaps += 1;

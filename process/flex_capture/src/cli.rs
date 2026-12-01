@@ -1,9 +1,10 @@
-//! The command line: nine flags required, four of the stream and five of its
-//! recording, one optional, and two that play a file, the second only with
-//! the first; each at most once, in any order.
+//! The command line: eleven flags required, four of the stream and seven of
+//! its recording, one optional, and two that play a file, the second only
+//! with the first; each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 
 use std::ffi::OsString;
+use std::str::FromStr;
 
 use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
 use frame_log::capture_stream::Limits;
@@ -13,7 +14,7 @@ use xvf_routing::OpAll;
 pub const USAGE: &str = "usage: flex_capture --card <NAME> --rate <HZ> \
     --format <s16_le|s32_le> --roles <r0,r1,...> \
     --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N> \
-    --pod-id <ID> --build-commit <COMMIT> \
+    --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N> \
     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
     [--play <WAV> [--play-at <S[,S...]>]]";
 
@@ -29,6 +30,13 @@ pub struct RecordArgs {
     /// The commit the caller states this program was built from: 40 hex
     /// digits, written as given.
     pub build_commit: String,
+    /// The captured stream's key. Configuration: the same command line gives
+    /// the same key at every start, after a reboot as much as before one.
+    pub stream_key: u32,
+    /// The identity of the capture's sample clock. Configuration, as
+    /// `stream_key`; the operator's to keep distinct between boards, since
+    /// nothing here can tell two boards given one identity apart.
+    pub clock_id: u32,
 }
 
 /// What to play, and when.
@@ -37,7 +45,8 @@ pub struct PlayArgs {
     /// The WAV file: UTF-8, so the lines name the file played.
     pub path: String,
     /// When each play starts, in whole seconds of captured frames since the
-    /// capture started; strictly increasing, and `[0]` without `--play-at`.
+    /// capture started, at the capture clock's nominal rate; strictly
+    /// increasing, and `[0]` without `--play-at`.
     pub at_s: Vec<u32>,
 }
 
@@ -86,6 +95,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut file_bytes = None;
     let mut pod_id = None;
     let mut build_commit = None;
+    let mut stream_key = None;
+    let mut clock_id = None;
     let mut play = None;
     let mut play_at = None;
     let mut words = args.iter();
@@ -104,6 +115,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             "--record-file-bytes" => &mut file_bytes,
             "--pod-id" => &mut pod_id,
             "--build-commit" => &mut build_commit,
+            "--stream-key" => &mut stream_key,
+            "--clock-id" => &mut clock_id,
             "--play" => &mut play,
             "--play-at" => &mut play_at,
             other => return Err(format!("{other:?} is not a flag this understands")),
@@ -153,14 +166,18 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         required(budget_bytes, "--record-budget-bytes")?,
         "--record-budget-bytes",
     )?;
-    let budget_bytes = parse_bytes(&budget_bytes, "--record-budget-bytes")?;
+    let budget_bytes: u64 = parse_decimal(&budget_bytes, "--record-budget-bytes", BYTES)?;
     let file_bytes = text(
         required(file_bytes, "--record-file-bytes")?,
         "--record-file-bytes",
     )?;
-    let file_bytes = parse_bytes(&file_bytes, "--record-file-bytes")?;
+    let file_bytes: u64 = parse_decimal(&file_bytes, "--record-file-bytes", BYTES)?;
     let pod_id = text(required(pod_id, "--pod-id")?, "--pod-id")?;
     let build_commit = text(required(build_commit, "--build-commit")?, "--build-commit")?;
+    let stream_key = text(required(stream_key, "--stream-key")?, "--stream-key")?;
+    let stream_key: u32 = parse_decimal(&stream_key, "--stream-key", IDENTITY)?;
+    let clock_id = text(required(clock_id, "--clock-id")?, "--clock-id")?;
+    let clock_id: u32 = parse_decimal(&clock_id, "--clock-id", IDENTITY)?;
     let record = RecordArgs {
         dir,
         limits: Limits::new(file_bytes, budget_bytes).map_err(|e| {
@@ -168,6 +185,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         })?,
         pod_id: parse_pod_id(pod_id)?,
         build_commit: parse_build_commit(build_commit)?,
+        stream_key,
+        clock_id,
     };
     let play = match (play, play_at) {
         (None, None) => None,
@@ -198,10 +217,16 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     Ok(args)
 }
 
-/// A count of bytes: decimal digits only, no sign and no suffix, that fit a
-/// `u64`.
-fn parse_bytes(value: &str, flag: &str) -> Result<u64, String> {
-    let refused = || format!("{flag} {value:?} is not a decimal count of bytes");
+/// What a byte count's refusal says it is not a decimal of.
+const BYTES: &str = "count of bytes";
+
+/// What an identity's refusal says it is not a decimal of.
+const IDENTITY: &str = "u32";
+
+/// Decimal digits only, no sign and no suffix, that fit a `T`; refused as
+/// not a decimal `what`.
+fn parse_decimal<T: FromStr>(value: &str, flag: &str, what: &str) -> Result<T, String> {
+    let refused = || format!("{flag} {value:?} is not a decimal {what}");
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(refused());
     }
@@ -279,11 +304,11 @@ mod tests {
     const COMMIT: &str = "0123456789abcdef0123456789ABCDEF01234567";
     const RECORD: &str = "--record-dir /scratch/rec --record-budget-bytes 41943040 \
         --record-file-bytes 8388608 --pod-id bench \
-        --build-commit 0123456789abcdef0123456789ABCDEF01234567";
+        --build-commit 0123456789abcdef0123456789ABCDEF01234567 --stream-key 7 --clock-id 3";
     const FULL: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference \
         --record-dir /scratch/rec --record-budget-bytes 41943040 \
         --record-file-bytes 8388608 --pod-id bench \
-        --build-commit 0123456789abcdef0123456789ABCDEF01234567";
+        --build-commit 0123456789abcdef0123456789ABCDEF01234567 --stream-key 7 --clock-id 3";
 
     #[test]
     fn every_flag_in_any_order() {
@@ -302,6 +327,8 @@ mod tests {
                 limits: Limits::new(8_388_608, 41_943_040).unwrap(),
                 pod_id: "bench".to_owned(),
                 build_commit: COMMIT.to_owned(),
+                stream_key: 7,
+                clock_id: 3,
             },
             play: None,
         };
@@ -328,6 +355,8 @@ mod tests {
             "--record-file-bytes",
             "--pod-id",
             "--build-commit",
+            "--stream-key",
+            "--clock-id",
         ] {
             let mut w = words(FULL);
             let at = w.iter().position(|x| x == flag).unwrap();
@@ -343,6 +372,36 @@ mod tests {
         assert_eq!(err, "--rate is given more than once");
         let twice = parse(&words(&format!("{FULL} --record-dir /scratch/b")));
         assert_eq!(twice.unwrap_err(), "--record-dir is given more than once");
+        for flag in ["--stream-key", "--clock-id"] {
+            assert_eq!(
+                parse(&words(&format!("{FULL} {flag} 7"))).unwrap_err(),
+                format!("{flag} is given more than once")
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_key_or_clock_id_is_a_decimal_u32() {
+        let max = parse(&words(
+            &FULL
+                .replace("--stream-key 7", "--stream-key 4294967295")
+                .replace("--clock-id 3", "--clock-id 0"),
+        ))
+        .unwrap();
+        assert_eq!((max.record.stream_key, max.record.clock_id), (u32::MAX, 0));
+        for (flag, value) in [("--stream-key", "7"), ("--clock-id", "3")] {
+            for bad in ["", "+7", "-1", "0x7", "7a", "4294967296"] {
+                let mut w = words(FULL);
+                let at = w.iter().position(|x| x == flag).unwrap() + 1;
+                assert_eq!(w[at], value);
+                w[at] = OsString::from(bad);
+                assert_eq!(
+                    parse(&w).unwrap_err(),
+                    format!("{flag} {bad:?} is not a decimal u32"),
+                    "{flag} {bad}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -470,7 +529,8 @@ mod tests {
         let first = parse(&words(&format!("{RECORD} {STREAM}"))).unwrap();
         assert_eq!(first, last);
         let mixed = parse(&words(&format!(
-            "--pod-id bench --record-file-bytes 8388608 {STREAM} --build-commit {COMMIT} \
+            "--clock-id 3 --pod-id bench --record-file-bytes 8388608 {STREAM} \
+             --build-commit {COMMIT} --stream-key 7 \
              --record-dir /scratch/rec --record-budget-bytes 41943040"
         )))
         .unwrap();

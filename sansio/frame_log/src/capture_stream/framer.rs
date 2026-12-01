@@ -25,28 +25,35 @@ use super::granted::{Granted, hello_format};
 /// is cut at a character boundary.
 pub const MAX_DETAIL_BYTES: usize = 4096;
 
-/// Audio is missing at `at_frame`.
+/// Audio is missing at `at_frame`, a frame index of the capture clock in the
+/// recording's epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gap {
     pub cause: LossCause,
     pub at_frame: u64,
     /// The exact length when the device delivered the frames and they were
-    /// dropped (`writer_backlog`); `None` when the device lost them.
+    /// dropped (`writer_backlog`), a loss of known length after which the
+    /// index still tracks time; `None` when the device lost them, a break of
+    /// the capture clock.
     pub frames: Option<u64>,
+    /// The recording host's wall clock.
     pub wall_us: HostMicros,
     pub detail: String,
 }
 
-/// The capture ended itself at `at_frame`.
+/// The capture ended itself at `at_frame`, a frame index of the capture clock
+/// in the recording's epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct End {
     pub reason: StreamEndReason,
     pub at_frame: u64,
+    /// The recording host's wall clock.
     pub wall_us: HostMicros,
     pub detail: String,
 }
 
-/// An event the writer receives, stamped `mono_us`.
+/// An event the writer receives, stamped `mono_us`, the recording host's
+/// monotonic clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Gap(Gap),
@@ -56,17 +63,21 @@ pub enum Event {
 /// One ALSA read as the writer receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
-    /// When the read returned.
+    /// When the read returned, on the recording host's monotonic clock.
     pub mono_us: u64,
+    /// The wall reading paired with `mono_us`.
     pub wall_us: HostMicros,
+    /// A frame index of the capture clock in the recording's epoch.
     pub first_frame: u64,
-    /// Frames already waiting in the device's buffer when the read returned.
+    /// Frames already waiting in the device's buffer when the read returned:
+    /// a count of frames of the capture clock.
     pub backlog_frames: u32,
     /// Whole interleaved frames.
     pub pcm: Vec<u8>,
 }
 
-/// A frame and the stamp its record carries.
+/// A frame and the stamp its record carries, the recording host's wall
+/// clock.
 pub type Stamped = (HostMicros, WideFrame);
 
 /// The stream's opening frames: the hello and the `Describe`, both stamped
@@ -143,6 +154,9 @@ struct Open {
 /// The segment state of one stream. `Copy`, so the writer can keep the state
 /// of the last item that reached the destination and drop the state of one
 /// that did not.
+///
+/// One stream on one clock in one epoch: its positions are frames of the
+/// capture clock, and it compares indices only within that stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Framer {
     rate_hz: u32,
@@ -200,7 +214,9 @@ impl Framer {
 
     /// The frames for one block. `device_ts_us` of its audio is its first
     /// frame's capture time, extrapolated at the nominal rate back from the
-    /// read: `mono_us − (backlog_frames + frames) × 1 000 000 / rate`.
+    /// read: `mono_us − (backlog_frames + frames) × 1 000 000 / rate`. That
+    /// assumes the capture clock ran at its nominal rate against the host's
+    /// monotonic clock over one backlog and block.
     /// Only the whole frames in `b.pcm` are counted;
     /// [`FrameWriter::block`](super::FrameWriter::block) refuses a block that
     /// holds part of one, and one whose end overflows.

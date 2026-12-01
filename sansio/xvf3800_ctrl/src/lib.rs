@@ -281,7 +281,8 @@ pub const OP_ALL_SLOTS: [OpSlot; 6] = [
 pub const AUDIO_MGR_FAR_END_DSP_ENABLE_CMD: u8 = 25;
 
 /// `AUDIO_MGR_SYS_DELAY` command ID (`int32 × 1`) — the delay, in samples, applied
-/// to the reference ahead of the processing stage.
+/// to the reference ahead of the processing stage. The samples are of the chip's own
+/// sample clock, and the delay is applied inside the chip.
 pub const AUDIO_MGR_SYS_DELAY_CMD: u8 = 26;
 
 /// `I2S_DAC_DSP_ENABLE` command ID on [`AUDIO_MGR_RESID`] (`uint8 × 1`) — whether

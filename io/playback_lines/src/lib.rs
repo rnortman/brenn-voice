@@ -21,6 +21,15 @@
 //! - `playback_failed`: no play, or no more plays. `reason` is `file`, `open`,
 //!   `params` or `stream_died`; `detail` the error's text; and, once a play
 //!   has started, that play's `play`, `frames` and `at_frame`.
+//!
+//! **Clocks.** Every `at_frame` is a frame index of the capture clock: the
+//! capture's position when the event was seen, not an index of the playback
+//! clock. `frames` and `frames_taken` count the frames the playback device
+//! took of the play, from the play's own zero: a count and not an index of
+//! the playback clock, running over every epoch of that clock the play went
+//! through (one at its start and one more after each underrun). The two
+//! clocks are related only by these pairs of readings, to within one capture
+//! turn.
 
 use std::fmt;
 use std::io::Write;
@@ -70,8 +79,10 @@ pub enum EndReason {
 /// Where an event was seen: the capture's position and the clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct At {
-    /// Frames the capture had delivered.
+    /// Frames the capture had delivered: a frame index of the capture clock,
+    /// not of the playback clock.
     pub frame: u64,
+    /// This host's monotonic and wall readings.
     pub clocks: ClockPair,
 }
 
@@ -80,9 +91,11 @@ pub struct At {
 pub struct InPlay {
     /// The play, counted from 1.
     pub play: u32,
-    /// The frames the device took.
+    /// The frames the device took: a count, not an index of the playback
+    /// clock.
     pub frames: u64,
-    /// The capture's position when the failure was seen.
+    /// The capture's position when the failure was seen, a frame index of the
+    /// capture clock.
     pub at_frame: u64,
 }
 

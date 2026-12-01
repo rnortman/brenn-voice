@@ -4,30 +4,32 @@
 use alsa_pcm::{CardInfo, Opened};
 use audio_input::ChannelRole;
 use frame_log::capture_stream::{Granted, Recording};
-use frame_log::{BuildSource, Device, DeviceControl, WriterBuild, WriterInfo};
+use frame_log::{BuildSource, Device, DeviceControl, Timebase, WriterBuild, WriterInfo};
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
-use crate::cli::{Args, RecordArgs};
+use crate::cli::Args;
 
 /// The writer's name in the header.
 const WRITER: &str = "flex_capture";
 
 /// The capture `args` asks for, of `card` opened as `opened` on the USB
-/// device `usb` whose state was read as `reading`, recorded as `record` asks
-/// under `record_id`. The selector is `--card` verbatim; the USB id is
-/// `usb`'s, and the location and the device state are the reading's; the
-/// layout is the roles by name; the device control is performed when a
-/// routing is written. `Err` is the detail of a card the header cannot state.
+/// device `usb` whose state was read as `reading`, recorded as `args.record`
+/// asks as `record_id` (32 lowercase hex digits), its frames where `timebase`
+/// puts them. The selector is `--card` verbatim; the USB id is `usb`'s, and
+/// the location and the device state are the reading's; the layout is the
+/// roles by name; the device control is performed when a routing is written.
+/// `Err` is the detail of a card the header cannot state.
 pub fn recording(
     args: &Args,
-    record: &RecordArgs,
     card: &CardInfo,
     opened: &Opened,
     usb: &UsbDevice,
     reading: DeviceReading,
     record_id: String,
+    timebase: Timebase,
 ) -> Result<Recording, String> {
+    let record = &args.record;
     let card_index =
         u32::try_from(card.index).map_err(|_| format!("card index {} is negative", card.index))?;
     let g = &opened.granted;
@@ -63,15 +65,17 @@ pub fn recording(
             performed: args.op_all.is_some(),
         },
         device_state: Some(reading.state),
+        timebase,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::RecordArgs;
     use alsa_pcm::StreamGranted;
     use audio_input::SampleFormat;
-    use frame_log::{DeviceState, UnavailableWhy, UsbLocation};
+    use frame_log::{DeviceState, Epoch, UnavailableWhy, UsbLocation};
     use std::path::PathBuf;
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -82,6 +86,19 @@ mod tests {
             limits: frame_log::capture_stream::Limits::new(1 << 20, 1 << 21).unwrap(),
             pod_id: "flex-bench".to_owned(),
             build_commit: COMMIT.to_owned(),
+            stream_key: 7,
+            clock_id: 3,
+        }
+    }
+
+    const BOOT: &str = "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0";
+
+    fn timebase() -> Timebase {
+        Timebase {
+            stream_key: 7,
+            clock_id: 3,
+            epoch: Epoch::new(0x0123_4567_89ab_cdef, 1_794_000_000_000_000),
+            host_boot_id: BOOT.to_owned(),
         }
     }
 
@@ -166,12 +183,12 @@ mod tests {
     fn of(op_all: bool) -> Recording {
         recording(
             &args(op_all),
-            &record(),
             &card(2),
             &opened(),
             &usb(Some("S1")),
             reading(Some(location())),
             ID.to_owned(),
+            timebase(),
         )
         .unwrap()
     }
@@ -217,6 +234,7 @@ mod tests {
         assert_eq!(r.layout, ["reference", "beam1", "mic0"]);
         assert_eq!(r.device_control, DeviceControl { performed: false });
         assert_eq!(r.device_state, Some(state()));
+        assert_eq!(r.timebase, timebase());
     }
 
     #[test]
@@ -234,12 +252,12 @@ mod tests {
     fn a_reading_with_no_location_states_no_usb_and_keeps_the_usb_id() {
         let r = recording(
             &args(false),
-            &record(),
             &card(2),
             &opened(),
             &usb(None),
             reading(None),
             ID.to_owned(),
+            timebase(),
         )
         .unwrap();
         assert_eq!(r.device.usb, None);
@@ -251,12 +269,12 @@ mod tests {
     fn a_negative_card_index_is_refused() {
         let err = recording(
             &args(false),
-            &record(),
             &card(-1),
             &opened(),
             &usb(None),
             reading(None),
             ID.to_owned(),
+            timebase(),
         )
         .unwrap_err();
         assert_eq!(err, "card index -1 is negative");

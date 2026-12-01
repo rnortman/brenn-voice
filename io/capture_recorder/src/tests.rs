@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use audio_input::{ChannelRole, ClockPair, InputBlock, SampleFormat, StreamSpec};
 use frame_log::capture_stream::{Granted, Limits, Recording, Truncate};
 use frame_log::{
-    BuildSource, Cause, Device, DeviceControl, FrameLogReader, Step, Summary, WriterBuild,
-    WriterInfo, summarize, walk,
+    BuildSource, Cause, Device, DeviceControl, Epoch, FrameLogReader, Step, Summary, Timebase,
+    WriterBuild, WriterInfo, summarize, walk,
 };
 use frame_log_file::LogFile;
 use wire_frames::wide::{LossCause, StreamEndReason};
@@ -24,7 +24,7 @@ use wire_frames::wire::{ChannelSource, EndReason};
 
 use crate::{
     BacklogGap, Clock, Destination, FLOOR_EXTRA_BYTES, Offered, RecordDir, RecordEnd,
-    RecordFailure, Recorder, Series, SeriesDir, StreamEnd, free_space_floor, open_series,
+    RecordFailure, Recorder, Series, SeriesDir, StreamEnd, epoch_id, free_space_floor, open_series,
     queue_capacity, record_id,
 };
 
@@ -240,6 +240,12 @@ pub(super) fn recording() -> Recording {
         layout: ROLES.iter().map(ToString::to_string).collect(),
         device_control: DeviceControl { performed: false },
         device_state: None,
+        timebase: Timebase {
+            stream_key: 7,
+            clock_id: 3,
+            epoch: Epoch::new(0x0123_4567_89ab_cdef, 1_794_000_000_000_000),
+            host_boot_id: "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0".to_owned(),
+        },
     }
 }
 
@@ -851,6 +857,14 @@ fn a_record_id_is_32_lowercase_hex_digits_and_not_repeated() {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     );
     assert_ne!(a, b);
+}
+
+#[test]
+fn an_epoch_id_is_not_repeated() {
+    let ids: Vec<u64> = (0..4).map(|_| epoch_id()).collect();
+    for (i, a) in ids.iter().enumerate() {
+        assert!(!ids[i + 1..].contains(a), "{ids:x?}");
+    }
 }
 
 #[test]

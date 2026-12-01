@@ -6,7 +6,7 @@
 //! ```text
 //! flex_capture --card <NAME> --rate <HZ> --format <s16_le|s32_le> --roles <r0,r1,...>
 //!     --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N>
-//!     --pod-id <ID> --build-commit <COMMIT>
+//!     --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N>
 //!     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]
 //!     [--play <WAV> [--play-at <S[,S...]>]]
 //! ```
@@ -15,7 +15,9 @@
 //! PCM at `--rate`, and of one or two channels, is played through the card's
 //! playback device, two channels at `--rate`: once, from the capture's start,
 //! or once at each of `--play-at`'s starts, whole seconds of captured frames
-//! since the capture started, strictly increasing and each at least the
+//! since the capture started (frame indices of the capture clock at its
+//! nominal rate, in the epoch the process minted, so a break of that clock
+//! moves a start later in time), strictly increasing and each at least the
 //! file's length plus one second after the one before. The file is read and
 //! checked first, before the directory is checked or the card opened; the
 //! playback device, the card's `hw:` device, is opened after the capture's
@@ -46,6 +48,19 @@
 //! `record_id`, `capture_rolled` and `capture_pruned` follow the series, and
 //! a block the writer could not take in time is dropped into a
 //! `writer_backlog` gap, announced as `capture_gap`.
+//!
+//! Each file's header also states the captured stream's address apart from
+//! its indices, as `timebase`: `--stream-key` and `--clock-id`, decimal
+//! `u32`s, as the stream's key and its sample clock's identity; the epoch of
+//! that clock its indices count in, 64 random bits minted directly before
+//! the capture's PCM is opened, so one per start of this process, with the
+//! wall reading taken directly after; and the kernel's boot identity, read
+//! from procfs, naming the boot every `mono_us` is in. The two flags are
+//! configuration: the same command line gives the same key and identity
+//! after a restart or a reboot, and keeping the clock identity distinct
+//! between boards is the operator's. A boot identity that cannot be read or
+//! is not of the kernel's form is `capture_failed`, reason `open`, before the
+//! card is opened.
 //!
 //! The card must be a reSpeaker Flex XVF3800 on its six-channel USB image
 //! (`2886:0022`). The roles are those of the channels as the chip routes them:
@@ -105,13 +120,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use alsa_pcm::{Capture, Playback, SYS, clock_pair};
-use audio_input::ChannelLevel;
+use alsa_pcm::{Capture, PROC, Playback, SYS, clock_pair};
+use audio_input::{ChannelLevel, ClockPair};
 use capture_lines::{CaptureLines, FailReason};
 use capture_recorder::{DestinationError, RecordDir};
-use cli::Args;
+use cli::{Args, RecordArgs};
 use event_lines::{Lines, note};
-use frame_log::DeviceState;
+use frame_log::{DeviceState, Epoch, Timebase};
 use play::Plays;
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
@@ -126,12 +141,12 @@ const USAGE_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    ExitCode::from(main_with(&args, std::io::stdout()))
+    ExitCode::from(main_with(&args, std::io::stdout(), Path::new(PROC)))
 }
 
-/// The whole process: `args` without the program name, event lines on `out`.
-/// Returns the exit status.
-fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
+/// The whole process: `args` without the program name, event lines on `out`,
+/// the host's boot identity read under `proc_root`. Returns the exit status.
+fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => {
@@ -154,10 +169,21 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     let stop = stop_signal::install();
     let spec = args.spec();
     let mut levels = vec![ChannelLevel::default(); spec.channels()];
+    let host_boot_id = match alsa_pcm::boot_id(proc_root) {
+        Ok(id) => id,
+        Err(e) => {
+            let detail = format!("the host's boot identity could not be read: {e}");
+            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
+            return run::FAILED;
+        }
+    };
+    let epoch_id = capture_recorder::epoch_id();
+    let first_seen = clock_pair();
     let mut capture = match run::opened(Capture::open_card(&args.card, spec), &mut lines) {
         Ok(capture) => capture,
         Err(status) => return status,
     };
+    let timebase = timebase(&args.record, epoch_id, first_seen, host_boot_id);
     let card = capture
         .opened()
         .card
@@ -196,6 +222,7 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
             stop,
             &mut lines,
             plays.as_mut(),
+            timebase,
         );
     };
     let mut writer = match xvf_route::open_writer(&device, dev_bus_usb) {
@@ -222,6 +249,7 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
         stop,
         &mut lines,
         plays.as_mut(),
+        timebase,
     );
     if route_lines::restore(routed, unrestored, lines.lines()) {
         status
@@ -230,9 +258,28 @@ fn main_with<W: Write>(args: &[OsString], out: W) -> u8 {
     }
 }
 
+/// The record's timebase: `record`'s stream key and clock identity, the epoch
+/// `epoch_id` first seen at `first_seen`'s `CLOCK_REALTIME` reading, and the
+/// boot `host_boot_id`. `first_seen`'s monotonic reading is not used.
+fn timebase(
+    record: &RecordArgs,
+    epoch_id: u64,
+    first_seen: ClockPair,
+    host_boot_id: String,
+) -> Timebase {
+    Timebase {
+        stream_key: record.stream_key,
+        clock_id: record.clock_id,
+        epoch: Epoch::new(epoch_id, first_seen.wall_us),
+        host_boot_id,
+    }
+}
+
 /// The capture, recorded in `record_dir` and playing `plays` when given: the
-/// device's state read once, the recording assembled with it, its series
-/// opened, each deletion that makes as
+/// device's state read once, the recording assembled with it and with
+/// `timebase` (the epoch minted directly before the capture's PCM was opened,
+/// first seen at the wall reading taken directly after it was minted, and the
+/// boot of this host), its series opened, each deletion that makes as
 /// `capture_pruned`, then the stream run. Returns the exit status; a
 /// recording refused is `capture_failed` and [`run::FAILED`] before the
 /// stream starts.
@@ -246,6 +293,7 @@ fn captured<'s, W: Write>(
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
     plays: Option<&mut Plays<'_, Playback>>,
+    timebase: Timebase,
 ) -> u8 {
     let record = &args.record;
     let card = capture
@@ -264,12 +312,12 @@ fn captured<'s, W: Write>(
     note_reading(&reading.state);
     let recording = match recording::recording(
         args,
-        record,
         card,
         capture.opened(),
         device,
         reading,
         capture_recorder::record_id(),
+        timebase,
     ) {
         Ok(recording) => recording,
         Err(detail) => {
@@ -355,7 +403,7 @@ fn unrestored(not: &NotRestored) {
 mod tests {
     use super::*;
 
-    /// The five recording flags, recording into `dir`.
+    /// The seven recording flags, recording into `dir`.
     fn record_flags(dir: &Path) -> Vec<OsString> {
         [
             "--record-dir",
@@ -368,6 +416,10 @@ mod tests {
             "flex-bench",
             "--build-commit",
             "0123456789abcdef0123456789abcdef01234567",
+            "--stream-key",
+            "7",
+            "--clock-id",
+            "3",
         ]
         .iter()
         .map(OsString::from)
@@ -417,7 +469,11 @@ mod tests {
         ]);
         for args in &lines {
             let mut out = Vec::new();
-            assert_eq!(main_with(args, &mut out), USAGE_ERROR, "{args:?}");
+            assert_eq!(
+                main_with(args, &mut out, Path::new(PROC)),
+                USAGE_ERROR,
+                "{args:?}"
+            );
             assert!(out.is_empty(), "{args:?}");
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -475,7 +531,11 @@ mod tests {
         }
         for args in &lines {
             let mut out = Vec::new();
-            assert_eq!(main_with(args, &mut out), USAGE_ERROR, "{args:?}");
+            assert_eq!(
+                main_with(args, &mut out, Path::new(PROC)),
+                USAGE_ERROR,
+                "{args:?}"
+            );
             assert!(out.is_empty(), "{args:?}");
         }
         let left: Vec<_> = std::fs::read_dir(dir.path())
@@ -489,6 +549,72 @@ mod tests {
     /// The process on a card no name matches, recorded into `dir`: a check
     /// that reached the card would fail with `select` and the cards it found.
     fn recorded_to(dir: &Path) -> (u8, Vec<serde_json::Value>) {
+        recorded_under(dir, Path::new(PROC))
+    }
+
+    /// [`recorded_to`] with the boot identity read under `proc_root`.
+    fn recorded_under(dir: &Path, proc_root: &Path) -> (u8, Vec<serde_json::Value>) {
+        let args = record_flags_on_a_card(dir);
+        let mut written = Vec::new();
+        let status = main_with(&args, &mut written, proc_root);
+        let lines = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (status, lines)
+    }
+
+    #[test]
+    fn a_boot_identity_that_cannot_be_read_fails_open_before_the_card_and_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = tempfile::tempdir().unwrap();
+        let (status, lines) = recorded_under(dir.path(), proc_root.path());
+        assert_eq!(status, run::FAILED);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "capture_failed");
+        assert_eq!(lines[0]["reason"], "open");
+        assert!(lines[0].get("cards").is_none(), "{}", lines[0]);
+        let detail = lines[0]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("the host's boot identity could not be read: "),
+            "{detail}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_timebase_takes_each_identity_from_its_own_flag_and_the_wall_reading() {
+        let args = cli::parse(&record_flags_on_a_card(Path::new("unused"))).unwrap();
+        assert_eq!(
+            (args.record.stream_key, args.record.clock_id),
+            (7, 3),
+            "the flags this test relies on"
+        );
+        let first_seen = ClockPair {
+            mono_us: 11,
+            wall_us: 1_794_000_000_000_000,
+        };
+        let boot = "5f4c3887-6e7d-4daf-aa85-8b3d3ff103a7";
+        let timebase = timebase(
+            &args.record,
+            0x0123_4567_89ab_cdef,
+            first_seen,
+            boot.to_owned(),
+        );
+        assert_eq!(
+            timebase,
+            Timebase {
+                stream_key: 7,
+                clock_id: 3,
+                epoch: Epoch::new(0x0123_4567_89ab_cdef, 1_794_000_000_000_000),
+                host_boot_id: boot.to_owned(),
+            }
+        );
+    }
+
+    /// A whole command line on a card no name matches, recording into `dir`.
+    fn record_flags_on_a_card(dir: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--card",
             "no card is named this",
@@ -503,14 +629,7 @@ mod tests {
         .map(OsString::from)
         .collect();
         args.extend(record_flags(dir));
-        let mut written = Vec::new();
-        let status = main_with(&args, &mut written);
-        let lines = std::str::from_utf8(&written)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        (status, lines)
+        args
     }
 
     /// One `capture_failed`, reason `destination`, naming `dir` and `why`:
@@ -605,7 +724,7 @@ mod tests {
             args.extend(["--play-at".into(), at.into()]);
         }
         let mut written = Vec::new();
-        let status = main_with(&args, &mut written);
+        let status = main_with(&args, &mut written, Path::new(PROC));
         let lines = std::str::from_utf8(&written)
             .unwrap()
             .lines()

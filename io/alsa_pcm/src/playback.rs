@@ -22,6 +22,17 @@
 //! call since then, or a drain that has not finished, is
 //! [`PlaybackFault::Fatal`]. A running stream that is fed empties its 80 ms
 //! buffer well within that bound; one that is not fed underruns.
+//!
+//! **Clocks.** A playback stream is on the playback device's clock, a clock
+//! of its own even on the capture's card. Opening the device starts no count:
+//! the stream is prepared and not running, and the first write to an idle
+//! stream that takes frames starts it. A recovery, in a write or in
+//! [`Playback::wait`], takes no frames and leaves the stream prepared and not
+//! running; the next write that takes frames starts it. Each start is a new
+//! epoch of the playback clock, with no identity: nothing numbers
+//! the playback clock's frames and nothing mints or reads an epoch of it. The
+//! stall bound is measured on this host's `CLOCK_MONOTONIC`. A rate is
+//! nominal, and the 80 ms and 20 ms are at it.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -51,7 +62,8 @@ const _: () = assert!(
 const STALL: Duration =
     Duration::from_millis(WAIT_TIMEOUT.as_millis() as u64 * STALL_TIMEOUTS as u64);
 
-/// The stream a playback is opened at. Its samples are S16_LE.
+/// The stream a playback is opened at. Its samples are S16_LE. `rate_hz` is
+/// the nominal rate asked of the playback device's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaybackSpec {
     pub rate_hz: u32,
@@ -116,7 +128,9 @@ fn wanted(device: &str, spec: PlaybackSpec) -> Result<PcmParams, PlaybackOpenErr
     })
 }
 
-/// A playback stream, opened non-blocking.
+/// A playback stream, opened non-blocking, on the playback device's clock;
+/// its epochs are as the module documentation states. Its writes take frames
+/// with no index.
 pub struct Playback {
     opened: Opened,
     out: PcmOut<PCM>,
@@ -168,7 +182,10 @@ impl Playback {
         self.out.wait(timeout)
     }
 
-    /// Recoveries since the stream opened.
+    /// Recoveries since the stream opened. After each one the playback
+    /// clock's count starts anew, so this counts new epochs begun by a
+    /// recovery and no break. It is not a count of every epoch: a start after
+    /// a drain or a stop is no recovery.
     pub fn recoveries(&self) -> u64 {
         self.out.budget.recoveries()
     }

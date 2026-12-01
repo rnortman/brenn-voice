@@ -17,7 +17,8 @@ pub struct LogMeta {
     /// Build identity of the writing process.
     pub build_id: String,
     /// Wall clock of the writing machine at log creation. Serializes as a bare
-    /// integer named `created_epoch_us`.
+    /// integer named `created_epoch_us`, where the epoch is the Unix one and
+    /// not an epoch of a clock (`Timebase::epoch`).
     pub created_epoch_us: HostMicros,
     /// Per-process connection sequence number; 0 for a capture, the one stream
     /// of its process.
@@ -49,6 +50,69 @@ pub struct CaptureMeta {
     /// reads no device state, as every log written before the key existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_state: Option<DeviceState>,
+    /// The recorded stream's address apart from its indices: its key, its
+    /// clock, the epoch every frame index in the file counts in, and the boot
+    /// every `mono_us` in the file is in. Absent: the writer stated none, as
+    /// every log written before the key existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timebase: Option<Timebase>,
+}
+
+/// Where a capture's frames sit among clocks: the stream, the clock it is on,
+/// the epoch of that clock its indices count in, and the boot of the host
+/// whose `CLOCK_MONOTONIC` every `mono_us` reads. The clock's nominal rate is
+/// the hello's `sample_rate_hz`, stated there and not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timebase {
+    /// The recorded stream's key: configuration, the same at every start of
+    /// the writer.
+    pub stream_key: u32,
+    /// The identity of the stream's clock: configuration, the same at every
+    /// start of the writer, and the operator's to keep distinct between
+    /// devices.
+    pub clock_id: u32,
+    /// The epoch of the clock every frame index in the file counts in.
+    pub epoch: Epoch,
+    /// The kernel's boot identity, 8-4-4-4-12 lowercase hex digits: the boot
+    /// whose `CLOCK_MONOTONIC` every `mono_us` in the file is on.
+    pub host_boot_id: String,
+}
+
+/// One start of a clock's count, identified. Unrelated to the Unix epoch of
+/// `created_epoch_us`.
+// TODO(quality-timebase-identities-stringly-typed): hold the header's hex
+// identities as typed values checked when the header is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Epoch {
+    /// 64 random bits minted where counting started, as 16 lowercase hex
+    /// digits: a string, since a JSON number above 2^53 is not exact in every
+    /// reader. Not ordered in time.
+    pub id: String,
+    /// `CLOCK_REALTIME` in microseconds when the writer first saw the
+    /// identity: what tells two epochs apart should their identities collide.
+    pub first_seen_wall_us: u64,
+}
+
+/// The length of an epoch's identity, in lowercase hex digits.
+const EPOCH_ID_DIGITS: usize = 16;
+
+impl Epoch {
+    /// The epoch `id`, first seen at `first_seen_wall_us`.
+    pub fn new(id: u64, first_seen_wall_us: u64) -> Epoch {
+        Epoch {
+            id: format!("{id:016x}"),
+            first_seen_wall_us,
+        }
+    }
+
+    /// The identity's 64 bits; `None` when `id` is not 16 lowercase hex
+    /// digits.
+    pub fn id_bits(&self) -> Option<u64> {
+        if !is_lower_hex(&self.id, EPOCH_ID_DIGITS) {
+            return None;
+        }
+        u64::from_str_radix(&self.id, 16).ok()
+    }
 }
 
 /// The program that wrote the log and the build it came from.
@@ -118,6 +182,10 @@ pub struct UsbLocation {
 }
 
 /// What the writer read of a device's own state before the stream started.
+///
+/// Every `*_mono_us` is the writing host's `CLOCK_MONOTONIC`, in the boot the
+/// header's `timebase` names, and every `wall_us` its `CLOCK_REALTIME`; none
+/// is on the capture clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum DeviceState {
@@ -187,7 +255,8 @@ pub enum DeviceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CutShortWhy {
-    /// The writer's time for the read ran out.
+    /// The writer's time for the read ran out, measured on the writing host's
+    /// `CLOCK_MONOTONIC`.
     Deadline,
     /// The writer was told to stop.
     Stopped,
@@ -254,13 +323,15 @@ pub enum RegisterRefusal {
 
 /// What the device granted beyond what the hello carries. The period is also
 /// in the stream's `Describe` frame, where a reader of the stream finds it.
+/// Both are counts of frames of the capture clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureGranted {
     pub period_frames: u32,
     pub buffer_frames: u32,
 }
 
-/// Which clock each reading is taken from.
+/// Which host clock each reading is taken from. It says nothing of the
+/// sample clock, which [`Timebase`] names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clocks {
     pub mono: String,
@@ -324,8 +395,9 @@ pub fn is_build_commit(commit: &str) -> bool {
 
 impl CaptureMeta {
     /// Check the rules serde cannot: identity and commit shapes, a dirty flag
-    /// only where git vouches, a positive period within the buffer, and the
-    /// clocks a capture is defined on.
+    /// only where git vouches, a positive period within the buffer, the
+    /// clocks a capture is defined on, and the shapes of the timebase's epoch
+    /// and boot identities.
     pub fn validate(&self) -> Result<(), CaptureMetaInvalid> {
         let bad = |msg: String| Err(CaptureMetaInvalid(msg));
         if !is_record_id(&self.record_id) {
@@ -401,6 +473,20 @@ impl CaptureMeta {
             }
             _ => {}
         }
+        if let Some(t) = &self.timebase {
+            if t.epoch.id_bits().is_none() {
+                return bad(format!(
+                    "timebase.epoch.id {:?} is not 16 lowercase hex digits",
+                    t.epoch.id
+                ));
+            }
+            if !audio_input::is_boot_id(&t.host_boot_id) {
+                return bad(format!(
+                    "timebase.host_boot_id {:?} is not 8-4-4-4-12 lowercase hex digits",
+                    t.host_boot_id
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -471,6 +557,16 @@ pub(crate) mod tests {
             clocks: Clocks::v1(),
             device_control: DeviceControl { performed: false },
             device_state: None,
+            timebase: Some(timebase()),
+        }
+    }
+
+    pub(crate) fn timebase() -> Timebase {
+        Timebase {
+            stream_key: 7,
+            clock_id: 3,
+            epoch: Epoch::new(0x0123_4567_89ab_cdef, 1_794_000_000_000_000),
+            host_boot_id: "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0".to_owned(),
         }
     }
 
@@ -878,8 +974,74 @@ pub(crate) mod tests {
                                    "serial": "EXAMPLE-SERIAL", "bcd_device": "0100"}},
                 "granted": {"period_frames": 320, "buffer_frames": 5120},
                 "clocks": {"mono": "CLOCK_MONOTONIC", "wall": "CLOCK_REALTIME", "unit": "us"},
-                "device_control": {"performed": false}
+                "device_control": {"performed": false},
+                "timebase": {"stream_key": 7, "clock_id": 3,
+                             "epoch": {"id": "0123456789abcdef",
+                                       "first_seen_wall_us": 1_794_000_000_000_000_u64},
+                             "host_boot_id": "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0"}
             })
         );
+    }
+
+    #[test]
+    fn a_header_without_a_timebase_reads_as_none_and_writes_no_key() {
+        let mut v = serde_json::to_value(capture()).unwrap();
+        v.as_object_mut().unwrap().remove("timebase");
+        let c: CaptureMeta = serde_json::from_value(v).unwrap();
+        assert_eq!(c.timebase, None);
+        c.validate().unwrap();
+        assert!(serde_json::to_value(&c).unwrap().get("timebase").is_none());
+    }
+
+    #[test]
+    fn an_epoch_s_identity_round_trips_through_its_hex_form() {
+        for bits in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let e = Epoch::new(bits, 5);
+            assert_eq!(e.id.len(), 16);
+            assert_eq!(e.id_bits(), Some(bits));
+        }
+        assert_eq!(Epoch::new(0, 5).id, "0000000000000000");
+        for bad in [
+            "0123456789ABCDEF",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "+123456789abcdef",
+        ] {
+            let e = Epoch {
+                id: bad.to_owned(),
+                first_seen_wall_us: 5,
+            };
+            assert_eq!(e.id_bits(), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn each_timebase_rule_refuses() {
+        let with = |edit: &dyn Fn(&mut Timebase)| {
+            let mut c = capture();
+            edit(c.timebase.as_mut().unwrap());
+            c
+        };
+        refused(
+            &with(&|t| t.epoch.id = "0123456789ABCDEF".to_owned()),
+            "timebase.epoch.id",
+        );
+        refused(
+            &with(&|t| t.epoch.id = "0123456789abcde".to_owned()),
+            "timebase.epoch.id",
+        );
+        for bad in [
+            "6F0C1D2E-3F40-4162-8384-95A6B7C8D9E0",
+            "6f0c1d2e3f40416283849 5a6b7c8d9e0",
+            "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e",
+            "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0-",
+            "6f0c1d2e-3f404-162-8384-95a6b7c8d9e0",
+            "",
+        ] {
+            refused(
+                &with(&|t| t.host_boot_id = bad.to_owned()),
+                "timebase.host_boot_id",
+            );
+        }
     }
 }

@@ -10,6 +10,13 @@
 //! The capture schema has its own version, [`CAPTURE_SCHEMA_VERSION`], carried in
 //! [`CaptureFrame::Describe`].  It covers the capture bodies and the enum values only a
 //! capture stream uses, and is bumped when a body's layout changes or a body is appended.
+//!
+//! **Clocks:** in a capture's log every sample index is a frame of the capture stream's
+//! clock, counted from 0 at the capture's open, in the epoch the capturing process
+//! minted; every `mono_us` and `device_ts_us` is `CLOCK_MONOTONIC` microseconds of the
+//! recording host, in one boot of it; the record's stamp is that host's
+//! `CLOCK_REALTIME`. No frame names the stream, the epoch or the boot: the frame log's
+//! header does, under `timebase`.
 
 use serde::{Deserialize, Serialize};
 
@@ -64,9 +71,12 @@ pub enum WideFrame {
 pub struct WideAudio {
     /// The enclosing segment's `segment_id`.
     pub segment_id: u32,
-    /// Absolute sample index of the first sample in `pcm`.
+    /// Absolute sample index of the first sample in `pcm`, in the producer's capture
+    /// clock and epoch.
     pub first_sample_index: u64,
-    /// Device monotonic µs when the first sample was captured.
+    /// Device monotonic µs when the first sample was captured, in one boot of the
+    /// producer; in a capture's log, extrapolated back from the read at the nominal
+    /// rate.
     pub device_ts_us: u64,
     /// Interleaved PCM in the hello's codec.
     pub pcm: Vec<u8>,
@@ -74,6 +84,10 @@ pub struct WideAudio {
 
 /// The body of a capture-extension frame.  Positional and append-only under
 /// [`CAPTURE_SCHEMA_VERSION`].
+///
+/// Indices are frames of the capture stream's clock in the file's epoch; counts are of
+/// frames of that clock; `mono_us` is the recording host's `CLOCK_MONOTONIC`, paired
+/// with the record's stamp, its `CLOCK_REALTIME`.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
 pub enum CaptureFrame {
     /// Sent once, directly after the hello.
@@ -107,7 +121,9 @@ pub enum CaptureFrame {
         /// The sample index the loss is at.
         at_index: u64,
         /// The exact count when the source delivered the audio and the producer did not
-        /// carry it; `None` when the source itself lost it.
+        /// carry it, a loss of known length; `None` when the source itself lost it, a
+        /// break of the capture clock: the index carries on, and the two readings
+        /// either side of it bound the hole.
         samples: Option<u64>,
         /// The monotonic reading of the loss, paired with the record's stamp.
         mono_us: u64,
@@ -128,6 +144,10 @@ pub enum CaptureFrame {
 }
 
 /// What lost audio.
+///
+/// `Loss::samples`, not the cause, says whether a loss was of known length or a break of
+/// the capture clock. A capture recorder writes `WriterBacklog` with a count and each
+/// other cause with none.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum LossCause {

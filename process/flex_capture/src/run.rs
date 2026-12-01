@@ -298,9 +298,9 @@ fn failed<W: Write>(
 mod tests {
     use super::*;
     use crate::scripted::{
-        FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, Scripted, TWO, Turn, cut_short_state, die,
-        dir_record, fake_out_opened, flex_location, loaded, mem_record, overrun, recording_for,
-        recording_read_as,
+        BOOT_ID, CLOCK_ID, EPOCH_ID, FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, STREAM_KEY,
+        Scripted, TWO, Turn, cut_short_state, die, dir_record, fake_out_opened, flex_location,
+        loaded, mem_record, overrun, recording_for, recording_read_as,
     };
     use audio_input::{ChannelRole, SampleFormat};
     use capture_recorder::{RecordDir, STOP_BOUND};
@@ -658,6 +658,15 @@ mod tests {
         assert_eq!(end.at_frame, 60);
         assert_eq!(end.detail, "told to stop");
         assert_eq!(summary.tail.verdict, "ended");
+        assert_eq!(
+            summary.header["capture"]["timebase"],
+            serde_json::json!({
+                "stream_key": STREAM_KEY, "clock_id": CLOCK_ID,
+                "epoch": {"id": format!("{EPOCH_ID:016x}"),
+                          "first_seen_wall_us": 1_794_000_000_000_000_u64},
+                "host_boot_id": BOOT_ID
+            })
+        );
     }
 
     #[test]

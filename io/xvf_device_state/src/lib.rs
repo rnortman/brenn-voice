@@ -25,7 +25,7 @@ use xvf3800_usb::sysfs::UsbDevice;
 mod tests;
 
 /// The card's USB device, if sysfs could describe it, and what was read of its
-/// state.
+/// state. `state`'s readings are of the clock [`read_device`] was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceReading {
     pub usb: Option<UsbLocation>,
@@ -44,6 +44,10 @@ pub struct DeviceReading {
 /// reading taken directly before the first transfer.
 ///
 /// Every outcome is a reading: nothing here refuses the capture.
+///
+/// The readings the state records are the monotonic and wall readings of the
+/// clock passed in, this host's `CLOCK_MONOTONIC` and `CLOCK_REALTIME` outside
+/// tests; the budget is measured on the monotonic one.
 pub fn read_device<R, O, C, I>(
     card_index: i32,
     sys_root: &Path,

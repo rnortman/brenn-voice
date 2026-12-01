@@ -5,6 +5,26 @@
 //! caller owning the pacing.
 //!
 //! Nothing here waits, starts a thread, reads a clock or allocates.
+//!
+//! # Clocks
+//!
+//! Frames written through the seam are frames of the playback device's
+//! clock, a clock of its own even on the capture's card: its count starts
+//! when an idle stream takes its first frame. A stream is idle when never
+//! written, drained to [`Drained::Idle`], or stopped, so the count starts
+//! anew at the first write after each of those. An underrun is the device
+//! having stopped with nothing left to play: the frames refused are offered
+//! again and the write that takes them starts the count anew. Each such start
+//! is a new epoch of the playback clock. An underrun is therefore not a
+//! break: no counts go missing inside an epoch; one epoch ends and another
+//! begins, and where the frames after it play is not known from any count
+//! before it. No epoch of the playback clock has an identity: nothing mints
+//! one and nothing reads one. The seam carries no index, stream key or rate.
+//!
+//! Nothing numbers the playback clock's frames, so that clock has no index
+//! and no stream on it has a key. A play is placed in time only by the
+//! capture-clock position and the host readings its caller records beside
+//! it.
 
 use std::fmt;
 
@@ -12,7 +32,8 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackFault {
     /// The device underran and was recovered. The frames were not taken; the
-    /// caller offers them again.
+    /// caller offers them again, and the write that takes them starts a new
+    /// epoch of the playback clock.
     Underrun,
     /// The stream cannot continue. Carries the device's reason.
     Fatal(String),
@@ -33,18 +54,23 @@ impl std::error::Error for PlaybackFault {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drained {
     /// Frames already taken have yet to be played, or the implementation has
-    /// yet to see that they have been.
+    /// yet to see that they have been. The playback clock's epoch goes on.
     Playing,
-    /// The stream is idle again.
+    /// The stream is idle again: the playback clock's epoch has ended, and
+    /// the next write starts a new one.
     Idle,
 }
 
 /// Somewhere interleaved frames go: the seam between what decides what to
 /// play and the device that plays it. No call waits.
+///
+/// The frames are of the playback device's clock, which the seam neither
+/// numbers nor reads; its epochs are as the crate documentation states.
 pub trait FramesOut {
     /// Offer interleaved whole frames; returns the frames taken, which may be
     /// fewer than offered and may be none. Takes what the device has room for
-    /// now.
+    /// now. Frames taken by an idle stream start a new epoch of the playback
+    /// clock; the count returned is a count of frames and not an index.
     fn write_frames(&mut self, samples: &[i16]) -> Result<usize, PlaybackFault>;
 
     /// Called once per turn after the last write until it returns
@@ -52,12 +78,17 @@ pub trait FramesOut {
     /// a drain is cut short with [`stop`](Self::stop).
     fn drain(&mut self) -> Result<Drained, PlaybackFault>;
 
-    /// Discard what has not been played and leave the stream idle.
+    /// Discard what has not been played and leave the stream idle, ending the
+    /// playback clock's epoch.
     fn stop(&mut self) -> Result<(), PlaybackFault>;
 }
 
 /// Write each sample of `mono` to both channels of a frame of `out`; returns
 /// the frames written.
+///
+/// Frame `i` of `out` is sample `i` of `mono`, index for index: the frames
+/// are taken as consecutive frames of one clock, and nothing is resampled.
+/// It reads no clock and no rate.
 ///
 /// # Panics
 /// When `out` cannot hold the frames.
@@ -106,7 +137,8 @@ pub enum PlayTurn {
     /// The device took `frames`, possibly none.
     Took { frames: usize },
     /// The device underran and was recovered; the same frames are offered on
-    /// the next turn.
+    /// the next turn, and the write that takes them starts a new epoch of the
+    /// playback clock.
     Underrun,
     /// Every frame was taken and the device is still playing them.
     Draining,
@@ -126,6 +158,14 @@ enum Phase {
 /// Each [`turn`](Self::turn) is one call to the seam: a write of everything
 /// not yet taken while frames remain, then one drain per turn until the seam
 /// says the stream is idle.
+///
+/// A play begins on an idle stream, and the write that starts it starts the
+/// playback device's count anew: each play is a new epoch of the playback
+/// clock, and each underrun inside a play ([`underruns`](Self::underruns)
+/// counts them) starts one more. None of those epochs has an identity,
+/// because nothing numbers or reads it. A play is placed in time only by the
+/// capture-clock position and the host readings its caller records beside
+/// it. It reads no clock and no rate.
 #[derive(Debug)]
 pub struct Play<'f> {
     samples: &'f [i16],
@@ -223,12 +263,15 @@ impl<'f> Play<'f> {
         self.samples.len() / self.channels
     }
 
-    /// Frames the device has taken.
+    /// Frames the device has taken of this play: a count and not an index,
+    /// since nothing numbers the playback clock's frames, and it may run over
+    /// several epochs of that clock.
     pub fn frames_taken(&self) -> usize {
         self.taken
     }
 
-    /// Underruns recovered from during the play.
+    /// Underruns recovered from during the play: each began one more epoch
+    /// of the playback clock.
     pub fn underruns(&self) -> u64 {
         self.underruns
     }

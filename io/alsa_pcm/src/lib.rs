@@ -43,7 +43,7 @@ mod clock;
 mod playback;
 mod stream;
 
-pub use clock::{ClockPair, clock_pair, monotonic_us, realtime_us};
+pub use clock::{ClockPair, boot_id, clock_pair, monotonic_us, realtime_us};
 pub use playback::{PLAYBACK_BUFFER_PERIODS, Playback, PlaybackOpenError, PlaybackSpec};
 pub use stream::{
     BUFFER_PERIODS, Capture, CaptureError, Captured, STALL_TIMEOUTS, WAIT_TIMEOUT, period_frames,
@@ -60,7 +60,12 @@ pub const MAX_CONSECUTIVE_RECOVERIES: u32 = 8;
 /// Where the kernel presents sysfs.
 pub const SYS: &str = "/sys";
 
-/// One hardware configuration, in the terms ALSA takes them.
+/// Where the kernel presents procfs.
+pub const PROC: &str = "/proc";
+
+/// One hardware configuration, in the terms ALSA takes them. `rate_hz` is a
+/// nominal rate, what the device is asked for; the periods are counts of
+/// frames of the device's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcmParams {
     pub rate_hz: u32,
@@ -514,7 +519,8 @@ fn range<T: fmt::Display>(min: alsa::Result<T>, max: alsa::Result<T>) -> String 
 }
 
 /// What an open stream was granted, read back from the device rather than echoed
-/// from the request.
+/// from the request. The rate is nominal: what the device granted, not a
+/// measurement against any other clock; the period and buffer are counts of frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Granted {
     pub rate_hz: u32,
@@ -539,7 +545,9 @@ pub fn granted(pcm: &PCM) -> Result<Granted, alsa::Error> {
     })
 }
 
-/// What a stream of either direction was granted, read back from the device.
+/// What a stream of either direction was granted, read back from the device. The
+/// rate is nominal; the period and buffer are counts of frames of that stream's
+/// device clock, the capture's or the playback's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamGranted {
     pub rate_hz: u32,

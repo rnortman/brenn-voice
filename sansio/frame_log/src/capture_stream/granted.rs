@@ -8,10 +8,14 @@ use wire_frames::wire::Codec;
 /// The stream parameters the device granted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Granted {
+    /// The nominal rate of the capture clock: what the device was asked for
+    /// and granted, not a measurement against any other clock.
     pub rate_hz: u32,
     pub channels: u32,
     pub sample_format: SampleFormat,
+    /// A count of frames of the capture clock.
     pub period_frames: u32,
+    /// A count of frames of the capture clock.
     pub buffer_frames: u32,
 }
 
@@ -21,7 +25,8 @@ impl Granted {
         self.channels as usize * self.sample_format.bytes_per_sample()
     }
 
-    /// The most whole frames one audio frame can carry.
+    /// The most whole frames one audio frame can carry: a count of frames,
+    /// and no duration.
     ///
     /// # Panics
     ///

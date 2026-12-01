@@ -3,7 +3,9 @@
 //! [`GrantedLine`] is the grant of a stream of either direction, as
 //! `capture_started` and `playback_started` both carry it under `granted`:
 //! `rate_hz`, `format`, `channels`, `period_frames`, `buffer_frames`, in that
-//! order.
+//! order. `rate_hz` is nominal: what the device was asked for and granted,
+//! not a measurement against any other clock; the periods and buffers are
+//! counts of frames of that stream's device clock.
 
 use alsa_pcm::StreamGranted;
 use serde::Serialize;

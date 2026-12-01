@@ -112,7 +112,8 @@ pub fn read_header(r: &mut impl Read, magic: &[u8; 4]) -> Result<Header, HeaderE
 
 /// Write one record in a single `write_all`. Returns the bytes written. An
 /// empty payload, or one over [`MAX_PAYLOAD`], is `InvalidInput` and nothing is
-/// written.
+/// written. The container gives `stamp` no meaning and assumes nothing of
+/// any clock.
 pub fn write_record(w: &mut impl Write, stamp: u64, payload: &[u8]) -> io::Result<u64> {
     let len = match u16::try_from(payload.len()) {
         Ok(0) | Err(_) => {
@@ -137,7 +138,7 @@ pub fn write_record(w: &mut impl Write, stamp: u64, payload: &[u8]) -> io::Resul
 /// One item read from the records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// A whole record.
+    /// A whole record. The container gives `stamp` no meaning.
     Record { stamp: u64, payload: Vec<u8> },
     /// The file ended inside a record. Everything before it is whole; this is
     /// the last item.

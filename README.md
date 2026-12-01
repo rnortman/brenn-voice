@@ -74,7 +74,11 @@ Twenty-two libraries and three processes:
   deleting the oldest closed files before the next is created, so the closed
   files, the one being closed and a whole file more never pass it. A file
   size is at least eight largest records, 524,360 bytes, and a budget at least
-  two files.
+  two files. A capture's header states, under `timebase`, the recorded
+  stream's key, its clock's identity, the identity of the epoch every frame
+  index in the file counts in, with the wall time it was first seen, and the
+  host boot every monotonic reading is in; the stream's nominal rate is the
+  hello's.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -118,7 +122,10 @@ Twenty-two libraries and three processes:
   `capture_started`; no outcome of that read stops the capture. It always
   records the capture, as a series of frame logs in the directory it is given,
   under the byte budget and the file size it is given, and reports each new
-  file and each deletion as event lines. Given a WAV file, it plays it through the card it
+  file and each deletion as event lines. It is told the stream's key and its
+  clock's identity, `--stream-key` and `--clock-id`, the same at every start;
+  it mints a new epoch identity at each start and reads the host's boot
+  identity, and every header states all four. Given a WAV file, it plays it through the card it
   captures from, once or at stated times, and reports each play as event
   lines. Its account
   must be able to open the Flex's USB device node,
@@ -129,8 +136,11 @@ Twenty-two libraries and three processes:
   named channel of a recorded 16 kHz, 16-bit frame log, optionally at a gain,
   and prints as event lines every score, every fire at the threshold it is
   given, every restart of the scorer at a loss or a jump, and a summary, each
-  position a frame index of the recording. It embeds the three openWakeWord
-  graphs.
+  position a frame index of the recording. Its first line, `stream`, states
+  the recorded stream's key, clock, nominal rate, epoch and host boot and the
+  channel scored, so the lines together give the full address of what was
+  scored; a recording whose header states no `timebase` is refused. It embeds
+  the three openWakeWord graphs.
 
 There is no audio front end yet.
 

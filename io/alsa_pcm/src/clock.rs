@@ -1,5 +1,9 @@
 //! The capture clocks: `CLOCK_MONOTONIC` alone, and a monotonic reading paired with
-//! the wall clock.
+//! the wall clock; and the boot identity that tells one boot's monotonic readings
+//! from another's.
+
+use std::io;
+use std::path::Path;
 
 /// Read one clock in microseconds.
 fn clock_us(id: libc::clockid_t, name: &str) -> u64 {
@@ -20,7 +24,8 @@ fn clock_us(id: libc::clockid_t, name: &str) -> u64 {
     secs * 1_000_000 + (ts.tv_nsec as u64) / 1_000
 }
 
-/// The platform's monotonic clock, in microseconds.
+/// The platform's monotonic clock, in microseconds, in the boot [`boot_id`]
+/// names: it starts anew at each boot of this host.
 ///
 /// `CLOCK_MONOTONIC` rather than the wall clock: a board with no battery-backed
 /// clock believes it is 1970 until NTP lands, and audio timestamps that jump when
@@ -30,11 +35,33 @@ pub fn monotonic_us() -> u64 {
 }
 
 /// The wall clock, `CLOCK_REALTIME`, in microseconds since the Unix epoch.
+/// Disciplined by time sync and able to step; a step is a break of that clock,
+/// and nothing here reports one.
 pub fn realtime_us() -> u64 {
     clock_us(libc::CLOCK_REALTIME, "CLOCK_REALTIME")
 }
 
 pub use audio_input::ClockPair;
+
+/// The kernel's identity of the current boot, `<proc_root>/sys/kernel/random/boot_id`
+/// trimmed: the boot whose `CLOCK_MONOTONIC` [`monotonic_us`] and [`clock_pair`]
+/// read, since that clock starts anew at each boot. `proc_root` is [`crate::PROC`]
+/// outside tests.
+///
+/// Refused with [`io::ErrorKind::InvalidData`] unless it is 36 characters of
+/// lowercase hex digits in groups of 8, 4, 4, 4 and 12 joined by `-`.
+pub fn boot_id(proc_root: &Path) -> io::Result<String> {
+    let path = proc_root.join("sys/kernel/random/boot_id");
+    let text = std::fs::read_to_string(&path)?;
+    let id = text.trim();
+    if !audio_input::is_boot_id(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} holds {id:?}, not a boot identity", path.display()),
+        ));
+    }
+    Ok(id.to_owned())
+}
 
 /// Bracket width at which a pair is taken without retrying.
 const PAIR_BRACKET_US: u64 = 50;
@@ -49,6 +76,11 @@ const PAIR_RETRIES: usize = 4;
 /// four times until the two monotonic readings are within 50 µs, and the tightest
 /// bracket seen is kept. The monotonic value is the bracket's midpoint, so the wall
 /// reading was taken within half the bracket of it.
+///
+/// The monotonic reading is in the boot [`boot_id`] names; the wall reading
+/// may step, and a step is reported neither here nor by the caller.
+// TODO(wall-clock-step-not-reported-at-capture): report a step of the wall
+// clock where the pair is read.
 pub fn clock_pair() -> ClockPair {
     bracketed(monotonic_us, realtime_us)
 }
@@ -144,6 +176,51 @@ mod tests {
                 wall_us: 103
             }
         );
+    }
+
+    /// A procfs root holding `contents` as the boot identity.
+    fn proc_with(contents: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("sys/kernel/random");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("boot_id"), contents).expect("write");
+        root
+    }
+
+    #[test]
+    fn a_boot_id_is_read_trimmed() {
+        let root = proc_with("6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0\n");
+        assert_eq!(
+            boot_id(root.path()).unwrap(),
+            "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_boot_id_is_refused() {
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            boot_id(empty.path()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        for bad in [
+            "",
+            "6F0C1D2E-3F40-4162-8384-95A6B7C8D9E0",
+            "6f0c1d2e3f40416283849 5a6b7c8d9e0x",
+            "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e",
+            "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0-0",
+        ] {
+            let root = proc_with(bad);
+            let err = boot_id(root.path()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+            assert!(err.to_string().contains("not a boot identity"), "{err}");
+        }
+    }
+
+    #[test]
+    fn this_host_s_boot_id_is_well_formed() {
+        let id = boot_id(Path::new(crate::PROC)).unwrap();
+        assert_eq!(id.len(), 36, "{id}");
     }
 
     #[test]

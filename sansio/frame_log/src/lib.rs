@@ -35,8 +35,9 @@ mod walk;
 
 pub use header::{
     BuildSource, CaptureGranted, CaptureMeta, CaptureMetaInvalid, Clocks, CutShortWhy, Device,
-    DeviceControl, DeviceState, LogMeta, NotAttemptedWhy, RegisterEntry, RegisterReading,
-    RegisterRefusal, UnavailableWhy, UsbLocation, WriterBuild, WriterInfo, is_build_commit,
+    DeviceControl, DeviceState, Epoch, LogMeta, NotAttemptedWhy, RegisterEntry, RegisterReading,
+    RegisterRefusal, Timebase, UnavailableWhy, UsbLocation, WriterBuild, WriterInfo,
+    is_build_commit,
 };
 pub use log::{FrameLogError, FrameLogReader, LogItem, write_header, write_record};
 pub use stamp::HostMicros;

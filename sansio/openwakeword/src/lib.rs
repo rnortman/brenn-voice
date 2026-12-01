@@ -77,6 +77,17 @@
 //!
 //! Inference allocates on every chunk and runs a model runtime: this is not
 //! front-end code that can run on a microcontroller.
+//!
+//! **Clocks.** One input stream, so one clock, in one epoch: every span is
+//! frames of the source's stream's clock in one epoch, and every message is
+//! stamped with the source's stream and the chunk's span and names no epoch,
+//! which the glue holding the stream holds. The library reads no clock and no
+//! rate: the stream's clock must have a nominal rate of
+//! [`OWW_SAMPLE_RATE_HZ`], which the caller checks. Every length here is in
+//! frames, and each figure in seconds or milliseconds is at that nominal
+//! rate. [`OwwStream::reset`] is the discontinuity operation, for any frames
+//! the stream will not be given: a loss of known length, a break of the clock
+//! or a new epoch alike.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -88,8 +99,9 @@ use brenn_stage::{
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 
-/// The sample rate the graphs take, in Hz. A caller checks its audio against
-/// it: the library is given samples and cannot see their rate.
+/// The sample rate the graphs take, in Hz: the nominal rate the scored
+/// stream's clock must have. A caller checks its audio against it: the
+/// library is given samples and cannot see their rate.
 pub const OWW_SAMPLE_RATE_HZ: u32 = 16_000;
 
 /// Mel bins per frame.
@@ -100,7 +112,7 @@ const EMB_WINDOW: usize = 76;
 const EMB_DIM: usize = 96;
 /// Embeddings per wake-model input window.
 const WAKE_WINDOW: usize = 16;
-/// Samples per processing chunk (80 ms at 16 kHz).
+/// Samples per processing chunk (80 ms at a nominal 16 kHz).
 const CHUNK: usize = 1280;
 /// Mel frames a steady-state chunk appends to the mel window: 8, one per 10 ms
 /// hop across an 80 ms chunk. One embedding is produced per processed chunk, so
@@ -168,7 +180,8 @@ const WARMUP_CHUNKS: u64 = 5;
 
 /// The audio a stream must be given after a start or a reset before it emits
 /// its first score: the end of the first chunk past the five warm-up chunks,
-/// 7 680 samples, 0.48 s at 16 kHz. A stretch of audio shorter than this is
+/// 7 680 frames of the stream's clock, 0.48 s at a nominal 16 kHz. A stretch
+/// of audio shorter than this is
 /// never scored. It is when the first score is emitted, not when scores stop
 /// depending on where the stream started: that is [`OWW_TIMING`]'s context.
 pub const WAKE_READINESS_SAMPLES: u64 = (WARMUP_CHUNKS + 1) * CHUNK as u64;
@@ -176,8 +189,9 @@ pub const WAKE_READINESS_SAMPLES: u64 = (WARMUP_CHUNKS + 1) * CHUNK as u64;
 /// Chunks of context a score needs: see the module documentation, **Timing**.
 const CONTEXT_CHUNKS: u64 = 25;
 
-/// The stage's timing, in frames: lag `CHUNK - 1` (1 279), context 25 chunks
-/// (32 000), for a stream anchored on the same chunk grid.
+/// The stage's timing, in frames of the scored stream's clock: lag
+/// `CHUNK - 1` (1 279), context 25 chunks (32 000), for a stream anchored on
+/// the same chunk grid. A duration only at the nominal rate.
 pub const OWW_TIMING: Timing = Timing {
     lag: CHUNK as u64 - 1,
     context: CONTEXT_CHUNKS * CHUNK as u64,
@@ -305,6 +319,8 @@ pub enum OwwError {
     Channels { got: usize },
     /// The span does not start where the last one ended, and no `reset` was
     /// called between them; or the source does not hold the span asked for.
+    /// Its indices are frames of the scored stream's clock, naming no stream
+    /// and no epoch.
     #[error(transparent)]
     Span(#[from] SpanError),
     /// The stream was ended by a `flush` that scored a padded chunk; only a
@@ -321,7 +337,8 @@ pub enum OwwError {
 }
 
 /// What the scorer says of one chunk, the body of the [`Message`] stamped with
-/// that chunk's span.
+/// that chunk's span. The span is frames of the scored stream's clock in one
+/// epoch; the message names no epoch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChunkScore {
     /// One of the five chunks after a start or a reset, which are not scored.
@@ -347,7 +364,9 @@ pub struct OwwGraphs<'a> {
 pub struct WakeDetected {
     pub score: f32,
     /// Index in the caller's stream one chunk before the end of the audio the
-    /// firing score saw — approximately where the wake phrase completes.
+    /// firing score saw — approximately where the wake phrase completes. A
+    /// frame index of the scored stream's clock, in the epoch of the chunk
+    /// passed to `arm`; it names neither stream nor epoch.
     pub wake_end_sample: u64,
 }
 
@@ -561,6 +580,13 @@ impl OwwModels {
 /// discontinuity. [`arm`](OwwStream::arm) applies a threshold and the
 /// refractory to a scored chunk.
 ///
+/// One input stream, one clock, one epoch: every span is frames of the
+/// source's stream's clock in one epoch, and messages are stamped with the
+/// source's stream and the chunk's span, naming no epoch. `reset` is the
+/// discontinuity operation, for any frames the stream will not be given: a
+/// loss of known length, a break or a new epoch; it takes no index and emits
+/// nothing, and what was buffered before it is dropped.
+///
 /// The invariant that keeps a placeholder out of the wake head: `emb_window` is
 /// either empty — no chunk stepped since the last start or reset — or a full
 /// [`WAKE_WINDOW`] of real embeddings, the first step installing
@@ -634,7 +660,10 @@ impl OwwStream {
     ///
     /// A caller that loses frames, or whose next span does not start where the
     /// last one ended, resets the stream; without the reset such a span is
-    /// refused.
+    /// refused. It is the discontinuity operation for any frames the stream
+    /// will not be given: a loss of known length, a break of the stream's
+    /// clock, or a new epoch. It takes no index and emits nothing; what was
+    /// buffered before it is dropped.
     ///
     /// Re-runs the constructor rather than clearing field by field: a field
     /// added to `OwwStream` cannot then be initialised in one place and
@@ -736,6 +765,10 @@ impl OwwStream {
     /// past the audio given. A caller scoring a continuous stream never calls
     /// it: the padding is audio its stream does not hold.
     ///
+    /// It takes the stream key from its caller, who passes the stream scored;
+    /// the padded span is in that stream's indices and ends past frames the
+    /// stream holds.
+    ///
     /// A `flush` that scored a padded chunk ends the stream: until
     /// [`reset`](OwwStream::reset), `score` refuses every span that is not
     /// empty and `flush` refuses, both with [`OwwError::Ended`]. That refusal
@@ -778,7 +811,8 @@ impl OwwStream {
     /// or more never fires, a negative one fires on any scored chunk outside the
     /// refractory, and NaN never fires; the value is not range-checked.
     ///
-    /// A fire starts the refractory, `REFRACTORY_SAMPLES` (32 000) from the
+    /// A fire starts the refractory, `REFRACTORY_SAMPLES` (32 000 frames of
+    /// the scored stream's clock, 2 s at a nominal 16 kHz) from the
     /// firing chunk's end and saturating at `u64::MAX`, whatever thresholds
     /// later calls are given; the detection is placed one chunk before the end
     /// of the audio the score saw.

@@ -9,7 +9,17 @@
 //! destination.
 //!
 //! Also the directory's checks before a capture starts, the opening of a
-//! series and the record id.
+//! series, the record id and an epoch's identity.
+//!
+//! **Clocks.** Every index is a frame of the capture stream's clock, counted
+//! from 0 at the capture's open, in the epoch the capturing process minted;
+//! the recorder takes it from the block or gap it is handed and names no
+//! stream or epoch, which the recording's `timebase` does. Every pair is this
+//! host's `CLOCK_MONOTONIC` and `CLOCK_REALTIME`. A gap a source reports is
+//! recorded as reported: a break of the capture clock when its length is
+//! `None`. The recorder's own `writer_backlog` gap is the one loss of known
+//! length: the device delivered the frames, so the index skips them and still
+//! tracks time.
 
 mod recorder;
 mod series;
@@ -46,15 +56,16 @@ pub const FLOOR_EXTRA_BYTES: u64 = 1 << 20;
 /// Seconds of periods the queue between the caller and the writer holds.
 const QUEUE_SECONDS: u64 = 2;
 
-/// Periods the queue holds: two seconds of them, at least one.
+/// Periods the queue holds: two seconds of them at the granted nominal rate,
+/// at least one.
 pub fn queue_capacity(granted: &Granted) -> usize {
     let periods = QUEUE_SECONDS * u64::from(granted.rate_hz) / u64::from(granted.period_frames);
     usize::try_from(periods).unwrap_or(usize::MAX).max(1)
 }
 
 /// Free bytes under which the writer ends the log with `destination_full`:
-/// five seconds of capture at the granted parameters plus 1 MiB, so the end
-/// still fits.
+/// five seconds of capture at the granted parameters, the rate nominal, plus
+/// 1 MiB, so the end still fits.
 pub fn free_space_floor(granted: &Granted) -> u64 {
     let per_second = u64::from(granted.rate_hz).saturating_mul(granted.frame_bytes() as u64);
     FLOOR_SECONDS
@@ -63,7 +74,8 @@ pub fn free_space_floor(granted: &Granted) -> u64 {
 }
 
 /// The writer thread's clock: it stamps the ends it writes itself, its rolls
-/// and its deletions.
+/// and its deletions. Its pair is this host's `CLOCK_MONOTONIC` and
+/// `CLOCK_REALTIME` outside tests.
 pub trait Clock: Send + 'static {
     fn pair(&self) -> ClockPair;
 }
@@ -115,6 +127,19 @@ pub fn record_id() -> String {
     let mut bits = [0u8; 16];
     getrandom::fill(&mut bits).expect("the kernel's random source failed");
     bits.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// An epoch's identity: 64 bits from the kernel's random source, minted once
+/// where a clock's count starts, whether or not anything records it. It is
+/// not a record's identity, and sits here because the random source does.
+///
+/// # Panics
+///
+/// If the kernel's random source fails.
+pub fn epoch_id() -> u64 {
+    let mut bits = [0u8; 8];
+    getrandom::fill(&mut bits).expect("the kernel's random source failed");
+    u64::from_ne_bytes(bits)
 }
 
 /// Why a capture's destination was refused.

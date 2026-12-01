@@ -12,6 +12,10 @@ use super::Truncate;
 use super::framer::{Block, Event, Framer, Misplaced, Stamped};
 
 /// Writes one capture's frame log, framing each item with a [`Framer`].
+///
+/// One stream on one clock in one epoch, across every file it rolls to:
+/// indices run on, and it reads no clock; every reading it writes is one it
+/// was handed.
 pub struct FrameWriter<D: Write> {
     dest: D,
     /// The segment state after the last item written whole.
@@ -161,7 +165,8 @@ impl<D: Write> FrameWriter<D> {
         Ok(())
     }
 
-    /// The index after the last frame the log accounts for.
+    /// The index after the last frame the log accounts for, a frame index of
+    /// the capture clock in the recording's epoch.
     pub fn position(&self) -> u64 {
         self.framer.position()
     }

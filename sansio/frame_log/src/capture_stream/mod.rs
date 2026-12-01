@@ -10,6 +10,15 @@
 //! `rolled_from`. Frame indices run on across the files, and segment ids are
 //! distinct across a series. When a file closes, which files are deleted and
 //! how files are named are the `series` module's.
+//!
+//! **Clocks.** A series is one stream in one epoch across its files: its
+//! indices are frames of the capture stream's clock, counted from 0 at the
+//! capture's open, in the epoch the capturing process minted, and every
+//! header repeats the `timebase` that names them. Every `mono_us` is the
+//! recording host's `CLOCK_MONOTONIC` in the boot the header names, and
+//! every `wall_us` and record stamp its `CLOCK_REALTIME`. A rate is nominal:
+//! what the device was asked for and granted. A gap with `frames: None` is a
+//! break of the capture clock; with `Some`, the recorder's own measured loss.
 
 mod framer;
 mod granted;

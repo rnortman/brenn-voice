@@ -437,6 +437,7 @@ mod tests {
             clocks: Clocks::v1(),
             device_control: crate::DeviceControl { performed: false },
             device_state: None,
+            timebase: Some(crate::header::tests::timebase()),
         });
         let w = writer(channels, &layout, &meta);
         assert!(w.bytes() < 3 * MAX_RECORD_BYTES, "{}", w.bytes());

@@ -5,6 +5,9 @@
 //! keys. [`Lines`] writes them; [`note`] writes a line of prose to stderr.
 //!
 //! An I/O library: it reads the wall clock and writes.
+//!
+//! `ts_ms` is the wall clock of the host that wrote the line, in
+//! milliseconds: a diagnostic stamp on no stream's clock, which may step.
 
 use std::fmt;
 use std::io::Write;
@@ -52,7 +55,8 @@ pub fn format_line_at<T: Serialize>(ts_ms: u64, event: &str, fields: &T) -> Stri
 }
 
 /// Milliseconds since the UNIX epoch, or 0 on a clock reading before it — a
-/// stamp is a diagnostic aid, never a reason to refuse a line.
+/// stamp is a diagnostic aid, never a reason to refuse a line. This host's
+/// wall clock, on no stream's clock.
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

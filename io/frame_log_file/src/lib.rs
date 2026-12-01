@@ -19,6 +19,10 @@
 //! newly created or renamed files included.
 //!
 //! The format, and the reader over any `Read`, are `frame_log`'s.
+//!
+//! **Clocks.** Every stamp here is the writing host's `CLOCK_REALTIME`,
+//! which may step; nothing here reads or compares any other clock, and frame
+//! indices pass through as bytes it does not read.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -62,7 +66,8 @@ impl FrameLogWriter {
         })
     }
 
-    /// Append one framed wire frame's exact bytes with its host receive time.
+    /// Append one framed wire frame's exact bytes with its host receive time,
+    /// the host's wall clock.
     /// A payload outside `1..=65535` bytes is `InvalidInput` and nothing is
     /// written. After any other error part of the record may be in the file,
     /// and a record appended after it would not read back: do not append to
@@ -126,7 +131,8 @@ impl FrameLogWriter {
     }
 
     /// Microseconds since this log was created, per the caller-supplied `now`.
-    /// A `now` earlier than creation (NTP step) clamps to 0.
+    /// A `now` earlier than creation (NTP step) clamps to 0. Both are the
+    /// host's wall clock, so a step of it moves the age.
     pub fn age(&self, now: HostMicros) -> u64 {
         now.checked_delta(self.created).unwrap_or(0)
     }
@@ -196,6 +202,8 @@ impl Truncate for LogFile {
 }
 
 /// Current wall time, `CLOCK_REALTIME`, as microseconds since the UNIX epoch.
+/// Disciplined by time sync and able to step; a step is a break of that clock
+/// and is not reported here.
 ///
 /// # Panics
 ///
@@ -216,7 +224,9 @@ mod tests {
     use super::*;
     use frame_log::capture_stream::{Block, End, Event, Granted, Recording, SampleFormat};
     use frame_log::container::{MAX_PAYLOAD, RECORD_HEADER_BYTES};
-    use frame_log::{BuildSource, Device, DeviceControl, LogItem, WriterBuild, WriterInfo};
+    use frame_log::{
+        BuildSource, Device, DeviceControl, Epoch, LogItem, Timebase, WriterBuild, WriterInfo,
+    };
     use std::fs::OpenOptions;
     use wire_frames::wide::StreamEndReason;
 
@@ -668,6 +678,12 @@ mod tests {
             layout: vec!["mic0".to_owned()],
             device_control: DeviceControl { performed: false },
             device_state: None,
+            timebase: Timebase {
+                stream_key: 1,
+                clock_id: 1,
+                epoch: Epoch::new(1, 1_794_000_000_000_000),
+                host_boot_id: "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0".to_owned(),
+            },
         }
     }
 

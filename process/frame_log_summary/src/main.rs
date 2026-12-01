@@ -61,7 +61,8 @@ mod tests {
 
     use frame_log::capture_stream::{Block, End, Event, Granted, Recording, SampleFormat};
     use frame_log::{
-        BuildSource, Device, DeviceControl, HostMicros, LogMeta, WriterBuild, WriterInfo,
+        BuildSource, Device, DeviceControl, Epoch, HostMicros, LogMeta, Timebase, WriterBuild,
+        WriterInfo,
     };
     use frame_log_file::LogFile;
     use wire_frames::wide::{StreamEndReason, WideFrame, encode_wide};
@@ -123,6 +124,12 @@ mod tests {
             layout: vec!["ch0".to_owned(), "ch1".to_owned()],
             device_control: DeviceControl { performed: false },
             device_state: None,
+            timebase: Timebase {
+                stream_key: 7,
+                clock_id: 3,
+                epoch: Epoch::new(0x0123_4567_89ab_cdef, 1_794_000_000_000_000),
+                host_boot_id: "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0".to_owned(),
+            },
         }
     }
 
@@ -237,6 +244,15 @@ mod tests {
         assert_eq!(
             s["capture"]["channel_names"],
             serde_json::json!(["ch0", "ch1"])
+        );
+        assert_eq!(
+            s["header"]["capture"]["timebase"],
+            serde_json::json!({
+                "stream_key": 7, "clock_id": 3,
+                "epoch": {"id": "0123456789abcdef",
+                          "first_seen_wall_us": 1_794_000_000_000_000_u64},
+                "host_boot_id": "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0"
+            })
         );
     }
 

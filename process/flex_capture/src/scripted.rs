@@ -22,7 +22,8 @@ use audio_output::{Drained, FramesOut, PlaybackFault};
 use capture_recorder::{Destination, RecordDir, STOP_BOUND, SeriesDir, open_series};
 use frame_log::capture_stream::{Limits, Recording, Truncate};
 use frame_log::{
-    CutShortWhy, DeviceState, RegisterEntry, RegisterReading, RegisterRefusal, UsbLocation,
+    CutShortWhy, DeviceState, Epoch, RegisterEntry, RegisterReading, RegisterRefusal, Timebase,
+    UsbLocation,
 };
 use wav_frames::WavFrames;
 use xvf_device_state::DeviceReading;
@@ -38,6 +39,10 @@ pub const PERIOD: u32 = 20;
 pub const RECORD_ID: &str = "0123456789abcdef0123456789abcdef";
 pub const POD_ID: &str = "flex-bench";
 pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+pub const STREAM_KEY: u32 = 7;
+pub const CLOCK_ID: u32 = 3;
+pub const EPOCH_ID: u64 = 0x0123_4567_89ab_cdef;
+pub const BOOT_ID: &str = "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0";
 
 pub const SIX: [ChannelRole; 6] = [
     ChannelRole::Beam { index: 0 },
@@ -273,19 +278,20 @@ pub fn recording_read_as(
     reading: DeviceReading,
 ) -> Recording {
     let g = &opened.granted;
-    let record = RecordArgs {
-        dir: MEM_DIR.to_owned(),
-        limits: unreached(),
-        pod_id: POD_ID.to_owned(),
-        build_commit: COMMIT.to_owned(),
-    };
     let args = Args {
         card: "scripted".to_owned(),
         rate_hz: g.rate_hz,
         format: g.format,
         roles: roles.to_vec(),
         op_all: None,
-        record: record.clone(),
+        record: RecordArgs {
+            dir: MEM_DIR.to_owned(),
+            limits: unreached(),
+            pod_id: POD_ID.to_owned(),
+            build_commit: COMMIT.to_owned(),
+            stream_key: STREAM_KEY,
+            clock_id: CLOCK_ID,
+        },
         play: None,
     };
     let card = CardInfo {
@@ -305,12 +311,17 @@ pub fn recording_read_as(
     };
     recording::recording(
         &args,
-        &record,
         &card,
         opened,
         &usb,
         reading,
         RECORD_ID.to_owned(),
+        Timebase {
+            stream_key: STREAM_KEY,
+            clock_id: CLOCK_ID,
+            epoch: Epoch::new(EPOCH_ID, 1_794_000_000_000_000),
+            host_boot_id: BOOT_ID.to_owned(),
+        },
     )
     .expect("the scripted card's header is one the format states")
 }

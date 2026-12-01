@@ -247,7 +247,8 @@ impl SeriesDir for RecordDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeriesEvent {
     /// `closed` was synced and closed at `closed_bytes`, and the recording
-    /// carries on in `opened`, whose first index is `at_frame`.
+    /// carries on in `opened`, whose first index is `at_frame`: in the same
+    /// stream and epoch, so indices run on. `at` is this host's pair.
     Rolled {
         closed: String,
         closed_bytes: u64,
@@ -383,7 +384,8 @@ pub struct Series<S: SeriesDir> {
 /// refused, list the directory, take the next run number, delete the oldest
 /// recordings the budget asks for, reporting each to `pruned` as it goes, and
 /// create the first file. Call it before the stream starts, so that none of
-/// this happens during a capture. `clock` stamps every deletion and roll.
+/// this happens during a capture. `clock` stamps every deletion and roll,
+/// with this host's monotonic and wall readings outside tests.
 ///
 /// A recording is an entry whose name is a series name and that is a regular
 /// file. An entry whose name is a series name and that is not a regular file

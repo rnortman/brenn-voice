@@ -8,6 +8,11 @@
 //! refused with a [`WavError`] that says what the file holds and what was
 //! wanted.
 //!
+//! **Clocks.** A file's frames have a nominal rate and no clock until a
+//! device plays them: no index, no stream key and no epoch. The file's rate
+//! is compared with the stream's nominal rate, never converted, and nothing
+//! here reads a clock.
+//!
 //! It allocates when a file is loaded and not after: the decoded samples, and
 //! for a one-channel file the expanded frames beside them, the decoded ones
 //! freed on return.
@@ -22,7 +27,7 @@ use hound::{SampleFormat, WavReader};
 pub struct WavFrames {
     /// Interleaved frames of the stream's channel count.
     pub samples: Vec<i16>,
-    /// The frames in `samples`.
+    /// The frames in `samples`: a count, with no index and no clock.
     pub frames: u64,
     /// The channel count of the file.
     pub file_channels: u16,
@@ -37,7 +42,8 @@ pub enum WavError {
     NotPcm16 { holds: String },
     /// The samples are 16-bit integers each stored in more than 2 bytes.
     WideContainer,
-    /// The file is at another rate.
+    /// The file is at another rate. Both are nominal rates, compared and
+    /// never converted.
     Rate { file_hz: u32, wanted_hz: u32 },
     /// The file has a channel count that is neither the stream's nor one for
     /// a two-channel stream.
@@ -129,6 +135,9 @@ fn refused(e: hound::Error) -> WavError {
 /// bytes that are not a WAV file, samples that are not 16-bit integer PCM, a
 /// rate other than `rate_hz`, any other channel count, no frames, and sample
 /// data that ends inside a frame or short of what the header states.
+///
+/// `rate_hz` is the stream's nominal rate; the frames returned are taken as
+/// consecutive frames at it, on whatever clock plays them.
 pub fn frames_for(wav: &[u8], rate_hz: u32, channels: u16) -> Result<WavFrames, WavError> {
     let mut reader = WavReader::new(wav).map_err(refused)?;
     let spec = reader.spec();

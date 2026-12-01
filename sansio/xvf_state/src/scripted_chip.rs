@@ -1,5 +1,6 @@
 //! A stand-in XVF3800 for tests of the state read: a read-only chip answering
 //! each register of the state table as scripted, and two clocks a test steps.
+//! Their time is fake: a reading of either is no host's clock.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

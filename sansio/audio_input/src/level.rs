@@ -18,6 +18,9 @@ pub struct ChannelLevel {
     /// The largest magnitude of a sample scaled to full scale, as
     /// `sum_squares`' samples are.
     pub peak: f64,
+    /// Frames of the blocks read into this level: a count of frames, which is
+    /// a duration only at the stream's nominal rate and only where no gap lay
+    /// between the blocks.
     pub frames: u64,
 }
 
@@ -44,6 +47,10 @@ impl ChannelLevel {
 
 /// Reads blocks into one [`ChannelLevel`] per channel, held in storage the
 /// caller supplies, over intervals of a number of frames.
+///
+/// An interval is a count of the frames of the blocks given, a duration only
+/// at the stream's nominal rate; it reads no index, so it spans a gap between
+/// two blocks as if none were there.
 #[derive(Debug)]
 pub struct LevelMeter<'m> {
     levels: &'m mut [ChannelLevel],

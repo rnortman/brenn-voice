@@ -115,6 +115,8 @@ pub const STATE_REGISTER_COUNT: usize = 17;
 
 /// The registers of the chip's state, in the order they are read: the firmware's
 /// identity, then what its outputs carry and the reference path that feeds them.
+/// The `audio_mgr_sys_delay` row is a delay in samples of the chip's own sample
+/// clock, applied inside the chip to its reference.
 pub const STATE_REGISTERS: [Register; STATE_REGISTER_COUNT] = [
     reg(
         "version",

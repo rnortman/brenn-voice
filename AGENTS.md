@@ -59,6 +59,22 @@ it is a step towards.
   `brenn_stage` crate, stated in its documentation. A pipeline is glue under
   `process/`: it owns the frames it retains, holds the stages' states, calls
   stages in a fixed order and holds no decision.
+- **Clocks.** A frame index counts a clock in one epoch, and a frame's full
+  address is stream, epoch and index, in the terms of `brenn_stage`'s
+  documentation. Every public type and function through which audio frames or
+  time pass states its assumptions about clocks and how it handles them: which
+  clock its indices and readings are on, what it assumes of the things handed
+  to it together, and what it does where frames are missing. That is frames
+  with an index or without one, a frame index, a span, a stream key, a clock
+  reading, a gap, a length or delay in frames, a rate; one that takes frames
+  and no index states what it assumes of the frames of one call after
+  another. An item through which none of these passes has no assumption to
+  state. Glue is written for several clocks: it holds each stream's clock in a
+  table, asks it before handing streams to one call, and holds each clock's
+  epoch beside it. An algorithm states its clock assumptions and assumes no
+  more than it needs. An epoch's identity is minted where counting starts; a
+  record states the stream, its clock, the epoch and the host's boot. The
+  operating system's boot identity, like every clock, is read under `io/`.
 - **The cut between device and host is not fixed.** Where capture runs and
   where processing runs is undecided, and the split into sans-I/O and I/O
   libraries exists to keep it open. Each stage is usable on its own. A stage

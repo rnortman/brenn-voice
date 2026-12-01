@@ -13,8 +13,17 @@
 //! absent the samples are scored as recorded. The process embeds the chain's
 //! three graphs, `hey_jarvis_v0.1` as the wake head.
 //!
+//! The recording's header must state its `timebase`: the scored channel is
+//! keyed with the recorded stream's key, and its frames keep the recording's
+//! indices, which count the recorded clock in the header's epoch.
+//!
 //! Prints event lines on stdout, every frame index the recording's own:
 //!
+//! - `stream`: `stream_key`, `clock_id`, `nominal_rate_hz` (the hello's
+//!   rate), `epoch_id` (16 hex digits), `host_boot_id` and `channel`, the
+//!   channel scored; the first line. Every frame index on every later line is
+//!   of that stream in that epoch, so the lines together state the full
+//!   address of what was scored.
 //! - `warmup`: `chunks`, `first_chunk_end_frame`, `last_chunk_end_frame`; the
 //!   chunks scored nothing after a start or a reset, printed when the first
 //!   score after them arrives, or at a reset or the tail if none does.
@@ -37,17 +46,24 @@
 //!
 //! Exit status 0 when the run reached the log's tail and printed its last
 //! line, whatever the tail's verdict; 1, with the reason on stderr, for a
-//! recording the scorer cannot take, a channel the recording does not name, or
-//! a failed read, write or inference; 2 for a command line this does not
-//! understand.
+//! recording the scorer cannot take, a channel the recording does not name, a
+//! recording whose header states no `timebase`, or a failed read, write or
+//! inference; 2 for a command line this does not understand.
+//!
+//! A loss of known length and a loss of unknown length (a break of the
+//! recorded clock) each reset the scorer: to it each is a discontinuity. One
+//! file is one epoch, and a later file of a series is scored alone.
 
 mod cli;
 
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Read, Write};
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 
-use brenn_stage::{FrameSource, Message, Planar, StreamKey};
+use brenn_stage::{
+    ClockId, ClockSpec, EpochId, FrameSource, Message, Planar, StreamClocks, StreamKey,
+};
 use frame_log::{AudioStep, Step, Walk};
 use openwakeword::{ChunkScore, OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels, OwwStream};
 use serde::Serialize;
@@ -99,8 +115,8 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
     // The walker yields the hello first and, for a hello whose channels are
     // described, the `Describe` directly after it; a log that does neither
     // ends the walk there.
-    let channels = match walk.next().transpose().map_err(read)? {
-        Some(Step::Hello { hello, .. }) => accept(&hello)?,
+    let (channels, rate_hz) = match walk.next().transpose().map_err(read)? {
+        Some(Step::Hello { hello, .. }) => (accept(&hello)?, hello.sample_rate_hz),
         _ => return Err(stopped("the log has no hello", &walk)),
     };
     let channel = match walk.next().transpose().map_err(read)? {
@@ -119,6 +135,35 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         }
         _ => return Err(stopped("the log ends before its channels are named", &walk)),
     };
+    let timebase = walk
+        .meta()
+        .capture
+        .as_ref()
+        .and_then(|c| c.timebase.clone())
+        .ok_or("the recording states no stream key, clock or epoch")?;
+    let key = StreamKey(timebase.stream_key);
+    let nominal_hz = NonZeroU32::new(rate_hz).expect("the scorer's rate is not zero");
+    let mut clocks = StreamClocks::<1>::new();
+    clocks
+        .register(
+            key,
+            ClockSpec {
+                id: ClockId(timebase.clock_id),
+                nominal_hz,
+            },
+        )
+        .expect("an empty table of one takes a stream");
+    // With one stream registered, `shared` has nothing to refuse: it returns
+    // the clock registered above.
+    let clock = clocks
+        .shared(&[key])
+        .expect("the recorded stream is registered");
+    let epoch = EpochId(
+        timebase
+            .epoch
+            .id_bits()
+            .expect("the reader refuses a header whose epoch is not 16 hex digits"),
+    );
     let models = OwwModels::from_bytes(&GRAPHS).map_err(|e| format!("loading the graphs: {e}"))?;
     let mut scorer = Scorer {
         models,
@@ -127,6 +172,7 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         out,
         channels,
         channel,
+        key,
         stream: OwwStream::new(),
         next_frame: None,
         samples: Vec::new(),
@@ -137,6 +183,7 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         max: None,
         samples_clipped: 0,
     };
+    scorer.stream_line(clock, epoch, &timebase.host_boot_id, &args.channel)?;
     for step in walk.by_ref() {
         match step.map_err(read)? {
             Step::Audio(audio) => scorer.audio(&audio)?,
@@ -203,6 +250,16 @@ fn accept(hello: &Hello) -> Result<usize, String> {
 }
 
 #[derive(Serialize)]
+struct StreamLine<'a> {
+    stream_key: u32,
+    clock_id: u32,
+    nominal_rate_hz: u32,
+    epoch_id: String,
+    host_boot_id: &'a str,
+    channel: &'a str,
+}
+
+#[derive(Serialize)]
 struct Warmup {
     chunks: u32,
     first_chunk_end_frame: u64,
@@ -242,9 +299,6 @@ struct Summary {
     tail: &'static str,
 }
 
-/// The stream key the scored channel's frames carry.
-const SCORED: StreamKey = StreamKey(0);
-
 /// A run of warm-up chunks not yet printed: how many, and where the first and
 /// last end.
 #[derive(Clone, Copy)]
@@ -268,6 +322,9 @@ struct Scorer<W: Write> {
     channels: usize,
     /// The index of the channel scored.
     channel: usize,
+    /// The recorded stream's key, which the scored channel's frames carry:
+    /// they are one channel of that stream, optionally scaled.
+    key: StreamKey,
     /// The scorer's state; the first span after a start or a reset anchors it.
     stream: OwwStream,
     /// The frame the stream expects next; `None` before the first audio or
@@ -290,6 +347,27 @@ impl<W: Write> Scorer<W> {
     fn line(&mut self, event: &str, fields: &impl Serialize) -> Result<(), String> {
         let line = event_lines::format_line_at(event_lines::now_ms(), event, fields);
         writeln!(self.out, "{line}").map_err(|e| format!("writing stdout: {e}"))
+    }
+
+    /// The `stream` line: the address, apart from its indices, of every frame
+    /// the later lines name: the scorer's stream on `clock`, counting in
+    /// `epoch`, its readings in boot `host_boot_id`; and the channel scored.
+    fn stream_line(
+        &mut self,
+        clock: ClockSpec,
+        epoch: EpochId,
+        host_boot_id: &str,
+        channel: &str,
+    ) -> Result<(), String> {
+        let line = StreamLine {
+            stream_key: self.key.0,
+            clock_id: clock.id.0,
+            nominal_rate_hz: clock.nominal_hz.get(),
+            epoch_id: format!("{:016x}", epoch.0),
+            host_boot_id,
+            channel,
+        };
+        self.line("stream", &line)
     }
 
     fn print_warmup(&mut self) -> Result<(), String> {
@@ -341,7 +419,7 @@ impl<W: Write> Scorer<W> {
         }
         let one = [self.samples.as_slice()];
         // The walker refuses audio whose end overflows.
-        let source = Planar::new(SCORED, audio.first_frame, &one)
+        let source = Planar::new(self.key, audio.first_frame, &one)
             .map_err(|e| format!("audio at frame {}: {e}", audio.first_frame))?;
         let span = source.held();
         self.next_frame = Some(span.end());
@@ -437,14 +515,23 @@ mod tests {
     use super::*;
     use std::fs::{self, File};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
-    use frame_log::capture_stream::{Block, End, Event, Gap, Granted, Recording, SampleFormat};
+    use audio_input::{ChannelRole, ClockPair, InputBlock, StreamSpec};
+    use frame_log::capture_stream::{
+        Block, End, Event, Gap, Granted, Limits, MIN_FILE_BYTES, Recording, SampleFormat,
+    };
     use frame_log::{
-        BuildSource, Device, DeviceControl, HostMicros, LogMeta, WriterBuild, WriterInfo,
+        BuildSource, Device, DeviceControl, Epoch, HostMicros, LogMeta, Timebase, WriterBuild,
+        WriterInfo,
     };
     use frame_log_file::LogFile;
     use serde_json::Value;
-    use wire_frames::wide::{StreamEndReason, WideFrame, encode_wide};
+    use wire_frames::wide::{
+        CAPTURE_SCHEMA_VERSION, CaptureFrame, StreamEndReason, WideFrame, encode_wide,
+    };
     use wire_frames::wire::{AUDIO_PROTOCOL_VERSION, SegmentStart};
 
     /// Frames per block, as a 20 ms read at 16 kHz.
@@ -509,8 +596,19 @@ mod tests {
             layout: vec!["reference".to_owned(), "mic0".to_owned()],
             device_control: DeviceControl { performed: false },
             device_state: None,
+            timebase: Timebase {
+                stream_key: STREAM_KEY,
+                clock_id: CLOCK_ID,
+                epoch: Epoch::new(EPOCH_ID, 1_794_000_000_000_000),
+                host_boot_id: BOOT_ID.to_owned(),
+            },
         }
     }
+
+    const STREAM_KEY: u32 = 7;
+    const CLOCK_ID: u32 = 3;
+    const EPOCH_ID: u64 = 0x0123_4567_89ab_cdef;
+    const BOOT_ID: &str = "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0";
 
     enum Item {
         /// Blocks of `PERIOD` frames from `first_frame`: `reference()` from
@@ -619,8 +717,9 @@ mod tests {
         }
     }
 
-    /// The run's lines, asserting it exited 0 and ended with a summary.
-    fn lines_of(log: &Path, extra: &[&str]) -> Vec<Value> {
+    /// Every line of the run, asserting it exited 0, began with a `stream`
+    /// line and ended with a summary.
+    fn all_lines_of(log: &Path, extra: &[&str]) -> Vec<Value> {
         let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"--log", &log];
         for a in extra {
             args.push(a);
@@ -633,7 +732,27 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+        assert_eq!(lines[0]["event"], "stream", "{}", ran.out);
         assert_eq!(lines.last().unwrap()["event"], "summary", "{}", ran.out);
+        lines
+    }
+
+    /// The run's lines after its `stream` line, asserting the run exited 0,
+    /// that line states `recording()`'s address and the channel scored, and
+    /// the run ended with a summary.
+    fn lines_of(log: &Path, extra: &[&str]) -> Vec<Value> {
+        let mut lines = all_lines_of(log, extra);
+        let channel = extra[extra.iter().position(|a| *a == "--channel").unwrap() + 1];
+        let mut stream = lines.remove(0);
+        stream.as_object_mut().unwrap().remove("ts_ms");
+        assert_eq!(
+            stream,
+            serde_json::json!({
+                "event": "stream", "stream_key": STREAM_KEY, "clock_id": CLOCK_ID,
+                "nominal_rate_hz": 16_000, "epoch_id": "0123456789abcdef",
+                "host_boot_id": BOOT_ID, "channel": channel
+            })
+        );
         lines
     }
 
@@ -1201,6 +1320,107 @@ mod tests {
             "wake_score: the log ends before its channels are named: the log is corrupt at \
              byte 84 (described channels with no describe after the hello)\n"
         );
+    }
+
+    #[test]
+    fn a_recording_whose_header_states_no_timebase_is_refused() {
+        let (_dir, log) = hand_made(&[
+            hello(AUDIO_PROTOCOL_VERSION, ChannelSource::Described),
+            WideFrame::Capture(CaptureFrame::Describe {
+                schema: CAPTURE_SCHEMA_VERSION,
+                channel_names: vec!["mic0".to_owned()],
+                period_frames: 320,
+                mono_us: 0,
+            }),
+        ]);
+        assert_eq!(
+            refused(&log, "mic0"),
+            "wake_score: the recording states no stream key, clock or epoch\n"
+        );
+    }
+
+    /// A recording written as a capture writes one: by the recorder, into a
+    /// directory, under an epoch minted as a capture mints one.
+    #[test]
+    fn a_recording_from_the_recorder_is_scored_under_its_recorded_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch = capture_recorder::epoch_id();
+        let mut rec = recording(16_000, SampleFormat::S16Le);
+        rec.timebase.epoch = Epoch::new(epoch, 1_794_000_000_000_000);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pair = {
+            let ticks = Arc::clone(&ticks);
+            move || {
+                let t = ticks.fetch_add(20_000, Ordering::SeqCst);
+                ClockPair {
+                    mono_us: 1_000_000 + t,
+                    wall_us: 1_794_000_000_000_000 + t,
+                }
+            }
+        };
+        let series = capture_recorder::open_series(
+            capture_recorder::RecordDir::open(dir.path()).unwrap(),
+            Limits::new(MIN_FILE_BYTES, 2 * MIN_FILE_BYTES).unwrap(),
+            rec,
+            pair.clone(),
+            &mut |e| panic!("{e:?}"),
+        )
+        .unwrap();
+        let path = dir.path().join(series.first_file());
+        let mut recorder =
+            capture_recorder::Recorder::start(series, pair(), Duration::from_secs(5)).unwrap();
+        let roles = [
+            ChannelRole::PlaybackReference,
+            ChannelRole::Microphone { index: 0 },
+        ];
+        let spec = StreamSpec::new(16_000, SampleFormat::S16Le, &roles).unwrap();
+        let pcm = vec![0; PERIOD * spec.frame_bytes()];
+        let mut none = |g: &capture_recorder::BacklogGap| panic!("{g:?}");
+        let blocks = 8 * CHUNK / PERIOD as u64;
+        for i in 0..blocks {
+            let block = InputBlock::new(spec, i * PERIOD as u64, &pcm).unwrap();
+            assert_eq!(
+                recorder.block(&block, 0, pair(), &mut none),
+                capture_recorder::Offered::Queued
+            );
+        }
+        let end = capture_recorder::StreamEnd {
+            reason: StreamEndReason::Stopped,
+            at_frame: blocks * PERIOD as u64,
+            at: pair(),
+            detail: "told to stop".to_owned(),
+        };
+        let (ended, _) = recorder.finish(Some(end), &mut none);
+        assert_eq!(ended, capture_recorder::RecordEnd::Ended);
+
+        let reader = frame_log_file::open(&path).unwrap();
+        let timebase = reader
+            .meta()
+            .capture
+            .as_ref()
+            .unwrap()
+            .timebase
+            .clone()
+            .unwrap();
+        assert_eq!(timebase.stream_key, STREAM_KEY);
+        assert_eq!(timebase.clock_id, CLOCK_ID);
+        assert_eq!(timebase.epoch.id_bits(), Some(epoch));
+        assert_eq!(timebase.host_boot_id, BOOT_ID);
+        let mut walk = frame_log::walk(reader);
+        let Some(Ok(Step::Hello { hello, .. })) = walk.next() else {
+            panic!("no hello")
+        };
+        assert_eq!(hello.sample_rate_hz, 16_000);
+
+        let lines = all_lines_of(&path, &["--channel", "mic0", "--threshold", "0.5"]);
+        let stream = &lines[0];
+        assert_eq!(stream["stream_key"], STREAM_KEY);
+        assert_eq!(stream["clock_id"], CLOCK_ID);
+        assert_eq!(stream["nominal_rate_hz"], 16_000);
+        assert_eq!(stream["epoch_id"], format!("{epoch:016x}"));
+        assert_eq!(stream["host_boot_id"], BOOT_ID);
+        assert_eq!(stream["channel"], "mic0");
+        assert_eq!(lines.last().unwrap()["chunks_scored"], 3);
     }
 
     #[test]

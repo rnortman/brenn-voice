@@ -15,6 +15,13 @@
 //! `capture_pruned` each file the budget removed, so the lines alone give the files left.
 //! The key is absent from every line of a capture that is not recorded, and
 //! from a line written before the log's header exists.
+//!
+//! **Clocks.** Every `frame`, `at_frame`, `frames` and `backlog_frames` is a
+//! frame index or count of the capture stream's clock, counted from 0 at the
+//! capture's open, in the epoch the process minted; `mono_us` is this host's
+//! `CLOCK_MONOTONIC` and `wall_us` its `CLOCK_REALTIME`. The lines name no
+//! stream or epoch: `record_id` leads to the header that does. A
+//! `capture_gap` with `frames: null` is a break of the capture clock.
 
 use std::io::Write;
 

@@ -163,6 +163,11 @@ fn cut_detail<E: fmt::Display>(
 ///
 /// The state is `read`, `cut_short` or `unavailable`/`transfer`, and nothing
 /// else.
+///
+/// The budget is measured on the monotonic reading of `clock`, the host's
+/// `CLOCK_MONOTONIC` outside tests, and the readings the state records are
+/// that clock's monotonic and wall readings. A step of the wall reading does
+/// not move the budget.
 pub fn read_bounded<R, C, I>(reader: R, clock: C, stop: &AtomicBool, interrupted: I) -> DeviceState
 where
     R: ControlRead,

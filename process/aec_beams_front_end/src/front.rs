@@ -1,0 +1,354 @@
+//! The pipeline built from the flags, and the consumer that hands it blocks,
+//! gaps and losses and passes what it says to the interval figures and to
+//! the front end's own lines.
+//!
+//! Wiring only: the figures are the meters', the lines are
+//! `front_end_lines`', the stages are the pipeline's.
+
+use std::io::Write;
+
+use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Said};
+use audio_input::StreamSpec;
+use block_relay::{Consumer, Handed};
+use brenn_acoustics::array::LineArray;
+use brenn_acoustics::kalman_echo::KalmanConfig;
+use brenn_stage::{Addressed, ClockSpec, EpochId, StreamKey, Timing};
+use event_lines::Lines;
+use front_end_figures::{DepthMeter, IntervalDepth, SpendMeter};
+use front_end_lines::{Detail, Started};
+
+use crate::flags::FrontArgs;
+
+/// The figures' interval, in seconds of the captured stream's clock at its
+/// nominal rate: every process that runs this front end reads this one.
+pub const FIGURES_INTERVAL_SECONDS: u64 = 10;
+
+/// [`FIGURES_INTERVAL_SECONDS`] as a count of frames of `clock` at its
+/// nominal rate: a duration only at that rate, and only where no break lies
+/// inside.
+pub fn figures_interval_frames(clock: ClockSpec) -> u64 {
+    u64::from(clock.nominal_hz.get()) * FIGURES_INTERVAL_SECONDS
+}
+
+/// A front end built before anything is opened: its pipeline over the
+/// captured stream, and what `front_end_started` states of it.
+pub struct Built {
+    pipeline: Pipeline,
+    clock: ClockSpec,
+    captured: StreamKey,
+    array: LineArray,
+    front: FrontArgs,
+}
+
+/// The pipeline `front` configures over the stream `spec` of key `captured`
+/// on `clock`: its three keys on that clock. `clock` and `captured` are the
+/// captured stream's, configuration or a record's statement, never minted
+/// here. `Err` is a usage error's text: an array, a stage or a retention the
+/// pipeline refuses, equal keys, or a stream without the reference or a
+/// configured microphone.
+pub fn build(
+    front: &FrontArgs,
+    captured: StreamKey,
+    clock: ClockSpec,
+    spec: StreamSpec<'_>,
+) -> Result<Built, String> {
+    let array = LineArray::new(front.array_mics, front.array_spacing_frames).map_err(|e| {
+        format!(
+            "--array-mics {} --array-spacing-frames {}: {e}",
+            front.array_mics, front.array_spacing_frames
+        )
+    })?;
+    let angles = front.beam_angles_rad();
+    let config = Config {
+        captured,
+        cancelled: StreamKey(front.cancelled_stream_key),
+        beams: StreamKey(front.beams_stream_key),
+        clock,
+        canceller_partitions: front.canceller_partitions,
+        canceller_drift: front.canceller_drift,
+        array,
+        beam_angles: &angles,
+        retain_frames: front.retain_frames,
+    };
+    let pipeline = Pipeline::new(config, spec).map_err(|e| format!("the front end: {e}"))?;
+    Ok(Built {
+        pipeline,
+        clock,
+        captured,
+        array,
+        front: front.clone(),
+    })
+}
+
+impl Built {
+    /// The consumer: the pipeline told `epoch` of the captured stream's
+    /// clock, minted where counting started (live) or read from the record
+    /// (a replay), and no other; its per-frame lines on `lines`; its figures
+    /// over [`figures_interval_frames`] of that clock. With it, what
+    /// `front_end_started` states.
+    pub fn start<F: Write>(self, epoch: EpochId, lines: Lines<F>) -> (FrontEnd<F>, Announcement) {
+        let Built {
+            pipeline,
+            clock,
+            captured,
+            array,
+            front,
+        } = self;
+        let announcement = Announcement {
+            clock,
+            epoch,
+            captured,
+            canceller: pipeline.canceller_config(),
+            canceller_timing: pipeline.canceller_timing(),
+            array,
+            beams_timing: pipeline.beams_timing(),
+            front,
+        };
+        let consumer = FrontEnd::new(
+            pipeline,
+            captured,
+            epoch,
+            array.mics(),
+            figures_interval_frames(clock),
+            announcement.front.lines,
+            lines,
+        );
+        (consumer, announcement)
+    }
+}
+
+/// What `front_end_started` states of a front end: the configuration its
+/// pipeline was built with and the timings it reports, the captured stream's
+/// key and clock and the epoch it was told, and the flags' choices for its
+/// lines.
+pub struct Announcement {
+    clock: ClockSpec,
+    epoch: EpochId,
+    captured: StreamKey,
+    canceller: KalmanConfig,
+    canceller_timing: Timing,
+    array: LineArray,
+    beams_timing: Timing,
+    front: FrontArgs,
+}
+
+impl Announcement {
+    /// What `front_end_started` states, with `queue_blocks` the queue
+    /// between the capture and the front end, `None` where none stands
+    /// between them.
+    pub fn started(&self, queue_blocks: Option<usize>) -> Started<'_> {
+        Started {
+            clock: self.clock,
+            epoch: self.epoch,
+            captured: self.captured,
+            cancelled: StreamKey(self.front.cancelled_stream_key),
+            beams: StreamKey(self.front.beams_stream_key),
+            canceller: self.canceller,
+            canceller_timing: self.canceller_timing,
+            array: self.array,
+            beam_angles_deg: &self.front.beam_angles_deg,
+            beams_timing: self.beams_timing,
+            retain_frames: self.front.retain_frames,
+            queue_blocks,
+            detail: self.front.lines,
+            lines_out: &self.front.lines_out,
+        }
+    }
+}
+
+/// The front end's consumer: hands each block, gap and loss to the pipeline,
+/// each observation to the depth meter, each block's time to the spend
+/// meter, and writes what they say as the front end's per-frame lines.
+///
+/// **Clocks.** The three streams are on the captured stream's clock in the
+/// one epoch it is told at construction, and it is told no other. Every line
+/// it writes about frames carries the stream, that epoch and the span.
+/// `spent_us` is its caller's host's monotonic time.
+pub struct FrontEnd<F: Write> {
+    pipeline: Pipeline,
+    depth: DepthMeter,
+    spend: SpendMeter,
+    lines: Lines<F>,
+    captured: StreamKey,
+    epoch: EpochId,
+    detail: Detail,
+}
+
+impl<F: Write> FrontEnd<F> {
+    /// `pipeline`, fresh, told `epoch` of the captured stream's clock; meters
+    /// of `mics` microphones over `interval_frames` frames of that clock;
+    /// lines as `detail` says, on `lines`.
+    fn new(
+        mut pipeline: Pipeline,
+        captured: StreamKey,
+        epoch: EpochId,
+        mics: usize,
+        interval_frames: u64,
+        detail: Detail,
+        lines: Lines<F>,
+    ) -> FrontEnd<F> {
+        pipeline
+            .epoch_began(epoch, &mut |_| {})
+            .expect("a pipeline with no epoch takes its first");
+        FrontEnd {
+            pipeline,
+            depth: DepthMeter::new(mics, interval_frames)
+                .expect("an array has microphones and the interval frames"),
+            spend: SpendMeter::new(interval_frames).expect("the interval has frames"),
+            lines,
+            captured,
+            epoch,
+            detail,
+        }
+    }
+
+    /// A write to its lines has failed, and no line after it was written.
+    pub(crate) fn lines_failed(&self) -> bool {
+        self.lines.failed()
+    }
+}
+
+impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
+    type Error = PipelineError;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
+        let FrontEnd {
+            pipeline,
+            depth,
+            lines,
+            detail,
+            ..
+        } = self;
+        let mut said = |said: Said| say(lines, depth, *detail, said);
+        match handed {
+            Handed::Block(block) => pipeline.block(&block, &mut said),
+            Handed::Gap(gap) => pipeline.gap(&gap, &mut said),
+            Handed::NotTaken(span) => pipeline.not_taken(span, &mut said),
+        }
+    }
+
+    fn spent(&mut self, frames: u64, spent_us: u64) {
+        if let Some(spend) = self.spend.add(frames, spent_us) {
+            front_end_lines::time(&mut self.lines, self.captured, self.epoch, &spend);
+        }
+    }
+
+    fn finish(&mut self) {
+        let lines = &mut self.lines;
+        self.depth
+            .finish(&mut |d: Addressed<IntervalDepth>| front_end_lines::depth(lines, &d));
+        if let Some(spend) = self.spend.finish() {
+            front_end_lines::time(&mut self.lines, self.captured, self.epoch, &spend);
+        }
+    }
+}
+
+/// One thing the pipeline said, as lines: an observation as
+/// `front_end_observation` when `detail` asks for it, and into the depth
+/// meter, whose closed intervals are `front_end_depth`; a discontinuity as
+/// `front_end_discontinuity`.
+fn say<F: Write>(lines: &mut Lines<F>, depth: &mut DepthMeter, detail: Detail, said: Said) {
+    match said {
+        Said::Observation(o) => {
+            if detail == Detail::Messages {
+                front_end_lines::observation(lines, &o);
+            }
+            depth.observe(&o, &mut |d: Addressed<IntervalDepth>| {
+                front_end_lines::depth(lines, &d)
+            });
+        }
+        Said::Discontinuity(d) => front_end_lines::discontinuity(
+            lines,
+            &Addressed {
+                address: d.address,
+                body: front_end_lines::Discontinuity {
+                    cause: match d.body.cause {
+                        Cause::Capture(cause) => front_end_lines::Cause::Capture(cause),
+                        Cause::NotTaken => front_end_lines::Cause::NotTaken,
+                        Cause::EpochEnded => front_end_lines::Cause::EpochEnded,
+                    },
+                    frames: d.body.frames,
+                    cancelled_flushed: d.body.cancelled_flushed,
+                    beams_flushed: d.body.beams_flushed,
+                },
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use audio_input::{ChannelRole, SampleFormat};
+    use brenn_stage::ClockId;
+
+    use super::*;
+
+    const ROLES: [ChannelRole; 3] = [
+        ChannelRole::PlaybackReference,
+        ChannelRole::Microphone { index: 0 },
+        ChannelRole::Microphone { index: 1 },
+    ];
+
+    fn clock() -> ClockSpec {
+        ClockSpec {
+            id: ClockId(3),
+            nominal_hz: NonZeroU32::new(16_000).unwrap(),
+        }
+    }
+
+    fn args() -> FrontArgs {
+        FrontArgs {
+            cancelled_stream_key: 8,
+            beams_stream_key: 9,
+            canceller_partitions: 1,
+            canceller_drift: 0.99,
+            array_mics: 2,
+            array_spacing_frames: 1.0,
+            beam_angles_deg: vec![90.0],
+            retain_frames: 1000,
+            lines: Detail::Summary,
+            lines_out: "front.jsonl".to_owned(),
+        }
+    }
+
+    fn spec() -> StreamSpec<'static> {
+        StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap()
+    }
+
+    #[test]
+    fn the_interval_is_ten_seconds_of_the_clock_s_frames() {
+        assert_eq!(figures_interval_frames(clock()), 160_000);
+    }
+
+    #[test]
+    fn the_announcement_states_the_build_and_the_queue_given() {
+        let built = build(&args(), StreamKey(7), clock(), spec()).unwrap();
+        let (_front, announcement) = built.start(EpochId(0x42), Lines::new("test", Vec::new()));
+        let started = announcement.started(None);
+        assert_eq!(started.clock, clock());
+        assert_eq!(started.epoch, EpochId(0x42));
+        assert_eq!(started.captured, StreamKey(7));
+        assert_eq!(started.cancelled, StreamKey(8));
+        assert_eq!(started.beams, StreamKey(9));
+        assert_eq!(started.beam_angles_deg, &[90.0]);
+        assert_eq!(started.retain_frames, 1000);
+        assert_eq!(started.queue_blocks, None);
+        assert_eq!(started.lines_out, "front.jsonl");
+        assert_eq!(announcement.started(Some(4)).queue_blocks, Some(4));
+    }
+
+    #[test]
+    fn a_front_end_the_pipeline_refuses_is_a_usage_text() {
+        let refused = build(&args(), StreamKey(8), clock(), spec()).err().unwrap();
+        assert!(refused.starts_with("the front end: "), "{refused}");
+        let mut wide = args();
+        wide.array_spacing_frames = 0.0;
+        let refused = build(&wide, StreamKey(7), clock(), spec()).err().unwrap();
+        assert!(
+            refused.starts_with("--array-mics 2 --array-spacing-frames 0: "),
+            "{refused}"
+        );
+    }
+}

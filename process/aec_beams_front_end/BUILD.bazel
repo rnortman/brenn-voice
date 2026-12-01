@@ -1,0 +1,57 @@
+"""aec_beams_front_end: the glue every process that runs
+//process/aec_beams_pipeline shares. The front end's command-line flags and
+their usage text, the pipeline built from them over a captured stream, and
+the consumer that hands it blocks, gaps and losses and writes what it says as
+interval figures and the front end's per-frame lines.
+
+Glue, as a library: it names libraries under io/ for the lines and the
+relay's consumer seam, and none that opens a device or a file; the lines'
+writers are its callers'.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "aec_beams_front_end",
+    srcs = [
+        "src/flags.rs",
+        "src/front.rs",
+        "src/lib.rs",
+        "src/replay.rs",
+        "src/replay_tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/block_relay",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//process/aec_beams_pipeline",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/front_end_figures",
+        "//sansio/wire_frames",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "aec_beams_front_end_test",
+    size = "small",
+    crate = ":aec_beams_front_end",
+    deps = [
+        "//tools/recorded_series",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":aec_beams_front_end",
+        ":aec_beams_front_end_test",
+    ],
+)

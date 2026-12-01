@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use aec_beams_front_end::{FrontArgs, FrontEnd};
 use alsa_pcm::{
     CaptureError, Captured, CardInfo, ClockPair, Opened, STALL_TIMEOUTS, StreamGranted,
     WAIT_TIMEOUT, clock_pair,
@@ -29,8 +30,8 @@ use wav_frames::WavFrames;
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
-use crate::cli::{Args, FrontArgs, RecordArgs};
-use crate::front::{Front, FrontEnd};
+use crate::cli::{Args, FrontFlags, RecordArgs};
+use crate::front::Front;
 use crate::play::Loaded;
 use crate::recording;
 use crate::run::{Record, Stream};
@@ -119,30 +120,48 @@ pub const BEAMS_KEY: u32 = 9;
 /// The front end over a [`scripted`] stream of [`FRONT_ROLES`] at [`RATE`],
 /// in the epoch [`EPOCH_ID`]: two microphones, one partition, one beam, a
 /// retention of 1000 frames, a queue of `queue_blocks`, `detail`'s lines on
-/// `lines`, its figures over the process's level interval.
+/// `lines`, its figures over the front end's interval.
 pub fn front(
     queue_blocks: usize,
     detail: front_end_lines::Detail,
     lines: SharedBuf,
 ) -> Front<FrontEnd<SharedBuf>> {
-    let front = FrontArgs {
-        cancelled_stream_key: CANCELLED_KEY,
-        beams_stream_key: BEAMS_KEY,
-        canceller_partitions: 1,
-        canceller_drift: 0.99,
-        array_mics: 2,
-        array_spacing_frames: 1.0,
-        beam_angles_deg: vec![90.0],
-        retain_frames: 1000,
+    front_over(
+        &FRONT_ROLES,
+        SampleFormat::S16Le,
+        front_args(detail),
         queue_blocks,
-        lines: detail,
-        lines_out: "scripted.jsonl".to_owned(),
-    };
+        lines,
+    )
+}
+
+/// A stream the front end can run on whose files fill quickly: the
+/// reference and five microphones, at [`SampleFormat::S32Le`] a block of
+/// [`PERIOD`] is 480 bytes.
+pub const WIDE_FRONT_ROLES: [ChannelRole; 6] = [
+    ChannelRole::PlaybackReference,
+    ChannelRole::Microphone { index: 0 },
+    ChannelRole::Microphone { index: 1 },
+    ChannelRole::Microphone { index: 2 },
+    ChannelRole::Microphone { index: 3 },
+    ChannelRole::Microphone { index: 4 },
+];
+
+/// The front end `front` configures over a [`scripted`] stream of `roles`
+/// at [`RATE`] in `format`, in the epoch [`EPOCH_ID`], behind a queue of
+/// `queue_blocks`, its lines on `lines`.
+pub fn front_over(
+    roles: &[ChannelRole],
+    format: SampleFormat,
+    front: FrontArgs,
+    queue_blocks: usize,
+    lines: SharedBuf,
+) -> Front<FrontEnd<SharedBuf>> {
     let args = Args {
         card: "scripted".to_owned(),
         rate_hz: RATE,
-        format: SampleFormat::S16Le,
-        roles: FRONT_ROLES.to_vec(),
+        format,
+        roles: roles.to_vec(),
         op_all: None,
         record: RecordArgs {
             dir: MEM_DIR.to_owned(),
@@ -153,15 +172,34 @@ pub fn front(
             clock_id: CLOCK_ID,
         },
         play: None,
-        front: Some(front.clone()),
+        front: Some(FrontFlags {
+            args: front.clone(),
+            queue_blocks,
+        }),
     };
     let built = crate::front::build(&args, &front).expect("the scripted front end builds");
     Front::new(
         built,
         brenn_stage::EpochId(EPOCH_ID),
-        u64::from(RATE) * crate::run::LEVEL_INTERVAL_SECONDS,
+        queue_blocks,
         event_lines::Lines::new("flex_capture", lines),
     )
+}
+
+/// The front-end flags of [`front`], with `detail`'s lines.
+pub fn front_args(detail: front_end_lines::Detail) -> FrontArgs {
+    FrontArgs {
+        cancelled_stream_key: CANCELLED_KEY,
+        beams_stream_key: BEAMS_KEY,
+        canceller_partitions: 1,
+        canceller_drift: 0.99,
+        array_mics: 2,
+        array_spacing_frames: 1.0,
+        beam_angles_deg: vec![90.0],
+        retain_frames: 1000,
+        lines: detail,
+        lines_out: "scripted.jsonl".to_owned(),
+    }
 }
 
 /// A capture with no front end behind it.

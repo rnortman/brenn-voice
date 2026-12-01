@@ -1,9 +1,10 @@
 """frame_log_summary prints what one frame log holds, a capture's or the voice
-host's, as one JSON object on stdout.
+host's, or what one recording of one or more files holds, as one JSON object
+on stdout.
 
-A process: it wires //io/frame_log_file's summary by path to stdout and owns
+A process: it wires //io/frame_log_file's summaries by path to stdout and owns
 the command line. Started with `bazel run //process/frame_log_summary -- <log>`
-or from bazel-bin.
+or `-- --recording [--run <N>] <dir | log...>`, or from bazel-bin.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test", "rustfmt_test")

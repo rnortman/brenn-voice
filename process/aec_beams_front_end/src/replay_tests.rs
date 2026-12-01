@@ -1,0 +1,717 @@
+//! The replay's tests, on recordings written in memory through the capture
+//! stream's own writer and its roll: one test per row of the mapping, the
+//! replay's ends, its refusals before anything is written, and its limits.
+
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+use event_lines::Lines;
+use frame_log::{FrameLogReader, LogMeta, Selection, series_walk, write_header};
+use front_end_lines::Detail;
+use recorded_series::{
+    BLOCK, CLOCK_ID, Capture, ID, RATE, ROLES, STREAM_KEY, name, of, parsed, walk_of,
+};
+use serde_json::Value;
+use wire_frames::wide::LossCause;
+
+use crate::flags::FrontArgs;
+use crate::replay::{EndKind, Ended, REPRODUCIBLE_EVENTS, ReplayEnd, replay};
+
+/// A buffer the front end's lines go to, readable once the replay is done.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn args() -> FrontArgs {
+    FrontArgs {
+        cancelled_stream_key: 8,
+        beams_stream_key: 9,
+        canceller_partitions: 1,
+        canceller_drift: 0.99,
+        array_mics: 2,
+        array_spacing_frames: 1.0,
+        beam_angles_deg: vec![90.0],
+        retain_frames: 1000,
+        lines: Detail::Messages,
+        lines_out: "replay.jsonl".to_owned(),
+    }
+}
+
+/// A replay's end, its own lines and the front end's.
+struct Replayed {
+    end: ReplayEnd,
+    out: Vec<Value>,
+    front: Vec<Value>,
+}
+
+impl Replayed {
+    fn ended(&self) -> &Ended {
+        match &self.end {
+            ReplayEnd::Ended(ended) => ended,
+            other => panic!("the replay did not run: {other:?}"),
+        }
+    }
+
+    fn out_of(&self, event: &str) -> Vec<&Value> {
+        of(&self.out, event)
+    }
+
+    /// Each `front_end_discontinuity`: its cause, where and how many frames.
+    fn discontinuities(&self) -> Vec<(String, u64, Option<u64>)> {
+        of(&self.front, "front_end_discontinuity")
+            .iter()
+            .map(|d| {
+                (
+                    d["cause"].as_str().unwrap().to_owned(),
+                    d["at_frame"].as_u64().unwrap(),
+                    d["frames"].as_u64(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn run_with(files: &[(String, Vec<u8>)], front: &FrontArgs) -> Replayed {
+    let mut out = Lines::new("test", Vec::new());
+    let lines = Shared::default();
+    let end = replay(
+        walk_of(files),
+        front,
+        &mut out,
+        Lines::new("test", lines.clone()),
+    );
+    let front = parsed(&lines.0.lock().unwrap());
+    Replayed {
+        end,
+        out: parsed(&out.into_inner()),
+        front,
+    }
+}
+
+fn run(files: &[(String, Vec<u8>)]) -> Replayed {
+    run_with(files, &args())
+}
+
+/// The lines a replay can reproduce, without `ts_ms`.
+fn reproducible(lines: &[Value]) -> Vec<Value> {
+    recorded_series::reproducible(lines, &REPRODUCIBLE_EVENTS)
+}
+
+#[test]
+fn audio_is_handed_as_blocks_and_the_replay_states_what_it_replays() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(8);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!(ended.end, EndKind::RecordingEnd);
+    assert!(ended.whole(), "{ended:?}");
+    assert_eq!((ended.blocks, ended.frames), (8, 8 * BLOCK));
+    assert_eq!(
+        (ended.first_frame, ended.end_frame),
+        (Some(0), Some(8 * BLOCK))
+    );
+    assert_eq!(ended.tail.as_ref().unwrap().name(), "ended");
+    assert!(r.discontinuities().is_empty(), "{:?}", r.front);
+
+    let observations = of(&r.front, "front_end_observation");
+    assert_eq!(observations.len(), 2 * 8, "one per microphone per block");
+    for o in &observations {
+        assert_eq!(o["epoch_id"], "0123456789abcdef");
+    }
+
+    let events: Vec<&str> = r.out.iter().map(|l| l["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        events,
+        ["replay_started", "front_end_started", "replay_ended"]
+    );
+    let started = r.out_of("replay_started")[0];
+    assert_eq!(started["record_id"], ID);
+    assert_eq!(started["files"], serde_json::json!([name(0)]));
+    assert_eq!(started["stream_key"], STREAM_KEY);
+    assert_eq!(started["clock_id"], CLOCK_ID);
+    assert_eq!(started["nominal_rate_hz"], RATE);
+    assert_eq!(started["epoch_id"], "0123456789abcdef");
+    assert_eq!(
+        started["host_boot_id"],
+        "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0"
+    );
+    assert_eq!(started["missing_prefix"], Value::Null);
+    let front = r.out_of("front_end_started")[0];
+    assert!(front.get("queue_blocks").is_none(), "{front}");
+    assert_eq!(front["streams"]["captured"], STREAM_KEY);
+    let ended_line = r.out_of("replay_ended")[0];
+    assert_eq!(ended_line["end"], "recording_end");
+    assert_eq!(ended_line["stream_key"], STREAM_KEY);
+    assert_eq!(ended_line["epoch_id"], "0123456789abcdef");
+    assert_eq!(ended_line["blocks"], 8);
+    assert_eq!(ended_line["tail"]["end"], "ended");
+    assert!(r.out_of("front_end_time").is_empty());
+}
+
+#[test]
+fn a_front_end_loss_is_not_taken_over_its_block_and_its_audio_is_not_handed() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(3);
+    c.lost_block();
+    c.blocks(3);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!((ended.blocks, ended.front_end_losses), (6, 1));
+    assert_eq!(ended.end_frame, Some(7 * BLOCK));
+    assert_eq!(
+        r.discontinuities(),
+        [("not_taken".to_owned(), 3 * BLOCK, Some(BLOCK))]
+    );
+}
+
+#[test]
+fn a_capture_s_loss_is_a_gap_of_its_cause_as_recorded() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(2);
+    c.gap(LossCause::Overrun, None);
+    c.blocks(2);
+    c.gap(LossCause::Suspend, Some(100));
+    c.blocks(2);
+    c.gap(LossCause::TransferError, Some(50));
+    c.blocks(2);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!((ended.blocks, ended.capture_gaps), (8, 3));
+    assert_eq!(ended.end_frame, Some(8 * BLOCK + 150));
+    assert_eq!(
+        r.discontinuities(),
+        [
+            ("overrun".to_owned(), 2 * BLOCK, None),
+            ("suspend".to_owned(), 4 * BLOCK, Some(100)),
+            ("transfer_error".to_owned(), 6 * BLOCK + 100, Some(50)),
+        ]
+    );
+    assert!(r.out_of("replay_limit").is_empty());
+}
+
+#[test]
+fn a_recorder_s_loss_is_not_taken_over_its_frames_and_a_limit() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(2);
+    c.gap(LossCause::WriterBacklog, Some(BLOCK));
+    c.blocks(2);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!((ended.blocks, ended.writer_backlog_losses), (4, 1));
+    assert_eq!(ended.capture_gaps, 0);
+    assert_eq!(
+        r.discontinuities(),
+        [("not_taken".to_owned(), 2 * BLOCK, Some(BLOCK))]
+    );
+    let limits = r.out_of("replay_limit");
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0]["kind"], "writer_backlog");
+    assert_eq!(limits[0]["at_frame"], 2 * BLOCK);
+    assert_eq!(limits[0]["frames"], BLOCK);
+    assert_eq!(limits[0]["stream_key"], STREAM_KEY);
+    assert_eq!(limits[0]["epoch_id"], "0123456789abcdef");
+}
+
+#[test]
+fn every_other_step_hands_nothing() {
+    // A hello, a `Describe`, a segment's opening, the reads and the end are
+    // all steps; only the audio reaches the front end.
+    let mut c = Capture::new(&ROLES);
+    c.blocks(1);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!(
+        (ended.blocks, ended.front_end_losses, ended.capture_gaps),
+        (1, 0, 0)
+    );
+    assert!(r.discontinuities().is_empty());
+}
+
+#[test]
+fn a_writer_backlog_loss_with_no_count_ends_the_replay_as_refused() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(2);
+    c.gap(LossCause::WriterBacklog, None);
+    c.blocks(2);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!(ended.end, EndKind::Refused);
+    assert!(!ended.whole());
+    assert_eq!(ended.blocks, 2);
+    assert_eq!(ended.tail, None);
+    let detail = ended.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("writer_backlog") && detail.contains("no count"),
+        "{detail}"
+    );
+    assert!(r.out_of("replay_limit").is_empty());
+    assert_eq!(r.out_of("replay_ended")[0]["end"], "refused");
+}
+
+#[test]
+fn a_recorded_jump_ends_the_replay_as_the_front_end_s_refusal() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(2);
+    c.block_at(3 * BLOCK, false);
+    c.blocks(1);
+    let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!(ended.end, EndKind::Refused);
+    assert_eq!(ended.blocks, 2);
+    let detail = ended.detail.as_deref().unwrap();
+    assert!(detail.starts_with("the front end refused: "), "{detail}");
+    // Not finished: no depth line closes an interval after a refusal.
+    assert!(of(&r.front, "front_end_depth").is_empty(), "{:?}", r.front);
+}
+
+#[test]
+fn a_rolled_recording_replays_as_the_same_items_in_one_file() {
+    let script = |rolls: &[usize]| {
+        let mut c = Capture::new(&ROLES);
+        for item in 0..7 {
+            if rolls.contains(&item) {
+                c.roll();
+            }
+            match item {
+                0 | 2 | 6 => c.blocks(3),
+                1 => c.gap(LossCause::Overrun, None),
+                3 => c.lost_block(),
+                4 => c.gap(LossCause::WriterBacklog, Some(BLOCK)),
+                5 => c.blocks(1),
+                _ => unreachable!(),
+            }
+        }
+        c.end()
+    };
+    let whole = run(&script(&[]));
+    // One roll inside a segment, one directly after a loss.
+    let rolled_files = script(&[3, 5]);
+    assert_eq!(rolled_files.len(), 3);
+    let rolled = run(&rolled_files);
+    assert_eq!(reproducible(&rolled.front), reproducible(&whole.front));
+    assert!(!reproducible(&whole.front).is_empty());
+    assert_eq!(rolled.ended().blocks, whole.ended().blocks);
+    assert_eq!(rolled.ended().end_frame, whole.ended().end_frame);
+    assert!(rolled.ended().whole());
+    let limits = |r: &Replayed| -> Vec<Value> { reproducible_limits(&r.out) };
+    assert_eq!(limits(&rolled), limits(&whole));
+}
+
+fn reproducible_limits(lines: &[Value]) -> Vec<Value> {
+    of(lines, "replay_limit")
+        .into_iter()
+        .map(|l| {
+            let mut l = l.clone();
+            l.as_object_mut().unwrap().remove("ts_ms");
+            l
+        })
+        .collect()
+}
+
+#[test]
+fn a_missing_prefix_is_stated_and_a_limit_at_the_first_surviving_index() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(3);
+    c.roll();
+    c.blocks(3);
+    let files = c.end();
+    let r = run(&files[1..]);
+    let ended = r.ended();
+    assert_eq!(ended.first_frame, Some(3 * BLOCK));
+    assert!(ended.whole());
+    let started = r.out_of("replay_started")[0];
+    assert_eq!(started["missing_prefix"]["rolled_from"], name(0));
+    assert_eq!(started["missing_prefix"]["files"], 1);
+    let limits = r.out_of("replay_limit");
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0]["kind"], "missing_prefix");
+    assert_eq!(limits[0]["at_frame"], 3 * BLOCK);
+    assert_eq!(limits[0]["frames"], Value::Null);
+}
+
+#[test]
+fn files_absent_between_present_ones_are_refused_before_anything_is_written() {
+    let mut c = Capture::new(&ROLES);
+    for _ in 0..2 {
+        c.blocks(2);
+        c.roll();
+    }
+    c.blocks(2);
+    let files = c.end();
+    let holed = [files[0].clone(), files[2].clone()];
+    let r = run(&holed);
+    match &r.end {
+        ReplayEnd::NotStarted(text) => {
+            assert!(text.contains(&name(0)) && text.contains(&name(2)), "{text}");
+            assert!(text.contains("1 file(s)"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(r.out.is_empty() && r.front.is_empty());
+}
+
+#[test]
+fn channel_names_that_are_not_roles_are_refused_with_the_names() {
+    let mut c = Capture::new(&["reference", "left", "right"]);
+    c.blocks(1);
+    let files = c.end();
+    let r = run(&files);
+    match &r.end {
+        ReplayEnd::NotStarted(text) => {
+            assert!(text.contains("left") && text.contains("right"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(r.out.is_empty() && r.front.is_empty());
+}
+
+#[test]
+fn a_front_end_the_pipeline_refuses_over_the_recorded_stream_is_a_usage_text() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(1);
+    let files = c.end();
+    let mut same_key = args();
+    same_key.cancelled_stream_key = STREAM_KEY;
+    let r = run_with(&files, &same_key);
+    match &r.end {
+        ReplayEnd::Unbuildable(text) => assert!(text.starts_with("the front end: "), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.out.is_empty() && r.front.is_empty());
+}
+
+#[test]
+fn a_torn_last_file_is_replayed_to_its_tear_and_is_whole() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(4);
+    let mut files = c.end();
+    let last = &mut files[0].1;
+    // Cut into the end's record.
+    last.truncate(last.len() - 3);
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!(ended.end, EndKind::RecordingEnd);
+    assert_eq!(ended.tail.as_ref().unwrap().name(), "torn");
+    assert!(ended.whole());
+    assert_eq!(ended.blocks, 4);
+}
+
+#[test]
+fn a_series_refusal_stops_at_the_position_reached_and_is_not_whole() {
+    // A first file that ended, followed by a later file: no roll leaves it.
+    let mut ended_first = Capture::new(&ROLES);
+    ended_first.blocks(2);
+    let mut rolled = Capture::new(&ROLES);
+    rolled.blocks(2);
+    rolled.roll();
+    rolled.blocks(2);
+    let files = [ended_first.end().remove(0), rolled.end().remove(1)];
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!(ended.end, EndKind::SeriesRefused);
+    assert_eq!(ended.tail.as_ref().unwrap().name(), "refused");
+    assert_eq!(ended.tail.as_ref().unwrap().unread, [name(1)]);
+    assert!(!ended.whole());
+    assert_eq!(ended.blocks, 2);
+    assert_eq!(
+        (ended.first_frame, ended.end_frame),
+        (Some(0), Some(2 * BLOCK))
+    );
+}
+
+/// The byte offset of each record of `bytes`, a frame log, and of its end.
+fn record_offsets(bytes: &[u8]) -> Vec<usize> {
+    let mut reader = FrameLogReader::new(bytes).unwrap();
+    let mut offsets = vec![reader.offset() as usize];
+    while reader.next().is_some() {
+        offsets.push(reader.offset() as usize);
+    }
+    offsets
+}
+
+/// One file of `blocks` blocks, its header changed by `edit`.
+fn reheaded(blocks: u64, edit: impl FnOnce(&mut LogMeta)) -> Vec<(String, Vec<u8>)> {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(blocks);
+    let mut files = c.end();
+    let reader = FrameLogReader::new(&files[0].1[..]).unwrap();
+    let mut meta = reader.meta().clone();
+    let offset = reader.offset() as usize;
+    edit(&mut meta);
+    let mut bytes = Vec::new();
+    write_header(&mut bytes, &meta).unwrap();
+    bytes.extend_from_slice(&files[0].1[offset..]);
+    files[0].1 = bytes;
+    files
+}
+
+/// Assert the replay of `files` was refused at start with a text that
+/// starts with `text`, and wrote nothing.
+fn not_started(r: &Replayed, text: &str) {
+    match &r.end {
+        ReplayEnd::NotStarted(t) => assert!(t.starts_with(text), "{t}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.out.is_empty() && r.front.is_empty());
+}
+
+#[test]
+fn a_recording_without_a_capture_or_a_timebase_is_refused_before_anything_is_written() {
+    let words = "the recording states no stream key, clock or epoch";
+    let no_timebase = reheaded(1, |m| m.capture.as_mut().unwrap().timebase = None);
+    not_started(&run(&no_timebase), words);
+    let no_capture = reheaded(1, |m| m.capture = None);
+    not_started(&run(&no_capture), words);
+}
+
+#[test]
+fn a_recording_with_no_hello_or_no_describe_is_refused_before_anything_is_written() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(1);
+    let whole = c.end();
+    let offsets = record_offsets(&whole[0].1);
+
+    let mut head_only = whole.clone();
+    head_only[0].1.truncate(offsets[0]);
+    let r = run(&head_only);
+    not_started(&r, "the recording has no hello: ");
+    let ReplayEnd::NotStarted(text) = &r.end else {
+        unreachable!()
+    };
+    assert!(text.contains("(unterminated)"), "{text}");
+
+    let mut hello_only = whole.clone();
+    hello_only[0].1.truncate(offsets[1]);
+    not_started(
+        &run(&hello_only),
+        "the recording names no channels after its hello: ",
+    );
+
+    // The hello, then the records after the `Describe`.
+    let mut no_describe = whole.clone();
+    let bytes = &whole[0].1;
+    no_describe[0].1 = [&bytes[..offsets[1]], &bytes[offsets[2]..]].concat();
+    let r = run(&no_describe);
+    not_started(&r, "the recording names no channels after its hello: ");
+    let ReplayEnd::NotStarted(text) = &r.end else {
+        unreachable!()
+    };
+    assert!(text.contains("(corrupt)"), "{text}");
+}
+
+/// A reader of `bytes` whose reads fail once they reach `fails_at`.
+struct FailsAt<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    fails_at: usize,
+}
+
+impl Read for FailsAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at >= self.fails_at {
+            return Err(std::io::Error::other("the disk went away"));
+        }
+        let n = buf
+            .len()
+            .min(self.fails_at - self.at)
+            .min(self.bytes.len() - self.at);
+        buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Replay the one file `bytes`, named `name(0)`, through a reader that
+/// fails at `fails_at`.
+fn run_failing_at(bytes: &[u8], fails_at: usize) -> Replayed {
+    let selection = Selection::of_names(&[name(0)]).unwrap();
+    let open = |_| {
+        FrameLogReader::new(FailsAt {
+            bytes,
+            at: 0,
+            fails_at,
+        })
+    };
+    let walk = series_walk(selection, open).unwrap();
+    let mut out = Lines::new("test", Vec::new());
+    let lines = Shared::default();
+    let end = replay(walk, &args(), &mut out, Lines::new("test", lines.clone()));
+    let front = parsed(&lines.0.lock().unwrap());
+    Replayed {
+        end,
+        out: parsed(&out.into_inner()),
+        front,
+    }
+}
+
+#[test]
+fn a_read_that_fails_before_the_describe_is_refused_before_anything_is_written() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(1);
+    let files = c.end();
+    let offsets = record_offsets(&files[0].1);
+    let r = run_failing_at(&files[0].1, offsets[1]);
+    not_started(&r, "reading the recording: ");
+    let ReplayEnd::NotStarted(text) = &r.end else {
+        unreachable!()
+    };
+    assert!(
+        text.contains(&name(0)) && text.contains("the disk went away"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_read_that_fails_part_way_ends_the_replay_finished_and_not_whole() {
+    // Where the second block's records end: the start of the two-block
+    // capture's end record.
+    let mut two = Capture::new(&ROLES);
+    two.blocks(2);
+    let two = two.end();
+    let offsets = record_offsets(&two[0].1);
+    let after_two = offsets[offsets.len() - 2];
+    let mut four = Capture::new(&ROLES);
+    four.blocks(4);
+    let four = four.end();
+
+    let r = run_failing_at(&four[0].1, after_two);
+    let ended = r.ended();
+    assert_eq!(ended.end, EndKind::ReadFailed);
+    assert!(!ended.whole());
+    assert_eq!(ended.blocks, 2);
+    assert_eq!(
+        (ended.first_frame, ended.end_frame),
+        (Some(0), Some(2 * BLOCK))
+    );
+    assert!(ended.tail.is_none());
+    let detail = ended.detail.as_deref().unwrap();
+    assert!(
+        detail.starts_with(&name(0)) && detail.contains("the disk went away"),
+        "{detail}"
+    );
+    let line = r.out_of("replay_ended")[0];
+    assert_eq!(line["end"], "read_failed");
+    assert_eq!(line["detail"], detail);
+    // Finished: the open interval's depth line is written, one per
+    // microphone, over the two blocks handed.
+    let depth = of(&r.front, "front_end_depth");
+    assert_eq!(depth.len(), 2, "{:?}", r.front);
+    assert!(
+        depth.iter().all(|d| d["end_frame"] == 2 * BLOCK),
+        "{depth:?}"
+    );
+}
+
+/// A writer every write to fails.
+struct Fails;
+
+impl Write for Fails {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("no space left"))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The replay of `files` with front-end lines that refuse every write, and
+/// the replay's own lines.
+fn replayed_into_failing_lines(files: &[(String, Vec<u8>)]) -> (Ended, Vec<Value>) {
+    let mut out = Lines::new("test", Vec::new());
+    let end = replay(walk_of(files), &args(), &mut out, Lines::new("test", Fails));
+    let ReplayEnd::Ended(ended) = end else {
+        panic!("{end:?}")
+    };
+    (ended, parsed(&out.into_inner()))
+}
+
+#[test]
+fn a_lines_file_that_stops_taking_writes_is_not_a_whole_replay() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(4);
+    let files = c.end();
+    let (ended, out) = replayed_into_failing_lines(&files);
+    assert_eq!(ended.end, EndKind::RecordingEnd);
+    assert!(ended.lines_failed);
+    assert!(!ended.whole());
+    assert_eq!(ended.not_whole(), ["a write of the lines failed"]);
+    assert_eq!(of(&out, "replay_ended")[0]["lines_failed"], true);
+
+    let whole = run(&files);
+    assert!(!whole.ended().lines_failed && whole.ended().whole());
+    assert!(whole.ended().not_whole().is_empty());
+    assert_eq!(whole.out_of("replay_ended")[0]["lines_failed"], false);
+}
+
+/// A writer that takes every line but `replay_ended`.
+#[derive(Default)]
+struct FailsAtTheEnd(Vec<u8>);
+
+impl Write for FailsAtTheEnd {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.windows(14).any(|w| w == b"\"replay_ended\"") {
+            return Err(std::io::Error::other("the reader went away"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_replay_ended_line_that_is_not_written_is_not_a_whole_replay() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(4);
+    let files = c.end();
+    let mut out = Lines::new("test", FailsAtTheEnd::default());
+    let lines = Shared::default();
+    let end = replay(
+        walk_of(&files),
+        &args(),
+        &mut out,
+        Lines::new("test", lines.clone()),
+    );
+    let ReplayEnd::Ended(ended) = end else {
+        panic!("{end:?}")
+    };
+    assert_eq!(ended.end, EndKind::RecordingEnd);
+    assert!(ended.lines_failed);
+    assert_eq!(ended.not_whole(), ["a write of the lines failed"]);
+    let out = parsed(&out.into_inner().0);
+    assert_eq!(of(&out, "replay_started").len(), 1);
+    assert!(of(&out, "replay_ended").is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_replay_not_whole_for_two_reasons_states_both() {
+    let mut ended_first = Capture::new(&ROLES);
+    ended_first.blocks(2);
+    let mut rolled = Capture::new(&ROLES);
+    rolled.blocks(2);
+    rolled.roll();
+    rolled.blocks(2);
+    let files = [ended_first.end().remove(0), rolled.end().remove(1)];
+    let (ended, _) = replayed_into_failing_lines(&files);
+    assert_eq!(ended.end, EndKind::SeriesRefused);
+    let detail = ended.detail.as_deref().expect("a refusal states its text");
+    assert_eq!(ended.not_whole(), [detail, "a write of the lines failed"]);
+}

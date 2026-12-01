@@ -1,0 +1,39 @@
+"""Recordings written in memory for tests: a capture of generated signal
+through the capture stream's own writer and its roll, named as a series, and
+a walk of its files as one recording; and the event lines a replay writes,
+read back and reduced to what a live run's lines are compared on.
+
+Test-only: a test outside //sansio/frame_log that reads a recording takes it
+in place of a writer of its own. //sansio/frame_log's own tests cannot: a
+crate's unit tests do not share types with a library built on that crate.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "recorded_series",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "recorded_series_test",
+    size = "small",
+    crate = ":recorded_series",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":recorded_series",
+        ":recorded_series_test",
+    ],
+)

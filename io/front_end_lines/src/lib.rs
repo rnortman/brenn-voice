@@ -2,7 +2,8 @@
 //!
 //! Functions over the caller's [`Lines`], in the envelope of [`event_lines`].
 //! Which writer each line goes to is the caller's: each function takes the
-//! `Lines` it is given.
+//! `Lines` it is given. [`open_lines_out`] opens the file a process names
+//! for them, as every process opens it.
 //!
 //! - `front_end_started`: the front end's configuration, once, after the
 //!   capture started.
@@ -27,12 +28,13 @@
 //! back to the same value.
 
 use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 
 use audio_input::LossCause;
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::kalman_echo::{KalmanConfig, Observation};
-use brenn_stage::{Address, ClockSpec, EpochId, Span, StreamKey, Timing};
+use brenn_stage::{Addressed, ClockSpec, EpochId, Span, StreamKey, Timing};
 use event_lines::Lines;
 use front_end_figures::{IntervalDepth, IntervalSpend};
 use serde::{Serialize, Serializer};
@@ -129,8 +131,9 @@ pub struct Started<'a> {
     pub beams_timing: Timing,
     /// Each ring's capacity, in frames.
     pub retain_frames: usize,
-    /// The queue between the capture and the front end, in blocks.
-    pub queue_blocks: usize,
+    /// The queue between the capture and the front end, in blocks; `None`
+    /// where no queue stands between them, and the line omits the key.
+    pub queue_blocks: Option<usize>,
     pub detail: Detail,
     /// Where the front end's per-frame lines are written.
     pub lines_out: &'a str,
@@ -191,7 +194,8 @@ struct StartedLine<'a> {
     array: ArrayLine,
     beams: BeamsLine<'a>,
     retain_frames: usize,
-    queue_blocks: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_blocks: Option<usize>,
     lines: Detail,
     lines_out: &'a str,
 }
@@ -307,8 +311,10 @@ pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started<'_>) {
 }
 
 /// `front_end_observation`: the canceller's observation of one microphone's
-/// block, at `address`, the block's full address.
-pub fn observation<W: Write>(lines: &mut Lines<W>, address: &Address, body: &Observation) {
+/// block, under the block's full address. The line's stream, epoch and span
+/// are the envelope's; nothing is re-stamped.
+pub fn observation<W: Write>(lines: &mut Lines<W>, observation: &Addressed<Observation>) {
+    let Addressed { address, body } = observation;
     lines.emit(
         "front_end_observation",
         &ObservationLine {
@@ -324,9 +330,11 @@ pub fn observation<W: Write>(lines: &mut Lines<W>, address: &Address, body: &Obs
     );
 }
 
-/// `front_end_depth`: one microphone's cancellation over the interval at
-/// `address`. `depth_db` is null where there is none.
-pub fn depth<W: Write>(lines: &mut Lines<W>, address: &Address, body: &IntervalDepth) {
+/// `front_end_depth`: one microphone's cancellation over the interval its
+/// envelope addresses. The line's stream, epoch and span are the envelope's;
+/// nothing is re-stamped. `depth_db` is null where there is none.
+pub fn depth<W: Write>(lines: &mut Lines<W>, depth: &Addressed<IntervalDepth>) {
+    let Addressed { address, body } = depth;
     lines.emit(
         "front_end_depth",
         &DepthLine {
@@ -351,10 +359,12 @@ pub fn depth<W: Write>(lines: &mut Lines<W>, address: &Address, body: &IntervalD
     );
 }
 
-/// `front_end_discontinuity`: the stages were told of a discontinuity at
-/// `address`: the lost frames, or the empty span at a break's index or at
-/// the end of an epoch, in that epoch.
-pub fn discontinuity<W: Write>(lines: &mut Lines<W>, address: &Address, body: &Discontinuity) {
+/// `front_end_discontinuity`: the stages were told of a discontinuity at its
+/// envelope's address: the lost frames, or the empty span at a break's index
+/// or at the end of an epoch, in that epoch. The line's stream, epoch and
+/// index are the envelope's; nothing is re-stamped.
+pub fn discontinuity<W: Write>(lines: &mut Lines<W>, discontinuity: &Addressed<Discontinuity>) {
+    let Addressed { address, body } = discontinuity;
     lines.emit(
         "front_end_discontinuity",
         &DiscontinuityLine {
@@ -403,6 +413,17 @@ pub fn failed<W: Write>(lines: &mut Lines<W>, at_frame: u64, detail: &dyn fmt::D
     );
 }
 
+/// The file at `path` that is to take the front end's lines, opened for
+/// appending and created if absent, so lines already in it stay. The refusal
+/// names the path and the failure.
+pub fn open_lines_out(path: &str) -> Result<File, String> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|e| format!("{path} cannot take the front end's lines: {e}"))
+}
+
 /// `front_end_stopped`: the front end's end and its counts.
 pub fn stopped<W: Write>(lines: &mut Lines<W>, s: &Stopped<'_>) {
     lines.emit(
@@ -420,17 +441,20 @@ pub fn stopped<W: Write>(lines: &mut Lines<W>, s: &Stopped<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brenn_stage::ClockId;
+    use brenn_stage::{Address, ClockId};
     use serde_json::{Value, json};
     use std::num::NonZeroU32;
 
     const EPOCH: EpochId = EpochId(0x00ab_cdef_0123_4567);
 
-    fn address(start: u64, end: u64) -> Address {
-        Address {
-            stream: StreamKey(3),
-            epoch: EPOCH,
-            span: Span::new(start, end).unwrap(),
+    fn at<B>(start: u64, end: u64, body: B) -> Addressed<B> {
+        Addressed {
+            address: Address {
+                stream: StreamKey(3),
+                epoch: EPOCH,
+                span: Span::new(start, end).unwrap(),
+            },
+            body,
         }
     }
 
@@ -455,10 +479,8 @@ mod tests {
         line
     }
 
-    #[test]
-    fn started_states_the_clock_the_epoch_the_keys_and_the_configuration() {
-        let angles = [30.0, 90.0, 150.0];
-        let s = Started {
+    fn started_with(angles: &[f32], queue_blocks: Option<usize>) -> Started<'_> {
+        Started {
             clock: ClockSpec {
                 id: ClockId(9),
                 nominal_hz: NonZeroU32::new(16_000).unwrap(),
@@ -477,16 +499,22 @@ mod tests {
                 context: 4096,
             },
             array: LineArray::new(4, 1.54).unwrap(),
-            beam_angles_deg: &angles,
+            beam_angles_deg: angles,
             beams_timing: Timing {
                 lag: 19,
                 context: 38,
             },
             retain_frames: 16_000,
-            queue_blocks: 100,
+            queue_blocks,
             detail: Detail::Messages,
             lines_out: "/tmp/front.jsonl",
-        };
+        }
+    }
+
+    #[test]
+    fn started_states_the_clock_the_epoch_the_keys_and_the_configuration() {
+        let angles = [30.0, 90.0, 150.0];
+        let s = started_with(&angles, Some(100));
         assert_eq!(
             one(|l| started(l, &s)),
             json!({
@@ -513,6 +541,16 @@ mod tests {
     }
 
     #[test]
+    fn started_without_a_queue_omits_the_key_and_is_otherwise_the_same() {
+        let angles = [30.0, 90.0, 150.0];
+        let mut with = one(|l| started(l, &started_with(&angles, Some(100))));
+        let without = one(|l| started(l, &started_with(&angles, None)));
+        assert!(without.get("queue_blocks").is_none(), "{without}");
+        with.as_object_mut().unwrap().remove("queue_blocks");
+        assert_eq!(without, with);
+    }
+
+    #[test]
     fn an_observation_carries_its_full_address() {
         let body = Observation {
             mic: 2,
@@ -521,7 +559,7 @@ mod tests {
             output_power: 0.125,
         };
         assert_eq!(
-            one(|l| observation(l, &address(512, 768), &body)),
+            one(|l| observation(l, &at(512, 768, body))),
             json!({
                 "event": "front_end_observation",
                 "stream_key": 3,
@@ -547,7 +585,7 @@ mod tests {
             held_mic_power: 0.0,
             held_output_power: 0.0,
         };
-        let line = one(|l| depth(l, &address(0, 160_000), &body));
+        let line = one(|l| depth(l, &at(0, 160_000, body)));
         assert_eq!(
             line,
             json!({
@@ -590,13 +628,16 @@ mod tests {
             let line = one(|l| {
                 discontinuity(
                     l,
-                    &address(6_400, end),
-                    &Discontinuity {
-                        cause,
-                        frames,
-                        cancelled_flushed: Span::new(6_336, 6_400).unwrap(),
-                        beams_flushed: Span::new(6_317, 6_400).unwrap(),
-                    },
+                    &at(
+                        6_400,
+                        end,
+                        Discontinuity {
+                            cause,
+                            frames,
+                            cancelled_flushed: Span::new(6_336, 6_400).unwrap(),
+                            beams_flushed: Span::new(6_317, 6_400).unwrap(),
+                        },
+                    ),
                 )
             });
             assert_eq!(
@@ -692,10 +733,32 @@ mod tests {
                 mic_power: power,
                 output_power: power,
             };
-            let line = one(|l| observation(l, &address(0, 256), &body));
+            let line = one(|l| observation(l, &at(0, 256, body)));
             let text = line["mic_power"].to_string();
             let back: f32 = text.parse().unwrap();
             assert_eq!(back.to_bits(), power.to_bits(), "{power} printed {text}");
         }
+    }
+
+    #[test]
+    fn the_lines_file_is_created_if_absent_and_appended_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("front.jsonl");
+        let path = path.to_str().unwrap();
+        open_lines_out(path).unwrap().write_all(b"one\n").unwrap();
+        open_lines_out(path).unwrap().write_all(b"two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn a_lines_file_that_will_not_open_is_refused_naming_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent").join("front.jsonl");
+        let path = path.to_str().unwrap();
+        let why = open_lines_out(path).unwrap_err();
+        assert!(
+            why.starts_with(&format!("{path} cannot take the front end's lines: ")),
+            "{why}"
+        );
     }
 }

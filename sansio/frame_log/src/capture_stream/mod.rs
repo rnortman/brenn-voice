@@ -30,7 +30,9 @@ use std::io;
 
 pub use audio_input::SampleFormat;
 pub use framer::{Block, End, Event, Framer, Gap, MAX_DETAIL_BYTES, Misplaced, Stamped, prelude};
-pub use granted::{Granted, hello_format};
+pub use granted::{
+    Granted, RecordedStream, RecordedStreamError, hello_format, recorded_stream, sample_format,
+};
 pub use recording::{OpenError, Recording};
 pub use series::{
     Limits, LimitsError, Listing, MAX_RECORD_BYTES, MIN_FILE_BYTES, ROLL_RESERVE_BYTES, SeriesName,

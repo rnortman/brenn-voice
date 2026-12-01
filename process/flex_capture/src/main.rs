@@ -12,8 +12,9 @@
 //!     [--cancelled-stream-key <N> --beams-stream-key <N>
 //!      --canceller-partitions <N> --canceller-drift <F>
 //!      --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]>
-//!      --retain-frames <N> --front-end-queue-blocks <N>
-//!      --front-end-lines <summary|messages> --front-end-lines-out <PATH>]
+//!      --retain-frames <N>
+//!      --front-end-lines <summary|messages> --front-end-lines-out <PATH>
+//!      --front-end-queue-blocks <N>]
 //! ```
 //!
 //! With the front-end flags, all eleven or none, the echo canceller and the
@@ -151,6 +152,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
+use aec_beams_front_end::FrontEnd;
 use alsa_pcm::{Capture, PROC, Playback, SYS, clock_pair};
 use audio_input::{ChannelLevel, ClockPair};
 use brenn_stage::EpochId;
@@ -159,7 +161,7 @@ use capture_recorder::{DestinationError, RecordDir};
 use cli::{Args, RecordArgs};
 use event_lines::{Lines, note};
 use frame_log::{DeviceState, Epoch, Timebase};
-use front::{Front, FrontEnd};
+use front::Front;
 use play::Plays;
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
@@ -183,15 +185,15 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => {
-            note(PROGRAM, format_args!("{why}\n{}", cli::USAGE));
+            note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
             return USAGE_ERROR;
         }
     };
-    let built = match args.front.as_ref().map(|front| front::build(&args, front)) {
+    let built = match args.front.as_ref().map(|f| front::build(&args, &f.args)) {
         None => None,
         Some(Ok(built)) => Some(built),
         Some(Err(why)) => {
-            note(PROGRAM, format_args!("{why}\n{}", cli::USAGE));
+            note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
             return USAGE_ERROR;
         }
     };
@@ -209,10 +211,9 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     };
     let front_lines = match &args.front {
         None => None,
-        Some(front) => match open_front_lines(Path::new(&front.lines_out)) {
+        Some(front) => match front_end_lines::open_lines_out(&front.args.lines_out) {
             Ok(file) => Some(file),
-            Err(e) => {
-                let detail = format!("{} cannot take the front end's lines: {e}", front.lines_out);
+            Err(detail) => {
                 lines.failed_as(FailReason::Destination, &detail, None, clock_pair());
                 return run::FAILED;
             }
@@ -231,14 +232,17 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     };
     let epoch_id = capture_recorder::epoch_id();
     let first_seen = clock_pair();
-    let front = built.zip(front_lines).map(|(built, file)| {
-        Front::new(
-            built,
-            EpochId(epoch_id),
-            u64::from(args.rate_hz) * run::LEVEL_INTERVAL_SECONDS,
-            Lines::new(PROGRAM, file),
-        )
-    });
+    let front = built
+        .zip(front_lines)
+        .zip(args.front.as_ref())
+        .map(|((built, file), flags)| {
+            Front::new(
+                built,
+                EpochId(epoch_id),
+                flags.queue_blocks,
+                Lines::new(PROGRAM, file),
+            )
+        });
     let mut capture = match run::opened(Capture::open_card(&args.card, spec), &mut lines) {
         Ok(capture) => capture,
         Err(status) => return status,
@@ -398,15 +402,6 @@ fn captured<'s, W: Write>(
         Ok(record) => run::run(capture, levels, stop, lines, record, plays, front),
         Err(status) => status,
     }
-}
-
-/// The front end's lines file at `path`, opened for appending and created if
-/// absent.
-fn open_front_lines(path: &Path) -> std::io::Result<File> {
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)
 }
 
 /// A device state that could not be read, or whose read was cut short: one
@@ -999,7 +994,7 @@ mod tests {
             );
             assert!(out.is_empty(), "{why}");
             let built =
-                cli::parse(&args).map(|a| front::build(&a, a.front.as_ref().unwrap()).err());
+                cli::parse(&args).map(|a| front::build(&a, &a.front.as_ref().unwrap().args).err());
             let refusal = match built {
                 Ok(Some(refusal)) | Err(refusal) => refusal,
                 Ok(None) => panic!("{why}: the front end was built"),

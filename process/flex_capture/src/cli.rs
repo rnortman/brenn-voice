@@ -3,88 +3,61 @@
 //! the first, and eleven that run the front end, all or none; each at most
 //! once, in any order.
 //! No subcommand and no mode flag: the process has one job.
+//!
+//! The front end's ten flags, their values and their usage text are
+//! `aec_beams_front_end`'s; `--front-end-queue-blocks`, the relay's, is this
+//! process's own.
 
 use std::ffi::OsString;
-use std::str::FromStr;
 
+use aec_beams_front_end::{
+    COUNT, FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse_decimal,
+};
 use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
 use block_relay::MIN_QUEUE_BLOCKS;
 use frame_log::capture_stream::Limits;
-use front_end_lines::Detail;
 use wire_frames::wire::POD_ID_MAX_BYTES;
 use xvf_routing::OpAll;
 
-pub const USAGE: &str = "usage: flex_capture --card <NAME> --rate <HZ> \
-    --format <s16_le|s32_le> --roles <r0,r1,...> \
-    --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N> \
-    --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N> \
-    [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
-    [--play <WAV> [--play-at <S[,S...]>]] \
-    [--cancelled-stream-key <N> --beams-stream-key <N> \
-    --canceller-partitions <N> --canceller-drift <F> \
-    --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]> \
-    --retain-frames <N> --front-end-queue-blocks <N> \
-    --front-end-lines <summary|messages> --front-end-lines-out <PATH>]\n\
-    The front-end flags are given all or none. --front-end-lines messages \
-    adds a line per microphone per block of the canceller's, about 250 lines \
-    a second at 16 kHz with four microphones. --front-end-lines-out must not \
-    be the process's stdout. --front-end-queue-blocks is at least 2: with one \
-    place, a front end that fell behind once would take no block again.";
+/// The usage text: this process's flags, then the front end's, the queue's
+/// after the library's ten, and what holds of them.
+pub fn usage() -> String {
+    format!(
+        "usage: flex_capture --card <NAME> --rate <HZ> \
+         --format <s16_le|s32_le> --roles <r0,r1,...> \
+         --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N> \
+         --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N> \
+         [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
+         [--play <WAV> [--play-at <S[,S...]>]] \
+         [{USAGE_FLAGS} {QUEUE_FLAG} <N>]\n\
+         The front-end flags are given all or none. {QUEUE_FLAG} is at least \
+         {MIN_QUEUE_BLOCKS}: with one place, a front end that fell behind once \
+         would take no block again. {USAGE_NOTES}"
+    )
+}
 
-/// The front-end flags, in the order the usage states them: given all or
-/// none.
-const FRONT_FLAGS: [&str; 11] = [
-    "--cancelled-stream-key",
-    "--beams-stream-key",
-    "--canceller-partitions",
-    "--canceller-drift",
-    "--array-mics",
-    "--array-spacing-frames",
-    "--beam-angles-deg",
-    "--retain-frames",
-    "--front-end-queue-blocks",
-    "--front-end-lines",
-    "--front-end-lines-out",
-];
+/// The relay's queue length: this process's own front-end flag.
+const QUEUE_FLAG: &str = "--front-end-queue-blocks";
 
-/// How the front end is configured. The stages refuse what they cannot
-/// run when the front end is built; this holds what the command line could
-/// read.
+/// The front-end flags, given all or none: the library's ten in their order,
+/// then [`QUEUE_FLAG`].
+const FRONT_FLAGS: [&str; FLAGS.len() + 1] = {
+    let mut all = [QUEUE_FLAG; FLAGS.len() + 1];
+    let mut i = 0;
+    while i < FLAGS.len() {
+        all[i] = FLAGS[i];
+        i += 1;
+    }
+    all
+};
+
+/// The front end the command line configures, and the queue it runs behind.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FrontArgs {
-    /// The cancelled microphones' stream key. Configuration, as the captured
-    /// stream's key.
-    pub cancelled_stream_key: u32,
-    /// The beams' stream key, likewise.
-    pub beams_stream_key: u32,
-    pub canceller_partitions: usize,
-    /// Finite; the canceller refuses what it cannot run.
-    pub canceller_drift: f32,
-    pub array_mics: usize,
-    /// The line array's spacing, in frames of the capture's clock at its
-    /// nominal rate. Finite.
-    pub array_spacing_frames: f32,
-    /// One beam per angle, in degrees, each in `[0, 180]`.
-    pub beam_angles_deg: Vec<f32>,
-    /// Each ring's capacity, in frames of the capture's clock.
-    pub retain_frames: usize,
+pub struct FrontFlags {
+    pub args: FrontArgs,
     /// The queue between the capture and the front end, in blocks; at least
     /// [`MIN_QUEUE_BLOCKS`].
     pub queue_blocks: usize,
-    pub lines: Detail,
-    /// Where the front end's per-frame lines are appended: UTF-8, so
-    /// `front_end_started` names it.
-    pub lines_out: String,
-}
-
-impl FrontArgs {
-    /// The beam angles in radians, in the order given.
-    pub fn beam_angles_rad(&self) -> Vec<f32> {
-        self.beam_angles_deg
-            .iter()
-            .map(|a| a.to_radians())
-            .collect()
-    }
 }
 
 /// Where and as what a capture is recorded.
@@ -138,7 +111,7 @@ pub struct Args {
     /// The file to play through the card; `None` plays nothing.
     pub play: Option<PlayArgs>,
     /// The front end to run behind the capture; `None` runs none.
-    pub front: Option<FrontArgs>,
+    pub front: Option<FrontFlags>,
 }
 
 impl Args {
@@ -172,6 +145,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut play_at = None;
     let mut front: [Option<OsString>; FRONT_FLAGS.len()] = Default::default();
     let mut words = args.iter();
+    // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): aec_beams_replay
+    // repeats this loop's scan of the front end's flags and its refusal texts.
     while let Some(flag) = words.next() {
         let flag = flag
             .to_str()
@@ -295,7 +270,9 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
 }
 
 /// The front-end flags' values, in [`FRONT_FLAGS`]' order: all or none.
-fn parse_front(values: [Option<OsString>; FRONT_FLAGS.len()]) -> Result<Option<FrontArgs>, String> {
+fn parse_front(
+    values: [Option<OsString>; FRONT_FLAGS.len()],
+) -> Result<Option<FrontFlags>, String> {
     let Some(given) = values.iter().position(Option::is_some) else {
         return Ok(None);
     };
@@ -305,112 +282,25 @@ fn parse_front(values: [Option<OsString>; FRONT_FLAGS.len()]) -> Result<Option<F
             FRONT_FLAGS[missing], FRONT_FLAGS[given]
         ));
     }
-    let mut texts = Vec::with_capacity(FRONT_FLAGS.len());
-    for (value, flag) in values.into_iter().zip(FRONT_FLAGS) {
-        let value = value.expect("every front-end flag is given");
-        texts.push(
-            value
-                .into_string()
-                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
-        );
-    }
-    let [
-        cancelled,
-        beams,
-        partitions,
-        drift,
-        mics,
-        spacing,
-        angles,
-        retain,
-        queue,
-        lines,
-        lines_out,
-    ] = <[String; FRONT_FLAGS.len()]>::try_from(texts).expect("one text per front-end flag");
+    let [front @ .., queue] = values.map(|v| v.expect("every front-end flag is given"));
+    let args = aec_beams_front_end::parse(front)?;
+    let queue = queue
+        .into_string()
+        .map_err(|v| format!("{QUEUE_FLAG} {v:?} is not UTF-8"))?;
     // TODO(errhandling-front-end-queue-length-unbounded-allocated-after-capture-start):
     // no upper bound; a queue too large to allocate fails only once the
     // capture has started.
-    let queue_blocks: usize = parse_decimal(&queue, "--front-end-queue-blocks", COUNT)?;
+    let queue_blocks: usize = parse_decimal(&queue, QUEUE_FLAG, COUNT)?;
     if queue_blocks < MIN_QUEUE_BLOCKS {
         return Err(format!(
-            "--front-end-queue-blocks {queue_blocks} is not at least {MIN_QUEUE_BLOCKS}"
+            "{QUEUE_FLAG} {queue_blocks} is not at least {MIN_QUEUE_BLOCKS}"
         ));
     }
-    let lines = match lines.as_str() {
-        "summary" => Detail::Summary,
-        "messages" => Detail::Messages,
-        _ => {
-            return Err(format!(
-                "--front-end-lines {lines:?} is not summary or messages"
-            ));
-        }
-    };
-    if lines_out.is_empty() {
-        return Err("--front-end-lines-out is empty".to_owned());
-    }
-    Ok(Some(FrontArgs {
-        cancelled_stream_key: parse_decimal(&cancelled, "--cancelled-stream-key", IDENTITY)?,
-        beams_stream_key: parse_decimal(&beams, "--beams-stream-key", IDENTITY)?,
-        canceller_partitions: parse_decimal(&partitions, "--canceller-partitions", COUNT)?,
-        canceller_drift: parse_finite(&drift, "--canceller-drift")?,
-        array_mics: parse_decimal(&mics, "--array-mics", COUNT)?,
-        array_spacing_frames: parse_finite(&spacing, "--array-spacing-frames")?,
-        beam_angles_deg: parse_angles(&angles)?,
-        retain_frames: parse_decimal(&retain, "--retain-frames", COUNT)?,
-        queue_blocks,
-        lines,
-        lines_out,
-    }))
+    Ok(Some(FrontFlags { args, queue_blocks }))
 }
-
-/// A finite number in Rust's decimal notation.
-fn parse_finite(value: &str, flag: &str) -> Result<f32, String> {
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("{flag} {value:?} is not a finite number"))
-}
-
-/// Comma-separated degrees, each in `[0, 180]`.
-fn parse_angles(value: &str) -> Result<Vec<f32>, String> {
-    if value.is_empty() {
-        return Err("--beam-angles-deg is empty".to_owned());
-    }
-    value
-        .split(',')
-        .map(|s| {
-            let angle = parse_finite(s, "--beam-angles-deg").map_err(|_| {
-                format!("--beam-angles-deg {value:?}: {s:?} is not a number of degrees")
-            })?;
-            if !(0.0..=180.0).contains(&angle) {
-                return Err(format!(
-                    "--beam-angles-deg {value:?}: {s} is not within [0, 180]"
-                ));
-            }
-            Ok(angle)
-        })
-        .collect()
-}
-
-/// What a count's refusal says it is not a decimal of.
-const COUNT: &str = "count";
 
 /// What a byte count's refusal says it is not a decimal of.
 const BYTES: &str = "count of bytes";
-
-/// What an identity's refusal says it is not a decimal of.
-const IDENTITY: &str = "u32";
-
-/// Decimal digits only, no sign and no suffix, that fit a `T`; refused as
-/// not a decimal `what`.
-fn parse_decimal<T: FromStr>(value: &str, flag: &str, what: &str) -> Result<T, String> {
-    let refused = || format!("{flag} {value:?} is not a decimal {what}");
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(refused());
-    }
-    value.parse().map_err(|_| refused())
-}
 
 /// Not empty, and no longer than the hello's field.
 fn parse_pod_id(pod_id: String) -> Result<String, String> {
@@ -473,6 +363,8 @@ fn parse_roles(value: &str) -> Result<Vec<ChannelRole>, String> {
 
 #[cfg(test)]
 mod tests {
+    use front_end_lines::Detail;
+
     use super::*;
 
     fn words(line: &str) -> Vec<OsString> {
@@ -906,28 +798,40 @@ mod tests {
         let front = args.front.clone().unwrap();
         assert_eq!(
             front,
-            FrontArgs {
-                cancelled_stream_key: 8,
-                beams_stream_key: 9,
-                canceller_partitions: 16,
-                canceller_drift: 0.99999,
-                array_mics: 4,
-                array_spacing_frames: 1.54,
-                beam_angles_deg: vec![30.0, 90.0, 150.0],
-                retain_frames: 16_000,
+            FrontFlags {
+                args: FrontArgs {
+                    cancelled_stream_key: 8,
+                    beams_stream_key: 9,
+                    canceller_partitions: 16,
+                    canceller_drift: 0.99999,
+                    array_mics: 4,
+                    array_spacing_frames: 1.54,
+                    beam_angles_deg: vec![30.0, 90.0, 150.0],
+                    retain_frames: 16_000,
+                    lines: Detail::Messages,
+                    lines_out: "/scratch/front.jsonl".to_owned(),
+                },
                 queue_blocks: 100,
-                lines: Detail::Messages,
-                lines_out: "/scratch/front.jsonl".to_owned(),
             }
         );
         assert_eq!(parse(&words(&format!("{FRONT} {FULL}"))).unwrap(), args);
-        let rad = front.beam_angles_rad();
-        assert_eq!(rad.len(), 3);
-        assert!((rad[0] - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
-        assert!((rad[2] - 5.0 * std::f32::consts::FRAC_PI_6).abs() < 1e-6);
         let summary = parse(&front_with("--front-end-lines", "summary")).unwrap();
-        assert_eq!(summary.front.unwrap().lines, Detail::Summary);
+        assert_eq!(summary.front.unwrap().args.lines, Detail::Summary);
         assert_eq!(parse(&words(FULL)).unwrap().front, None);
+    }
+
+    #[test]
+    fn the_usage_states_the_queue_after_the_library_s_flags() {
+        let usage = usage();
+        assert!(
+            usage.contains(&format!("[{USAGE_FLAGS} --front-end-queue-blocks <N>]\n")),
+            "{usage}"
+        );
+        assert!(usage.ends_with(USAGE_NOTES), "{usage}");
+        assert!(
+            usage.contains("--front-end-queue-blocks is at least 2: "),
+            "{usage}"
+        );
     }
 
     #[test]
@@ -956,84 +860,36 @@ mod tests {
     }
 
     #[test]
-    fn a_front_end_value_it_cannot_read_is_refused() {
-        for (flag, value, why) in [
-            (
-                "--cancelled-stream-key",
-                "-1",
-                "\"-1\" is not a decimal u32",
-            ),
-            (
-                "--beams-stream-key",
-                "4294967296",
-                "\"4294967296\" is not a decimal u32",
-            ),
-            (
-                "--canceller-partitions",
-                "16.0",
-                "\"16.0\" is not a decimal count",
-            ),
-            ("--canceller-drift", "NaN", "\"NaN\" is not a finite number"),
-            ("--canceller-drift", "inf", "\"inf\" is not a finite number"),
-            ("--array-mics", "four", "\"four\" is not a decimal count"),
-            (
-                "--array-spacing-frames",
-                "1.5x",
-                "\"1.5x\" is not a finite number",
-            ),
-            ("--retain-frames", "16k", "\"16k\" is not a decimal count"),
-            ("--front-end-queue-blocks", "0", "0 is not at least 2"),
-            ("--front-end-queue-blocks", "1", "1 is not at least 2"),
-            (
-                "--front-end-queue-blocks",
-                "-1",
-                "\"-1\" is not a decimal count",
-            ),
-            (
-                "--front-end-lines",
-                "all",
-                "\"all\" is not summary or messages",
-            ),
+    fn a_queue_length_it_cannot_read_or_below_2_is_refused() {
+        for (value, why) in [
+            ("0", "0 is not at least 2"),
+            ("1", "1 is not at least 2"),
+            ("-1", "\"-1\" is not a decimal count"),
         ] {
             assert_eq!(
-                parse(&front_with(flag, value)).unwrap_err(),
-                format!("{flag} {why}"),
-                "{flag} {value}"
+                parse(&front_with("--front-end-queue-blocks", value)).unwrap_err(),
+                format!("--front-end-queue-blocks {why}"),
+                "{value}"
             );
         }
-        assert_eq!(
-            parse(&front_with("--front-end-lines-out", "")).unwrap_err(),
-            "--front-end-lines-out is empty"
-        );
         let least = parse(&front_with("--front-end-queue-blocks", "2")).unwrap();
         assert_eq!(least.front.unwrap().queue_blocks, 2);
-    }
-
-    #[test]
-    fn a_beam_angle_is_degrees_within_0_to_180() {
-        let edges = parse(&front_with("--beam-angles-deg", "0,180")).unwrap();
-        assert_eq!(edges.front.unwrap().beam_angles_deg, vec![0.0, 180.0]);
-        for (list, why) in [
-            ("181", "181 is not within [0, 180]"),
-            ("30,-1", "-1 is not within [0, 180]"),
-            ("30,,90", "\"\" is not a number of degrees"),
-            ("thirty", "\"thirty\" is not a number of degrees"),
-            ("30,inf", "\"inf\" is not a number of degrees"),
-        ] {
-            assert_eq!(
-                parse(&front_with("--beam-angles-deg", list)).unwrap_err(),
-                format!("--beam-angles-deg {list:?}: {why}"),
-                "{list}"
-            );
-        }
+        use std::os::unix::ffi::OsStringExt;
+        let mut w = words(&format!("{FULL} {FRONT}"));
+        let at = w.iter().position(|x| x == "100").unwrap();
+        w[at] = OsString::from_vec(b"\xff".to_vec());
         assert_eq!(
-            parse(&front_with("--beam-angles-deg", "")).unwrap_err(),
-            "--beam-angles-deg is empty"
+            parse(&w).unwrap_err(),
+            "--front-end-queue-blocks \"\\xFF\" is not UTF-8"
         );
     }
 
     #[test]
-    fn a_front_end_lines_path_that_is_not_utf8_is_refused() {
+    fn the_library_s_refusal_of_a_front_end_value_is_the_command_line_s() {
+        assert_eq!(
+            parse(&front_with("--canceller-drift", "NaN")).unwrap_err(),
+            "--canceller-drift \"NaN\" is not a finite number"
+        );
         use std::os::unix::ffi::OsStringExt;
         let mut w = words(&format!("{FULL} {FRONT}"));
         let at = w.iter().position(|x| x == "/scratch/front.jsonl").unwrap();

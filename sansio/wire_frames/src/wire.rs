@@ -119,7 +119,7 @@ pub const POD_ID_MAX_BYTES: usize = 32;
 ///
 /// It names no stream key, clock identity or epoch of the producer's capture clock.
 // TODO(received-stream-adapter-and-epoch-on-the-wire): what a connection sends once.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hello {
     /// Must equal `AUDIO_PROTOCOL_VERSION`.  Receiver rejects mismatches.
     pub version: u8,

@@ -6,7 +6,9 @@ use wire_frames::wire::{ChannelSource, Codec, EndOfAudio, EndReason, Hello};
 use crate::test_logs::{
     Cap, Log, PERIOD, audio, describe, hello, mono_pcm, seg_end, start, voice_log,
 };
-use crate::{Cause, HostMicros, Step, SummaryError, summarize, walk, write_record};
+use crate::{
+    Cause, CorruptReason, HostMicros, Step, SummaryError, Verdict, summarize, walk, write_record,
+};
 
 #[test]
 fn a_clean_six_channel_capture() {
@@ -379,6 +381,56 @@ fn front_end_losses_are_listed_and_are_no_discontinuity() {
         json["front_end_losses"][1],
         serde_json::json!({"at_frame": 640, "frames": 320})
     );
+}
+
+/// The steps a walk of `log` yields, as kinds, and its tail's verdict.
+fn steps_and_verdict(log: &Log) -> (Vec<&'static str>, Verdict) {
+    let mut w = walk(log.reader());
+    let kinds = w
+        .by_ref()
+        .map(|step| match step.unwrap() {
+            Step::FrontEndLoss { .. } => "front_end_loss",
+            Step::Audio(_) => "audio",
+            _ => "other",
+        })
+        .collect();
+    (kinds, w.tail().unwrap().verdict.clone())
+}
+
+#[test]
+fn a_front_end_loss_is_yielded_only_with_the_audio_it_names() {
+    let opened = |l: &mut Log| {
+        l.frame(0, hello(1, 16, Codec::S16Le, ChannelSource::Described));
+        l.frame(0, describe(2, 1));
+        l.frame(0, start(0, 0, 0));
+    };
+    let mut mismatched = Log::new();
+    opened(&mut mismatched);
+    mismatched.frame(0, audio(0, 0, 0, vec![0; 2]));
+    mismatched.frame(0, front_end_loss(1, 5));
+    mismatched.frame(0, audio(0, 1, 0, vec![0; 2]));
+    let (kinds, verdict) = steps_and_verdict(&mismatched);
+    assert_eq!(kinds, ["other", "other", "other", "audio"]);
+    assert_eq!(
+        verdict,
+        Verdict::Corrupt(CorruptReason::FrontEndLossMismatch {
+            first_frame: 1,
+            frames: 5,
+            found: Some((1, 1)),
+        })
+    );
+    let s = mismatched.summary();
+    assert!(s.front_end_losses.is_empty(), "{:?}", s.front_end_losses);
+
+    // A loss and its audio whose end would pass the last index: the audio's
+    // own check refuses it, and the loss is not yielded either.
+    let mut overflowing = Log::new();
+    opened(&mut overflowing);
+    overflowing.frame(0, front_end_loss(u64::MAX, 1));
+    overflowing.frame(0, audio(0, u64::MAX, 0, vec![0; 2]));
+    let (kinds, verdict) = steps_and_verdict(&overflowing);
+    assert_eq!(kinds, ["other", "other", "other"]);
+    assert_eq!(verdict, Verdict::Corrupt(CorruptReason::Overflow));
 }
 
 #[test]

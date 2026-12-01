@@ -17,6 +17,8 @@ use serde::Serialize;
 use wire_frames::wide::{LossCause, StreamEndReason};
 use wire_frames::wire::{EndReason, Hello};
 
+use crate::series_summary::SeriesTailSummary;
+use crate::series_walk::SeriesReadError;
 use crate::unmeasured::{SegmentEndHole, Unmeasured};
 use crate::walk::{AudioStep, Step, Tail, Walk, walk};
 use crate::{FrameLogError, FrameLogReader};
@@ -34,6 +36,11 @@ pub enum SummaryError {
     Io(io::Error),
     /// The log holds no hello; the tail says where it stopped.
     NoHello(TailSummary),
+    /// A file of a recording would not open, or a read of one failed.
+    Series(SeriesReadError),
+    /// A recording's first file holds no hello; the tail says where the walk
+    /// stopped.
+    RecordingNoHello(SeriesTailSummary),
 }
 
 impl fmt::Display for SummaryError {
@@ -45,6 +52,12 @@ impl fmt::Display for SummaryError {
                 f,
                 "no hello: the log is {} at byte {} ({})",
                 t.verdict, t.offset, t.reason
+            ),
+            SummaryError::Series(e) => e.fmt(f),
+            SummaryError::RecordingNoHello(t) => write!(
+                f,
+                "no hello: the recording's walk stopped in {}, {} ({})",
+                t.file, t.end, t.reason
             ),
         }
     }
@@ -88,6 +101,44 @@ pub struct Summary {
     pub other_frames: OtherFrames,
     pub end: Option<EndSummary>,
     pub tail: TailSummary,
+}
+
+/// What the steps after the hello hold over the whole of what was read, with
+/// [`Summary`]'s meanings: the figures of a recording's summary, and the
+/// fields of a file's [`Summary`] between `capture` and `tail`, which
+/// [`summarize`] takes from them one by one.
+#[derive(Debug, Serialize)]
+pub struct Figures {
+    /// From the first position to the furthest, measured losses included,
+    /// and in a recording's summary the indices of absent files.
+    pub frames_delivered: u64,
+    /// Frames held in audio frames, in every file read.
+    pub frames_recorded: u64,
+    /// `frames_delivered` at the hello's rate, in seconds: at the nominal
+    /// rate, not measured.
+    pub duration_frames_s: f64,
+    /// From the start pair (or, with no `Describe`, the first segment's base
+    /// time) to the end of the last audio frame read, on the frames'
+    /// `device_ts_us`, the recording host's monotonic clock; `None` with no
+    /// audio.
+    pub duration_clock_s: Option<f64>,
+    /// Every segment, as recorded: in a recording's summary one a roll cut
+    /// has `end` null, and the later file opens a segment of its own.
+    pub segments: Vec<SegmentSummary>,
+    /// Every loss and every break inside a segment. Empty states that there
+    /// were none.
+    pub discontinuities: Vec<Discontinuity>,
+    /// Every block the capturing process's front end did not take, in file
+    /// order. Not a discontinuity: the frames are recorded and no position
+    /// moves. Empty states that there were none.
+    pub front_end_losses: Vec<FrontEndLoss>,
+    /// `None` for a log with no `Describe`, which does not measure them.
+    pub blocks: Option<u64>,
+    pub short_blocks: Option<Vec<ShortBlock>>,
+    pub late: Option<Vec<LateRun>>,
+    pub wall_steps: Option<Vec<WallStep>>,
+    pub other_frames: OtherFrames,
+    pub end: Option<EndSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -201,9 +252,9 @@ pub struct EndSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TailSummary {
-    /// `ended`, `unterminated`, `torn` or `corrupt`.
-    // TODO(frame-log-series-reader): a file of a series closed by a roll has
-    // no end and reads as `unterminated` here, as a file cut short does.
+    /// `ended`, `unterminated`, `torn` or `corrupt`, of the file read alone:
+    /// a file closed by a roll reads `unterminated`, as a file cut short
+    /// does.
     pub verdict: &'static str,
     pub offset: u64,
     pub reason: String,
@@ -574,15 +625,71 @@ fn first_hello<R: Read>(walk: &mut Walk<R>) -> Result<Hello, SummaryError> {
 }
 
 /// Summarise the frame log `reader` reads, whose header it read when it was
-/// made. One file, so one epoch; a later file of a series is summarised
-/// alone.
+/// made. One file, so one epoch. A file read alone cannot tell a roll from a
+/// cut: a file of a series closed by a roll reads `unterminated`, as a file
+/// cut short does, and a later file is summarised from its own first index.
+/// [`summarize_series`](crate::summarize_series) reads a recording's files
+/// as one and tells the two apart.
 pub fn summarize<R: Read>(reader: FrameLogReader<R>) -> Result<Summary, SummaryError> {
     let mut walk = walk(reader);
     let header: serde_json::Value = serde_json::from_slice(walk.raw_meta())
         .map_err(|e| SummaryError::Open(FrameLogError::BadMeta(e)))?;
     let record_id = walk.meta().capture.as_ref().map(|c| c.record_id.clone());
     let hello = first_hello(&mut walk)?;
+    let whole = accumulate(&hello, walk.by_ref()).map_err(SummaryError::Io)?;
+    let tail = TailSummary::from(walk.tail().expect("iteration ended without an I/O error"));
+    // Every figure, by name: one added to `Figures` does not compile here
+    // until the summary states it too.
+    let Figures {
+        frames_delivered,
+        frames_recorded,
+        duration_frames_s,
+        duration_clock_s,
+        segments,
+        discontinuities,
+        front_end_losses,
+        blocks,
+        short_blocks,
+        late,
+        wall_steps,
+        other_frames,
+        end,
+    } = whole.figures;
+    Ok(Summary {
+        header,
+        record_id,
+        hello,
+        capture: whole.capture,
+        frames_delivered,
+        frames_recorded,
+        duration_frames_s,
+        duration_clock_s,
+        segments,
+        discontinuities,
+        front_end_losses,
+        blocks,
+        short_blocks,
+        late,
+        wall_steps,
+        other_frames,
+        end,
+        tail,
+    })
+}
 
+/// What a walk's steps after the hello hold over the whole of them.
+pub(crate) struct Whole {
+    pub capture: Option<CaptureSummary>,
+    pub figures: Figures,
+}
+
+/// Accumulate `steps`, the steps after the hello of a stream whose hello is
+/// `hello`, into what they hold. Their indices are taken as one stream's
+/// clock in one epoch, as the walk that yields them states them.
+pub(crate) fn accumulate<E>(
+    hello: &Hello,
+    steps: impl Iterator<Item = Result<Step, E>>,
+) -> Result<Whole, E> {
     let rate = f64::from(hello.sample_rate_hz);
     let mut acc = Acc {
         capture: None,
@@ -599,13 +706,12 @@ pub fn summarize<R: Read>(reader: FrameLogReader<R>) -> Result<Summary, SummaryE
         other: OtherFrames::default(),
         end: None,
     };
-    for step in walk.by_ref() {
-        acc.take(step.map_err(SummaryError::Io)?);
+    for step in steps {
+        acc.take(step?);
     }
     if let Some(h) = acc.unmeasured.finish() {
         acc.segment_end_hole(h);
     }
-    let tail = TailSummary::from(walk.tail().expect("iteration ended without an I/O error"));
 
     let frames_delivered = acc
         .first_position
@@ -623,24 +729,22 @@ pub fn summarize<R: Read>(reader: FrameLogReader<R>) -> Result<Summary, SummaryE
         ),
         None => (None, None, None, None),
     };
-    Ok(Summary {
-        header,
-        record_id,
+    Ok(Whole {
         capture: acc.capture_summary,
-        frames_delivered,
-        frames_recorded: acc.frames_recorded,
-        duration_frames_s: frames_delivered as f64 / rate,
-        duration_clock_s,
-        segments: acc.segments,
-        discontinuities: acc.discontinuities,
-        front_end_losses: acc.front_end_losses,
-        blocks,
-        short_blocks,
-        late,
-        wall_steps,
-        other_frames: acc.other,
-        end: acc.end,
-        tail,
-        hello,
+        figures: Figures {
+            frames_delivered,
+            frames_recorded: acc.frames_recorded,
+            duration_frames_s: frames_delivered as f64 / rate,
+            duration_clock_s,
+            segments: acc.segments,
+            discontinuities: acc.discontinuities,
+            front_end_losses: acc.front_end_losses,
+            blocks,
+            short_blocks,
+            late,
+            wall_steps,
+            other_frames: acc.other,
+            end: acc.end,
+        },
     })
 }

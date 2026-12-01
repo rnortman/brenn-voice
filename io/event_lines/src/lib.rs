@@ -74,7 +74,8 @@ pub struct Lines<W: Write> {
 }
 
 impl<W: Write> Lines<W> {
-    /// Lines on `w`, for the program `program`, which names it in its notes.
+    /// Lines on `w`, named `program` in its notes: the program, and which of
+    /// its writers where it has more than one.
     pub fn new(program: &'static str, w: W) -> Self {
         Lines {
             program,
@@ -100,6 +101,11 @@ impl<W: Write> Lines<W> {
                 ),
             );
         }
+    }
+
+    /// A write has failed: no line after it was written.
+    pub fn failed(&self) -> bool {
+        self.broken
     }
 
     pub fn into_inner(self) -> W {
@@ -142,6 +148,32 @@ mod tests {
         assert_eq!(line["event"], "segment_opened");
         assert_eq!(line["segment_id"], 7);
         assert_eq!(line["is_resume"], false);
+    }
+
+    #[test]
+    fn after_a_failed_write_no_line_is_attempted_and_it_says_so() {
+        struct Fails(usize);
+        impl Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::Error::other(format!("{} bytes", buf.len())))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut lines = Lines::new("test", Fails(0));
+        assert!(!lines.failed());
+        lines.emit("first", &json!({}));
+        assert!(lines.failed());
+        let attempts = lines.w.0;
+        lines.emit("second", &json!({}));
+        assert!(lines.failed());
+        assert_eq!(lines.into_inner().0, attempts);
+
+        let mut lines = Lines::new("test", Vec::new());
+        lines.emit("written", &json!({}));
+        assert!(!lines.failed());
     }
 
     #[test]

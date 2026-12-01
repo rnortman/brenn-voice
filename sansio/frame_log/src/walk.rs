@@ -89,8 +89,12 @@ pub enum Step {
     },
     /// A capture's `FrontEndLoss`: the capturing process's front end did not
     /// take the audio frame that follows, `frames` frames from `first_frame`.
-    /// That frame is the next step's [`Step::Audio`]; this is not a loss of
-    /// the record and moves no position. `stamp` is the record's, which is the
+    /// That frame is the next step's [`Step::Audio`], and this step is
+    /// yielded only once that frame has been read and checked, so the two
+    /// are never split; a `FrontEndLoss` its audio does not follow is not
+    /// yielded, and the walk ends `Corrupt`, or `Torn` where the record
+    /// after it is cut. It is not a loss of the record
+    /// and moves no position. `stamp` is the record's, which is the
     /// stamp of the block's item and not when the front end fell behind.
     FrontEndLoss {
         stamp: HostMicros,
@@ -389,9 +393,10 @@ pub struct Walk<R: Read> {
     open: Option<OpenSegment>,
     /// The audio frame in the previous record: its index and frames.
     last_audio: Option<(u64, u64)>,
-    /// The audio frame the previous record, a `FrontEndLoss`, named: its
-    /// index and frames. The next record must be it.
-    front_end_loss: Option<(u64, u64)>,
+    /// The previous record, a `FrontEndLoss`: its stamp and the index and
+    /// frames of the audio frame it names. The next record must be that
+    /// audio frame; the step is yielded only with it, once it is checked.
+    front_end_loss: Option<(HostMicros, u64, u64)>,
     pending: VecDeque<Step>,
     tail: Option<Tail>,
     failed: bool,
@@ -427,6 +432,13 @@ impl<R: Read> Walk<R> {
     /// The header metadata's JSON as written, unknown keys included.
     pub fn raw_meta(&self) -> &[u8] {
         self.reader.raw_meta()
+    }
+
+    /// The index after the last frame accounted for, an index of the
+    /// recorded stream's clock in the file's epoch; `None` before any index
+    /// is stated.
+    pub fn position(&self) -> Option<u64> {
+        self.position
     }
 
     /// The verdict, once iteration has ended without an I/O error.
@@ -472,7 +484,7 @@ impl<R: Read> Walk<R> {
             message: format!("{e:?}"),
         })?;
         let last_audio = self.last_audio.take();
-        if let Some((first_frame, frames)) = self.front_end_loss.take() {
+        if let Some((_, first_frame, frames)) = self.front_end_loss {
             let found = match &frame {
                 WideFrame::Audio(a) => Some((
                     a.first_sample_index,
@@ -642,6 +654,13 @@ impl<R: Read> Walk<R> {
                 open.audio_frames += 1;
                 self.set_position(after);
                 self.last_audio = Some((first, frames));
+                if let Some((stamp, first_frame, frames)) = self.front_end_loss.take() {
+                    self.step(Step::FrontEndLoss {
+                        stamp,
+                        first_frame,
+                        frames,
+                    })?;
+                }
                 self.step(Step::Audio(AudioStep {
                     stamp,
                     segment_id: audio.segment_id,
@@ -736,12 +755,8 @@ impl<R: Read> Walk<R> {
                 first_sample_index,
                 samples,
             } => {
-                self.front_end_loss = Some((first_sample_index, samples));
-                self.step(Step::FrontEndLoss {
-                    stamp,
-                    first_frame: first_sample_index,
-                    frames: samples,
-                })
+                self.front_end_loss = Some((stamp, first_sample_index, samples));
+                Ok(())
             }
             CaptureFrame::End {
                 reason,
@@ -779,7 +794,7 @@ impl<R: Read> Iterator for Walk<R> {
             match self.reader.next() {
                 None if after_end => self.finish(Verdict::Ended, offset),
                 None => match self.front_end_loss.take() {
-                    Some((first_frame, frames)) => self.finish(
+                    Some((_, first_frame, frames)) => self.finish(
                         Verdict::Corrupt(CorruptReason::FrontEndLossMismatch {
                             first_frame,
                             frames,

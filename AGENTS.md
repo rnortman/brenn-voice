@@ -180,6 +180,12 @@ runs `cargo`.
   directory, with its sources listed by name, that names nothing under `io/`;
   its tests are test targets of that package, a no-allocation test in a binary
   of its own among them.
+- Glue that more than one process runs around such a pipeline (its
+  command-line flags, the consumer that turns what it says into lines and
+  figures, a recording read back into it) is a package beside it,
+  `process/<name>_front_end/`: one public `rust_library` named for its
+  directory, with its sources listed by name. It may name libraries under
+  `io/`, and names none that opens a device.
 - A check that needs a real device is run by hand from the built binary and
   recorded outside the tree. No target in the tree needs a device, and none is
   tagged to be skipped.

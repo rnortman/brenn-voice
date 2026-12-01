@@ -4,6 +4,9 @@
 //!   a fresh file.
 //! - [`open`]: a frame log read from a file by path.
 //! - [`summarize`]: what the frame log at a path holds.
+//! - [`list`], [`select`], [`walk_recording`] and [`summarize_recording`]: a
+//!   recording of one or more files by path, read as one; a directory is
+//!   listed without the recorder's lock.
 //! - [`LogFile`]: a file as a capture writer's destination, which can be cut
 //!   back.
 //! - [`host_micros_now`]: the wall clock as a record's stamp.
@@ -28,6 +31,13 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod recording;
+
+pub use recording::{
+    FileOpener, RecordingWalk, RunFound, SelectFailure, Selected, list, select,
+    summarize_recording, walk_recording,
+};
 
 use frame_log::capture_stream::Truncate;
 use frame_log::{

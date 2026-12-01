@@ -35,8 +35,8 @@ use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::{BeamError, FixedBeams};
 use brenn_acoustics::kalman_echo::{KalmanCanceller, KalmanConfig, KalmanError, Observation};
 use brenn_stage::{
-    Address, ClockError, ClockId, ClockSpec, EpochId, FrameSink, FrameSource, Message, MessageSink,
-    Span, StreamClocks, StreamKey, Timing,
+    Address, Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSink, FrameSource, Message,
+    MessageSink, Span, StreamClocks, StreamKey, Timing,
 };
 use frame_retention::{Retention, RetentionError};
 
@@ -73,19 +73,6 @@ pub struct Config<'a> {
     pub beam_angles: &'a [f32],
     /// Each ring's capacity, in frames of the capture's clock.
     pub retain_frames: usize,
-}
-
-/// A body with its full address: stream, epoch of that stream's clock, and
-/// span in that epoch.
-// TODO(quality-addressed-envelope-local-to-one-pipeline): belongs in
-// `brenn_stage` beside `Message` and `Address`, taken by the depth meter and
-// the front end's lines.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Addressed<B> {
-    /// Where the body is about.
-    pub address: Address,
-    /// What is said.
-    pub body: B,
 }
 
 /// What the pipeline says, each under its full address.
@@ -669,16 +656,7 @@ impl Pipeline {
             &self.captured_mics,
             piece,
             &mut self.cancelled,
-            &mut |m: Message<Observation>| {
-                said.emit(Said::Observation(Addressed {
-                    address: Address {
-                        stream: m.stream,
-                        epoch,
-                        span: m.span,
-                    },
-                    body: m.body,
-                }))
-            },
+            &mut |m: Message<Observation>| said.emit(Said::Observation(m.addressed(epoch))),
         )?;
         self.cancelled.wrote(written)?;
         if !written.is_empty() {

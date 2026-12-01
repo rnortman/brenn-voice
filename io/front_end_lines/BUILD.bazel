@@ -1,7 +1,7 @@
 """Front-end lines: what a capturing process's front end did, as event lines.
 
 An I/O library: it writes the lines on the caller's writer, in the envelope
-of //io/event_lines. It takes the capture's loss causes, the stage
+of //io/event_lines, and opens the file a process names for them. It takes the capture's loss causes, the stage
 protocol's and the stages' types, and names no pipeline.
 """
 
@@ -26,7 +26,10 @@ rust_test(
     name = "front_end_lines_test",
     size = "small",
     crate = ":front_end_lines",
-    deps = ["@brenn_voice_crates//:serde_json"],
+    deps = [
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
 )
 
 rustfmt_test(

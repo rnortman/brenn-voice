@@ -12,7 +12,7 @@
 use std::fmt;
 
 use brenn_acoustics::kalman_echo::Observation;
-use brenn_stage::{Message, MessageSink, Span, StreamKey};
+use brenn_stage::{Address, Addressed, MessageSink, Span};
 
 /// Why a meter refused its configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl std::error::Error for FiguresError {}
 ///
 /// The powers are means over the interval's blocks of the canceller's
 /// per-block mean squares, the blocks it adapted on apart from those it held
-/// on. The interval itself is the [`Message`]'s span, which carries it.
+/// on. The interval itself is the span of the [`Addressed`] that carries it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IntervalDepth {
     /// The microphone.
@@ -121,17 +121,20 @@ impl Sums {
 /// **Clocks.** The interval is counted in frames of the observations'
 /// stream's clock, in one epoch: an interval opens at the first observation's
 /// span start, and the first observation whose span starts `interval_frames`
-/// or more after that closes it and opens the next. Observations of one call
-/// after another are taken to be of one stream in one epoch, their starts not
-/// going back; a new epoch takes a new meter. A discontinuity needs no call:
+/// or more after that closes it and opens the next. The observations of one
+/// open interval are of one stream in one epoch, both read from each
+/// observation's address, and their starts do not go back; another stream or
+/// another epoch panics. A new epoch takes a finished meter: after
+/// [`DepthMeter::finish`] no interval is open, and the next observation opens
+/// one in whatever stream and epoch it states. A discontinuity needs no call:
 /// the interval holds fewer blocks, and a jump in indices past the interval's
 /// length closes it. The meter reads no clock.
 #[derive(Clone, Debug)]
 pub struct DepthMeter {
     interval_frames: u64,
     sums: Box<[Sums]>,
-    /// The stream and the interval's span so far, once an observation came.
-    open: Option<(StreamKey, Span)>,
+    /// The stream, epoch and interval's span so far, once an observation came.
+    open: Option<Address>,
 }
 
 impl DepthMeter {
@@ -154,18 +157,18 @@ impl DepthMeter {
     /// Take one observation. When it starts `interval_frames` or more after
     /// the open interval's start, that interval is emitted first, one
     /// [`IntervalDepth`] per microphone in index order, under the
-    /// observations' stream and the span from the interval's first block's
-    /// start to its last block's end.
+    /// observations' stream and epoch and the span from the interval's first
+    /// block's start to its last block's end.
     ///
     /// # Panics
     ///
     /// On a microphone not below the meter's count, an observation of
-    /// another stream than the open interval's, or one that starts before the
-    /// open interval does: each is a caller's defect.
+    /// another stream or another epoch than the open interval's, or one that
+    /// starts before the open interval does: each is a caller's defect.
     pub fn observe(
         &mut self,
-        observation: &Message<Observation>,
-        sink: &mut impl MessageSink<Message<IntervalDepth>>,
+        observation: &Addressed<Observation>,
+        sink: &mut impl MessageSink<Addressed<IntervalDepth>>,
     ) {
         let mic = observation.body.mic;
         assert!(
@@ -173,29 +176,34 @@ impl DepthMeter {
             "microphone {mic} observed by a meter of {} microphones",
             self.sums.len()
         );
-        let span = observation.span;
-        if let Some((stream, open)) = self.open {
-            assert_eq!(
-                stream, observation.stream,
-                "an observation of another stream"
+        let at = observation.address;
+        let span = at.span;
+        if let Some(open) = self.open {
+            assert_eq!(open.stream, at.stream, "an observation of another stream");
+            assert!(
+                open.epoch == at.epoch,
+                "an observation of epoch {:#018x} in an interval open in epoch {:#018x}",
+                at.epoch.0,
+                open.epoch.0
             );
             assert!(
-                span.start() >= open.start(),
-                "an observation at {span} before the open interval {open}"
+                span.start() >= open.span.start(),
+                "an observation at {span} before the open interval {}",
+                open.span
             );
-            if span.start() - open.start() >= self.interval_frames {
+            if span.start() - open.span.start() >= self.interval_frames {
                 self.close(sink);
             }
         }
         let open = match self.open {
-            Some((stream, open)) => {
-                let end = open.end().max(span.end());
-                (
-                    stream,
-                    Span::new(open.start(), end).expect("end not before start"),
-                )
+            Some(open) => {
+                let end = open.span.end().max(span.end());
+                Address {
+                    span: Span::new(open.span.start(), end).expect("end not before start"),
+                    ..open
+                }
             }
-            None => (observation.stream, span),
+            None => at,
         };
         self.open = Some(open);
         let sums = &mut self.sums[mic];
@@ -211,19 +219,19 @@ impl DepthMeter {
         }
     }
 
-    /// Emit the open interval, if one is open, and open none.
-    pub fn finish(&mut self, sink: &mut impl MessageSink<Message<IntervalDepth>>) {
+    /// Emit the open interval, if one is open, and open none: the next
+    /// observation may be of any stream and epoch.
+    pub fn finish(&mut self, sink: &mut impl MessageSink<Addressed<IntervalDepth>>) {
         self.close(sink);
     }
 
-    fn close(&mut self, sink: &mut impl MessageSink<Message<IntervalDepth>>) {
-        let Some((stream, span)) = self.open.take() else {
+    fn close(&mut self, sink: &mut impl MessageSink<Addressed<IntervalDepth>>) {
+        let Some(address) = self.open.take() else {
             return;
         };
         for (mic, sums) in self.sums.iter_mut().enumerate() {
-            sink.emit(Message {
-                stream,
-                span,
+            sink.emit(Addressed {
+                address,
                 body: sums.depth(mic),
             });
             *sums = Sums::default();
@@ -307,8 +315,10 @@ const EMPTY: IntervalSpend = IntervalSpend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brenn_stage::{EpochId, StreamKey};
 
     const KEY: StreamKey = StreamKey(7);
+    const EPOCH: EpochId = EpochId(0x0123_4567_89ab_cdef);
 
     fn obs(
         start: u64,
@@ -316,10 +326,13 @@ mod tests {
         held: bool,
         mic_power: f32,
         output_power: f32,
-    ) -> Message<Observation> {
-        Message {
-            stream: KEY,
-            span: Span::new(start, start + 256).unwrap(),
+    ) -> Addressed<Observation> {
+        Addressed {
+            address: Address {
+                stream: KEY,
+                epoch: EPOCH,
+                span: Span::new(start, start + 256).unwrap(),
+            },
             body: Observation {
                 mic,
                 held,
@@ -331,8 +344,8 @@ mod tests {
 
     fn observe_all(
         meter: &mut DepthMeter,
-        all: &[Message<Observation>],
-    ) -> Vec<Message<IntervalDepth>> {
+        all: &[Addressed<Observation>],
+    ) -> Vec<Addressed<IntervalDepth>> {
         let mut out = Vec::new();
         for o in all {
             meter.observe(o, &mut |m| out.push(m));
@@ -361,8 +374,9 @@ mod tests {
         let out = observe_all(&mut meter, &all);
         assert_eq!(out.len(), 2, "{out:?}");
         for (mic, m) in out.iter().enumerate() {
-            assert_eq!(m.stream, KEY);
-            assert_eq!(m.span, Span::new(0, 512).unwrap());
+            assert_eq!(m.address.stream, KEY);
+            assert_eq!(m.address.epoch, EPOCH);
+            assert_eq!(m.address.span, Span::new(0, 512).unwrap());
             assert_eq!(m.body.mic, mic);
             assert_eq!(m.body.adapting_blocks, 2);
             assert_eq!(m.body.held_blocks, 0);
@@ -375,7 +389,7 @@ mod tests {
         let mut rest = Vec::new();
         meter.finish(&mut |m| rest.push(m));
         assert_eq!(rest.len(), 2);
-        assert_eq!(rest[0].span, Span::new(512, 768).unwrap());
+        assert_eq!(rest[0].address.span, Span::new(512, 768).unwrap());
         assert_eq!(rest[0].body.adapting_blocks, 1);
         let mut none = Vec::new();
         meter.finish(&mut |m| none.push(m));
@@ -406,7 +420,7 @@ mod tests {
         assert_eq!(d.held_output_power, 1.0);
         assert!((d.adapting_depth_db().unwrap() - 20.0).abs() < 1e-6);
         assert!((d.held_depth_db().unwrap() - 10.0 * 2f64.log10()).abs() < 1e-9);
-        assert_eq!(done[0].span, Span::new(0, 1024).unwrap());
+        assert_eq!(done[0].address.span, Span::new(0, 1024).unwrap());
     }
 
     #[test]
@@ -443,7 +457,7 @@ mod tests {
             ],
         );
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].span, Span::new(0, 512).unwrap());
+        assert_eq!(out[0].address.span, Span::new(0, 512).unwrap());
         assert_eq!(out[0].body.adapting_blocks, 2);
     }
 
@@ -468,11 +482,65 @@ mod tests {
     #[should_panic(expected = "another stream")]
     fn an_observation_of_another_stream_panics() {
         let mut meter = DepthMeter::new(1, 10_000).unwrap();
-        let other = Message {
-            stream: StreamKey(KEY.0 + 1),
-            ..obs(256, 0, false, 1.0, 1.0)
-        };
+        let mut other = obs(256, 0, false, 1.0, 1.0);
+        other.address.stream = StreamKey(KEY.0 + 1);
         observe_all(&mut meter, &[obs(0, 0, false, 1.0, 1.0), other]);
+    }
+
+    /// An observation `start` frames in, in epoch `epoch`.
+    fn in_epoch(start: u64, epoch: EpochId) -> Addressed<Observation> {
+        let mut o = obs(start, 0, false, 1.0, 0.1);
+        o.address.epoch = epoch;
+        o
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "an observation of epoch 0x0000000000000002 in an interval open in epoch 0x0123456789abcdef"
+    )]
+    fn an_observation_of_another_epoch_panics_naming_both() {
+        let mut meter = DepthMeter::new(1, 10_000).unwrap();
+        // Indices of the new epoch above the open interval's would otherwise
+        // be summed into it.
+        observe_all(
+            &mut meter,
+            &[obs(0, 0, false, 1.0, 1.0), in_epoch(512, EpochId(2))],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "an observation of epoch")]
+    fn an_observation_of_another_epoch_below_the_interval_panics_as_another_epoch() {
+        let mut meter = DepthMeter::new(1, 10_000).unwrap();
+        observe_all(
+            &mut meter,
+            &[obs(4096, 0, false, 1.0, 1.0), in_epoch(0, EpochId(2))],
+        );
+    }
+
+    #[test]
+    fn after_finish_an_observation_of_another_epoch_opens_an_interval() {
+        let mut meter = DepthMeter::new(1, 10_000).unwrap();
+        observe_all(&mut meter, &[obs(4096, 0, false, 1.0, 0.1)]);
+        let mut first = Vec::new();
+        meter.finish(&mut |m| first.push(m));
+        assert_eq!(first[0].address.epoch, EPOCH);
+
+        let later = EpochId(2);
+        let out = observe_all(&mut meter, &[in_epoch(0, later), in_epoch(256, later)]);
+        assert!(out.is_empty());
+        let mut second = Vec::new();
+        meter.finish(&mut |m| second.push(m));
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].address,
+            Address {
+                stream: KEY,
+                epoch: later,
+                span: Span::new(0, 512).unwrap(),
+            }
+        );
+        assert_eq!(second[0].body.adapting_blocks, 2);
     }
 
     #[test]

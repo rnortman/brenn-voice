@@ -1,0 +1,50 @@
+"""aec_beams_replay replays a recording flex_capture made through the front end
+//process/aec_beams_pipeline runs: the front end's per-frame lines to a file,
+as the live front end wrote them, and the replay's own lines (what it
+replays, where it stops being the live run's, how it ended) on stdout.
+
+A process: it wires //io/frame_log_file's selection and walk of a recording
+to //process/aec_beams_front_end's replay and owns the command line. Started
+with `bazel run //process/aec_beams_replay -- <args>` or from bazel-bin.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test", "rustfmt_test")
+
+rust_binary(
+    name = "aec_beams_replay",
+    srcs = [
+        "src/cli.rs",
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//io/frame_log_file",
+        "//io/front_end_lines",
+        "//process/aec_beams_front_end",
+    ],
+)
+
+rust_test(
+    name = "aec_beams_replay_test",
+    size = "small",
+    crate = ":aec_beams_replay",
+    deps = [
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "//tools/recorded_series",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":aec_beams_replay",
+        ":aec_beams_replay_test",
+    ],
+)

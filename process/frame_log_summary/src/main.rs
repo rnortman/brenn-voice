@@ -1,26 +1,41 @@
-//! `frame_log_summary`: print what a frame log holds.
+//! `frame_log_summary`: print what a frame log, or a recording of one or more
+//! of them, holds.
 //!
 //! ```text
 //! frame_log_summary <log>
+//! frame_log_summary --recording [--run <N>] <dir | log...>
 //! ```
 //!
-//! Prints one JSON object on stdout, the log's summary: its header, hello,
-//! segments, losses and breaks, the blocks the capturing process's front end
-//! did not take, blocks, late runs, wall-clock steps, end and tail. Exit status 0 when the summary was printed, whatever the log's tail
-//! says; 1, with the reason on stderr and nothing on stdout, when the header is
-//! unreadable, the log has no hello, or a read or a write failed; 2 for a
-//! command line this does not understand.
+//! The first form prints one JSON object on stdout, the log's summary: its
+//! header, hello, segments, losses and breaks, the blocks the capturing
+//! process's front end did not take, blocks, late runs, wall-clock steps, end
+//! and tail. A file read alone cannot tell a roll from a cut: a file closed by
+//! a roll reads `unterminated`.
+//!
+//! The second prints one JSON object, the summary of one recording read across
+//! its files: a directory's only run, or its run `N`; one file of any name; or
+//! several files of one run in any order. It states each file read and how it
+//! closed (`rolled` among them), the files missing before and between, the
+//! same figures over the whole recording, and where and how the walk ended.
+//! The form is chosen by the flag, never by how many paths are given.
+//!
+//! Exit status 0 when a summary was printed, whatever its tail says; 1, with
+//! the reason on stderr and nothing on stdout, when a file would not open or
+//! its header is unreadable, the log or the recording's first file has no
+//! hello, or a read or a write failed; 2 for a command line or a selection of
+//! files this does not understand.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 
-const USAGE: &str = "usage: frame_log_summary <log>";
+const USAGE: &str = "usage: frame_log_summary <log>\n       \
+                     frame_log_summary --recording [--run <N>] <dir | log...>";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -28,22 +43,76 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Summarise the log `args` names onto `out`, reporting a failure or a
-/// command line not understood on `err`; returns the exit status.
+/// What a command line asks for.
+enum Command {
+    Log(PathBuf),
+    Recording {
+        run: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+}
+
+/// The command `args` states, or `None` for one not understood.
+fn parse(args: &[OsString]) -> Option<Command> {
+    match args {
+        [flag, rest @ ..] if flag == "--recording" => {
+            let (run, paths) = match rest {
+                [flag, n, paths @ ..] if flag == "--run" => (Some(parse_run(n)?), paths),
+                paths => (None, paths),
+            };
+            if paths.is_empty() || paths.iter().any(|p| p.to_string_lossy().starts_with("--")) {
+                return None;
+            }
+            Some(Command::Recording {
+                run,
+                paths: paths.iter().map(PathBuf::from).collect(),
+            })
+        }
+        [log] => Some(Command::Log(PathBuf::from(log))),
+        _ => None,
+    }
+}
+
+/// A run number: decimal digits only, no sign and no suffix, that fit a
+/// `u32`.
+fn parse_run(n: &OsStr) -> Option<u32> {
+    let n = n.to_str()?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// Summarise what `args` names onto `out`, reporting a failure or a command
+/// line not understood on `err`; returns the exit status.
 fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let [log] = args else {
+    let Some(command) = parse(args) else {
         // Nothing is left to report a failed write of the usage on.
         let _ = writeln!(err, "{USAGE}");
         return EXIT_USAGE;
     };
-    let printed = frame_log_file::summarize(Path::new(log))
-        .map_err(|e| e.to_string())
-        .and_then(|summary| serde_json::to_string(&summary).map_err(|e| e.to_string()))
-        .and_then(|line| {
-            writeln!(out, "{line}")
-                .and_then(|()| out.flush())
-                .map_err(|e| format!("writing stdout: {e}"))
-        });
+    let line = match command {
+        Command::Log(log) => frame_log_file::summarize(Path::new(&log))
+            .map_err(|e| e.to_string())
+            .and_then(|summary| serde_json::to_string(&summary).map_err(|e| e.to_string())),
+        Command::Recording { run, paths } => {
+            let selected = match frame_log_file::select(&paths, run) {
+                Ok(selected) => selected,
+                Err(e) => {
+                    let _ = writeln!(err, "frame_log_summary: {e}");
+                    return if e.is_io() { EXIT_FAILED } else { EXIT_USAGE };
+                }
+            };
+            frame_log_file::summarize_recording(&selected)
+                .map_err(|e| e.to_string())
+                .and_then(|summary| serde_json::to_string(&summary).map_err(|e| e.to_string()))
+        }
+    };
+    let printed = line.and_then(|line| {
+        writeln!(out, "{line}")
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("writing stdout: {e}"))
+    });
     match printed {
         Ok(()) => EXIT_OK,
         Err(e) => {
@@ -59,7 +128,9 @@ mod tests {
     use std::fs::{self, File};
     use std::path::PathBuf;
 
-    use frame_log::capture_stream::{Block, End, Event, Granted, Recording, SampleFormat};
+    use frame_log::capture_stream::{
+        Block, End, Event, Granted, Recording, SampleFormat, SeriesName,
+    };
     use frame_log::{
         BuildSource, Device, DeviceControl, Epoch, HostMicros, LogMeta, Timebase, WriterBuild,
         WriterInfo,
@@ -346,5 +417,148 @@ mod tests {
             assert!(ran.out.is_empty());
             assert_eq!(ran.err, format!("{USAGE}\n"));
         }
+        let flagged: [&[&dyn AsRef<std::ffi::OsStr>]; 7] = [
+            &[&"--recording"],
+            &[&"--recording", &"--run", &"1"],
+            &[&"--recording", &"--run", &"one", &p],
+            &[&"--recording", &"--run", &"+1", &p],
+            &[&"--recording", &"--run", &"", &p],
+            &[&"--recording", &p, &"--run", &"1"],
+            &[&"--run", &"1", &p],
+        ];
+        for args in flagged {
+            let ran = summary(args);
+            assert_eq!(ran.code, 2, "{}", args.len());
+            assert!(ran.out.is_empty());
+            assert_eq!(ran.err, format!("{USAGE}\n"));
+        }
+    }
+
+    fn series_name(run: u32, seq: u32) -> String {
+        SeriesName {
+            run,
+            record_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            seq,
+        }
+        .to_string()
+    }
+
+    /// Run `run` in `dir`: `files` files of one period each, rolled between,
+    /// the last ended.
+    fn write_run(dir: &Path, run: u32, files: u32) {
+        let rec = recording();
+        let mut w = rec
+            .open(Vec::new(), 1_000_000, HostMicros(5_000_000))
+            .unwrap();
+        let block = |at: u64| Block {
+            mono_us: 1_000_000 + at * 1_000_000 / 16_000,
+            wall_us: HostMicros(5_000_000 + at * 1_000_000 / 16_000),
+            first_frame: at,
+            backlog_frames: 0,
+            pcm: vec![0; PERIOD * 4],
+            front_end_lost: false,
+        };
+        for seq in 0..files {
+            if seq > 0 {
+                let old = rec
+                    .roll(
+                        &mut w,
+                        Vec::new(),
+                        1_000_000,
+                        HostMicros(5_000_000),
+                        HostMicros(5_030_000),
+                        &series_name(run, seq - 1),
+                    )
+                    .unwrap();
+                fs::write(dir.join(series_name(run, seq - 1)), old).unwrap();
+            }
+            w.block(block(w.position())).unwrap();
+        }
+        let at = w.position();
+        w.event(
+            2_000_000,
+            Event::End(End {
+                reason: StreamEndReason::Stopped,
+                at_frame: at,
+                wall_us: HostMicros(6_000_000),
+                detail: "told to stop".to_owned(),
+            }),
+        )
+        .unwrap();
+        fs::write(dir.join(series_name(run, files - 1)), w.get_ref()).unwrap();
+    }
+
+    fn assert_whole_run_of_three(s: &serde_json::Value) {
+        assert_eq!(s["frames_recorded"], 3 * PERIOD);
+        assert_eq!(s["frames_delivered"], 3 * PERIOD);
+        let closed: Vec<&str> = s["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["closed"].as_str().unwrap())
+            .collect();
+        assert_eq!(closed, ["rolled", "rolled", "ended"]);
+        assert_eq!(s["tail"]["end"], "ended");
+        assert_eq!(s["missing"]["prefix"], serde_json::Value::Null);
+        assert_eq!(s["end"]["reason"], "stopped");
+    }
+
+    #[test]
+    fn a_recording_is_summarised_from_its_directory_or_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_run(dir.path(), 1, 3);
+        let ran = summary(&[&"--recording", &dir.path()]);
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        assert!(ran.err.is_empty(), "{}", ran.err);
+        assert_whole_run_of_three(&json(&ran));
+
+        let files: Vec<PathBuf> = [2, 0, 1]
+            .iter()
+            .map(|s| dir.path().join(series_name(1, *s)))
+            .collect();
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"--recording"];
+        args.extend(files.iter().map(|f| f as &dyn AsRef<std::ffi::OsStr>));
+        let ran = summary(&args);
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        assert_whole_run_of_three(&json(&ran));
+
+        // One file through the flag is a recording of one file.
+        let ran = summary(&[&"--recording", &files[0]]);
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        let s = json(&ran);
+        assert_eq!(s["files"].as_array().unwrap().len(), 1);
+        assert_eq!(s["tail"]["end"], "ended");
+    }
+
+    #[test]
+    fn a_directory_of_several_runs_needs_run_and_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        write_run(dir.path(), 1, 3);
+        write_run(dir.path(), 2, 1);
+        let ran = summary(&[&"--recording", &dir.path()]);
+        assert_eq!(ran.code, 2);
+        assert!(ran.out.is_empty());
+        assert!(ran.err.starts_with("frame_log_summary: "), "{}", ran.err);
+        assert!(ran.err.contains("run 1 record "), "{}", ran.err);
+        assert!(ran.err.contains("3 files, seq 0 to 2"), "{}", ran.err);
+        assert!(ran.err.contains("run 2 record "), "{}", ran.err);
+
+        let ran = summary(&[&"--recording", &"--run", &"1", &dir.path()]);
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        assert_whole_run_of_three(&json(&ran));
+
+        let ran = summary(&[&"--recording", &"--run", &"5", &dir.path()]);
+        assert_eq!(ran.code, 2);
+        assert!(ran.err.contains("no run 5"), "{}", ran.err);
+    }
+
+    #[test]
+    fn a_recording_whose_file_will_not_open_exits_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join(series_name(1, 0));
+        let ran = summary(&[&"--recording", &missing]);
+        assert_eq!(ran.code, 1);
+        assert!(ran.out.is_empty());
+        assert!(ran.err.contains(&series_name(1, 0)), "{}", ran.err);
     }
 }

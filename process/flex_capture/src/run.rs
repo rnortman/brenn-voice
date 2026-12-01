@@ -402,6 +402,8 @@ fn turned<W: Write>(
             read_at,
             ..
         } => {
+            // TODO(front-end-end-not-stated-in-the-recording): a relay that
+            // has ended is recorded as a block taken.
             let front_end_lost =
                 relay.is_some_and(|relay| relay.block(block) == block_relay::Offered::NotTaken);
             let offered = recorder.block(
@@ -448,7 +450,7 @@ fn failed<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{Args, FrontArgs, RecordArgs};
+    use crate::cli::{Args, FrontFlags, RecordArgs};
     use crate::scripted::{BEAMS_KEY, CANCELLED_KEY, FRONT_ROLES, SharedBuf};
     use crate::scripted::{
         BOOT_ID, CLOCK_ID, EPOCH_ID, FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, STREAM_KEY,
@@ -456,6 +458,7 @@ mod tests {
         loaded, mem_record, no_front, overrun, recording_for, recording_read_as,
     };
     use crate::scripted::{COMMIT, MEM_DIR, POD_ID, unreached};
+    use aec_beams_front_end::FrontArgs;
     use std::sync::mpsc;
 
     use audio_input::{ChannelRole, SampleFormat};
@@ -1158,6 +1161,9 @@ mod tests {
     fn the_front_end_runs_on_a_real_pcm_s_blocks_into_its_lines_file() {
         let dir = tempfile::tempdir().unwrap();
         let lines_out = dir.path().join("front.jsonl");
+        // `null` delivers without pacing: a queue longer than the run holds
+        // every block, so none is not taken.
+        let queue_blocks = 2000;
         let front_args = FrontArgs {
             cancelled_stream_key: CANCELLED_KEY,
             beams_stream_key: BEAMS_KEY,
@@ -1167,9 +1173,6 @@ mod tests {
             array_spacing_frames: 1.54,
             beam_angles_deg: vec![30.0, 150.0],
             retain_frames: 16_000,
-            // `null` delivers without pacing: a queue longer than the run
-            // holds every block, so none is not taken.
-            queue_blocks: 2000,
             lines: Detail::Summary,
             lines_out: lines_out.to_str().unwrap().to_owned(),
         };
@@ -1188,14 +1191,18 @@ mod tests {
                 clock_id: CLOCK_ID,
             },
             play: None,
-            front: Some(front_args.clone()),
+            front: Some(FrontFlags {
+                args: front_args.clone(),
+                queue_blocks,
+            }),
         };
         let built = crate::front::build(&args, &front_args).expect("the front end builds");
-        let file = crate::open_front_lines(&lines_out).expect("the lines file opens");
+        let file =
+            front_end_lines::open_lines_out(&front_args.lines_out).expect("the lines file opens");
         let front = Front::new(
             built,
             brenn_stage::EpochId(EPOCH_ID),
-            16_000 * LEVEL_INTERVAL_SECONDS,
+            queue_blocks,
             Lines::new("flex_capture", file),
         );
         let stop = AtomicBool::new(false);

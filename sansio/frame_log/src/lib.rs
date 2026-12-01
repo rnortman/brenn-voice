@@ -9,7 +9,13 @@
 //!   both directions.
 //! - [`walk()`]: one pass over a log's frames, checked against the stream's
 //!   rules, ending in a tail verdict.
+//! - [`series_walk()`]: one recording read across its files, in the order
+//!   their names give, every join checked against the headers and the
+//!   indices; [`Selection`] says which files are one recording and what is
+//!   missing.
 //! - [`summarize`]: what a log holds, from the walker.
+//! - [`summarize_series`]: what a recording holds, read across its files,
+//!   with each file read, what is missing and how the walk ended.
 //! - [`capture_stream`]: a capture's items framed and written as a log.
 //!
 //! TODO(frame-log-export-and-file-tools-not-ported): a log's audio exported
@@ -24,6 +30,12 @@ pub mod capture_stream;
 pub mod container;
 mod header;
 mod log;
+mod series_summary;
+#[cfg(test)]
+mod series_summary_tests;
+mod series_walk;
+#[cfg(test)]
+mod series_walk_tests;
 mod stamp;
 mod summary;
 #[cfg(test)]
@@ -40,9 +52,16 @@ pub use header::{
     is_build_commit,
 };
 pub use log::{FrameLogError, FrameLogReader, LogItem, write_header, write_record};
+pub use series_summary::{
+    BetweenSummary, FileSummary, MissingSummary, SeriesSummary, SeriesTailSummary, summarize_series,
+};
+pub use series_walk::{
+    Closed, FileRead, MissingBetween, MissingPrefix, Refusal, Run, SelectError, Selection,
+    SeriesEnd, SeriesReadError, SeriesTail, SeriesWalk, runs, series_walk,
+};
 pub use stamp::HostMicros;
 pub use summary::{
-    CaptureSummary, Cause, ClockPair, Discontinuity, EndSummary, FrontEndLoss, LateRun,
+    CaptureSummary, Cause, ClockPair, Discontinuity, EndSummary, Figures, FrontEndLoss, LateRun,
     OtherFrames, SegmentSummary, ShortBlock, Summary, SummaryError, TailSummary,
     WALL_STEP_THRESHOLD_US, WallStep, summarize,
 };

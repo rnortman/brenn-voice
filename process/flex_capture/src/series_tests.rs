@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use audio_input::{ChannelLevel, SampleFormat};
+use block_relay::Consumer;
 use capture_lines::CaptureLines;
 use capture_recorder::{Destination, RecordDir, STOP_BOUND, SeriesDir};
 use event_lines::Lines;
@@ -20,7 +21,8 @@ use frame_log::{Step, Summary, walk};
 use serde_json::Value;
 use wire_frames::wide::StreamEndReason;
 
-use crate::run::{self, open_record};
+use crate::front::Front;
+use crate::run::{self, Stream, open_record};
 use crate::scripted::{PERIOD, RECORD_ID, SIX, Scripted, Turn, act, late, read_state, scripted};
 
 /// The smallest file and a budget of two of them: a file closes a little
@@ -162,24 +164,31 @@ fn recordings(dir: &Path) -> Vec<(String, u64)> {
     found
 }
 
-/// A test's directory, watched, and the largest total of its recordings the
-/// script read.
-struct Bench {
+/// A test's directory, watched, the limits its series is opened under, and
+/// the largest total of its recordings the script read.
+pub(crate) struct Bench {
     tmp: tempfile::TempDir,
     seen: Arc<Seen>,
     peak: Arc<AtomicU64>,
+    limits: Limits,
 }
 
 impl Bench {
     fn new() -> Self {
+        Bench::with_limits(limits())
+    }
+
+    /// A bench whose series is opened under `limits`.
+    pub(crate) fn with_limits(limits: Limits) -> Self {
         Bench {
             tmp: tempfile::tempdir().unwrap(),
             seen: Arc::default(),
             peak: Arc::default(),
+            limits,
         }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.tmp.path()
     }
 
@@ -202,9 +211,21 @@ impl Bench {
         stop: &'static AtomicBool,
         stop_after_roll: bool,
     ) -> impl Iterator<Item = Turn> + use<> {
+        self.paced_from(0, n, stop, stop_after_roll)
+    }
+
+    /// [`Self::paced`], for the `n` blocks that follow `before` blocks
+    /// already delivered.
+    pub(crate) fn paced_from(
+        &self,
+        before: u64,
+        n: u64,
+        stop: &'static AtomicBool,
+        stop_after_roll: bool,
+    ) -> impl Iterator<Item = Turn> + use<> {
         let (seen, peak, dir) = (self.seen.clone(), self.peak.clone(), self.path().to_owned());
-        let limits = limits();
-        (1..=n).flat_map(move |delivered| {
+        let limits = self.limits;
+        (before + 1..=before + n).flat_map(move |delivered| {
             let (seen, peak, dir) = (seen.clone(), peak.clone(), dir.clone());
             [
                 late(0),
@@ -232,16 +253,26 @@ impl Bench {
 /// The series opened in `watched` for `stream` and the stream run into it:
 /// the exit status and the lines, those written while opening included.
 fn record(stream: &mut Scripted<'_>, stop: &AtomicBool, bench: &Bench) -> (u8, Vec<Value>) {
+    record_behind(stream, stop, bench, crate::scripted::no_front())
+}
+
+/// [`record`], with `front` behind the capture when given.
+pub(crate) fn record_behind<K: Consumer>(
+    stream: &mut Scripted<'_>,
+    stop: &AtomicBool,
+    bench: &Bench,
+    front: Option<Front<K>>,
+) -> (u8, Vec<Value>) {
     let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
     let status = match open_record(
         bench.watched(),
-        limits(),
+        bench.limits,
         stream.recording(),
         STOP_BOUND,
         &mut lines,
     ) {
         Ok(record) => {
-            let mut levels = vec![ChannelLevel::default(); SIX.len()];
+            let mut levels = vec![ChannelLevel::default(); stream.spec().roles().len()];
             let no_play: Option<&mut crate::play::Plays<'_, crate::scripted::FakeOut>> = None;
             run::run(
                 stream,
@@ -250,7 +281,7 @@ fn record(stream: &mut Scripted<'_>, stop: &AtomicBool, bench: &Bench) -> (u8, V
                 &mut lines,
                 record,
                 no_play,
-                crate::scripted::no_front(),
+                front,
             )
         }
         Err(status) => status,
@@ -343,7 +374,7 @@ fn span(s: &Summary) -> (u64, u64) {
 }
 
 /// A stop flag for a script's steps, which outlive the test's frame.
-fn stop_flag() -> &'static AtomicBool {
+pub(crate) fn stop_flag() -> &'static AtomicBool {
     Box::leak(Box::new(AtomicBool::new(false)))
 }
 

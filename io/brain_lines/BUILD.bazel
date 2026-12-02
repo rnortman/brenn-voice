@@ -1,0 +1,43 @@
+"""Brain lines: what the brain link says, as event lines.
+
+An I/O library: it writes the lines on the caller's writer, in the envelope
+of //io/event_lines. It owns the one translation from the link's Said to a
+line, and names no attachment and no transport.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "brain_lines",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "brain_lines_test",
+    size = "small",
+    crate = ":brain_lines",
+    deps = [
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":brain_lines",
+        ":brain_lines_test",
+    ],
+)

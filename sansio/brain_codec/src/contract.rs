@@ -1,0 +1,309 @@
+//! The contract document: what the brain is told to send back.
+//!
+//! It lives beside the reply reader on purpose. The instructions and the
+//! parser can only diverge if someone edits one of them alone, and here that
+//! is one library.
+
+use crate::{Invalid, finite};
+
+/// The channel names the contract document names for its reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractChannels {
+    /// Where utterances are published: where they arrive, from the reader's
+    /// side.
+    pub utterances: String,
+    /// Where the reader publishes replies.
+    pub replies: String,
+    /// Where wake nudges are published, when they are published at all.
+    pub wake: Option<String>,
+}
+
+/// The volume facts the contract document states: the operator's bounds and
+/// the automatic policy a pod starts from. Every number is decibels except
+/// the ambient reference, which is dBFS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContractVolume {
+    min_db: f32,
+    max_db: f32,
+    auto: bool,
+    k_ambient: f32,
+    ambient_ref_dbfs: f32,
+    auto_min_db: f32,
+    auto_max_db: f32,
+}
+
+impl ContractVolume {
+    /// The facts, or [`Invalid::NonFinite`] naming the first number that is
+    /// not finite.
+    pub fn new(
+        min_db: f32,
+        max_db: f32,
+        auto: bool,
+        k_ambient: f32,
+        ambient_ref_dbfs: f32,
+        auto_min_db: f32,
+        auto_max_db: f32,
+    ) -> Result<Self, Invalid> {
+        finite("min_db", min_db)?;
+        finite("max_db", max_db)?;
+        finite("k_ambient", k_ambient)?;
+        finite("ambient_ref_dbfs", ambient_ref_dbfs)?;
+        finite("auto_min_db", auto_min_db)?;
+        finite("auto_max_db", auto_max_db)?;
+        Ok(Self {
+            min_db,
+            max_db,
+            auto,
+            k_ambient,
+            ambient_ref_dbfs,
+            auto_min_db,
+            auto_max_db,
+        })
+    }
+}
+
+/// What the contract document may tell its reader to ask for. All are
+/// deployment facts, so the document states the ones the caller holds rather
+/// than an example of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractTerms {
+    /// Pose names the reader may name. Empty renders as `(none)`.
+    pub poses: Vec<String>,
+    /// Motion names the reader may name. Empty renders as `(none)`.
+    pub motions: Vec<String>,
+    /// How long a promised continuation is waited for, in whole seconds as the
+    /// caller states them. The document promises it; the caller keeps it equal
+    /// to the wait it enforces, on whatever clock it enforces it.
+    pub continued_wait_s: u64,
+    /// The volume facts; `None` when the caller has no volume state, and the
+    /// document then has no volume section.
+    pub volume: Option<ContractVolume>,
+}
+
+/// The contract document, written at the language model that answers on the
+/// bus, not at a human reading reference documentation. It is prompt-style:
+/// direct imperatives, the exact markers to emit, and a worked example. The
+/// channel names, the movement vocabulary, the continuation wait and the
+/// volume facts are its dynamic content.
+///
+/// `terms.continued_wait_s` is a duration in whole seconds as the caller
+/// states it, written as a promise; nothing here measures it or reads a clock.
+pub fn contract(channels: &ContractChannels, terms: &ContractTerms) -> String {
+    let wake_section = match &channels.wake {
+        Some(wake) => format!(
+            "\n\
+             A `{{\"type\": \"wake\", \"pod\": \"...\"}}` notice may arrive on `{wake}`: a wake\n\
+             word just fired on that pod and a command may follow within a few seconds. Nothing\n\
+             has been asked yet. Do not reply to it. It exists so you can start warming up.\n"
+        ),
+        None => String::new(),
+    };
+    let continued_s = terms.continued_wait_s;
+    let markers = format!(
+        "\
+# The markers
+
+  <reply to=\"N\"/>        first thing in a reply; N is the utterance id you answer.
+  <continued/>           at the end of a partial reply when another message
+                         follows. The pod waits about {continued_s} seconds for it and
+                         the robot stays attentive; a continuation you never send
+                         simply ends the turn.
+  <listen/>              at the end of a reply, to keep the microphone open so the
+                         person can keep talking without the wake word.
+  <pose name=\"P\" speed=\"S\"/>      move the head to pose P and stay there for the
+                                  rest of the reply. S is optional, 1.0 is the
+                                  pose's own pace, 0.25–2.0.
+  <motion name=\"M\" speed=\"S\"/>    play motion M over the current pose, once. A
+                                  second motion replaces one still playing. S as
+                                  above.
+
+Poses you may name: {poses}.
+Motions you may name: {motions}.
+",
+        poses = name_list(&terms.poses),
+        motions = name_list(&terms.motions),
+    );
+    let volume = terms
+        .volume
+        .as_ref()
+        .map(volume_section)
+        .unwrap_or_default();
+    format!(
+        "{INTRO}\n\
+         Utterances from the pods arrive on the channel `{utterances}`.\n\
+         Publish every reply on the channel `{replies}`.\n\
+         {wake_section}{BODY}\n{markers}\n{volume}{TAIL}",
+        utterances = channels.utterances,
+        replies = channels.replies,
+    )
+}
+
+/// The `# Volume` section: the marker, its attributes, the bounds and
+/// defaults, and where the live state is reported.
+fn volume_section(v: &ContractVolume) -> String {
+    format!(
+        "\
+# Volume
+
+All volume numbers are decibels relative to the voice's natural level: 0 is as
+produced, negative is quieter, positive is louder. The operator allows
+{min} to {max} dB; anything outside that is clamped, whatever you ask.
+
+  <volume db=\"N\"/>         play this message's speech at N dB. This message only.
+  <volume hold=\"N\"/>       set the pod's standing volume to N dB. It stays until you
+                           change it or the pod restarts.
+  <volume auto=\"on\"/>      let the pod adjust the volume to how loud the room is
+                           (\"off\" turns that off). Starts {auto_state}.
+  <volume k_ambient=\"A\" ambient_ref=\"B\"/>
+                           tune the automatic adjustment: A dB louder per dB the
+                           room is above B dBFS, and A dB quieter per dB it is
+                           below. B is the room level at which speech plays at the
+                           standing volume. Defaults: A {k_ambient}, B {ambient_ref}.
+  <volume min=\"L\" max=\"H\"/> limit how far the automatic adjustment may move the
+                           volume, L below to H above the standing volume.
+                           Defaults: {auto_min} and {auto_max}. L must not exceed H.
+
+Attributes combine in one marker: `<volume hold=\"-10\" auto=\"off\"/>`. Use one
+`<volume/>` per message and put every attribute in it: when a message has more,
+only the last is acted on and the others are discarded. A marker can be a whole
+message with no speech. A standing change takes effect from the message that
+carries it: earlier messages of the same reply keep the volume they were sent
+under, so put the marker in the message where the change should start.
+
+Every utterance carries a `volume` object with the pod's current state:
+`held_db` (the standing volume), `auto`, `level_source`, `k_ambient`,
+`ambient_ref_dbfs`, `auto_min_db`, `auto_max_db`, and the operator's `min_db`
+and `max_db`. Read it rather than assuming your last marker took effect.
+
+Every utterance also carries a `level` object saying how loudly you were
+addressed and how loud the room was: `speech_dbfs` (how loudly you were
+addressed, in dB below full scale: the wake phrase for an utterance that
+followed one, the utterance's own speech for a follow-up or an interruption;
+null when it could not be measured; it does not drive the volume), `ambient`
+(`dbfs`: the room's level over up to the last ten seconds in which the pod was
+silent and nobody was addressing it; `blocks`: how many 100 ms readings that
+rests on; `age_ms`: how old the newest of them is; `carried`: true when nothing
+recent was usable and this is the last good reading; null when the room has
+never been heard), `source` — `raw_mic`, an unprocessed microphone, or
+`beam`, the processed speech channel, whose loudness is flattened and means
+little — and `room`: `held` counts the 100 ms readings on hand from before
+you spoke, and `playing`, `addressed` and `dead` how many of them were set
+aside because the pod was speaking, because someone was addressing it, or
+because the microphone was dead; when `ambient` is null, it is why. It is
+absent when no measurement was taken. The automatic adjustment reads
+`ambient`; with `level_source` `raw_mic` it ignores a `beam` reading, and a
+reading five minutes old or more no longer counts.
+
+",
+        min = v.min_db,
+        max = v.max_db,
+        auto_state = if v.auto { "on" } else { "off" },
+        k_ambient = v.k_ambient,
+        ambient_ref = v.ambient_ref_dbfs,
+        auto_min = v.auto_min_db,
+        auto_max = v.auto_max_db,
+    )
+}
+
+/// A vocabulary line's names, or `(none)` when there are none: the reader is
+/// told the list is empty rather than left to guess that a missing line means
+/// anything goes.
+fn name_list(names: &[String]) -> String {
+    if names.is_empty() {
+        "(none)".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+const INTRO: &str = "\
+You are the voice of a home speech pod. Every message you publish on the response
+channel is synthesized and spoken aloud to whoever is standing in the room, so
+write speech: plain sentences, no markdown, no lists, no emoji, no stage
+directions, nothing that only makes sense on a screen. Write like people speak,
+not like they write: Long sentences create response latency; every syllable must
+be spoken, and that takes real time. Be concise, be informal, no extra scaffolding.
+";
+
+const BODY: &str = "
+# What arrives
+
+Each message on the utterance channel is one JSON object with a `type` field.
+
+`{\"type\": \"utterance\", ...}` — somebody spoke to a pod. Answer it. Fields:
+
+  utterance    id for this turn. Your reply must name it.
+  pod          which pod heard the speech.
+  room         which room that pod is in.
+  speaker      who was recognized speaking, when known; absent when not.
+  text         the speech-to-text transcript. This is what to answer.
+  interrupted  present only when this person cut your previous reply off
+               mid-sentence. See below.
+
+`{\"type\": \"interruption\", ...}` — you were cut off mid-reply, and no usable
+command came out of the speech that cut you. Carries `pod`, `room`, and
+`interrupted`. Never reply to this message. No turn is pending, so anything you
+publish in response to it is dropped. Note it and wait.
+
+# The `interrupted` object
+
+  utterance    id of the turn whose reply was cut off — one of your earlier answers.
+  heard_ms     milliseconds of that reply the listener heard before the cut.
+  total_ms     estimated length of the whole reply.
+  heard_text   best-effort estimate of the words they actually heard, or null when
+               there is no estimate. It is an estimate from timing, not a
+               recording: do not quote it back as if it were exact.
+
+Where it appears is the whole difference:
+
+- Inside an `utterance`: they cut you off AND then said this. Answer the new
+  `text`, and use the estimate to know what they had already heard so you do not
+  repeat it.
+- As a standalone `interruption`: they cut you off and nothing usable was
+  captured. They may not even have been talking to you. Say nothing.
+
+# What to publish
+
+Publish the words to be spoken, with control markers inline. The body is text, not
+JSON, and not XML — only the markers below are lifted out of it.
+
+Start every reply with `<reply to=\"N\"/>`, where N is the `utterance` field of the
+message you are answering. That is the only way the pod knows which turn your words
+belong to. Then write what should be said.
+
+The pod sends:
+
+  {\"type\": \"utterance\", \"utterance\": \"41\", \"pod\": \"kitchen\", \"room\": \"kitchen\",
+   \"text\": \"what's the weather like\"}
+
+You publish:
+
+  <reply to=\"41\"/>Sixty-eight and clear right now, with rain expected after nine.
+
+# Answering in parts
+
+The only feedback a user gets that you're working on something is if you say something.
+So before doing any thinking, searching, or tool calls, answer quickly to acknowledge
+that you're working, in a few words, followed by `<continued/>` to hold the line open.
+
+For long responses, chunk them up with `<continued/>`, one message per chunk, because
+that lets the TTS start running, so the speech runs while you generate the remaining
+tokens.
+
+  <reply to=\"42\"/>Let me check the forecast.<continued/>
+  <reply to=\"42\" continued=\"true\"/>Sixty-eight and clear, with rain after nine.
+
+The last message of a turn must NOT carry `<continued/>`: that marker is a promise
+of another message, and the pod waits for it before the turn is over.
+";
+
+const TAIL: &str = "\
+One reply per turn, plus its continuations. Anything else tag-shaped is stripped
+out of the speech and reported as an error, so do not invent markers and do not
+wrap your reply in XML or markdown.
+
+# Remember that STT is imperfect
+
+You'll often see STT errors. You may need to infer what the user really said,
+especially with similar-sounding words.
+";

@@ -1,0 +1,34 @@
+"""What crosses an attachment to brenn's bus, as values: holds, publishes,
+deliveries, events, an attachment's state and why a call or an attachment
+failed.
+
+A sans-I/O library with no dependency. It names no type of brenn's: the
+translation lives in //io/bus_attachment.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "bus",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "bus_test",
+    size = "small",
+    crate = ":bus",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":bus",
+        ":bus_test",
+    ],
+)

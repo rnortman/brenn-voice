@@ -1,0 +1,128 @@
+//! The bodies exchanged with a brain over brenn's bus, as values.
+//!
+//! The two directions are deliberately asymmetric. **Outbound** bodies are
+//! composed by code, so they are strict JSON built from serde structs:
+//! [`Utterance`], [`Wake`] and [`Interruption`], and the [`contract`] document
+//! that tells the brain what to send back. **Inbound** bodies are composed by
+//! a language model with no harness code stamping envelopes, so strict parsing
+//! would fail routinely: a reply body is the speech itself, with control
+//! information in tag-shaped islands that [`read_reply`] lifts out and
+//! everything else passed through verbatim.
+//!
+//! No I/O, no transport and no turn: which turn is pending, whether a reply
+//! answers it and what is done with its marks are the caller's. Names such as
+//! a pod, a room, a speaker or a cue are text the caller supplies or the brain
+//! sends; the codec gives them no meaning.
+//!
+//! Clocks: no value here is on a frame clock or carries a frame index.
+//! [`Interrupted::heard_ms`], [`Interrupted::total_ms`] and [`Ambient::age_ms`]
+//! are durations in milliseconds as their caller states them; a caller that
+//! derives one from frames states the stream and its nominal rate where it
+//! does so. [`ContractTerms::continued_wait_s`] is a duration in whole seconds
+//! as its caller states it, written into the document as a promise; the codec
+//! measures nothing against it and reads no clock. [`Placed::at`] is a byte
+//! offset into text.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::Serialize;
+
+mod contract;
+mod outbound;
+mod reply;
+
+pub use contract::{ContractChannels, ContractTerms, ContractVolume, contract};
+pub use outbound::{
+    Ambient, Interrupted, Interruption, Level, LevelAdmission, LevelSource, RoomSurvey, Utterance,
+    VolumeState, Wake, heard_prefix,
+};
+pub use reply::{Answers, Cue, CueKind, Mark, Placed, Reply, VolumeMark, read_reply};
+
+#[cfg(test)]
+mod tests;
+
+/// The longest token a [`TurnRef`] holds, in bytes.
+pub const MAX_TURN_REF_BYTES: usize = 32;
+
+/// The name of a turn on the wire: 1 to [`MAX_TURN_REF_BYTES`] bytes of ASCII
+/// letters, digits, `.`, `_` and `-`. Two tokens name the same turn when their
+/// bytes are equal, so `041` does not name `41`. A decimal number is a valid
+/// token. What a turn's identity is, and how a token is minted, are the
+/// caller's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TurnRef(String);
+
+impl TurnRef {
+    /// The token, or [`Invalid::Turn`] when it is empty, too long, or holds a
+    /// byte outside the token's alphabet.
+    pub fn new(token: &str) -> Result<Self, Invalid> {
+        let shaped = !token.is_empty()
+            && token.len() <= MAX_TURN_REF_BYTES
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if shaped {
+            Ok(Self(token.to_owned()))
+        } else {
+            Err(Invalid::Turn {
+                token: token.to_owned(),
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for TurnRef {
+    type Err = Invalid;
+
+    fn from_str(token: &str) -> Result<Self, Invalid> {
+        Self::new(token)
+    }
+}
+
+impl fmt::Display for TurnRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a value was refused at construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Invalid {
+    /// A turn token outside the shape [`TurnRef`] states.
+    Turn { token: String },
+    /// An utterance whose text is empty after trimming.
+    EmptyText,
+    /// A number that is not finite, named by its field.
+    NonFinite { field: &'static str },
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Invalid::Turn { token } => write!(
+                f,
+                "turn token {token:?} is not 1 to {MAX_TURN_REF_BYTES} bytes of ASCII letters, \
+                 digits, '.', '_' and '-'"
+            ),
+            Invalid::EmptyText => f.write_str("utterance text is empty"),
+            Invalid::NonFinite { field } => write!(f, "{field} is not a finite number"),
+        }
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+/// `Ok` when `value` is finite, else [`Invalid::NonFinite`] naming `field`.
+fn finite(field: &'static str, value: f32) -> Result<(), Invalid> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(Invalid::NonFinite { field })
+    }
+}

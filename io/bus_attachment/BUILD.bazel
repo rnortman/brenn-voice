@@ -1,0 +1,62 @@
+"""An attachment to brenn's bus as a remote: subscribe, publish, and the
+deliveries and the attachment's state handed over as //sansio/bus values.
+
+An I/O library over brenn's blocking client, @brenn//attach/blocking. It
+links that client's TLS stack, rustls with the aws-lc-rs provider, built from
+source by the C toolchain; no OpenSSL. It loads no run-time library.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "bus_attachment",
+    srcs = [
+        "src/lib.rs",
+        "src/translate.rs",
+        "src/translate/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/secret_file",
+        "//sansio/bus",
+        "@brenn//attach/blocking",
+        "@brenn//attach/proto",
+    ],
+)
+
+rust_test(
+    name = "bus_attachment_test",
+    size = "small",
+    crate = ":bus_attachment",
+    deps = [
+        "@brenn//attach/client",
+        "@brenn//brenn-envelope",
+    ],
+)
+
+# Each test speaks to a bus server it binds on the loopback address, or to a
+# loopback port nothing listens on.
+rust_test(
+    name = "attachment_test",
+    size = "small",
+    srcs = ["tests/attachment.rs"],
+    edition = "2024",
+    deps = [
+        ":bus_attachment",
+        "//io/secret_file",
+        "//sansio/bus",
+        "//tools/loopback_bus",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":attachment_test",
+        ":bus_attachment",
+        ":bus_attachment_test",
+    ],
+)

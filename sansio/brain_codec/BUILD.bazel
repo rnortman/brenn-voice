@@ -1,0 +1,42 @@
+"""The bodies exchanged with a brain over brenn's bus, as values: the outbound
+utterance, wake and interruption, the contract document that tells the brain
+what to send back, and the reading of an inbound reply into speech and marks.
+
+A sans-I/O library: it builds and reads text its caller moves, and holds no
+turn. It allocates, and is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "brain_codec",
+    srcs = [
+        "src/contract.rs",
+        "src/lib.rs",
+        "src/outbound.rs",
+        "src/reply.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@brenn_voice_crates//:regex",
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "brain_codec_test",
+    size = "small",
+    crate = ":brain_codec",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":brain_codec",
+        ":brain_codec_test",
+    ],
+)

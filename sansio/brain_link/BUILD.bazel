@@ -1,0 +1,40 @@
+"""The brain link: which channels a route means, the subscriptions a process
+holds, the contract document's publish, and the turning of deliveries and call
+outcomes into what a turn ledger is told.
+
+A sans-I/O library: it asks its caller for every call and is handed every
+answer back. //io/brain_bus carries it over an attachment. It allocates, and
+is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "brain_link",
+    srcs = [
+        "src/lib.rs",
+        "src/routes.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/brain_codec",
+        "//sansio/bus",
+    ],
+)
+
+rust_test(
+    name = "brain_link_test",
+    size = "small",
+    crate = ":brain_link",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":brain_link",
+        ":brain_link_test",
+    ],
+)

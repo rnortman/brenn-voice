@@ -96,7 +96,10 @@ it is a step towards.
 ## Boundaries
 
 - Depends on: brenn-acoustics, for algorithms and the stage protocol crate,
-  taken from a checkout beside this one by a local overlay; third-party crates through the one crate hub; ONNX Runtime's shared
+  taken from a checkout beside this one by a local overlay; brenn, for the
+  bus attach crates, taken from a checkout beside this one by a local
+  overlay, with `fltk` fetched by commit for module resolution only;
+  third-party crates through the one crate hub; ONNX Runtime's shared
   library, taken by checksum from its pinned Maven Central artifact.
 - Must not depend on: Clockwork; brenn-pod, which is legacy, read to port from
   and never a dependency; brenn-lab, brenn-pod-experiments, brenn-reachy; any
@@ -108,6 +111,9 @@ it is a step towards.
   `describe_supported`, `RecoveryBudget` and `PcmError`. Its capture path,
   `Capture` and what it returns, and its playback path, `Playback` and what it
   returns, name none. No other library exposes them.
+- brenn's types are part of no library's interface. `//io/bus_attachment`
+  and `//tools/loopback_bus` are the only packages that name a `@brenn//`
+  label.
 
 ## Porting
 
@@ -125,20 +131,24 @@ runs `cargo`.
 - Host prerequisites on linux x86_64: bazelisk (as `bazel`), git and make, on a
   base system that has `bash`, `grep`, `sed`, the coreutils, glibc 2.31 or
   newer and `libgcc_s`; and a brenn-acoustics checkout beside this one, as
-  `../brenn-acoustics`, at a commit that holds what this repository uses.
+  `../brenn-acoustics`, at a commit that holds what this repository uses;
+  and a brenn checkout beside this one, as `../brenn`, likewise.
   linux x86_64 is the only platform the gate is pinned for.
 - What the gate pins and what it takes from the machine. Pinned in
   `MODULE.bazel` and fetched by checksum: every toolchain, every tool the gate
   runs, every crate, and every native library a build or a test links or
   loads — the sysroot the links resolve against, ONNX Runtime, and for tests
-  the ALSA library and the C++ runtime. Taken from the machine: the base
-  system above and the brenn-acoustics checkout beside this one, and nothing
-  else; no sound card, no ALSA installation or
-  configuration, no C++ runtime. The pins are for linux x86_64, and that is a
-  property of the pins and not of any library's source. A library target
-  carries no run-time library of its own beyond what it pins for every
-  consumer (ONNX Runtime): a process built on these libraries loads its
-  machine's libasound and C++ runtime.
+  the ALSA library and the C++ runtime. brenn's crates come from brenn's own
+  crate hub, pinned by brenn's lock files, and `fltk` is fetched by commit.
+  Taken from the machine: the base system above and the brenn-acoustics and
+  brenn checkouts beside this one, and nothing else; no sound card, no ALSA
+  installation or configuration, no C++ runtime. The pins are for linux
+  x86_64, and that is a property of the pins and not of any library's source.
+  A library target carries no run-time library of its own beyond what it pins
+  for every consumer (ONNX Runtime): a process built on these libraries loads
+  its machine's libasound and C++ runtime, and a process built on
+  `//io/bus_attachment` reads its machine's trust store unless it is handed
+  certificates.
 - Nothing in a build or test action may reach for a host-installed program,
   and a test's native libraries come through Bazel too. If a tool or library
   is genuinely impractical to bring in through Bazel, pick a different one,
@@ -203,11 +213,13 @@ runs `cargo`.
   recorded outside the tree. No target in the tree needs a device, and none is
   tagged to be skipped.
 - For a dependant: rules_rust, the Rust toolchain, rules_cc, platforms, the
-  crate hub, ONNX Runtime, the tests' ALSA and C++ runtimes and brenn-acoustics
-  are ordinary dependencies and everything else is a dev dependency. A
-  dependant brings its own C toolchain, whose sysroot holds libasound if it
-  links `//io/alsa_pcm`, and states its own override for brenn-acoustics,
-  since an override of any kind takes effect only in the root module. It
+  crate hub, ONNX Runtime, the tests' ALSA and C++ runtimes, brenn-acoustics
+  and brenn are ordinary dependencies and everything else is a dev
+  dependency. A dependant brings its own C toolchain, whose sysroot holds
+  libasound if it links `//io/alsa_pcm`. It states its own overrides for
+  brenn-acoustics and for brenn, and restates brenn's `git_override` for
+  `fltk`, which is in no registry, since an override of any kind takes effect
+  only in the root module; it does so whichever library it uses. It
   also chooses its own compilation mode: no library target carries an
   optimisation flag, and this repository's `.bazelrc` binds only a build
   whose root module is this one.

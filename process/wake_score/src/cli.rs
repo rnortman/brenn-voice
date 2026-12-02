@@ -34,6 +34,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut threshold = None;
     let mut gain_db = None;
     let mut words = args.iter();
+    // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): this loop and
+    // its refusal texts repeat flex_capture's scan of its flags.
     while let Some(flag) = words.next() {
         let flag = flag
             .to_str()

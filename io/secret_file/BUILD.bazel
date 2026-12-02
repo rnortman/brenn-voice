@@ -1,0 +1,33 @@
+"""A secret read from a file, and what such a file is allowed to look like.
+
+An I/O library for unix hosts: it stats and reads the file it is given.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "secret_file",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_voice_crates//:thiserror"],
+)
+
+rust_test(
+    name = "secret_file_test",
+    size = "small",
+    crate = ":secret_file",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":secret_file",
+        ":secret_file_test",
+    ],
+)

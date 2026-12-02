@@ -1,0 +1,43 @@
+"""A bus server on the loopback address for tests of a bus client: it speaks
+brenn's attach protocol through brenn's own codec, answers as it is scripted,
+and gives back what it read.
+
+Test-only: a test of a bus client speaks to a server it binds on the loopback
+address, and takes this one in place of a server of its own. Its interface
+names no type of brenn's.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "loopback_bus",
+    testonly = True,
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/bus",
+        "@brenn//attach/proto",
+        "@brenn//brenn-envelope",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tungstenite",
+    ],
+)
+
+rust_test(
+    name = "loopback_bus_test",
+    size = "small",
+    crate = ":loopback_bus",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":loopback_bus",
+        ":loopback_bus_test",
+    ],
+)

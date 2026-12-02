@@ -2,15 +2,18 @@
 
 What a library in this repository needs to build is an ordinary dependency:
 rules_rust and the Rust toolchain, rules_cc and platforms, brenn-acoustics,
-the crate hub `brenn_voice_crates`, ONNX Runtime, and the native libraries the
+brenn (the bus attach crates), the crate hub `brenn_voice_crates`, ONNX
+Runtime, and the native libraries the
 tests run on. Everything only the gate uses is a dev dependency: the LLVM C
 toolchain and its sysroot, the shell rules, buildifier, skylib's analysis
 test, gitleaks and the two gate tools' crate hubs. Every toolchain, tool and crate is pinned and fetched
 by checksum; AGENTS.md states what a build and its tests take from the machine.
 
 A module that depends on this one brings its own C toolchain, whose sysroot
-holds libasound if it links //io/alsa_pcm, and states its own override for
-brenn_acoustics: an override of any kind takes effect only in the root module.
+holds libasound if it links //io/alsa_pcm, states its own overrides for
+brenn_acoustics and for brenn, and restates brenn's git_override for fltk,
+which is in no registry: an override of any kind takes effect only in the root
+module. It does so whichever library it uses.
 """
 
 module(name = "brenn_voice")
@@ -33,6 +36,31 @@ bazel_dep(name = "brenn_acoustics")
 local_path_override(
     module_name = "brenn_acoustics",
     path = "../brenn-acoustics",
+)
+
+# --- brenn ----------------------------------------------------------------
+# brenn's bus attach crates, taken from a checkout beside this one. Their
+# third-party crates come from brenn's own hub, pinned by brenn's lock files.
+# A dependant of this module states its own override, whichever library it
+# uses: bzlmod has no dependency confined to some targets.
+# TODO(brenn-overlay-to-pin-before-release): a fresh clone of this repository
+# alone does not build; the overlay becomes a pin by commit on brenn's public
+# remote before the first release.
+bazel_dep(name = "brenn")
+local_path_override(
+    module_name = "brenn",
+    path = "../brenn",
+)
+
+# brenn's module graph does not resolve without fltk, which is in no registry,
+# and an override is read from the root module only. Held equal to the commit
+# and remote brenn's own MODULE.bazel pins; no target here has fltk in its
+# closure.
+bazel_dep(name = "fltk")
+git_override(
+    module_name = "fltk",
+    commit = "d3e46fd90e380c58e42c77126f83b6ff27cd4a1f",
+    remote = "https://github.com/rnortman/fltk.git",
 )
 
 # --- Rust toolchain -------------------------------------------------------
@@ -75,6 +103,13 @@ crate.spec(
     repositories = ["brenn_voice_crates"],
     version = "0.4",
 )
+
+# The marker scan of //sansio/brain_codec.
+crate.spec(
+    package = "regex",
+    repositories = ["brenn_voice_crates"],
+    version = "1",
+)
 crate.spec(
     features = ["derive"],
     package = "serde",
@@ -90,6 +125,14 @@ crate.spec(
     package = "tempfile",
     repositories = ["brenn_voice_crates"],
     version = "3",
+)
+
+# The websocket acceptor of //tools/loopback_bus. Default features only: the
+# handshake, and no TLS crate.
+crate.spec(
+    package = "tungstenite",
+    repositories = ["brenn_voice_crates"],
+    version = "0.29",
 )
 
 # The binding's defaults less download-binaries, tls-native and copy-dylibs,

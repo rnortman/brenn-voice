@@ -1,0 +1,47 @@
+"""Brain bus: the brain link carried over an attachment to brenn's bus.
+
+An I/O library: it reads the attachment's events into the link, makes each
+call the link asks for on a thread of its own, and hands the answers back.
+It names no type of brenn's.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "brain_bus",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/bus_attachment",
+        "//sansio/brain_link",
+        "//sansio/bus",
+    ],
+)
+
+# Each test speaks to a bus server it binds on the loopback address.
+rust_test(
+    name = "carrier_test",
+    size = "small",
+    srcs = ["tests/carrier.rs"],
+    edition = "2024",
+    deps = [
+        ":brain_bus",
+        "//io/bus_attachment",
+        "//io/secret_file",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//tools/loopback_bus",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":brain_bus",
+        ":carrier_test",
+    ],
+)

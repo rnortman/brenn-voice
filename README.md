@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Thirty-two libraries and four processes:
+Fifty-three libraries and five processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -180,6 +180,24 @@ Thirty-two libraries and four processes:
   a refusal ends the walk after everything valid before it. A recording's
   summary states each file and how it closed, `rolled` among them, what is
   missing, and a file's summary figures over the whole recording.
+- `//sansio/bus`, a sans-I/O library: what crosses an attachment to brenn's
+  bus, as values: a hold, a text publish and its urgency, a delivery and its
+  body, an attachment's facts and events, where an attachment stands and why
+  one ended, and why a call failed, with whether a failed publish may have
+  landed. It checks a channel name's shape, and names no type of brenn's.
+- `//sansio/brain_codec`, a sans-I/O library: the bodies exchanged with the
+  brain. It renders a wake, an utterance and an interruption as JSON, and
+  the contract document that tells the brain what to send back; it reads a
+  reply into speech and the marks lifted out of it (what turn it answers, a
+  continuation, a request to listen, cues, volume, and anything unknown),
+  never failing. A turn is named by a short token.
+- `//sansio/brain_link`, a sans-I/O library: the brain link's own knowledge
+  for a table of routes, each its channels: the replies channel it holds and
+  asks for again when it is not held, the contract document it publishes at
+  each attachment until one is accepted, where each outbound body goes and
+  at what urgency, and what each delivery and each call's outcome becomes.
+  It asks its caller for every subscribe and publish and says what happened;
+  it holds no decision about a turn.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -259,6 +277,20 @@ Thirty-two libraries and four processes:
   posts text to an OpenAI-compatible `/v1/audio/speech`, as speaches serves
   it, through `//io/http_post`, and reads the WAV reply as frames at the rate
   asked for.
+- `//io/secret_file`, an I/O library: a secret read from a file, trimmed and
+  never empty, refused if its mode lets other accounts read it (or, for a
+  read-only payload, write it); its debug form shows only its length.
+- `//io/bus_attachment`, an I/O library: an attachment to brenn's bus as a
+  remote, over brenn's blocking client, with TLS on rustls. It holds the
+  attachment up and reconnects, subscribes and unsubscribes, publishes text,
+  and hands over deliveries, every attachment and detachment, and where it
+  stands. It raises no operator alert: brenn's blocking client has no call
+  for one.
+- `//io/brain_bus`, an I/O library: the brain link carried over an
+  attachment. Each call the link asks for runs on a thread of its own, so a
+  slow answer holds up no read; its caller pumps it.
+- `//io/brain_lines`, an I/O library: what the brain link says, as event
+  lines.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
@@ -404,6 +436,12 @@ Thirty-two libraries and four processes:
   Runtime, with the wake flags or without: it starts only where
   `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
   installed.
+- `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
+  by hand, against a real server. `--attach-only` reports the attachment's
+  facts; `--say` runs the brain link for one route, sends a wake and an
+  utterance, and writes every line until a reply that is not continued;
+  `--publish` makes one text publish, standing in for a brain on a test
+  server. It opens no device.
 - `//process/aec_beams_pipeline`, glue as a library: the front end's first
   pipeline. It retains a capture stream's microphones and playback reference
   in rings, runs brenn-acoustics' echo canceller over them and fixed beams
@@ -505,8 +543,9 @@ brenn-acoustics' stage protocol crate.
 Bazel is the build. On linux x86_64, the one platform the build is pinned for,
 a fresh clone needs bazelisk (as `bazel`), git and make, on a base system with
 `bash`, `grep`, `sed`, the coreutils, glibc 2.31 or newer and `libgcc_s`,
-and a checkout of brenn-acoustics beside this one, as `../brenn-acoustics`,
-at a commit that holds what this repository uses:
+and checkouts of brenn-acoustics and of brenn beside this one, as
+`../brenn-acoustics` and `../brenn`, each at a commit that holds what this
+repository uses:
 
 ```sh
 make setup   # once per clone: wires the git hooks

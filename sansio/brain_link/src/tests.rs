@@ -1,0 +1,1565 @@
+use std::time::Duration;
+
+use brain_codec::{
+    Answers, ContractTerms, Interrupted, Interruption, Mark, TurnRef, Utterance, Wake,
+};
+use bus::{
+    Body, CallFailure, Delivery, End, Event, Facts, Gap, Hold, Publish, Refusal, Resume,
+    Subscribed, Urgency,
+};
+
+use super::*;
+
+const ROUTE: &str = "pod";
+const UTTERANCES: &str = "brenn:pod.utterances";
+const REPLIES: &str = "brenn:pod.replies";
+const WAKE: &str = "brenn:pod.wake";
+const HELP: &str = "brenn:pod.help";
+
+const OTHER: &str = "den";
+const OTHER_UTTERANCES: &str = "brenn:den.utterances";
+const OTHER_REPLIES: &str = "brenn:den.replies";
+
+fn channels(wake: bool, contract: bool) -> RouteChannels {
+    RouteChannels {
+        utterances: UTTERANCES.to_owned(),
+        replies: REPLIES.to_owned(),
+        wake: wake.then(|| WAKE.to_owned()),
+        contract: contract.then(|| HELP.to_owned()),
+    }
+}
+
+fn other_channels() -> RouteChannels {
+    RouteChannels {
+        utterances: OTHER_UTTERANCES.to_owned(),
+        replies: OTHER_REPLIES.to_owned(),
+        wake: None,
+        contract: None,
+    }
+}
+
+fn terms() -> ContractTerms {
+    ContractTerms {
+        poses: Vec::new(),
+        motions: Vec::new(),
+        continued_wait_s: 12,
+        volume: None,
+    }
+}
+
+fn facts() -> Facts {
+    Facts {
+        session: "s-1".to_owned(),
+        protocol: 6,
+        max_body_bytes: 65_536,
+        alert_granted: false,
+    }
+}
+
+fn s(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+fn turn(token: &str) -> TurnRef {
+    TurnRef::new(token).expect("a token")
+}
+
+fn utterance(token: &str) -> Utterance {
+    Utterance::new(turn(token), "pod", "kitchen", "what time is it").expect("an utterance")
+}
+
+fn wake() -> Wake {
+    Wake {
+        pod: "pod".to_owned(),
+    }
+}
+
+fn interruption() -> Interruption {
+    Interruption {
+        pod: "pod".to_owned(),
+        room: "kitchen".to_owned(),
+        interrupted: Interrupted {
+            turn: turn("7"),
+            heard_ms: 500,
+            total_ms: 2000,
+            heard_text: None,
+        },
+    }
+}
+
+fn delivery(channel: &str, body: Body, seq: u64, dropped: u64) -> Event {
+    Event::Delivery(Delivery {
+        channel: channel.to_owned(),
+        body,
+        message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+        sender: "system:harness".to_owned(),
+        published_unix_ms: 1_700_000_000_000,
+        seq,
+        dropped,
+    })
+}
+
+fn text(body: &str) -> Body {
+    Body::Text(body.to_owned())
+}
+
+fn replies_hold(channel: &str) -> Hold {
+    Hold {
+        channel: channel.to_owned(),
+        push_depth: 4,
+        retain_depth: 0,
+        resume: Resume::Cursorless,
+    }
+}
+
+/// A link with what it asked for and what it said since the last `take`.
+struct Run {
+    link: Link,
+    actions: Vec<Action>,
+    said: Vec<Said>,
+}
+
+impl Run {
+    fn new(routes: Vec<(&str, RouteChannels)>) -> Self {
+        let routes = Routes::new(
+            routes
+                .into_iter()
+                .map(|(name, channels)| (name.to_owned(), channels))
+                .collect(),
+        )
+        .expect("a valid table");
+        Self {
+            link: Link::new(routes, &terms()),
+            actions: Vec::new(),
+            said: Vec::new(),
+        }
+    }
+
+    fn one(channels: RouteChannels) -> Self {
+        Self::new(vec![(ROUTE, channels)])
+    }
+
+    fn event(&mut self, event: Event, now: Duration) {
+        let (actions, said) = (&mut self.actions, &mut self.said);
+        self.link
+            .event(&event, now, &mut |action| actions.push(action), &mut |s| {
+                said.push(s)
+            });
+    }
+
+    fn attach(&mut self, now: Duration) {
+        self.event(Event::Attached(facts()), now);
+    }
+
+    fn subscribed(
+        &mut self,
+        channel: &str,
+        answer: Result<Subscribed, CallFailure>,
+        now: Duration,
+    ) {
+        let (actions, said) = (&mut self.actions, &mut self.said);
+        self.link.subscribed(
+            channel,
+            answer,
+            now,
+            &mut |action| actions.push(action),
+            &mut |s| said.push(s),
+        );
+    }
+
+    fn published(&mut self, purpose: Purpose, outcome: Result<(), CallFailure>) {
+        self.try_published(purpose, outcome)
+            .expect("a purpose the link asked with");
+    }
+
+    fn try_published(
+        &mut self,
+        purpose: Purpose,
+        outcome: Result<(), CallFailure>,
+    ) -> Result<(), UnaskedPurpose> {
+        let (actions, said) = (&mut self.actions, &mut self.said);
+        self.link.published(
+            purpose,
+            outcome,
+            &mut |action| actions.push(action),
+            &mut |s| said.push(s),
+        )
+    }
+
+    fn time(&mut self, now: Duration) {
+        let actions = &mut self.actions;
+        self.link.time(now, &mut |action| actions.push(action));
+    }
+
+    fn send(&mut self, route: &str, body: Outbound<'_>) -> Result<(), UnknownRoute> {
+        let actions = &mut self.actions;
+        self.link
+            .send(route, body, &mut |action| actions.push(action))
+    }
+
+    fn take(&mut self) -> (Vec<Action>, Vec<Said>) {
+        (
+            std::mem::take(&mut self.actions),
+            std::mem::take(&mut self.said),
+        )
+    }
+
+    fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.actions)
+    }
+
+    fn take_said(&mut self) -> Vec<Said> {
+        std::mem::take(&mut self.said)
+    }
+
+    /// Attach and answer the replies hold open, with nothing else outstanding.
+    fn listening(channels: RouteChannels) -> Self {
+        let mut run = Self::one(channels);
+        run.attach(s(0));
+        run.subscribed(
+            REPLIES,
+            Ok(Subscribed::Open {
+                replay_count: 0,
+                gap: None,
+            }),
+            s(0),
+        );
+        run.take();
+        run
+    }
+}
+
+/// The one publish in `actions`, with its purpose.
+fn only_publish(actions: Vec<Action>) -> (Publish, Purpose) {
+    match <[Action; 1]>::try_from(actions) {
+        Ok([Action::Publish { publish, purpose }]) => (publish, purpose),
+        Ok(other) => panic!("expected one publish, got {other:?}"),
+        Err(actions) => panic!("expected one publish, got {actions:?}"),
+    }
+}
+
+fn failure_of(said: &[Said]) -> bool {
+    said.iter().any(|s| {
+        matches!(
+            s,
+            Said::NoticeFailed { .. } | Said::SendFailed { .. } | Said::ContractRefused { .. }
+        )
+    })
+}
+
+#[test]
+fn a_delivery_that_lost_messages_ahead_of_it_reports_the_gap() {
+    let mut run = Run::listening(channels(false, false));
+
+    run.event(
+        delivery(REPLIES, text("<reply to=\"7\"/>…and clear."), 5, 3),
+        s(1),
+    );
+    let said = run.take_said();
+    let [
+        Said::Reply {
+            route,
+            channel,
+            reply,
+            seq,
+            dropped,
+            ..
+        },
+    ] = said.as_slice()
+    else {
+        panic!("one reply is said: {said:?}");
+    };
+    assert_eq!(route, ROUTE);
+    assert_eq!(channel, REPLIES);
+    assert_eq!(*seq, 5);
+    assert_eq!(*dropped, 3);
+    assert_eq!(reply.answers(), Answers::Named(&turn("7")));
+    assert!(
+        !said.iter().any(|s| matches!(s, Said::Dropped { .. })),
+        "the message was accepted; only its gap is reported"
+    );
+}
+
+#[test]
+fn a_wake_nudge_is_published_on_the_wake_channel_at_low_urgency() {
+    let mut run = Run::listening(channels(true, false));
+
+    run.send(ROUTE, Outbound::Wake(&wake())).expect("a route");
+    let (publish, purpose) = only_publish(run.take_actions());
+    assert_eq!(publish.channel, WAKE);
+    assert_eq!(publish.urgency, Urgency::Low);
+    assert_eq!(publish.text, wake().render());
+
+    run.published(purpose, Ok(()));
+    assert!(
+        !failure_of(&run.take_said()),
+        "an accepted nudge is not a failure"
+    );
+}
+
+#[test]
+fn a_refused_wake_nudge_reports_the_wake_failure_line() {
+    let mut run = Run::listening(channels(true, false));
+
+    run.send(ROUTE, Outbound::Wake(&wake())).expect("a route");
+    let (publish, purpose) = only_publish(run.take_actions());
+    assert_eq!(publish.channel, WAKE);
+
+    run.published(purpose, Err(CallFailure::Refused(Refusal::Failed)));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NoticeFailed {
+            route: ROUTE.to_owned(),
+            channel: WAKE.to_owned(),
+            notice: Notice::Wake,
+            failure: CallFailure::Refused(Refusal::Failed),
+        }]
+    );
+    assert_eq!(
+        CallFailure::Refused(Refusal::Failed).to_string(),
+        "the peer accepted the frame but the publish failed"
+    );
+}
+
+#[test]
+fn a_wake_nudge_with_no_configured_channel_publishes_nothing() {
+    let mut run = Run::listening(channels(false, false));
+
+    run.send(ROUTE, Outbound::Wake(&wake())).expect("a route");
+    assert!(run.take_actions().is_empty(), "the nudge had nowhere to go");
+    run.send(ROUTE, Outbound::Interruption(&interruption()))
+        .expect("a route");
+    let (publish, _) = only_publish(run.take_actions());
+    assert_eq!(publish.text, interruption().render());
+    assert!(run.take_said().is_empty(), "nothing is said of the nudge");
+}
+
+#[test]
+fn an_interruption_notice_rides_the_publish_channel_at_high_urgency() {
+    let mut run = Run::listening(channels(false, false));
+
+    run.send(ROUTE, Outbound::Interruption(&interruption()))
+        .expect("a route");
+    let (publish, purpose) = only_publish(run.take_actions());
+    assert_eq!(publish.channel, UTTERANCES);
+    assert_eq!(publish.urgency, Urgency::High);
+
+    run.published(purpose, Err(CallFailure::Refused(Refusal::RateLimited)));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NoticeFailed {
+            route: ROUTE.to_owned(),
+            channel: UTTERANCES.to_owned(),
+            notice: Notice::Interruption,
+            failure: CallFailure::Refused(Refusal::RateLimited),
+        }]
+    );
+    assert_eq!(
+        CallFailure::Refused(Refusal::RateLimited).to_string(),
+        "the peer rate-limited the publish"
+    );
+}
+
+#[test]
+fn an_unavailable_response_channel_is_asked_for_again() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    let (actions, _) = run.take();
+    assert_eq!(actions, vec![Action::Subscribe(replies_hold(REPLIES))]);
+
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(0));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NotListening {
+            route: ROUTE.to_owned(),
+            channel: REPLIES.to_owned(),
+            retry_in: s(30),
+            failure: None,
+        }]
+    );
+
+    run.time(s(29));
+    assert!(
+        run.take_actions().is_empty(),
+        "the retry waits out its delay"
+    );
+    run.time(RESUBSCRIBE_AFTER);
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+    run.subscribed(
+        REPLIES,
+        Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+        s(30),
+    );
+    assert_eq!(
+        run.take_said(),
+        vec![Said::Listening {
+            route: ROUTE.to_owned(),
+            channel: REPLIES.to_owned(),
+            replay_count: 0,
+            gap: None,
+        }]
+    );
+}
+
+#[test]
+fn the_help_document_is_published_once_per_run() {
+    let mut run = Run::one(channels(false, true));
+    run.attach(s(0));
+
+    let actions = run.take_actions();
+    assert_eq!(actions.len(), 2, "the hold and the contract: {actions:?}");
+    assert!(actions.contains(&Action::Subscribe(replies_hold(REPLIES))));
+    let (publish, purpose) = only_publish(
+        actions
+            .into_iter()
+            .filter(|action| matches!(action, Action::Publish { .. }))
+            .collect(),
+    );
+    assert_eq!(publish.channel, HELP);
+    assert_eq!(publish.urgency, Urgency::Low);
+    assert!(
+        publish.text.contains(REPLIES) && publish.text.contains(UTTERANCES),
+        "the document names the channels it is about: {}",
+        publish.text
+    );
+
+    run.subscribed(
+        REPLIES,
+        Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+        s(0),
+    );
+    run.published(purpose, Ok(()));
+    let published = |said: &[Said]| {
+        said.iter()
+            .filter(|s| matches!(s, Said::ContractPublished { .. }))
+            .count()
+    };
+    assert_eq!(published(&run.take_said()), 1);
+
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    assert!(
+        run.take_actions().is_empty(),
+        "an accepted document is not published twice, and a held hold is re-sent upstream"
+    );
+    assert_eq!(published(&run.take_said()), 0);
+}
+
+#[test]
+fn a_refused_help_document_is_published_again_at_the_next_attachment() {
+    let mut run = Run::one(channels(false, true));
+    run.attach(s(0));
+    let purpose = Purpose::Contract {
+        route: ROUTE.to_owned(),
+    };
+    run.take();
+
+    run.published(
+        purpose.clone(),
+        Err(CallFailure::Refused(Refusal::RateLimited)),
+    );
+    let said = run.take_said();
+    assert_eq!(
+        said,
+        vec![Said::ContractRefused {
+            route: ROUTE.to_owned(),
+            channel: HELP.to_owned(),
+            failure: CallFailure::Refused(Refusal::RateLimited),
+        }]
+    );
+    assert_eq!(
+        CallFailure::Refused(Refusal::RateLimited).to_string(),
+        "the peer rate-limited the publish"
+    );
+
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    let (actions, _) = run.take();
+    let retried: Vec<_> = actions
+        .into_iter()
+        .filter(|action| matches!(action, Action::Publish { .. }))
+        .collect();
+    let (publish, again) = only_publish(retried);
+    assert_eq!(publish.channel, HELP, "the refusal is retried");
+    run.published(again, Ok(()));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::ContractPublished {
+            route: ROUTE.to_owned(),
+            channel: HELP.to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn no_help_channel_means_no_contract_publish() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    let (actions, said) = run.take();
+    assert_eq!(actions, vec![Action::Subscribe(replies_hold(REPLIES))]);
+    assert_eq!(said, vec![Said::Attached(facts())]);
+}
+
+#[test]
+fn two_refused_channels_keep_their_own_deadlines() {
+    let mut run = Run::new(vec![
+        (ROUTE, channels(false, false)),
+        (OTHER, other_channels()),
+    ]);
+    run.attach(s(0));
+    let (actions, _) = run.take();
+    assert_eq!(
+        actions,
+        vec![
+            Action::Subscribe(replies_hold(REPLIES)),
+            Action::Subscribe(replies_hold(OTHER_REPLIES)),
+        ],
+        "the link holds exactly the two replies channels"
+    );
+
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(0));
+    run.subscribed(OTHER_REPLIES, Ok(Subscribed::Unavailable), s(15));
+    let said = run.take_said();
+    assert!(
+        said.iter().all(|s| matches!(
+            s,
+            Said::NotListening { retry_in, .. } if *retry_in == RESUBSCRIBE_AFTER
+        )),
+        "{said:?}"
+    );
+
+    run.time(s(30));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+    run.subscribed(
+        REPLIES,
+        Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+        s(30),
+    );
+    run.time(s(44));
+    assert!(
+        run.take_actions().is_empty(),
+        "the second ask waits out its own delay"
+    );
+
+    run.time(s(45));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(OTHER_REPLIES))]
+    );
+}
+
+#[test]
+fn an_unheld_channel_refusal_schedules_no_re_ask() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.take();
+
+    run.subscribed("brenn:pod.invented", Ok(Subscribed::Unavailable), s(0));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::UnknownChannel {
+            channel: "brenn:pod.invented".to_owned(),
+        }]
+    );
+    run.time(s(3600));
+    assert!(
+        run.take_actions().is_empty(),
+        "nothing is owed for a channel this link never asked for"
+    );
+
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(3600));
+    run.time(s(3630));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))],
+        "the held channel still schedules its own"
+    );
+}
+
+#[test]
+fn a_detach_is_reported_with_what_the_loss_said() {
+    let mut run = Run::listening(channels(false, false));
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    assert_eq!(
+        run.take_said(),
+        vec![Said::Detached {
+            detail: "transport closed".to_owned(),
+        }]
+    );
+}
+
+fn refused(table: Vec<(&str, RouteChannels)>) -> InvalidRoutes {
+    Routes::new(
+        table
+            .into_iter()
+            .map(|(name, channels)| (name.to_owned(), channels))
+            .collect(),
+    )
+    .expect_err("an invalid table")
+}
+
+#[test]
+fn the_table_refuses_each_invalid_shape() {
+    assert_eq!(refused(vec![]), InvalidRoutes::NoRoute);
+    assert_eq!(
+        refused(vec![("", channels(false, false))]),
+        InvalidRoutes::EmptyName
+    );
+    assert_eq!(
+        refused(vec![
+            (ROUTE, channels(false, false)),
+            (ROUTE, other_channels())
+        ]),
+        InvalidRoutes::NamedTwice {
+            route: ROUTE.to_owned()
+        }
+    );
+
+    for (field, bad) in [
+        ("utterances", "pod.utterances"),
+        ("replies", "brenn:"),
+        ("wake", "local:pod.wake"),
+        ("contract", ":pod.help"),
+    ] {
+        let mut shaped = channels(true, true);
+        match field {
+            "utterances" => shaped.utterances = bad.to_owned(),
+            "replies" => shaped.replies = bad.to_owned(),
+            "wake" => shaped.wake = Some(bad.to_owned()),
+            _ => shaped.contract = Some(bad.to_owned()),
+        }
+        let error = refused(vec![(ROUTE, shaped)]);
+        let InvalidRoutes::Channel {
+            route,
+            field: named,
+            detail,
+        } = &error
+        else {
+            panic!("{field}: {error:?}");
+        };
+        assert_eq!(route, ROUTE);
+        assert_eq!(*named, field);
+        assert_eq!(Err(detail.clone()), bus::check_channel(bad));
+        let message = error.to_string();
+        assert!(
+            message.contains(ROUTE) && message.contains(field) && message.contains(bad),
+            "{message}"
+        );
+    }
+
+    let mut within = channels(true, false);
+    within.wake = Some(REPLIES.to_owned());
+    let error = refused(vec![(ROUTE, within)]);
+    assert_eq!(
+        error,
+        InvalidRoutes::ChannelTwice {
+            channel: REPLIES.to_owned(),
+            first_route: ROUTE.to_owned(),
+            first_field: "replies",
+            second_route: ROUTE.to_owned(),
+            second_field: "wake",
+        }
+    );
+    // The channel's name holds both the route's name and "replies", so each
+    // place is looked for after it.
+    let message = error.to_string();
+    let places = after(&message, REPLIES);
+    let (route, field, other_field) = (
+        places.find(&format!("{ROUTE:?}")),
+        places.find("replies"),
+        places.find("wake"),
+    );
+    assert!(
+        route.is_some() && field.is_some() && field < other_field,
+        "{message}"
+    );
+
+    let mut across = other_channels();
+    across.utterances = UTTERANCES.to_owned();
+    let error = refused(vec![(ROUTE, channels(false, false)), (OTHER, across)]);
+    assert_eq!(
+        error,
+        InvalidRoutes::ChannelTwice {
+            channel: UTTERANCES.to_owned(),
+            first_route: ROUTE.to_owned(),
+            first_field: "utterances",
+            second_route: OTHER.to_owned(),
+            second_field: "utterances",
+        }
+    );
+    let message = error.to_string();
+    let places = after(&message, UTTERANCES);
+    let (first, second) = (
+        places.find(&format!("{ROUTE:?}")),
+        places.find(&format!("{OTHER:?}")),
+    );
+    assert!(first.is_some() && first < second, "{message}");
+}
+
+/// What `message` says after its first `name`.
+fn after<'a>(message: &'a str, name: &str) -> &'a str {
+    let at = message
+        .find(name)
+        .unwrap_or_else(|| panic!("{message:?} does not name {name:?}"));
+    &message[at + name.len()..]
+}
+
+#[test]
+fn nothing_is_asked_before_the_first_attachment() {
+    let mut run = Run::one(channels(true, true));
+    run.time(s(3600));
+    assert!(run.take_actions().is_empty());
+}
+
+#[test]
+fn the_first_attachment_asks_for_every_routes_hold_with_the_stated_depths() {
+    let mut run = Run::new(vec![
+        (ROUTE, channels(false, false)),
+        (OTHER, other_channels()),
+    ]);
+    run.attach(s(0));
+    let actions = run.take_actions();
+    assert_eq!(
+        actions,
+        vec![
+            Action::Subscribe(Hold {
+                channel: REPLIES.to_owned(),
+                push_depth: 4,
+                retain_depth: 0,
+                resume: Resume::Cursorless,
+            }),
+            Action::Subscribe(Hold {
+                channel: OTHER_REPLIES.to_owned(),
+                push_depth: 4,
+                retain_depth: 0,
+                resume: Resume::Cursorless,
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_held_hold_is_not_asked_for_at_a_new_attachment_and_an_unanswered_one_not_twice() {
+    let mut run = Run::new(vec![
+        (ROUTE, channels(false, false)),
+        (OTHER, other_channels()),
+    ]);
+    run.attach(s(0));
+    run.take();
+    run.subscribed(
+        REPLIES,
+        Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+        s(0),
+    );
+
+    run.attach(s(1));
+    assert!(
+        run.take_actions().is_empty(),
+        "one hold is held and the other's ask is unanswered"
+    );
+    run.event(
+        Event::Resubscribed {
+            channel: REPLIES.to_owned(),
+            replay_count: 2,
+            gap: Some(Gap::BeyondRetained),
+        },
+        s(1),
+    );
+    assert!(run.take_said().contains(&Said::Listening {
+        route: ROUTE.to_owned(),
+        channel: REPLIES.to_owned(),
+        replay_count: 2,
+        gap: Some(Gap::BeyondRetained),
+    }));
+}
+
+#[test]
+fn an_unavailable_hold_is_asked_for_at_once_on_a_new_attachment() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(0));
+    run.take();
+
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(5),
+    );
+    run.attach(s(6));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+    run.time(s(30));
+    assert!(
+        run.take_actions().is_empty(),
+        "the ask made at the attachment replaces the timed one"
+    );
+}
+
+#[test]
+fn a_dropped_hold_is_asked_for_again_after_its_delay() {
+    let mut run = Run::listening(channels(false, false));
+    run.event(
+        Event::SubscriptionDropped {
+            channel: REPLIES.to_owned(),
+        },
+        s(10),
+    );
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NotListening {
+            route: ROUTE.to_owned(),
+            channel: REPLIES.to_owned(),
+            retry_in: RESUBSCRIBE_AFTER,
+            failure: None,
+        }]
+    );
+    run.time(s(39));
+    assert!(run.take_actions().is_empty());
+    run.time(s(40));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+}
+
+#[test]
+fn a_failed_subscribe_says_its_failure_and_is_asked_for_again() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.take();
+
+    run.subscribed(REPLIES, Err(CallFailure::TimedOut), s(10));
+    assert_eq!(
+        run.take(),
+        (
+            vec![],
+            vec![Said::NotListening {
+                route: ROUTE.to_owned(),
+                channel: REPLIES.to_owned(),
+                retry_in: RESUBSCRIBE_AFTER,
+                failure: Some(CallFailure::TimedOut),
+            }]
+        )
+    );
+    run.time(s(40));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+}
+
+#[test]
+fn a_subscribe_lost_across_a_reattachment_is_asked_for_at_once() {
+    let mut run = Run::one(channels(false, true));
+    run.attach(s(0));
+    run.take();
+
+    // The drop and the new attachment arrive before the answers to what was
+    // asked on the first one.
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    assert!(run.take_actions().is_empty(), "both asks are unanswered");
+
+    let lost = CallFailure::Lost {
+        detail: "transport closed".to_owned(),
+    };
+    run.subscribed(REPLIES, Err(lost.clone()), s(2));
+    run.published(
+        Purpose::Contract {
+            route: ROUTE.to_owned(),
+        },
+        Err(lost),
+    );
+    let (actions, said) = run.take();
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert_eq!(actions[0], Action::Subscribe(replies_hold(REPLIES)));
+    assert!(matches!(
+        &actions[1],
+        Action::Publish { publish, .. } if publish.channel == HELP
+    ));
+    assert!(
+        said.iter().any(|said| matches!(
+            said,
+            Said::NotListening { retry_in, failure: Some(_), .. } if retry_in.is_zero()
+        )),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn an_unavailable_answer_read_after_a_reattachment_is_asked_for_at_once() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.take();
+
+    // The answer to the ask made on the first attachment is read after the
+    // second attachment, which skipped its own ask while that one was
+    // unanswered.
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    assert!(run.take().0.is_empty(), "the ask is unanswered");
+
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(2));
+    assert_eq!(
+        run.take(),
+        (
+            vec![Action::Subscribe(replies_hold(REPLIES))],
+            vec![Said::NotListening {
+                route: ROUTE.to_owned(),
+                channel: REPLIES.to_owned(),
+                retry_in: Duration::ZERO,
+                failure: None,
+            }]
+        )
+    );
+    run.time(s(32));
+    assert!(
+        run.take_actions().is_empty(),
+        "the ask made at once is unanswered and no timed one is scheduled"
+    );
+}
+
+#[test]
+fn a_stale_answer_read_while_detached_asks_nothing_until_the_next_attachment() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.take();
+
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(3),
+    );
+    run.take();
+
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(4));
+    assert_eq!(
+        run.take(),
+        (
+            vec![],
+            vec![Said::NotListening {
+                route: ROUTE.to_owned(),
+                channel: REPLIES.to_owned(),
+                retry_in: RESUBSCRIBE_AFTER,
+                failure: None,
+            }]
+        )
+    );
+    run.attach(s(5));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+    run.time(s(34));
+    assert!(
+        run.take_actions().is_empty(),
+        "the ask made at the attachment replaces the timed one"
+    );
+}
+
+/// Attach, have the server open the hold, and drop and reattach before the
+/// open answer is handed back: the hold is outstanding on the first
+/// attachment and the link is on the second.
+fn opened_then_reattached() -> Run {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    run.take();
+    run
+}
+
+fn open() -> Result<Subscribed, CallFailure> {
+    Ok(Subscribed::Open {
+        replay_count: 0,
+        gap: None,
+    })
+}
+
+#[test]
+fn an_open_answer_read_after_its_hold_was_dropped_changes_nothing() {
+    let mut run = opened_then_reattached();
+    // Upstream re-sent the hold it held and the server refused it.
+    run.event(
+        Event::SubscriptionDropped {
+            channel: REPLIES.to_owned(),
+        },
+        s(3),
+    );
+    run.take();
+
+    run.subscribed(REPLIES, open(), s(4));
+    assert_eq!(run.take(), (vec![], vec![]), "the drop is the newer fact");
+    run.time(s(32));
+    assert!(run.take_actions().is_empty());
+    run.time(s(33));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+}
+
+#[test]
+fn a_hold_whose_retry_came_while_a_superseded_answer_was_outstanding_is_asked_for_with_it() {
+    let mut run = opened_then_reattached();
+    run.event(
+        Event::SubscriptionDropped {
+            channel: REPLIES.to_owned(),
+        },
+        s(3),
+    );
+    run.time(s(33));
+    assert!(
+        run.take_actions().is_empty(),
+        "an answer is outstanding, so the hold is not asked for twice"
+    );
+
+    run.take_said();
+    run.subscribed(REPLIES, open(), s(40));
+    assert_eq!(
+        run.take(),
+        (vec![Action::Subscribe(replies_hold(REPLIES))], vec![])
+    );
+}
+
+#[test]
+fn a_hold_whose_attachment_came_while_a_superseded_answer_was_outstanding_is_asked_for_with_it() {
+    let mut run = opened_then_reattached();
+    run.event(
+        Event::SubscriptionDropped {
+            channel: REPLIES.to_owned(),
+        },
+        s(3),
+    );
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(4),
+    );
+    run.attach(s(5));
+    assert!(run.take_actions().is_empty(), "an answer is outstanding");
+
+    run.take_said();
+    run.subscribed(REPLIES, open(), s(6));
+    assert_eq!(
+        run.take(),
+        (vec![Action::Subscribe(replies_hold(REPLIES))], vec![])
+    );
+}
+
+#[test]
+fn an_unavailable_answer_read_after_its_hold_was_resubscribed_changes_nothing() {
+    let mut run = opened_then_reattached();
+    run.event(
+        Event::Resubscribed {
+            channel: REPLIES.to_owned(),
+            replay_count: 0,
+            gap: None,
+        },
+        s(3),
+    );
+    run.take();
+
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(4));
+    assert_eq!(
+        run.take(),
+        (vec![], vec![]),
+        "the resubscribe is the newer fact"
+    );
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(5),
+    );
+    run.attach(s(6));
+    run.time(s(3600));
+    assert!(
+        run.take_actions().is_empty(),
+        "the hold is held, so upstream re-sends it"
+    );
+}
+
+#[test]
+fn the_contract_is_never_asked_for_twice_at_once() {
+    let mut run = Run::one(channels(false, true));
+    run.attach(s(0));
+    let first = run.take_actions();
+    assert_eq!(
+        first
+            .iter()
+            .filter(|action| matches!(action, Action::Publish { .. }))
+            .count(),
+        1
+    );
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    run.attach(s(3));
+    assert!(
+        !run.take_actions()
+            .iter()
+            .any(|action| matches!(action, Action::Publish { .. })),
+        "a publish is unanswered"
+    );
+}
+
+#[test]
+fn an_utterance_goes_to_its_channel_at_high_urgency_and_its_outcome_is_said() {
+    let mut run = Run::listening(channels(true, true));
+    let said_hello = utterance("t-1");
+
+    run.send(ROUTE, Outbound::Utterance(&said_hello))
+        .expect("a route");
+    let (publish, purpose) = only_publish(run.take_actions());
+    assert_eq!(
+        publish,
+        Publish {
+            channel: UTTERANCES.to_owned(),
+            text: said_hello.render(),
+            urgency: Urgency::High,
+        }
+    );
+    assert_eq!(
+        purpose,
+        Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn("t-1"),
+        }
+    );
+    run.published(purpose.clone(), Ok(()));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::Sent {
+            route: ROUTE.to_owned(),
+            turn: turn("t-1"),
+        }]
+    );
+
+    run.published(
+        purpose,
+        Err(CallFailure::Lost {
+            detail: "transport closed".to_owned(),
+        }),
+    );
+    let said = run.take_said();
+    let [
+        Said::SendFailed {
+            route,
+            channel,
+            turn: failed,
+            failure,
+        },
+    ] = said.as_slice()
+    else {
+        panic!("{said:?}");
+    };
+    assert_eq!((route.as_str(), channel.as_str()), (ROUTE, UTTERANCES));
+    assert_eq!(failed, &turn("t-1"));
+    assert!(failure.may_have_landed());
+    assert!(
+        run.take_actions().is_empty(),
+        "a failed utterance is not retried"
+    );
+}
+
+#[test]
+fn a_send_on_an_unknown_route_is_refused() {
+    let mut run = Run::listening(channels(true, false));
+    assert_eq!(
+        run.send("attic", Outbound::Wake(&wake())),
+        Err(UnknownRoute {
+            route: "attic".to_owned()
+        })
+    );
+    assert!(run.take_actions().is_empty());
+}
+
+#[test]
+fn a_non_text_delivery_and_one_on_an_unknown_channel_are_dropped_with_their_reasons() {
+    let mut run = Run::listening(channels(false, false));
+    run.event(
+        delivery(
+            REPLIES,
+            Body::Other {
+                content_type: Some("audio/ogg".to_owned()),
+                bytes: vec![1, 2, 3],
+            },
+            1,
+            0,
+        ),
+        s(1),
+    );
+    run.event(delivery(UTTERANCES, text("hello"), 2, 1), s(1));
+    let said = run.take_said();
+    assert_eq!(
+        said,
+        vec![
+            Said::Dropped {
+                channel: REPLIES.to_owned(),
+                message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                seq: 1,
+                dropped: 0,
+                reason: DropReason::NotText,
+            },
+            Said::Dropped {
+                channel: UTTERANCES.to_owned(),
+                message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                seq: 2,
+                dropped: 1,
+                reason: DropReason::UnexpectedChannel,
+            },
+        ]
+    );
+}
+
+#[test]
+fn answers_handed_back_out_of_order_are_each_read_for_their_own_purpose() {
+    let mut run = Run::listening(channels(true, true));
+    run.send(ROUTE, Outbound::Utterance(&utterance("a")))
+        .expect("a route");
+    run.send(ROUTE, Outbound::Wake(&wake())).expect("a route");
+    run.send(ROUTE, Outbound::Utterance(&utterance("b")))
+        .expect("a route");
+    let purposes: Vec<Purpose> = run
+        .take_actions()
+        .into_iter()
+        .map(|action| match action {
+            Action::Publish { purpose, .. } => purpose,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+
+    run.published(purposes[2].clone(), Ok(()));
+    run.published(
+        purposes[1].clone(),
+        Err(CallFailure::Refused(Refusal::Failed)),
+    );
+    run.published(purposes[0].clone(), Err(CallFailure::TimedOut));
+    let said = run.take_said();
+    assert_eq!(
+        said[0],
+        Said::Sent {
+            route: ROUTE.to_owned(),
+            turn: turn("b"),
+        }
+    );
+    assert!(matches!(
+        &said[1],
+        Said::NoticeFailed { notice: Notice::Wake, channel, .. } if channel == WAKE
+    ));
+    assert!(matches!(
+        &said[2],
+        Said::SendFailed { turn: failed, failure: CallFailure::TimedOut, .. } if *failed == turn("a")
+    ));
+    assert_eq!(said.len(), 3);
+}
+
+#[test]
+fn two_routes_keep_their_channels_apart() {
+    let mut run = Run::new(vec![
+        (ROUTE, channels(false, false)),
+        (OTHER, other_channels()),
+    ]);
+    run.attach(s(0));
+    run.take();
+
+    run.send(OTHER, Outbound::Utterance(&utterance("d")))
+        .expect("a route");
+    let (publish, _) = only_publish(run.take_actions());
+    assert_eq!(publish.channel, OTHER_UTTERANCES);
+
+    run.event(delivery(OTHER_REPLIES, text("<listen/>yes"), 1, 0), s(1));
+    run.event(delivery(REPLIES, text("no"), 1, 0), s(1));
+    let routes: Vec<(String, String)> = run
+        .take_said()
+        .into_iter()
+        .map(|said| match said {
+            Said::Reply { route, reply, .. } => (route, reply.speech),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        vec![
+            (OTHER.to_owned(), "yes".to_owned()),
+            (ROUTE.to_owned(), "no".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_reply_is_handed_on_whatever_turn_it_names() {
+    let mut run = Run::listening(channels(false, false));
+    run.event(delivery(REPLIES, text("just talking"), 1, 0), s(1));
+    run.event(
+        delivery(REPLIES, text("<reply to=\"other\"/>hi<continued/>"), 2, 0),
+        s(1),
+    );
+    let said = run.take_said();
+    let replies: Vec<&brain_codec::Reply> = said
+        .iter()
+        .map(|s| match s {
+            Said::Reply { reply, .. } => reply,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(replies[0].answers(), Answers::Unnamed);
+    assert_eq!(replies[1].answers(), Answers::Named(&turn("other")));
+    assert!(replies[1].continued());
+    assert!(
+        replies[1]
+            .marks
+            .iter()
+            .any(|placed| placed.mark == Mark::Continued)
+    );
+}
+
+#[test]
+fn an_end_is_said_and_stops_the_timed_asks() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(0));
+    run.take();
+
+    let mut said = Vec::new();
+    run.link
+        .ended(&End::Futile { attachments: 3 }, &mut |s| said.push(s));
+    assert_eq!(said, vec![Said::Ended(End::Futile { attachments: 3 })]);
+    run.time(s(60));
+    assert!(run.take_actions().is_empty());
+}
+
+/// Both outcomes a purpose is refused with, accepted and failed.
+fn outcomes() -> [Result<(), CallFailure>; 2] {
+    [
+        Ok(()),
+        Err(CallFailure::Lost {
+            detail: "transport closed".to_owned(),
+        }),
+    ]
+}
+
+/// A table of the route [`ROUTE`] with every channel and the route [`OTHER`]
+/// with no wake and no contract channel, attached, with the contract
+/// publish unanswered and both holds answered unavailable.
+fn attached_with_a_contract_outstanding() -> Run {
+    let mut run = Run::new(vec![
+        (ROUTE, channels(true, true)),
+        (OTHER, other_channels()),
+    ]);
+    run.attach(s(0));
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(0));
+    run.subscribed(OTHER_REPLIES, Ok(Subscribed::Unavailable), s(0));
+    run.take();
+    run
+}
+
+#[test]
+fn a_purpose_naming_a_route_the_table_lacks_is_refused() {
+    let purposes = [
+        Purpose::Utterance {
+            route: "nowhere".to_owned(),
+            turn: turn("1"),
+        },
+        Purpose::Interruption {
+            route: "nowhere".to_owned(),
+        },
+        Purpose::Wake {
+            route: "nowhere".to_owned(),
+        },
+        Purpose::Contract {
+            route: "nowhere".to_owned(),
+        },
+    ];
+    for purpose in purposes {
+        for outcome in outcomes() {
+            let mut run = attached_with_a_contract_outstanding();
+            assert_eq!(
+                run.try_published(purpose.clone(), outcome.clone()),
+                Err(UnaskedPurpose::Route {
+                    route: "nowhere".to_owned()
+                }),
+                "{purpose:?} with {outcome:?}"
+            );
+            assert_eq!(run.take(), (Vec::new(), Vec::new()), "{purpose:?}");
+        }
+    }
+}
+
+#[test]
+fn a_purpose_naming_a_channel_its_route_lacks_is_refused() {
+    let cases = [
+        (
+            Purpose::Wake {
+                route: OTHER.to_owned(),
+            },
+            "wake",
+        ),
+        (
+            Purpose::Contract {
+                route: OTHER.to_owned(),
+            },
+            "contract",
+        ),
+    ];
+    for (purpose, field) in cases {
+        for outcome in outcomes() {
+            let mut run = attached_with_a_contract_outstanding();
+            assert_eq!(
+                run.try_published(purpose.clone(), outcome.clone()),
+                Err(UnaskedPurpose::Channel {
+                    route: OTHER.to_owned(),
+                    field
+                }),
+                "{purpose:?} with {outcome:?}"
+            );
+            assert_eq!(run.take(), (Vec::new(), Vec::new()), "{purpose:?}");
+        }
+    }
+}
+
+#[test]
+fn after_a_refused_purpose_the_link_is_as_it_was() {
+    let mut refused = attached_with_a_contract_outstanding();
+    let mut untouched = attached_with_a_contract_outstanding();
+    let unasked = [
+        Purpose::Contract {
+            route: OTHER.to_owned(),
+        },
+        Purpose::Wake {
+            route: OTHER.to_owned(),
+        },
+        Purpose::Contract {
+            route: "nowhere".to_owned(),
+        },
+        Purpose::Utterance {
+            route: "nowhere".to_owned(),
+            turn: turn("1"),
+        },
+    ];
+    for purpose in unasked {
+        for outcome in outcomes() {
+            refused
+                .try_published(purpose.clone(), outcome)
+                .expect_err("an unasked purpose");
+        }
+    }
+
+    for run in [&mut refused, &mut untouched] {
+        run.event(
+            Event::Detached {
+                detail: "transport closed".to_owned(),
+            },
+            s(1),
+        );
+        run.attach(s(2));
+    }
+    let (actions, said) = refused.take();
+    assert_eq!((actions.clone(), said), untouched.take());
+    // The contract publish is still outstanding, so the attachment asks for
+    // the two holds and no second publish.
+    assert_eq!(
+        actions,
+        vec![
+            Action::Subscribe(replies_hold(REPLIES)),
+            Action::Subscribe(replies_hold(OTHER_REPLIES)),
+        ]
+    );
+
+    for run in [&mut refused, &mut untouched] {
+        run.published(
+            Purpose::Contract {
+                route: ROUTE.to_owned(),
+            },
+            Err(CallFailure::Lost {
+                detail: "transport closed".to_owned(),
+            }),
+        );
+    }
+    let (actions, said) = refused.take();
+    assert_eq!((actions.clone(), said), untouched.take());
+    let (publish, _) = only_publish(actions);
+    assert_eq!(publish.channel, HELP);
+}
+
+#[test]
+fn an_unasked_purposes_message_names_its_route_and_field() {
+    let route = UnaskedPurpose::Route {
+        route: "nowhere".to_owned(),
+    }
+    .to_string();
+    assert!(route.contains("\"nowhere\""), "{route}");
+
+    let channel = UnaskedPurpose::Channel {
+        route: OTHER.to_owned(),
+        field: "contract",
+    }
+    .to_string();
+    assert!(channel.contains("\"den\""), "{channel}");
+    assert!(channel.contains("contract"), "{channel}");
+}

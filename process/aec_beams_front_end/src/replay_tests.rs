@@ -35,6 +35,8 @@ fn args() -> FrontArgs {
         array_spacing_frames: 1.0,
         beam_angles_deg: vec![90.0],
         retain_frames: 1000,
+        reference_block_frames: 256,
+        reference_floor: 0.0,
         lines: Detail::Messages,
         lines_out: "replay.jsonl".to_owned(),
     }
@@ -451,6 +453,15 @@ fn a_rolled_recording_replays_as_the_same_items_in_one_file() {
     let rolled = run(&rolled_files);
     assert_eq!(reproducible(&rolled.front), reproducible(&whole.front));
     assert!(!reproducible(&whole.front).is_empty());
+    let references = of(&whole.front, "front_end_reference");
+    assert!(
+        references.iter().any(|r| r["active"] == true),
+        "{references:?}"
+    );
+    assert!(
+        references.iter().any(|r| r["active"] == false),
+        "{references:?}"
+    );
     assert_eq!(rolled.ended().blocks, whole.ended().blocks);
     assert_eq!(rolled.ended().end_frame, whole.ended().end_frame);
     assert!(rolled.ended().whole());

@@ -17,8 +17,12 @@ use wire_frames::wide::LossCause;
 use super::*;
 
 /// The front end's values, in [`FLAGS`]' order, but the lines file's.
-pub(crate) const FRONT: [&str; FLAGS.len() - 1] =
-    ["8", "9", "1", "0.99", "2", "1.0", "90", "1000", "messages"];
+pub(crate) const FRONT: [&str; FLAGS.len() - 1] = [
+    "8", "9", "1", "0.99", "2", "1.0", "90", "1000", "256", "0", "messages",
+];
+
+/// Where [`FRONT`] holds `--front-end-lines`' value.
+const LINES_AT: usize = FLAGS.len() - 2;
 
 pub(crate) type Files = Vec<(String, Vec<u8>)>;
 
@@ -95,7 +99,7 @@ fn replay_of(rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
 
 fn replay_at(detail: &str, rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
     let mut front = FRONT;
-    front[8] = detail;
+    front[LINES_AT] = detail;
     replay_given(&front, None, rest)
 }
 
@@ -171,6 +175,12 @@ fn a_recording_in_one_file_or_rolled_anywhere_replays_alike() {
     let expected = reproducible(whole.front());
     assert!(!of(&expected, "front_end_observation").is_empty());
     assert_eq!(of(&expected, "front_end_discontinuity").len(), 4);
+    let verdicts: Vec<&Value> = of(&expected, "front_end_reference")
+        .into_iter()
+        .map(|r| &r["active"])
+        .collect();
+    assert!(verdicts.contains(&&Value::Bool(true)), "{verdicts:?}");
+    assert!(verdicts.contains(&&Value::Bool(false)), "{verdicts:?}");
     let limits: Vec<Value> = whole
         .out_of("replay_limit")
         .into_iter()
@@ -356,6 +366,39 @@ fn after_a_missing_prefix_off_the_grid_the_spans_differ_until_the_first_loss() {
         disc_at(cut.front(), second_at),
         disc_at(whole.front(), second_at)
     );
+
+    // The reference's blocks: on the replay's grid from 960 until the
+    // first loss, none of them a span of the live run's; from the first
+    // loss on, each line the live run's whole, both verdicts among them.
+    let references = |lines: &[Value]| -> Vec<Value> {
+        of(lines, "front_end_reference")
+            .into_iter()
+            .map(without_ts)
+            .collect()
+    };
+    let span = |r: &Value| (r["start_frame"].clone(), r["end_frame"].clone());
+    let (whole_refs, cut_refs) = (references(whole.front()), references(cut.front()));
+    let before_loss: Vec<&Value> = cut_refs
+        .iter()
+        .filter(|r| r["end_frame"].as_u64().unwrap() <= gap_at)
+        .collect();
+    assert_eq!(before_loss[0]["start_frame"], 960);
+    assert!(
+        before_loss
+            .iter()
+            .all(|c| whole_refs.iter().all(|w| span(w) != span(c))),
+        "{cut_refs:?} {whole_refs:?}"
+    );
+    let from_loss = |refs: &[Value]| -> Vec<Value> {
+        refs.iter()
+            .filter(|r| r["start_frame"].as_u64().unwrap() >= gap_at)
+            .cloned()
+            .collect()
+    };
+    let live = from_loss(&whole_refs);
+    assert_eq!(from_loss(&cut_refs), live);
+    assert!(live.iter().any(|r| r["active"] == true), "{live:?}");
+    assert!(live.iter().any(|r| r["active"] == false), "{live:?}");
 }
 
 #[test]

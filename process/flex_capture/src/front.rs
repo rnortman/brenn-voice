@@ -112,7 +112,7 @@ impl<F: Write + Send + 'static> Consumer for Behind<F> {
 
 /// What the opening lines state of the front end started.
 enum Announcement {
-    Front(aec_beams_front_end::Announcement),
+    Front(Box<aec_beams_front_end::Announcement>),
     Wake(Box<wake_scoring_front_end::Announcement>),
 }
 
@@ -137,7 +137,10 @@ impl<F: Write> Front<Behind<F>> {
         let (consumer, announcement) = match built {
             Built::Front(built) => {
                 let (consumer, announcement) = built.start(epoch, lines);
-                (Behind::Front(consumer), Announcement::Front(announcement))
+                (
+                    Behind::Front(consumer),
+                    Announcement::Front(Box::new(announcement)),
+                )
             }
             Built::Wake(built) => {
                 let consumer = built.start(epoch, lines);

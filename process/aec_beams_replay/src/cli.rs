@@ -1,4 +1,4 @@
-//! The command line: the front end's ten flags, all required; the four wake
+//! The command line: the front end's flags, all required; the four wake
 //! flags, all or none; the four deciding flags, all or none and only with
 //! the wake flags; the three listening flags, all or none and only with the
 //! deciding flags; the two transcribing flags, all or none and only with the
@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use wake_scoring_front_end::{DecideArgs, ListenArgs, WakeArgs};
 
-    /// The ten flags and their values, in [`FLAGS`]' order.
+    /// The front end's flags and their values, in [`FLAGS`]' order.
     fn front() -> Vec<OsString> {
         let values = crate::tests::FRONT
             .iter()

@@ -6,6 +6,7 @@ mod signals;
 
 use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Ring, Rings, Said, Tap};
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use brenn_acoustics::activity::ActivityError;
 use brenn_acoustics::beam::BeamError;
 use brenn_acoustics::kalman_echo::{KalmanConfig, KalmanError};
 use brenn_stage::{ClockError, EpochId, FrameSource, MessageSink, Span, StreamKey, chunks};
@@ -138,6 +139,25 @@ fn run(scene: &Scene, roles: &[ChannelRole], retain: usize, steps: &[Step]) -> R
     run
 }
 
+/// What a run said, split into the reference's blocks and everything else,
+/// each in the order said: the pipeline states no order between the two, and
+/// how a block is cut into pieces interleaves them differently.
+fn by_kind(said: &[Said]) -> (Vec<Said>, Vec<Said>) {
+    said.iter()
+        .copied()
+        .partition(|s| matches!(s, Said::Reference(_)))
+}
+
+/// The reference's blocks a run said, as their epochs, spans and verdicts.
+fn references(said: &[Said]) -> Vec<(EpochId, Span, bool)> {
+    said.iter()
+        .filter_map(|s| match s {
+            Said::Reference(r) => Some((r.address.epoch, r.address.span, r.body.active)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The cancellation depth of microphone `mic`, in dB, over the observations
 /// whose block ends within `[from, to)`: mean square in over mean square
 /// out.
@@ -163,7 +183,8 @@ fn depth(said: &[Said], mic: usize, from: u64, to: u64) -> f64 {
 /// 12 s of 320-frame blocks; from the pipeline's own observations,
 /// every microphone's depth over the blocks ending in `[10 s, 12 s)` is at
 /// least 15 dB. Every observation's address is the captured key, the epoch
-/// stated and a 256-frame span.
+/// stated and a 256-frame span; so is every block of the reference's, each
+/// active over the scene's playing reference.
 #[test]
 fn a_the_canceller_converges_through_the_pipeline() {
     let frames = A_FRAMES;
@@ -173,7 +194,19 @@ fn a_the_canceller_converges_through_the_pipeline() {
         assert!(late >= 15.0, "mic {mic}: {late} dB over [10 s, 12 s)");
     }
     let mut count = 0;
+    let mut reference = 0;
     for s in &run.said {
+        if let Said::Reference(r) = s {
+            assert_eq!(r.address.stream, CAPTURED);
+            assert_eq!(r.address.epoch, EPOCH);
+            assert_eq!(
+                r.address.span,
+                Span::from_len(reference * 256, 256).unwrap()
+            );
+            assert!(r.body.active, "{r:?}");
+            reference += 1;
+            continue;
+        }
         let Said::Observation(o) = s else {
             panic!("a discontinuity in a run without one: {s:?}");
         };
@@ -184,6 +217,7 @@ fn a_the_canceller_converges_through_the_pipeline() {
         count += 1;
     }
     assert_eq!(count, MICS * frames / 256);
+    assert_eq!(reference as usize, frames / 256);
     // Every cancelled frame of every completed canceller block reached the
     // beams, but for the beams' lag.
     let beams_end = run.seen[3];
@@ -207,15 +241,15 @@ fn scene_a() -> (Scene, Run) {
 }
 
 /// the same input cut into blocks of 1, 77, 256, 320
-/// and 1000 frames gives the same cancelled frames, beam frames and
-/// observations.
+/// and 1000 frames gives the same cancelled frames, beam frames,
+/// observations and blocks of the reference's.
 #[test]
 fn b_any_cut_gives_the_same_frames_and_messages() {
     let (scene, reference) = scene_a();
     for len in [1, 77, 256, 320, 1000] {
         let cut = run(&scene, &FLEX_ROLES, RETAIN, &blocks(0, A_FRAMES, len));
         assert!(
-            cut.said == reference.said,
+            by_kind(&cut.said) == by_kind(&reference.said),
             "blocks of {len}: messages differ"
         );
         assert!(
@@ -271,7 +305,7 @@ fn b_a_retention_shorter_than_a_block_gives_the_same_frames_and_messages() {
             },
         );
         assert!(
-            said == reference.said,
+            by_kind(&said) == by_kind(&reference.said),
             "retention {retain}: messages differ"
         );
     }
@@ -338,7 +372,7 @@ fn c_a_break_tells_each_stage_and_keeps_what_it_learned() {
         .iter()
         .filter_map(|s| match s {
             Said::Discontinuity(d) => Some(*d),
-            Said::Observation(_) => None,
+            Said::Observation(_) | Said::Reference(_) => None,
         })
         .collect();
     assert_eq!(discontinuities.len(), 1);
@@ -350,6 +384,25 @@ fn c_a_break_tells_each_stage_and_keeps_what_it_learned() {
     assert_eq!(d.body.frames, None);
     assert_eq!(d.body.cancelled_flushed, Span::new(at - 64, at).unwrap());
     assert_eq!(d.body.beams_flushed, Span::new(at - 64 - 19, at).unwrap());
+    // The reference's block cut short at the break is said just before it,
+    // and the next block anchors a new grid at the break.
+    let i = said
+        .iter()
+        .position(|s| matches!(s, Said::Discontinuity(_)))
+        .unwrap();
+    let Said::Reference(cut) = said[i - 1] else {
+        panic!("the reference's block before the break: {:?}", said[i - 1]);
+    };
+    assert_eq!(cut.address.epoch, EPOCH);
+    assert_eq!(cut.address.span, Span::new(at - 64, at).unwrap());
+    let next = said[i..]
+        .iter()
+        .find_map(|s| match s {
+            Said::Reference(r) => Some(r.address.span),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(next, Span::from_len(at, 256).unwrap());
 
     let s = SECOND as u64;
     for mic in 0..MICS {
@@ -394,6 +447,7 @@ fn a_loss_empties_the_rings_and_moves_the_index() {
     for ring in rings(&pipeline) {
         assert_eq!(ring.held(), after);
     }
+    // 32 000 is 125 blocks of the reference's too: no block was filling.
     let [Said::Discontinuity(d)] = said[..] else {
         panic!("one discontinuity: {said:?}");
     };
@@ -572,6 +626,7 @@ fn a_second_epoch_empties_the_rings_and_keeps_the_depth() {
 
     let next = EpochId(0x5eed_0000_0000_0002);
     pipeline.epoch_began(next, &mut |s| said.push(s)).unwrap();
+    // 6 s is a whole number of the reference's blocks: none was filling.
     let [Said::Discontinuity(d)] = said.as_slice() else {
         panic!("one discontinuity is said for a new epoch: {said:?}");
     };
@@ -619,10 +674,11 @@ fn a_second_epoch_empties_the_rings_and_keeps_the_depth() {
         |_, _| {},
     );
     for s in &said {
-        let Said::Observation(o) = s else {
-            panic!("no discontinuity is said for a new epoch: {s:?}");
-        };
-        assert_eq!(o.address.epoch, next);
+        match s {
+            Said::Observation(o) => assert_eq!(o.address.epoch, next),
+            Said::Reference(r) => assert_eq!(r.address.epoch, next),
+            Said::Discontinuity(_) => panic!("no discontinuity is said for a new epoch: {s:?}"),
+        }
     }
     for (m, before) in before.into_iter().enumerate() {
         let after = depth(&said, m, s / 4, s + s / 4);
@@ -709,6 +765,25 @@ fn construction_refuses_what_cannot_run() {
         })
     );
     assert!(Pipeline::new(config(&ANGLES, 275), flex).is_ok());
+    let no_block = Config {
+        reference_block: 0,
+        ..config(&ANGLES, RETAIN)
+    };
+    assert_eq!(
+        Pipeline::new(no_block, flex).err(),
+        Some(PipelineError::Activity(ActivityError::Block))
+    );
+    for floor in [-1e-9, f32::NAN, f32::INFINITY] {
+        let bad_floor = Config {
+            reference_floor: floor,
+            ..config(&ANGLES, RETAIN)
+        };
+        assert_eq!(
+            Pipeline::new(bad_floor, flex).err(),
+            Some(PipelineError::Activity(ActivityError::Floor)),
+            "{floor}"
+        );
+    }
 }
 
 /// The canceller's configuration is reported as the pipeline was configured,
@@ -810,7 +885,7 @@ fn calls_refuse_what_was_not_promised() {
             stream: StreamKey(99)
         }))
     );
-    assert!(said.iter().all(|s| matches!(s, Said::Observation(_))));
+    assert!(!said.iter().any(|s| matches!(s, Said::Discontinuity(_))));
     // Still usable: the next block is taken.
     pipeline
         .block(&block(320, 320), &mut |s| said.push(s))
@@ -1012,11 +1087,105 @@ fn a_tap_is_shown_every_frame() {
         assert!(read == handed, "ring {ring} was not read whole");
     }
     assert!(cut.frames == whole.frames);
-    assert!(cut.said == whole.said);
+    assert!(by_kind(&cut.said) == by_kind(&whole.said));
     let discontinuities = cut
         .said
         .iter()
         .filter(|s| matches!(s, Said::Discontinuity(_)))
         .count();
     assert_eq!(discontinuities, 5);
+}
+
+/// The spans of blocks of the reference's on a grid anchored at `from`, up
+/// to `to`, the last cut short there if the grid does not reach it.
+fn grid(from: u64, to: u64) -> Vec<Span> {
+    let block = REFERENCE_BLOCK as u64;
+    (from..to)
+        .step_by(REFERENCE_BLOCK)
+        .map(|start| Span::new(start, (start + block).min(to)).unwrap())
+        .collect()
+}
+
+/// A reference silent, then a tone over frames 4 000 to 8 000, then silent,
+/// with silent microphones; a break at 12 000, a loss of 320 frames at
+/// 14 000 and a new epoch at 16 000. The reference's blocks are active
+/// exactly where they hold the tone; each grid is anchored where frames
+/// resume; each block cut short is said, under the capture's key and the
+/// first epoch, just before the discontinuity that cut it.
+#[test]
+fn the_reference_s_blocks_follow_its_playing_and_its_discontinuities() {
+    let frames = 16_000;
+    let tone = 4_000..8_000;
+    let reference: Vec<f32> = (0..frames)
+        .map(|n| {
+            if tone.contains(&n) {
+                (0.3 * (2.0 * std::f64::consts::PI * 0.05 * n as f64 + 0.5).sin()) as f32
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut channels = vec![reference];
+    channels.extend((0..FLEX_ROLES.len() - 1).map(|_| vec![0.0; frames]));
+    let scene = Scene { channels };
+
+    let mut steps = blocks(0, 12_000, 320);
+    steps.push(Step::Gap(Gap {
+        at_frame: 12_000,
+        frames: None,
+        cause: LossCause::Suspend,
+    }));
+    steps.extend(blocks(12_000, 14_000, 320));
+    steps.push(Step::Gap(Gap {
+        at_frame: 14_000,
+        frames: Some(320),
+        cause: LossCause::Overrun,
+    }));
+    steps.extend(blocks(14_320, frames, 320));
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let mut pipeline = pipeline(RETAIN, &FLEX_ROLES);
+    pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    feed(
+        &mut pipeline,
+        &bytes,
+        &FLEX_ROLES,
+        &steps,
+        &mut said,
+        |_, _| {},
+    );
+    pipeline
+        .epoch_began(EpochId(0x5eed_0000_0000_0002), &mut |s| said.push(s))
+        .unwrap();
+
+    let expected: Vec<(EpochId, Span, bool)> = [(0, 12_000), (12_000, 14_000), (14_320, 16_000)]
+        .into_iter()
+        .flat_map(|(from, to)| grid(from, to))
+        .map(|span| {
+            let playing = span.start() < tone.end as u64 && span.end() > tone.start as u64;
+            (EPOCH, span, playing)
+        })
+        .collect();
+    assert_eq!(references(&said), expected);
+    assert_eq!(expected.iter().filter(|(_, _, a)| *a).count(), 17);
+    assert!(said.iter().all(|s| match s {
+        Said::Reference(r) => r.address.stream == CAPTURED,
+        _ => true,
+    }));
+
+    let mut cut = 0;
+    for (i, s) in said.iter().enumerate() {
+        let Said::Discontinuity(d) = s else {
+            continue;
+        };
+        let Said::Reference(r) = said[i - 1] else {
+            panic!("the reference's block before {d:?}: {:?}", said[i - 1]);
+        };
+        assert_eq!(r.address.epoch, d.address.epoch);
+        assert_eq!(r.address.span.end(), d.address.span.start());
+        assert!(r.address.span.len() < REFERENCE_BLOCK as u64);
+        cut += 1;
+    }
+    assert_eq!(cut, 3);
+    assert_eq!(pipeline.reference_timing().lag, REFERENCE_BLOCK as u64 - 1);
 }

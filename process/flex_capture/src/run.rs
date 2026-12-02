@@ -1209,6 +1209,8 @@ mod tests {
             array_spacing_frames: 1.54,
             beam_angles_deg: vec![30.0, 150.0],
             retain_frames: 16_000,
+            reference_block_frames: 256,
+            reference_floor: 0.0,
             lines: Detail::Summary,
             lines_out: lines_out.to_str().unwrap().to_owned(),
         };

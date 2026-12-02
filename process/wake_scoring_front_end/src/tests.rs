@@ -103,6 +103,8 @@ fn front(retain_frames: usize) -> FrontArgs {
         array_spacing_frames: 1.0,
         beam_angles_deg: vec![60.0, 120.0],
         retain_frames,
+        reference_block_frames: 256,
+        reference_floor: 0.0,
         lines: Detail::Summary,
         lines_out: "front.jsonl".to_owned(),
     }

@@ -427,6 +427,8 @@ pub fn front_args(detail: front_end_lines::Detail) -> FrontArgs {
         array_spacing_frames: 1.0,
         beam_angles_deg: vec![90.0],
         retain_frames: 1000,
+        reference_block_frames: 256,
+        reference_floor: 0.0,
         lines: detail,
         lines_out: "scripted.jsonl".to_owned(),
     }

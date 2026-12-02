@@ -26,7 +26,7 @@
 //! replay differs from there on, and says so in a `replay_limit` line.
 //!
 //! After a missing prefix, the replay starts at the first surviving index
-//! and differs from the live run in three ways, none of which converging
+//! and differs from the live run in four ways, none of which converging
 //! removes:
 //!
 //! - Every `front_end_discontinuity` line is the live run's in count, order,
@@ -47,10 +47,23 @@
 //!   canceller's learned state survives a loss, so the replay's approaches
 //!   the live run's and never equals it, and the depth intervals are one
 //!   chain from the first observation, which no loss restarts.
+//! - Every `front_end_reference` line before the first discontinuity that
+//!   follows the replay's first audio differs in its span, and so in its
+//!   figures, unless the grids coincide, for the observations' reason: the
+//!   reference's grid is anchored at the first span consumed after
+//!   construction or a discontinuity. The block cut short at that
+//!   discontinuity differs likewise, and at a discontinuity before the
+//!   replay's first audio the live run may say a block cut short where the
+//!   replay, having consumed nothing, says none. From that first
+//!   discontinuity on every `front_end_reference` line is the live run's
+//!   whole, figures included: a block is a function of its frames alone,
+//!   and the stage holds nothing across a discontinuity.
 //!
 //! A missing-prefix replay is compared with its live run on its
-//! discontinuity lines alone, the flushed spans left out at the first
-//! discontinuity and at any before the replay's first audio.
+//! discontinuity lines, the flushed spans left out at the first
+//! discontinuity and at any before the replay's first audio, and on its
+//! `front_end_reference` lines from the first discontinuity that follows its
+//! first audio.
 //!
 //! **Clocks.** The replay presents the recorded stream under the key, clock
 //! and epoch its first header's `timebase` states and at the indices its
@@ -83,7 +96,8 @@ use crate::front::{Announcement, FrontEnd, build};
 /// The events of the front end's per-frame lines a replay reproduces: a
 /// replay's lines of these events are compared with a live run's, each
 /// without its `ts_ms`.
-pub const REPRODUCIBLE_EVENTS: [&str; 3] = [
+pub const REPRODUCIBLE_EVENTS: [&str; 4] = [
+    "front_end_reference",
     "front_end_observation",
     "front_end_depth",
     "front_end_discontinuity",

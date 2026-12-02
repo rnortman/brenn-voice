@@ -59,8 +59,16 @@ pub fn config(angles: &[f32], retain_frames: usize) -> Config<'_> {
         array: array(),
         beam_angles: angles,
         retain_frames,
+        reference_block: REFERENCE_BLOCK,
+        reference_floor: REFERENCE_FLOOR,
     }
 }
+
+/// The reference's block in these tests.
+pub const REFERENCE_BLOCK: usize = 256;
+/// The reference's floor in these tests: a mean square well under the echo
+/// scene's reference, about 0.01, and above a silent reference's, 0.
+pub const REFERENCE_FLOOR: f32 = 1e-4;
 
 /// Three beams: 30, 90 and 150 degrees.
 pub const ANGLES: [f32; 3] = [

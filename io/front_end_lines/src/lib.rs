@@ -7,6 +7,8 @@
 //!
 //! - `front_end_started`: the front end's configuration, once, after the
 //!   capture started.
+//! - `front_end_reference`: the playback reference's level over one block,
+//!   and whether it is above the configured floor.
 //! - `front_end_observation`: one of the canceller's observations, one
 //!   microphone's block.
 //! - `front_end_depth`: one microphone's cancellation over an interval.
@@ -22,7 +24,8 @@
 //! clock in that epoch. A flushed span is printed `[start, end]`, start
 //! included and end not, of the stream its key names. `spent_us` and
 //! `max_spent_us` are microseconds of the host's monotonic clock, on no
-//! stream's clock. `front_end_failed`'s `at_frame` is the capture's position
+//! stream's clock. A mean square, and `front_end_started`'s reference
+//! `floor`, are at the reference samples' scale and on no clock. `front_end_failed`'s `at_frame` is the capture's position
 //! when the failure was seen, an index of the capture's clock, and not the
 //! frame that failed. An `f32` is printed in its shortest form that reads
 //! back to the same value.
@@ -32,6 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 
 use audio_input::LossCause;
+use brenn_acoustics::activity::Block;
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::kalman_echo::{KalmanConfig, Observation};
 use brenn_stage::{Addressed, ClockSpec, EpochId, Span, StreamKey, Timing};
@@ -46,7 +50,9 @@ use serde::{Serialize, Serializer};
 pub enum Detail {
     /// Figures over intervals and discontinuities.
     Summary,
-    /// As `Summary`, and a `front_end_observation` per microphone per block.
+    /// As `Summary`, and a `front_end_observation` per microphone per block
+    /// of the canceller's and a `front_end_reference` per block of the
+    /// reference's.
     Messages,
 }
 
@@ -113,9 +119,10 @@ pub enum End {
 /// The front end's configuration, as `front_end_started` states it.
 ///
 /// `clock` is the capture's clock, on which the three streams are; `epoch` is
-/// that clock's epoch. The timings and `retain_frames` are frames of that
-/// clock; `canceller.drift` is per block of the canceller's, and the array's
-/// spacing is in frames of that clock.
+/// that clock's epoch. The timings, `reference_block` and `retain_frames` are
+/// frames of that clock; `reference_floor` is a mean square of the
+/// reference's samples and on no clock; `canceller.drift` is per block of the
+/// canceller's, and the array's spacing is in frames of that clock.
 #[derive(Debug, Clone, Copy)]
 pub struct Started<'a> {
     pub clock: ClockSpec,
@@ -123,6 +130,11 @@ pub struct Started<'a> {
     pub captured: StreamKey,
     pub cancelled: StreamKey,
     pub beams: StreamKey,
+    /// The block over which the reference's level is said, in frames.
+    pub reference_block: usize,
+    /// The mean square above which a block of the reference is active.
+    pub reference_floor: f32,
+    pub reference_timing: Timing,
     pub canceller: KalmanConfig,
     pub canceller_timing: Timing,
     pub array: LineArray,
@@ -163,6 +175,13 @@ struct Streams {
 }
 
 #[derive(Serialize)]
+struct ReferenceStarted {
+    block_frames: usize,
+    floor: f32,
+    lag_frames: u64,
+}
+
+#[derive(Serialize)]
 struct CancellerLine {
     mics: usize,
     partitions: usize,
@@ -190,6 +209,7 @@ struct StartedLine<'a> {
     #[serde(serialize_with = "event_lines::epoch_id")]
     epoch_id: EpochId,
     streams: Streams,
+    reference: ReferenceStarted,
     canceller: CancellerLine,
     array: ArrayLine,
     beams: BeamsLine<'a>,
@@ -198,6 +218,14 @@ struct StartedLine<'a> {
     queue_blocks: Option<usize>,
     lines: Detail,
     lines_out: &'a str,
+}
+
+#[derive(Serialize)]
+struct ReferenceLine {
+    #[serde(flatten)]
+    at: AddressLine,
+    mean_square: f32,
+    active: bool,
 }
 
 #[derive(Serialize)]
@@ -281,6 +309,11 @@ pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started<'_>) {
                 cancelled: s.cancelled.0,
                 beams: s.beams.0,
             },
+            reference: ReferenceStarted {
+                block_frames: s.reference_block,
+                floor: s.reference_floor,
+                lag_frames: s.reference_timing.lag,
+            },
             canceller: CancellerLine {
                 mics: s.canceller.mics,
                 partitions: s.canceller.partitions,
@@ -300,6 +333,22 @@ pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started<'_>) {
             queue_blocks: s.queue_blocks,
             lines: s.detail,
             lines_out: s.lines_out,
+        },
+    );
+}
+
+/// `front_end_reference`: the playback reference's level over one block,
+/// under the block's full address, of the capture's stream: its mean square
+/// and whether that is above the floor `front_end_started` states. The
+/// line's stream, epoch and span are the envelope's; nothing is re-stamped.
+pub fn reference<W: Write>(lines: &mut Lines<W>, reference: &Addressed<Block>) {
+    let Addressed { address, body } = reference;
+    lines.emit(
+        "front_end_reference",
+        &ReferenceLine {
+            at: AddressLine::of(address),
+            mean_square: body.mean_square,
+            active: body.active,
         },
     );
 }
@@ -477,6 +526,12 @@ mod tests {
             captured: StreamKey(1),
             cancelled: StreamKey(2),
             beams: StreamKey(3),
+            reference_block: 256,
+            reference_floor: 1e-6,
+            reference_timing: Timing {
+                lag: 255,
+                context: 0,
+            },
             canceller: KalmanConfig {
                 mics: 4,
                 partitions: 16,
@@ -511,6 +566,7 @@ mod tests {
                 "nominal_rate_hz": 16_000,
                 "epoch_id": "00abcdef01234567",
                 "streams": { "captured": 1, "cancelled": 2, "beams": 3 },
+                "reference": { "block_frames": 256, "floor": 1e-6, "lag_frames": 255 },
                 "canceller": {
                     "mics": 4,
                     "partitions": 16,
@@ -536,6 +592,50 @@ mod tests {
         assert!(without.get("queue_blocks").is_none(), "{without}");
         with.as_object_mut().unwrap().remove("queue_blocks");
         assert_eq!(without, with);
+    }
+
+    /// The line's fields in their order: the address, then the figures.
+    #[test]
+    fn a_reference_block_carries_its_full_address_its_level_and_its_verdict() {
+        for (mean_square, active) in [(0.0, false), (0.25, true)] {
+            let body = Block {
+                mean_square,
+                active,
+            };
+            let mut lines = Lines::new("test", Vec::new());
+            reference(&mut lines, &at(512, 768, body));
+            let text = String::from_utf8(lines.into_inner()).unwrap();
+            let keys: Vec<&str> = [
+                "event",
+                "stream_key",
+                "epoch_id",
+                "start_frame",
+                "end_frame",
+                "mean_square",
+                "active",
+            ]
+            .into_iter()
+            .filter(|k| text.contains(&format!("\"{k}\":")))
+            .collect();
+            let order: Vec<usize> = keys
+                .iter()
+                .map(|k| text.find(&format!("\"{k}\":")).unwrap())
+                .collect();
+            assert_eq!(keys.len(), 7, "{text}");
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "{text}");
+            assert_eq!(
+                one(|l| reference(l, &at(512, 768, body))),
+                json!({
+                    "event": "front_end_reference",
+                    "stream_key": 3,
+                    "epoch_id": "00abcdef01234567",
+                    "start_frame": 512,
+                    "end_frame": 768,
+                    "mean_square": mean_square,
+                    "active": active,
+                })
+            );
+        }
     }
 
     #[test]

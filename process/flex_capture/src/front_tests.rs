@@ -159,6 +159,7 @@ fn a_front_end_held_up_loses_blocks_the_record_keeps_and_reads_back_the_same() {
     let selected = frame_log_file::select(std::slice::from_ref(&path), None).unwrap();
     let replayed = replay_front(frame_log_file::walk_recording(&selected).unwrap());
     assert!(!of(&front_lines, "front_end_observation").is_empty());
+    assert!(!of(&front_lines, "front_end_reference").is_empty());
     assert_eq!(reproducible(&replayed), reproducible(&front_lines));
 }
 
@@ -309,6 +310,7 @@ fn a_live_run_recorded_into_several_files_replays_to_its_front_end_s_lines() {
         .collect();
     assert_eq!(live_not_taken, recorded);
     assert!(!of(&front_lines, "front_end_observation").is_empty());
+    assert!(!of(&front_lines, "front_end_reference").is_empty());
     assert!(!of(&front_lines, "front_end_depth").is_empty());
 
     // The replay of the directory says the same, with no limit.

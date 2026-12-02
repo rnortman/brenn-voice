@@ -69,6 +69,8 @@ pub fn build(
         array,
         beam_angles: &angles,
         retain_frames: front.retain_frames,
+        reference_block: front.reference_block_frames,
+        reference_floor: front.reference_floor,
     };
     let pipeline = Pipeline::new(config, spec).map_err(|e| format!("the front end: {e}"))?;
     Ok(Built {
@@ -105,6 +107,7 @@ impl Built {
             clock,
             epoch,
             captured,
+            reference_timing: pipeline.reference_timing(),
             canceller: pipeline.canceller_config(),
             canceller_timing: pipeline.canceller_timing(),
             array,
@@ -133,6 +136,7 @@ pub struct Announcement {
     clock: ClockSpec,
     epoch: EpochId,
     captured: StreamKey,
+    reference_timing: Timing,
     canceller: KalmanConfig,
     canceller_timing: Timing,
     array: LineArray,
@@ -151,6 +155,9 @@ impl Announcement {
             captured: self.captured,
             cancelled: StreamKey(self.front.cancelled_stream_key),
             beams: StreamKey(self.front.beams_stream_key),
+            reference_block: self.front.reference_block_frames,
+            reference_floor: self.front.reference_floor,
+            reference_timing: self.reference_timing,
             canceller: self.canceller,
             canceller_timing: self.canceller_timing,
             array: self.array,
@@ -329,10 +336,16 @@ impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
 
 /// One thing the pipeline said, as lines: an observation as
 /// `front_end_observation` when `detail` asks for it, and into the depth
-/// meter, whose closed intervals are `front_end_depth`; a discontinuity as
-/// `front_end_discontinuity`.
+/// meter, whose closed intervals are `front_end_depth`; a block of the
+/// reference's as `front_end_reference` when `detail` asks for it, and
+/// nothing otherwise; a discontinuity as `front_end_discontinuity`.
 fn say<F: Write>(lines: &mut Lines<F>, depth: &mut DepthMeter, detail: Detail, said: Said) {
     match said {
+        Said::Reference(r) => {
+            if detail == Detail::Messages {
+                front_end_lines::reference(lines, &r);
+            }
+        }
         Said::Observation(o) => {
             if detail == Detail::Messages {
                 front_end_lines::observation(lines, &o);
@@ -392,6 +405,8 @@ mod tests {
             array_spacing_frames: 1.0,
             beam_angles_deg: vec![90.0],
             retain_frames: 1000,
+            reference_block_frames: 256,
+            reference_floor: 1e-6,
             lines: Detail::Summary,
             lines_out: "front.jsonl".to_owned(),
         }
@@ -418,6 +433,15 @@ mod tests {
         assert_eq!(started.beams, StreamKey(9));
         assert_eq!(started.beam_angles_deg, &[90.0]);
         assert_eq!(started.retain_frames, 1000);
+        assert_eq!(started.reference_block, 256);
+        assert_eq!(started.reference_floor, 1e-6);
+        assert_eq!(
+            started.reference_timing,
+            Timing {
+                lag: 255,
+                context: 0
+            }
+        );
         assert_eq!(started.queue_blocks, None);
         assert_eq!(started.lines_out, "front.jsonl");
         assert_eq!(announcement.started(Some(4)).queue_blocks, Some(4));
@@ -451,7 +475,12 @@ mod tests {
     /// A front end of [`args`] handed two blocks of 800 frames of a tone on
     /// every channel, its time spent stated, and what it was shown.
     fn handed_two_blocks() -> (FrontEnd<Vec<u8>>, Shown) {
-        let built = build(&args(), StreamKey(7), clock(), spec()).unwrap();
+        handed_two_blocks_with(&args())
+    }
+
+    /// As [`handed_two_blocks`], of a front end of `front`.
+    fn handed_two_blocks_with(front: &FrontArgs) -> (FrontEnd<Vec<u8>>, Shown) {
+        let built = build(front, StreamKey(7), clock(), spec()).unwrap();
         let (mut front, _) = built.start(EpochId(0x42), Lines::new("test", Vec::new()));
         let mut shown = Shown::default();
         let bytes: Vec<u8> = (0..800 * ROLES.len())
@@ -508,6 +537,40 @@ mod tests {
         assert_eq!(events(&mut plain), after[1..]);
     }
 
+    /// 1 600 frames of a tone on the reference in blocks of 256: six
+    /// `front_end_reference` lines under `messages`, each active, and none
+    /// under `summary`.
+    #[test]
+    fn the_reference_s_lines_are_written_under_messages_only() {
+        let (mut summary, _) = handed_two_blocks();
+        assert!(
+            !events(&mut summary)
+                .iter()
+                .any(|e| e == "front_end_reference"),
+            "summary"
+        );
+        let messages = FrontArgs {
+            lines: Detail::Messages,
+            ..args()
+        };
+        let (mut front, _) = handed_two_blocks_with(&messages);
+        let out = std::mem::replace(&mut front.lines, Lines::new("test", Vec::new()));
+        let references: Vec<serde_json::Value> = String::from_utf8(out.into_inner())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["event"] == "front_end_reference")
+            .collect();
+        assert_eq!(references.len(), 1_600 / 256);
+        for (k, line) in references.iter().enumerate() {
+            assert_eq!(line["stream_key"], 7);
+            assert_eq!(line["epoch_id"], "0000000000000042");
+            assert_eq!(line["start_frame"], 256 * k as u64);
+            assert_eq!(line["end_frame"], 256 * (k as u64 + 1));
+            assert_eq!(line["active"], true, "{line}");
+        }
+    }
+
     #[test]
     fn a_front_end_the_pipeline_refuses_is_a_usage_text() {
         let refused = build(&args(), StreamKey(8), clock(), spec()).err().unwrap();
@@ -519,5 +582,23 @@ mod tests {
             refused.starts_with("--array-mics 2 --array-spacing-frames 0: "),
             "{refused}"
         );
+        for reference in [
+            FrontArgs {
+                reference_block_frames: 0,
+                ..args()
+            },
+            FrontArgs {
+                reference_floor: -1e-6,
+                ..args()
+            },
+        ] {
+            let refused = build(&reference, StreamKey(7), clock(), spec())
+                .err()
+                .unwrap();
+            assert!(
+                refused.starts_with("the front end: the reference's activity: "),
+                "{refused}"
+            );
+        }
     }
 }

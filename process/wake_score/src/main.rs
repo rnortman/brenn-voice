@@ -1550,7 +1550,7 @@ mod tests {
 
         let front = aec_beams_front_end::parse(
             [
-                "8", "9", "1", "0.99", "2", "1.0", "90", "40000", "summary", "unused",
+                "8", "9", "1", "0.99", "2", "1.0", "90", "40000", "256", "0", "summary", "unused",
             ]
             .map(OsString::from),
         )

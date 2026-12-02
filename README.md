@@ -198,6 +198,17 @@ Fifty-three libraries and five processes:
   at what urgency, and what each delivery and each call's outcome becomes.
   It asks its caller for every subscribe and publish and says what happened;
   it holds no decision about a turn.
+- `//sansio/turn_ledger`, a sans-I/O library: the one open turn, from the
+  utterance that begins it to the end of its reply's audio. It takes grants,
+  capture's utterances, the gate's decisions, the brain's replies, what
+  became of each thing it asked to be said and the playback reference's
+  blocks, with time as an argument, and says what follows: the wake nudge,
+  the transcription, the dispatch, each segment and what to say of it, how
+  the brain's part ended with a notice after a failure, where the reply was
+  last audible, how the turn ended and, when the reply asked and played
+  whole, a request to listen again. A turn's token is a tag of the run and a
+  count. A dispatch while a turn is open supersedes it. It takes no
+  interruption yet.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -222,8 +233,9 @@ Fifty-three libraries and five processes:
   and placed by the capture's position: each start, underrun and end, each
   play evicted or rejected, a failure, and each text synthesised.
 - `//io/front_end_lines`, an I/O library: what a front end did as event
-  lines: its configuration, the canceller's observations, depth and time
-  over intervals, each discontinuity the stages were told of with what they
+  lines: its configuration, the playback reference's level and activity
+  block by block, the canceller's observations, depth and time over
+  intervals, each discontinuity the stages were told of with what they
   flushed, and how it ended. Every line about frames carries stream, epoch
   and span, taken from the message's `brenn_stage::Addressed` envelope.
 - `//io/wake_lines`, an I/O library: what a wake scoring said as event
@@ -312,21 +324,24 @@ Fifty-three libraries and five processes:
   it the same way at `--say-at`'s times. The file's plays and the text's go
   through one `//sansio/reply_playback` queue, in the order of their
   starts: a start reached while a play runs waits its turn, two at most.
-  Given the front-end flags, all eleven or none, it runs
+  Given the front-end flags, all or none, it runs
   `//process/aec_beams_pipeline` behind the capture through
   `//io/block_relay`, on a thread of its own that the capture never waits
-  for. Ten of the flags, and their parse and usage text, are
+  for. All but one of the flags, and their parse and usage text, are
   `//process/aec_beams_front_end`'s: `--cancelled-stream-key` and
   `--beams-stream-key`, `--canceller-partitions` and `--canceller-drift`,
   `--array-mics` and `--array-spacing-frames`, `--beam-angles-deg`,
-  `--retain-frames`, `--front-end-lines summary|messages` and
-  `--front-end-lines-out`; the eleventh, `--front-end-queue-blocks` (at
-  least 2), is the relay's and its own. A block the front end did not take is recorded
+  `--retain-frames`, `--reference-block-frames` and `--reference-floor`
+  (the block over which the reference's level is said, and the mean square
+  above which a block of it is active), `--front-end-lines
+  summary|messages` and `--front-end-lines-out`; the thirteenth,
+  `--front-end-queue-blocks` (at least 2), is the relay's and its own. A block the front end did not take is recorded
   with a front-end loss beside its audio. `front_end_started`,
   `front_end_failed` and `front_end_stopped` go to stdout with the capture's
   lines; `front_end_depth`, `front_end_discontinuity`, `front_end_time` and,
-  with `messages`, a `front_end_observation` per microphone per block go to
-  the file `--front-end-lines-out` names, appended to. A front end that fails
+  with `messages`, a `front_end_observation` per microphone per block and a
+  `front_end_reference` per block of the reference's go to the file
+  `--front-end-lines-out` names, appended to. A front end that fails
   or stalls leaves the capture and its record running and makes the exit
   status 1. Given the four wake flags too, all or none and only with the
   front-end flags, it scores every beam and microphone `--wake-mic` for the
@@ -353,8 +368,8 @@ Fifty-three libraries and five processes:
   `//process/aec_beams_replay` over its recording with the same flags write
   the same `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped`,
   `wake_reset`, `wake_request`, `wake_dropped`, `wake_grant`,
-  `wake_refusal`, `front_end_observation`, `front_end_depth` and
-  `front_end_discontinuity` lines, in order, without `ts_ms`, but where the
+  `wake_refusal`, `front_end_reference`, `front_end_observation`,
+  `front_end_depth` and `front_end_discontinuity` lines, in order, without `ts_ms`, but where the
   replay's limits stand: a recording whose first files were pruned, blocks
   the recorder dropped, and a front end that failed or did not stop
   cleanly. The lines file is never rotated and is outside
@@ -382,10 +397,11 @@ Fifty-three libraries and five processes:
   whose factor is not finite and above zero is refused, and its samples are
   gained by `//sansio/audio_input`. It embeds the three openWakeWord graphs.
 - `//process/aec_beams_replay`, a process: replays a recording
-  `flex_capture` made through the front end, given the ten front-end flags
-  of `//process/aec_beams_front_end` and the recording as `frame_log_summary
-  --recording` names one. The front end's `front_end_observation`,
-  `front_end_depth` and `front_end_discontinuity` lines go to the file
+  `flex_capture` made through the front end, given the front-end
+  flags of `//process/aec_beams_front_end` and the recording as
+  `frame_log_summary --recording` names one. The front end's
+  `front_end_reference`, `front_end_observation`, `front_end_depth` and
+  `front_end_discontinuity` lines go to the file
   `--front-end-lines-out` names, and are a live run's line for line with
   `ts_ms` removed; stdout carries `replay_started`, `front_end_started`
   without `queue_blocks`, `replay_limit` and `replay_ended`. A recording with
@@ -402,8 +418,11 @@ Fifty-three libraries and five processes:
   spans differ until the first loss after the first surviving index, because
   the canceller's block grid starts where its input starts; observation
   figures and depth
-  lines differ to the end. Such a replay is compared with its live run on its
-  discontinuity lines alone. With the four wake flags of
+  lines differ to the end; reference lines differ until the first
+  discontinuity after the replay's first audio, for the same reason, and
+  are the live run's whole from it on. Such a replay is compared with its
+  live run on its discontinuity lines, and on its reference lines from that
+  discontinuity. With the four wake flags of
   `//process/wake_scoring_front_end`, given all or none, it scores every beam
   and one captured microphone for the wake word: `wake_scoring_started`
   follows `front_end_started` on stdout, and the wake lines go among the
@@ -444,10 +463,12 @@ Fifty-three libraries and five processes:
   server. It opens no device.
 - `//process/aec_beams_pipeline`, glue as a library: the front end's first
   pipeline. It retains a capture stream's microphones and playback reference
-  in rings, runs brenn-acoustics' echo canceller over them and fixed beams
-  over the cancelled microphones, and retains both outputs. Blocks, the
-  capture's gaps and frames its driver did not hand over go in; the four
-  retained streams and the canceller's observations and each discontinuity,
+  in rings, runs brenn-acoustics' activity stage over the reference, its
+  echo canceller over both and fixed beams over the cancelled microphones,
+  and retains both outputs. Blocks, the capture's gaps and frames its driver
+  did not hand over go in; the four retained streams, the reference's level
+  and activity over each block of a length and above a floor its caller
+  configures, the canceller's observations and each discontinuity,
   each a `brenn_stage::Addressed` under stream, epoch and span, come out.
   Each call is given a `Tap`, which is shown the four rings wherever frames
   were written, before any ring restarts, so that a reader inside the call
@@ -465,12 +486,13 @@ Fifty-three libraries and five processes:
   does not depend on how the frames are cut into calls. It names nothing
   under `io/`, reads no clock and allocates.
 - `//process/aec_beams_front_end`, glue as a library: what every process
-  that runs `//process/aec_beams_pipeline` shares. The front end's ten
+  that runs `//process/aec_beams_pipeline` shares. The front end's
   command-line flags, their parse and their usage text; the pipeline built
   from them over a captured stream whose key and clock its caller states;
   and the consumer, a `//io/block_relay` consumer, that hands the pipeline
   blocks, gaps and losses in the one epoch it is told and writes what the
-  pipeline says as `front_end_observation`, `front_end_depth` (over
+  pipeline says as `front_end_reference`, `front_end_observation`,
+  `front_end_depth` (over
   intervals of 10 s of the captured clock), `front_end_discontinuity` and
   `front_end_time` lines, with what `front_end_started` states. Its
   `handed_with` runs a follower behind the pipeline, shown the rings and

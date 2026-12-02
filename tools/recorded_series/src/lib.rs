@@ -36,6 +36,9 @@ pub const EPOCH: u64 = 0x0123_4567_89ab_cdef;
 pub const RATE: u32 = 16_000;
 /// Frames of one block.
 pub const BLOCK: u64 = 256;
+/// Frames of each run over which [`Capture::block_at`]'s first channel
+/// alternately plays and is silent.
+pub const SILENT_RUN: u64 = 1000;
 /// A layout the front end can run on: the reference and two microphones.
 pub const ROLES: [&str; 3] = ["reference", "mic0", "mic1"];
 
@@ -143,14 +146,22 @@ impl Capture {
     }
 
     /// A block at `first`: generated signal, the first channel loud and
-    /// channel `c` carrying it at `1 / (c + 1)`.
+    /// channel `c` carrying it at `1 / (c + 1)`, but the first channel is
+    /// silent over every other run of [`SILENT_RUN`] frames, from index
+    /// `SILENT_RUN`: with [`ROLES`] the reference both plays and does not.
     pub fn block_at(&mut self, first: u64, front_end_lost: bool) {
         let channels = self.rec.layout.len();
         let mut pcm = Vec::with_capacity(self.block as usize * channels * 2);
         for i in first..first + self.block {
             let x = ((i * 7919 % 2000) as i16 - 1000) * 8;
+            let silent = (i / SILENT_RUN) % 2 == 1;
             for c in 0..channels {
-                pcm.extend_from_slice(&(x / (c as i16 + 1)).to_le_bytes());
+                let v = if c == 0 && silent {
+                    0
+                } else {
+                    x / (c as i16 + 1)
+                };
+                pcm.extend_from_slice(&v.to_le_bytes());
             }
         }
         self.write_block(first, pcm, front_end_lost);

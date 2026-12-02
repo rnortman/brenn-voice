@@ -1,4 +1,4 @@
-The wake policy has no mute rule: a claim made while the source's own playback is audible, or shortly after, is acted on like any other. The rule needs a statement of when playback was audible, on the claims' clock, and a decision on who owns the tail after it; both arrive with the stage that observes playback. Done when `//sansio/wake_policy` takes that statement, drops a claim inside it with a reason of its own, and a test holds both.
+The wake policy has no mute rule: a claim made while the source's own playback is audible, or shortly after, is acted on like any other. The rule needs a statement of when playback was audible, on the claims' clock, and a decision on who owns the tail after it. The statement is the reference's block messages that `//process/aec_beams_pipeline` says (`Said::Reference`, one per block of the captured reference, active or not, on the capture's clock); the decision is not made. Done when `//sansio/wake_policy` takes that statement, drops a claim inside it with a reason of its own, and a test holds both.
 
 The legacy listener's tests of its mute mode held the following, and each is kept or listed as dropped when the rule is built:
 

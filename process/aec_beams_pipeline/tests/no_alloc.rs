@@ -1,11 +1,12 @@
 //! After construction the pipeline allocates nothing: a run of blocks with a
-//! break, a loss not taken and a capture's loss among them, through a tap
+//! break, a loss not taken and a capture's loss among them, the reference's
+//! activity stage saying its blocks and one cut short, through a tap
 //! that reads the beams at each `wrote`, is counted by a global allocator
 //! that counts this thread's allocations.
 
 mod signals;
 
-use aec_beams_pipeline::{Rings, Said, Tap};
+use aec_beams_pipeline::{Config, Pipeline, Rings, Said, Tap};
 use audio_input::{Gap, InputBlock, LossCause};
 use brenn_stage::{EpochId, FrameSource, MessageSink, Span, chunks};
 use counting_alloc::{Counting, allocations};
@@ -55,8 +56,14 @@ fn a_run_with_discontinuities_allocates_nothing() {
     let bytes = interleave(&scene, &FLEX_ROLES);
     let spec = spec(&FLEX_ROLES);
     let fb = spec.frame_bytes();
-    // A retention shorter than a block, so blocks are cut into pieces too.
-    let mut pipeline = pipeline(300, &FLEX_ROLES);
+    // A retention shorter than a block, so blocks are cut into pieces too,
+    // and a reference block of 300 frames, so a block of the reference's is
+    // filling at the break.
+    let config = Config {
+        reference_block: 300,
+        ..config(&ANGLES, 300)
+    };
+    let mut pipeline = Pipeline::new(config, spec).unwrap();
     pipeline.epoch_began(EpochId(7), &mut |_| {}).unwrap();
     let mut said: Vec<Said> = Vec::with_capacity(4 * FRAMES);
     let mut discontinuities = 0;
@@ -116,6 +123,17 @@ fn a_run_with_discontinuities_allocates_nothing() {
         .iter()
         .filter(|s| matches!(s, Said::Observation(_)))
         .count();
+    let referenced = said
+        .iter()
+        .filter(|s| matches!(s, Said::Reference(_)))
+        .count();
     assert!(observed > 0);
-    assert_eq!(said.len() - observed, 3);
+    assert!(referenced > 0);
+    assert_eq!(said.len() - observed - referenced, 3);
+    // 6 400 frames is no whole number of the reference's blocks: the break
+    // said one cut short.
+    assert!(said.iter().any(|s| match s {
+        Said::Reference(r) => r.address.span.len() < 300,
+        _ => false,
+    }));
 }

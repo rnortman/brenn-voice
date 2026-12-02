@@ -1,0 +1,834 @@
+//! The turn ledger: the one open turn, from the utterance that begins it to
+//! the end of its reply's audio.
+//!
+//! One state value, [`Ledger`], with no I/O. It takes each thing it is told
+//! through one operation and says what follows through a `said` closure: the
+//! requests it makes of other pieces by way of glue, the lifecycle of a turn
+//! for the record and for consumers outside the repository, and the replies it
+//! drops. It reads no clock, mints no randomness and calls nothing. Its state
+//! is `Clone`, and a clone continues exactly as the original.
+//!
+//! - A granted address asks for the wake nudge ([`Said::Nudge`]); a granted
+//!   command asks for nothing.
+//! - Capture's utterance is held until it is settled, then asked to be
+//!   transcribed ([`Said::Transcribe`]).
+//! - The gate's dispatch begins a turn: [`Said::Started`] and
+//!   [`Said::Dispatch`]. A dispatch while a turn is open ends that turn,
+//!   superseded.
+//! - Each reply taken is a [`Said::Segment`] and, when it has speech, a
+//!   [`Said::Say`]. The brain's part ends with [`Said::Answered`], and after
+//!   a failure a notice is asked to be said.
+//! - What became of each thing asked to be said comes back through
+//!   [`Ledger::voice`]; the playback reference's blocks through
+//!   [`Ledger::reference`]. A turn whose brain's part is over and whose speech
+//!   is all settled ends once the reference has been quiet for
+//!   [`Config::quiet_frames`], or after [`Config::audible_wait`]:
+//!   [`Said::Horizon`], [`Said::Ended`] and, when the reply asked for it and
+//!   all of it played whole, [`Said::Listen`].
+//!
+//! Not a `brenn_stage` stage: it reads no frame and consumes no span in
+//! order. It allocates, and is not in the constrained tier.
+//!
+//! # Clocks
+//!
+//! - `now`, handed to [`Ledger::decided`], [`Ledger::reply`],
+//!   [`Ledger::send_failed`], [`Ledger::voice`] and [`Ledger::time`], is a
+//!   reading of one monotonic clock of the host that runs the ledger, a
+//!   [`Duration`] from an origin its caller keeps: the clock the brain link
+//!   is handed. The waits of [`Config`] and every `waited` are durations on
+//!   it. The ledger compares readings only with each other. Every operation that takes `now`
+//!   and does not refuse does first what [`Ledger::time`] does with it, so
+//!   what a reading decides does not depend on whether glue called `time`
+//!   with it first. In a replay glue hands the recorded readings.
+//! - The reference stream's frames: [`Config::quiet_frames`], the count of
+//!   inactive frames and a turn's audible span are frames of that stream's
+//!   clock in one epoch. The ledger adds the lengths of consecutive blocks
+//!   and reads no rate; a figure in seconds for `quiet_frames` is at that
+//!   clock's nominal rate.
+//! - The addresses of grants and utterances are carried and compared for
+//!   equality only; no index of one is set beside an index of another, and
+//!   none is set beside the reference's. The ledger takes the gate's
+//!   decisions as arriving in the order capture said their utterances, at
+//!   most one for each ([`Ledger::decided`]).
+//! - A token, a route, a count of things said and a segment index are on no
+//!   clock.
+//! - Where frames are missing: a discontinuity of the reference is told with
+//!   [`Ledger::reference_lost`], after which the inactive count starts again
+//!   and `audible_wait` still bounds the turn; a discontinuity of a stream an
+//!   utterance is on is capture's to say, as a closed window, and the ledger
+//!   holds no index of it.
+
+use std::fmt;
+use std::time::Duration;
+
+use brain_codec::{Answers, Reply, TurnRef};
+use brenn_acoustics::activity::Block;
+use brenn_stage::{Address, Addressed, Span, StreamKey};
+use transcript_gate::{Decision, Provenance, Verdict};
+use utterance_capture::{Settled, Utterance, Withdrawn};
+use wake_arbiter::Sourced;
+use wake_claim::Direction;
+use wake_policy::Meaning;
+
+#[cfg(test)]
+mod tests;
+
+/// The most segments one turn takes: a chain this long is a runaway either
+/// way, and the one that reaches it ends the brain's part
+/// [`Answer::Capped`] whatever it promised.
+pub const MOST_CONTINUATIONS: u32 = 16;
+
+/// The longest [`Config::tag`], in bytes.
+pub const MOST_TAG_BYTES: usize = 8;
+
+// The longest token minted, a tag, `-` and a `u64` in decimal, is a TurnRef's
+// length.
+const _: () = assert!(MOST_TAG_BYTES + 1 + 20 <= brain_codec::MAX_TURN_REF_BYTES);
+
+/// The ledger's configuration. No default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// The pod's name, put in every utterance body. Text the caller supplies.
+    pub pod: String,
+    /// The room's name, put in every utterance body. Text the caller
+    /// supplies.
+    pub room: String,
+    /// This run of the ledger: a [`TurnRef`] of at most [`MOST_TAG_BYTES`]
+    /// bytes. A turn's token is `<tag>-<n>`, `n`
+    /// counting from 1. Minted by whoever starts the process, differing from
+    /// run to run, so a reply to a turn of an earlier run names no turn of
+    /// this one.
+    pub tag: String,
+    /// How long a turn waits for its first reply, from the dispatch; above
+    /// zero, on the clock of `now`.
+    pub response_wait: Duration,
+    /// How long a turn waits for each promised continuation, from the reply
+    /// that promised it; above zero, on the clock of `now`.
+    pub continuation_wait: Duration,
+    /// How many consecutive inactive frames of the reference end a turn's
+    /// audio, once everything it asked to be said is settled; at least 1.
+    /// Frames of the reference stream's clock. It must exceed the longest
+    /// pause inside one play.
+    pub quiet_frames: u64,
+    /// The longest a turn whose speech is all settled waits for
+    /// `quiet_frames`, on the clock of `now`; above zero. Bounds a reference
+    /// that is not fed, stalls or breaks.
+    pub audible_wait: Duration,
+}
+
+/// Why [`Ledger::new`] refused a [`Config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidConfig {
+    /// A tag that is not a [`TurnRef`] or is longer than [`MOST_TAG_BYTES`].
+    Tag { tag: String },
+    /// A wait of zero, named by its field.
+    Wait { field: &'static str },
+    /// `quiet_frames` of zero.
+    QuietFrames,
+}
+
+impl fmt::Display for InvalidConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidConfig::Tag { tag } => write!(
+                f,
+                "tag {tag:?} is not a turn token of at most {MOST_TAG_BYTES} bytes"
+            ),
+            InvalidConfig::Wait { field } => write!(f, "{field} is zero"),
+            InvalidConfig::QuietFrames => f.write_str("quiet_frames is zero"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidConfig {}
+
+/// Why an operation was refused. A refusal changes nothing and says nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Misuse {
+    /// A withdrawal or a settle naming another address than the utterance
+    /// held, or one with none held.
+    NotHeld,
+    /// A dispatch with no text, or text that trims to nothing.
+    NoText,
+    /// A play reported over for the open turn when everything it asked to be
+    /// said is already settled.
+    Unasked,
+}
+
+impl fmt::Display for Misuse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Misuse::NotHeld => "the address names no utterance held",
+            Misuse::NoText => "a dispatch has no text",
+            Misuse::Unasked => "more plays settled than the turn asked for",
+        })
+    }
+}
+
+impl std::error::Error for Misuse {}
+
+/// What became of something a turn asked to be said, reported by whatever
+/// synthesises and plays. Every [`Said::Say`] is answered by exactly one of
+/// [`Voice::Played`], [`Voice::Cut`] and [`Voice::Lost`], whatever happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    /// A play of the turn has begun.
+    Started,
+    /// One thing asked was played whole.
+    Played,
+    /// One thing asked was cut off part way.
+    Cut,
+    /// One thing asked never played or never finished: a synthesis that
+    /// failed, a queue that refused, an eviction, a stop, a dead stream, or a
+    /// notice for which nothing is configured.
+    Lost,
+}
+
+/// A notice a turn asks to be said after a failure of the brain's part.
+/// What is played for it, a text, a clip or nothing, is configuration of
+/// whatever plays it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// The utterance's publish failed.
+    Unsent,
+    /// No reply came within the response wait.
+    Unanswered,
+    /// A promised continuation did not come within the continuation wait.
+    Unfinished,
+}
+
+/// What a turn asks to be said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    /// A reply's speech, untrimmed.
+    Text(String),
+    /// A notice.
+    Notice(Notice),
+}
+
+/// How the brain's part of a turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// A reply that promised nothing more; `listen` when it asked to keep
+    /// listening.
+    Final { listen: bool },
+    /// The [`MOST_CONTINUATIONS`]th segment promised more.
+    Capped,
+    /// The utterance's publish failed before any reply.
+    Unsent,
+    /// No reply came; `waited` from the dispatch to the reading that found
+    /// the deadline passed, on the clock of `now`.
+    Unanswered { waited: Duration },
+    /// A promised continuation did not come; `waited` from the last segment
+    /// to the reading that found the deadline passed, on the clock of `now`.
+    Unfinished { waited: Duration },
+}
+
+impl Answer {
+    /// The notice that follows the answer, if any.
+    fn notice(self) -> Option<Notice> {
+        match self {
+            Answer::Final { .. } | Answer::Capped => None,
+            Answer::Unsent => Some(Notice::Unsent),
+            Answer::Unanswered { .. } => Some(Notice::Unanswered),
+            Answer::Unfinished { .. } => Some(Notice::Unfinished),
+        }
+    }
+}
+
+/// Why a reply was taken for no turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropReason {
+    /// No turn is open, or the open one is no longer waiting on the brain.
+    NoTurn,
+    /// The reply came on another route than the open turn's.
+    Route,
+    /// The reply names another turn than the open one.
+    Names { named: TurnRef, open: TurnRef },
+}
+
+/// What the ledger says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Said {
+    /// For the brain link: send the wake nudge on `route`.
+    Nudge { route: String },
+    /// For the transcriber: transcribe this utterance, under its full
+    /// address as capture said it.
+    Transcribe(Addressed<Utterance>),
+    /// For the brain link: publish `body` on `route`.
+    Dispatch {
+        route: String,
+        body: brain_codec::Utterance,
+    },
+    /// For the synthesiser and reply playback: say `what`, owned by `turn`.
+    /// Answered through [`Ledger::voice`] by exactly one of
+    /// [`Voice::Played`], [`Voice::Cut`] and [`Voice::Lost`].
+    Say {
+        turn: TurnRef,
+        what: What,
+        interruptible: bool,
+    },
+    /// For utterance capture: listen again on channel `channel` of `stream`,
+    /// the stream, channel and direction the turn's utterance was heard on,
+    /// for the turn's route. Said when the turn ends, once every thing it
+    /// asked to be said played whole, at least one was asked, and its reply
+    /// asked to keep listening.
+    ///
+    /// `after` is the turn's audible span on the reference stream, under its
+    /// stream and epoch, or `None` when the reference showed none of the
+    /// reply. Glue makes capture's `Listen` message from it: the window
+    /// begins at `after`'s end where glue's clock table says the reference
+    /// stream and `stream` share a clock and the epoch `after` names is the
+    /// one `stream` is in; with no `after`, or with one glue cannot place on
+    /// `stream`, the window begins at `stream`'s position when glue takes
+    /// this, an empty span there. That is no earlier than the reply's end by
+    /// the only account there is: a turn ends only once every play of it has
+    /// settled. The ledger compares no index of one stream with an index of
+    /// the other.
+    Listen {
+        turn: TurnRef,
+        stream: StreamKey,
+        channel: usize,
+        direction: Direction,
+        route: String,
+        after: Option<Address>,
+    },
+    /// A turn began, for `utterance`, under its full address as capture said
+    /// it, with the provenance the gate gave it.
+    Started {
+        turn: TurnRef,
+        route: String,
+        utterance: Addressed<Utterance>,
+        provenance: Provenance,
+    },
+    /// A reply taken for `turn`, whole with every mark; `index` counts the
+    /// turn's segments from 1; `assumed` when the reply named no turn.
+    Segment {
+        turn: TurnRef,
+        index: u32,
+        assumed: bool,
+        reply: Reply,
+    },
+    /// The brain's part of `turn` is over. Said once for every turn but one
+    /// superseded while it waited.
+    Answered { turn: TurnRef, answer: Answer },
+    /// Where `turn`'s reply was last audible: the span of the reference
+    /// stream, in one epoch, from the first to the end of the last active
+    /// block seen after a play of it started, in the last epoch it was seen
+    /// in. Said just before [`Said::Ended`], when there is one.
+    Horizon { turn: TurnRef, audible: Address },
+    /// `turn` ended: superseded by the named turn, or its audio over.
+    /// `asked` things were asked to be said and `played` of them played
+    /// whole.
+    Ended {
+        turn: TurnRef,
+        superseded_by: Option<TurnRef>,
+        asked: u32,
+        played: u32,
+    },
+    /// A reply taken for no turn, whole.
+    Dropped {
+        route: String,
+        reply: Reply,
+        reason: DropReason,
+    },
+}
+
+/// The ledger: at most one open turn, and the one utterance capture has said
+/// and not yet settled.
+#[derive(Debug, Clone)]
+pub struct Ledger {
+    config: Config,
+    /// Turns minted so far.
+    minted: u64,
+    /// Capture's utterance said and not yet settled or withdrawn.
+    held: Option<Addressed<Utterance>>,
+    open: Option<Turn>,
+}
+
+/// The open turn.
+#[derive(Debug, Clone)]
+struct Turn {
+    token: TurnRef,
+    route: String,
+    utterance: Addressed<Utterance>,
+    phase: Phase,
+    /// Things asked to be said.
+    asked: u32,
+    /// Of those, how many are settled.
+    settled: u32,
+    /// Of those, how many played whole.
+    played: u32,
+    /// Whether any play of the turn has started.
+    started: bool,
+    /// The reference span over which the reply has been active.
+    audible: Option<Address>,
+    /// Inactive reference frames since everything asked was last settled.
+    quiet: u64,
+    /// The reading at which the turn was answered with everything it asked
+    /// settled; `None` while it is not. Set once and never cleared: an
+    /// answered turn asks for nothing more.
+    done_at: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    /// Waiting on the brain until `deadline`; the wait began at `since`.
+    Awaiting {
+        deadline: Duration,
+        since: Duration,
+        segments: u32,
+    },
+    Answered(Answer),
+}
+
+impl Turn {
+    fn awaiting(&self) -> bool {
+        matches!(self.phase, Phase::Awaiting { .. })
+    }
+
+    /// Answered, with everything asked settled.
+    fn done(&self) -> bool {
+        !self.awaiting() && self.settled == self.asked
+    }
+}
+
+impl Ledger {
+    /// A ledger with no turn open and nothing held. Refuses a tag outside
+    /// its shape, a wait of zero and `quiet_frames` of zero, in that order.
+    pub fn new(config: Config) -> Result<Ledger, InvalidConfig> {
+        if config.tag.len() > MOST_TAG_BYTES || TurnRef::new(&config.tag).is_err() {
+            return Err(InvalidConfig::Tag { tag: config.tag });
+        }
+        for (field, wait) in [
+            ("response_wait", config.response_wait),
+            ("continuation_wait", config.continuation_wait),
+            ("audible_wait", config.audible_wait),
+        ] {
+            if wait.is_zero() {
+                return Err(InvalidConfig::Wait { field });
+            }
+        }
+        if config.quiet_frames == 0 {
+            return Err(InvalidConfig::QuietFrames);
+        }
+        Ok(Ledger {
+            config,
+            minted: 0,
+            held: None,
+            open: None,
+        })
+    }
+
+    /// The open turn's token, if a turn is open.
+    pub fn open(&self) -> Option<&TurnRef> {
+        self.open.as_ref().map(|turn| &turn.token)
+    }
+
+    /// A request the arbiter granted, under its full address: for an address,
+    /// [`Said::Nudge`] on its route; for a command, nothing. An open turn is
+    /// not touched. The address is not read.
+    pub fn granted(&self, grant: &Sourced<'_>, said: &mut impl FnMut(Said)) {
+        if let Meaning::Address { route } = grant.request.body.meaning {
+            said(Said::Nudge {
+                route: route.to_owned(),
+            });
+        }
+    }
+
+    /// Capture said an utterance, under its full address. It is held until it
+    /// is settled or withdrawn, and takes the place of one held before.
+    pub fn utterance(&mut self, utterance: &Addressed<Utterance>) {
+        self.held = Some(*utterance);
+    }
+
+    /// Capture withdrew the utterance at `withdrawn`'s address: it is
+    /// dropped. [`Misuse::NotHeld`] when the address is not the held one's.
+    pub fn withdrawn(&mut self, withdrawn: &Addressed<Withdrawn>) -> Result<(), Misuse> {
+        self.release(withdrawn.address)?;
+        Ok(())
+    }
+
+    /// Capture settled the utterance at `settled`'s address: it is dropped
+    /// and [`Said::Transcribe`] asks for it. [`Misuse::NotHeld`] when the
+    /// address is not the held one's.
+    pub fn settled(
+        &mut self,
+        settled: &Addressed<Settled>,
+        said: &mut impl FnMut(Said),
+    ) -> Result<(), Misuse> {
+        let utterance = self.release(settled.address)?;
+        said(Said::Transcribe(utterance));
+        Ok(())
+    }
+
+    fn release(&mut self, address: Address) -> Result<Addressed<Utterance>, Misuse> {
+        match self.held {
+            Some(held) if held.address == address => {
+                self.held = None;
+                Ok(held)
+            }
+            _ => Err(Misuse::NotHeld),
+        }
+    }
+
+    /// The gate's decision on `utterance`, under its full address, with the
+    /// transcript's text. `now` is first applied as [`Ledger::time`] applies
+    /// it. A decline does nothing more. A dispatch begins a turn: an open
+    /// turn ends superseded ([`Said::Ended`] with `superseded_by`, and no
+    /// horizon, no window and, if it was still waiting, no answer), then
+    /// [`Said::Started`] and [`Said::Dispatch`] of an utterance body for the
+    /// utterance's route, and the turn waits for its first reply until `now`
+    /// plus [`Config::response_wait`]. [`Misuse::NoText`] for a dispatch
+    /// whose text is absent or trims to nothing.
+    ///
+    /// Decisions are taken to arrive in the order capture said their
+    /// utterances, at most one for each: a dispatch is the person's latest
+    /// words. The address is not compared with the open turn's, so a
+    /// dispatch handed out of that order supersedes the open turn all the
+    /// same, and a second dispatch for one utterance publishes it again.
+    pub fn decided(
+        &mut self,
+        utterance: &Addressed<Utterance>,
+        decision: Decision,
+        text: Option<&str>,
+        now: Duration,
+        said: &mut impl FnMut(Said),
+    ) -> Result<(), Misuse> {
+        if let Verdict::Decline(_) = decision.verdict {
+            // TODO(transcript-failure-offline-reply): a declined wake whose
+            // transcription failed is answered with nothing.
+            self.time(now, said);
+            return Ok(());
+        }
+        let Some(text) = text else {
+            return Err(Misuse::NoText);
+        };
+        let token = TurnRef::new(&format!("{}-{}", self.config.tag, self.minted + 1))
+            .expect("a tag, '-' and a decimal count make a token");
+        let body = brain_codec::Utterance::new(
+            token.clone(),
+            self.config.pod.as_str(),
+            self.config.room.as_str(),
+            text,
+        )
+        .map_err(|invalid| match invalid {
+            brain_codec::Invalid::EmptyText => Misuse::NoText,
+            other => unreachable!("an utterance body refuses only empty text: {other}"),
+        })?;
+        self.time(now, said);
+        self.minted += 1;
+        if let Some(old) = self.open.take() {
+            said(Said::Ended {
+                turn: old.token,
+                superseded_by: Some(token.clone()),
+                asked: old.asked,
+                played: old.played,
+            });
+        }
+        let route = utterance.body.route.as_str().to_owned();
+        said(Said::Started {
+            turn: token.clone(),
+            route: route.clone(),
+            utterance: *utterance,
+            provenance: decision.provenance,
+        });
+        said(Said::Dispatch {
+            route: route.clone(),
+            body,
+        });
+        self.open = Some(Turn {
+            token,
+            route,
+            utterance: *utterance,
+            phase: Phase::Awaiting {
+                deadline: now.saturating_add(self.config.response_wait),
+                since: now,
+                segments: 0,
+            },
+            asked: 0,
+            settled: 0,
+            played: 0,
+            started: false,
+            audible: None,
+            quiet: 0,
+            done_at: None,
+        });
+        Ok(())
+    }
+
+    /// A reply read on `route`, at `now`, which is first applied as
+    /// [`Ledger::time`] applies it: a reply read at or past the open turn's
+    /// deadline finds it no longer waiting. Taken for the open turn when it
+    /// is waiting on the brain, the route is its, and the reply names it or
+    /// names no turn; otherwise [`Said::Dropped`] and nothing more changes,
+    /// the deadline included.
+    ///
+    /// Taken: [`Said::Segment`], then [`Said::Say`] of its speech when that
+    /// does not trim to nothing. A reply that promises nothing more ends the
+    /// brain's part [`Answer::Final`]; one that promises more and is the
+    /// [`MOST_CONTINUATIONS`]th ends it [`Answer::Capped`]; any other sets
+    /// the deadline to `now` plus [`Config::continuation_wait`].
+    pub fn reply(&mut self, route: &str, reply: Reply, now: Duration, said: &mut impl FnMut(Said)) {
+        self.time(now, said);
+        let reason = match &self.open {
+            Some(turn) if !turn.awaiting() => Some(DropReason::NoTurn),
+            None => Some(DropReason::NoTurn),
+            Some(turn) if turn.route != route => Some(DropReason::Route),
+            Some(turn) => match reply.answers() {
+                Answers::Named(named) if *named != turn.token => Some(DropReason::Names {
+                    named: named.clone(),
+                    open: turn.token.clone(),
+                }),
+                _ => None,
+            },
+        };
+        if let Some(reason) = reason {
+            said(Said::Dropped {
+                route: route.to_owned(),
+                reply,
+                reason,
+            });
+            return;
+        }
+        let continuation_wait = self.config.continuation_wait;
+        let turn = self
+            .open
+            .as_mut()
+            .expect("a reply is taken for an open turn");
+        let Phase::Awaiting { segments, .. } = turn.phase else {
+            unreachable!("a reply is taken only while the turn awaits");
+        };
+        let index = segments + 1;
+        let speech = (!reply.speech.trim().is_empty()).then(|| reply.speech.clone());
+        let continued = reply.continued();
+        let listen = reply.listen();
+        said(Said::Segment {
+            turn: turn.token.clone(),
+            index,
+            assumed: reply.answers() == Answers::Unnamed,
+            reply,
+        });
+        if let Some(speech) = speech {
+            turn.asked += 1;
+            said(Said::Say {
+                turn: turn.token.clone(),
+                what: What::Text(speech),
+                interruptible: true,
+            });
+        }
+        if !continued {
+            self.answer(Answer::Final { listen }, now, said);
+        } else if index >= MOST_CONTINUATIONS {
+            self.answer(Answer::Capped, now, said);
+        } else {
+            turn.phase = Phase::Awaiting {
+                deadline: now.saturating_add(continuation_wait),
+                since: now,
+                segments: index,
+            };
+        }
+    }
+
+    /// The brain link's report that the utterance publish of `turn` failed,
+    /// at `now`, which is first applied as [`Ledger::time`] applies it. For
+    /// the open turn, still waiting on the brain with no segment taken, the
+    /// brain's part ends [`Answer::Unsent`] and its notice is asked for.
+    /// Otherwise nothing more. Nothing is retried: a publish lost between the
+    /// socket and its answer may still have landed.
+    pub fn send_failed(&mut self, turn: &TurnRef, now: Duration, said: &mut impl FnMut(Said)) {
+        self.time(now, said);
+        let unsent = self.open.as_ref().is_some_and(|open| {
+            open.token == *turn && matches!(open.phase, Phase::Awaiting { segments: 0, .. })
+        });
+        if unsent {
+            self.answer(Answer::Unsent, now, said);
+        }
+    }
+
+    /// What became of something `turn` asked to be said. For the open turn:
+    /// [`Voice::Started`] marks that a play of it has begun, and each of the
+    /// other three settles one thing asked, [`Voice::Played`] as played
+    /// whole. One naming any other turn changes nothing: it is speech of a
+    /// turn superseded or over. [`Misuse::Unasked`] when everything the open
+    /// turn asked is already settled. Unless refused, `now` is first applied
+    /// as [`Ledger::time`] applies it.
+    pub fn voice(
+        &mut self,
+        turn: &TurnRef,
+        voice: Voice,
+        now: Duration,
+        said: &mut impl FnMut(Said),
+    ) -> Result<(), Misuse> {
+        let unasked = voice != Voice::Started
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.token == *turn && open.settled == open.asked);
+        if unasked {
+            return Err(Misuse::Unasked);
+        }
+        self.time(now, said);
+        let Some(open) = self.open.as_mut().filter(|open| open.token == *turn) else {
+            return Ok(());
+        };
+        match voice {
+            Voice::Started => {
+                open.started = true;
+                return Ok(());
+            }
+            Voice::Played => open.played += 1,
+            // TODO(turn-ledger-interruption): a cut play settles like a lost
+            // one; how much of the reply was audible is not taken and no
+            // later utterance carries it.
+            Voice::Cut => {}
+            Voice::Lost => {}
+        }
+        open.settled += 1;
+        self.settle(now, said);
+        Ok(())
+    }
+
+    /// One block of the playback reference, under its full address. Every
+    /// block handed here is of one stream, in order; glue tells anything else
+    /// with [`Ledger::reference_lost`]. For the open turn: an active block,
+    /// once a play of the turn has started, extends the turn's audible span
+    /// to the block's end, or begins it at the block when there is none or
+    /// the one held is of another stream or epoch, and returns the inactive
+    /// count to zero; before any play of the turn has started an active block
+    /// is nobody's. An inactive block, while the turn is answered with
+    /// everything it asked settled, adds its length to the inactive count,
+    /// and the turn ends when that reaches [`Config::quiet_frames`].
+    pub fn reference(&mut self, block: &Addressed<Block>, said: &mut impl FnMut(Said)) {
+        let Some(turn) = self.open.as_mut() else {
+            return;
+        };
+        let at = block.address;
+        if block.body.active {
+            if turn.started {
+                turn.audible = Some(match turn.audible {
+                    Some(held) if held.stream == at.stream && held.epoch == at.epoch => Address {
+                        span: Span::new(held.span.start(), held.span.end().max(at.span.end()))
+                            .expect("a span's start is at or before a later end"),
+                        ..held
+                    },
+                    _ => at,
+                });
+                turn.quiet = 0;
+            }
+        } else if turn.done() {
+            turn.quiet = turn.quiet.saturating_add(at.span.len());
+        }
+        self.end_if_due(None, said);
+    }
+
+    /// A discontinuity of the reference stream: the inactive count returns
+    /// to zero. The audible span stands.
+    pub fn reference_lost(&mut self) {
+        if let Some(turn) = self.open.as_mut() {
+            turn.quiet = 0;
+        }
+    }
+
+    /// The clock read `now`. A turn waiting on the brain past its deadline
+    /// ends the brain's part [`Answer::Unanswered`] with no segment taken or
+    /// [`Answer::Unfinished`] after one, and asks for its notice; what was
+    /// already said stays said. A turn answered with everything it asked
+    /// settled at least [`Config::audible_wait`] before `now` ends.
+    pub fn time(&mut self, now: Duration, said: &mut impl FnMut(Said)) {
+        if let Some(Turn {
+            phase:
+                Phase::Awaiting {
+                    deadline,
+                    since,
+                    segments,
+                },
+            ..
+        }) = self.open
+            && now >= deadline
+        {
+            let waited = now.saturating_sub(since);
+            let answer = if segments == 0 {
+                Answer::Unanswered { waited }
+            } else {
+                Answer::Unfinished { waited }
+            };
+            self.answer(answer, now, said);
+        }
+        self.end_if_due(Some(now), said);
+    }
+
+    /// The brain's part of the open turn ends with `answer`: [`Said::Answered`],
+    /// then the answer's notice, if any, asked for.
+    fn answer(&mut self, answer: Answer, now: Duration, said: &mut impl FnMut(Said)) {
+        let turn = self.open.as_mut().expect("an answer is for an open turn");
+        turn.phase = Phase::Answered(answer);
+        said(Said::Answered {
+            turn: turn.token.clone(),
+            answer,
+        });
+        if let Some(notice) = answer.notice() {
+            turn.asked += 1;
+            said(Said::Say {
+                turn: turn.token.clone(),
+                what: What::Notice(notice),
+                interruptible: true,
+            });
+        }
+        self.settle(now, said);
+    }
+
+    /// Marks the reading at which the open turn became answered with
+    /// everything asked settled, and ends it if that is due now.
+    fn settle(&mut self, now: Duration, said: &mut impl FnMut(Said)) {
+        if let Some(turn) = self.open.as_mut()
+            && turn.done()
+            && turn.done_at.is_none()
+        {
+            turn.done_at = Some(now);
+        }
+        self.end_if_due(None, said);
+    }
+
+    /// Ends the open turn when it is answered with everything asked settled
+    /// and no play of it started, or its inactive count has reached
+    /// `quiet_frames`, or, given a reading, `audible_wait` has passed since
+    /// it was so.
+    fn end_if_due(&mut self, now: Option<Duration>, said: &mut impl FnMut(Said)) {
+        let due = self.open.as_ref().is_some_and(|turn| {
+            turn.done()
+                && (!turn.started
+                    || turn.quiet >= self.config.quiet_frames
+                    || now.zip(turn.done_at).is_some_and(|(now, done_at)| {
+                        now >= done_at.saturating_add(self.config.audible_wait)
+                    }))
+        });
+        if !due {
+            return;
+        }
+        let turn = self.open.take().expect("a turn due to end is open");
+        if let Some(audible) = turn.audible {
+            said(Said::Horizon {
+                turn: turn.token.clone(),
+                audible,
+            });
+        }
+        said(Said::Ended {
+            turn: turn.token.clone(),
+            superseded_by: None,
+            asked: turn.asked,
+            played: turn.played,
+        });
+        let listened = matches!(turn.phase, Phase::Answered(Answer::Final { listen: true }));
+        if listened && turn.asked > 0 && turn.played == turn.asked {
+            said(Said::Listen {
+                turn: turn.token,
+                stream: turn.utterance.address.stream,
+                channel: turn.utterance.body.channel,
+                direction: turn.utterance.body.direction,
+                route: turn.route,
+                after: turn.audible,
+            });
+        }
+    }
+}

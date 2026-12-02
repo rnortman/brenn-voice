@@ -72,6 +72,8 @@ fn front_args() -> FrontArgs {
         array_spacing_frames: 4.0,
         beam_angles_deg: vec![60.0, 120.0],
         retain_frames: 40_000,
+        reference_block_frames: 256,
+        reference_floor: 0.0,
         lines: Detail::Summary,
         lines_out: "scripted.jsonl".to_owned(),
     }

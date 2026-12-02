@@ -1,12 +1,13 @@
 //! The front end's first pipeline: the capture's microphones and playback
-//! reference, an echo canceller, and fixed beams over the cancelled
-//! microphones.
+//! reference, the reference's level block by block, an echo canceller, and
+//! fixed beams over the cancelled microphones.
 //!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation: it
-//! owns the frames it retains, in four rings, holds the canceller's and the
-//! beams' states, calls them in a fixed order, and gives every message it
-//! passes on its full address. It holds no decision: no threshold, timer or
-//! average. It reads no clock and finds no loss for itself, so the frames in
+//! owns the frames it retains, in four rings, holds the states of the
+//! reference's activity stage, the canceller and the beams, calls them in a
+//! fixed order, and gives every message it passes on its full address. It
+//! holds no decision: no threshold, timer or average of its own; the
+//! reference's floor is the activity stage's configuration. It reads no clock and finds no loss for itself, so the frames in
 //! its rings and the sequence of what it says are a function of the sequence
 //! of calls and their arguments.
 //!
@@ -34,6 +35,7 @@ use std::fmt;
 use audio_input::{
     ChannelRole, ConvertError, Gap, InputBlock, LossCause, SampleFormat, StreamSpec,
 };
+use brenn_acoustics::activity::{Activity, ActivityConfig, ActivityError, Block};
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::{BeamError, FixedBeams};
 use brenn_acoustics::kalman_echo::{KalmanCanceller, KalmanConfig, KalmanError, Observation};
@@ -52,9 +54,11 @@ pub type Ring = Retention<f32, Box<[f32]>>;
 /// microphones and the beams are on it because the canceller and the beams
 /// keep their input's clock, epoch and indices; that is a fact about those
 /// two stages, and nothing else in the pipeline assumes the streams share a
-/// clock. `retain_frames`, each ring's capacity, is a length in frames of
-/// that clock and the only one here; `canceller_drift` is per block of the
-/// canceller's, and `array`'s spacing and `beam_angles` are the stages' own.
+/// clock. `retain_frames`, each ring's capacity, and `reference_block` are
+/// lengths in frames of that clock and the only ones here; `reference_floor`
+/// is a mean square of the reference's samples and on no clock;
+/// `canceller_drift` is per block of the canceller's, and `array`'s spacing
+/// and `beam_angles` are the stages' own.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
     /// The capture stream's key.
@@ -76,6 +80,13 @@ pub struct Config<'a> {
     pub beam_angles: &'a [f32],
     /// Each ring's capacity, in frames of the capture's clock.
     pub retain_frames: usize,
+    /// The block over which the reference's level is said, as
+    /// `ActivityConfig::block`: frames of the capture's clock.
+    pub reference_block: usize,
+    /// The mean square above which a block of the reference is active, as
+    /// `ActivityConfig::floor`: at the scale of the reference ring's samples,
+    /// `[-1, 1)`.
+    pub reference_floor: f32,
 }
 
 /// What the pipeline says, each under its full address.
@@ -85,6 +96,15 @@ pub enum Said {
     /// to the stream the canceller stamps it with, the capture's, and the
     /// block's span.
     Observation(Addressed<Observation>),
+    /// The playback reference's level over one block, addressed to the
+    /// capture's stream, the stated epoch and the block's span: indices of
+    /// the capture's clock. Of the reference channel, the one channel of
+    /// [`Pipeline::captured_reference`]. Blocks sit on a grid anchored at the
+    /// first frame after construction, a loss, a break or a new epoch; a
+    /// block cut short by one of those is said before its
+    /// [`Said::Discontinuity`], over the frames it holds. No order is stated
+    /// between a `Reference` and an `Observation` of the same frames.
+    Reference(Addressed<Block>),
     /// A discontinuity stated to the stages, addressed to the capture's
     /// stream: the lost frames, or the empty span at a break's index or at
     /// the end of an epoch, in the epoch that ended.
@@ -182,6 +202,8 @@ pub enum PipelineError {
     Kalman(KalmanError),
     /// The beams refused.
     Beam(BeamError),
+    /// The reference's activity stage refused.
+    Activity(ActivityError),
     /// `retain_frames` is not above the sum of the stages' lags, so no frame
     /// fits.
     RetentionTooShort { retain_frames: usize, lags: u64 },
@@ -218,6 +240,7 @@ impl fmt::Display for PipelineError {
             Self::Clock(error) => error.fmt(f),
             Self::Kalman(error) => write!(f, "the canceller: {error}"),
             Self::Beam(error) => write!(f, "the beams: {error}"),
+            Self::Activity(error) => write!(f, "the reference's activity: {error}"),
             Self::RetentionTooShort {
                 retain_frames,
                 lags,
@@ -259,6 +282,12 @@ impl From<KalmanError> for PipelineError {
 impl From<BeamError> for PipelineError {
     fn from(error: BeamError) -> Self {
         Self::Beam(error)
+    }
+}
+
+impl From<ActivityError> for PipelineError {
+    fn from(error: ActivityError) -> Self {
+        Self::Activity(error)
     }
 }
 
@@ -314,6 +343,9 @@ pub struct Pipeline {
     reference_channel: usize,
     /// The configuration `canceller` was built from.
     canceller_config: KalmanConfig,
+    /// The reference's activity, over the one channel of
+    /// `captured_reference`.
+    reference: Activity,
     canceller: KalmanCanceller,
     beams: FixedBeams,
     captured_mics: Ring,
@@ -342,8 +374,8 @@ impl Pipeline {
     /// Refuses, before anything is built: a rate not the clock's
     /// ([`PipelineError::RateDiffers`]); a spec without a playback reference
     /// or without one of the microphones; two equal keys among the three
-    /// ([`ClockError::StreamRegistered`]); a canceller or beam configuration
-    /// its stage refuses; and a `retain_frames` not above the sum of the two
+    /// ([`ClockError::StreamRegistered`]); a reference block or floor, a
+    /// canceller or a beam configuration its stage refuses; and a `retain_frames` not above the sum of the two
     /// stages' lags. A block of any length is taken later.
     pub fn new(config: Config<'_>, spec: StreamSpec<'_>) -> Result<Pipeline, PipelineError> {
         let clock_hz = config.clock.nominal_hz.get();
@@ -400,6 +432,11 @@ impl Pipeline {
             partitions: config.canceller_partitions,
             drift: config.canceller_drift,
         };
+        let reference = Activity::new(ActivityConfig {
+            channel: 0,
+            block: config.reference_block,
+            floor: config.reference_floor,
+        })?;
         let canceller = KalmanCanceller::new(canceller_config)?;
         let beams = FixedBeams::new(config.array, config.beam_angles)?;
         let lags = canceller.timing().lag + beams.timing().lag;
@@ -437,6 +474,7 @@ impl Pipeline {
             mic_channels: mic_channels.into_boxed_slice(),
             reference_channel,
             canceller_config,
+            reference,
             canceller,
             beams,
             piece_frames: retain_frames - lags as usize,
@@ -451,7 +489,8 @@ impl Pipeline {
     /// The first call sets it, and a call with the identity already stated
     /// does nothing. A call with another identity, once the old epoch has had
     /// a block, gap or loss, tells each stage of a discontinuity, in the
-    /// fixed order, writes what they flush, and says one
+    /// fixed order, says the reference's block cut short under the old
+    /// epoch, writes what the others flush, and says one
     /// [`Said::Discontinuity`] of cause [`Cause::EpochEnded`] under the
     /// capture's key, the old epoch and the empty span at the index expected
     /// next; an epoch that had none leaves the stages nothing to flush and
@@ -476,7 +515,7 @@ impl Pipeline {
             Some(ended) => {
                 self.usable = false;
                 if let Some(at) = self.expected {
-                    let (cancelled_flushed, beams_flushed) = self.flush()?;
+                    let (cancelled_flushed, beams_flushed) = self.flush(ended, said)?;
                     said.wrote(self.rings());
                     said.emit(Said::Discontinuity(Addressed {
                         address: Address {
@@ -507,10 +546,12 @@ impl Pipeline {
     }
 
     /// Takes one block of the capture stream: converts its microphones and
-    /// reference into the captured rings, hands them to the canceller and
-    /// what the canceller writes to the beams. Each observation leaves
-    /// through `said` as [`Said::Observation`], under the capture's key, the
-    /// stated epoch and the block's span of the canceller.
+    /// reference into the captured rings, hands the reference to the
+    /// activity stage, both to the canceller and what the canceller writes
+    /// to the beams. Each block of the reference's leaves through `said` as
+    /// [`Said::Reference`] and each observation as [`Said::Observation`],
+    /// under the capture's key, the stated epoch and the stage's block's
+    /// span.
     ///
     /// The block's index is of the capture's clock in the stated epoch.
     /// Blocks follow one another with nothing unstated between: a block that
@@ -570,7 +611,8 @@ impl Pipeline {
     /// of known length.
     ///
     /// Each stage is told, in the fixed order, and what it flushes is written
-    /// at its own indices, before the discontinuity. At a break the rings are
+    /// at its own indices, or said as a [`Said::Reference`] under the stated
+    /// epoch, before the discontinuity. At a break the rings are
     /// untouched, the index expected next stays, and the clock's latest break
     /// becomes `at_frame`. At a loss the rings restart at the index after it,
     /// which becomes the index expected next: a loss empties what is held, a
@@ -655,6 +697,12 @@ impl Pipeline {
         self.beams.timing()
     }
 
+    /// The reference's activity stage's lag and context, in frames of the
+    /// capture's clock: a block is said once its last frame is taken.
+    pub fn reference_timing(&self) -> Timing {
+        self.reference.timing()
+    }
+
     /// Converts `piece` of `block`, starting `from` frames into it, into the
     /// captured rings and runs the stages over it.
     fn take(
@@ -684,6 +732,13 @@ impl Pipeline {
         )?;
         self.captured_mics.wrote(piece)?;
         self.captured_reference.wrote(piece)?;
+
+        let clock = self.clocks.shared(&[self.captured])?;
+        let epoch = self.row(clock.id).epoch.ok_or(PipelineError::NoEpoch)?;
+        self.reference
+            .process(&self.captured_reference, piece, &mut |m: Message<Block>| {
+                said.emit(Said::Reference(m.addressed(epoch)))
+            })?;
 
         let clock = self.clocks.shared(&[self.captured, self.cancelled_key])?;
         let epoch = self.row(clock.id).epoch.ok_or(PipelineError::NoEpoch)?;
@@ -723,10 +778,19 @@ impl Pipeline {
         }
     }
 
-    /// Tells both stages of a discontinuity, in the fixed order, and writes
-    /// what they flush: the canceller's tail, the beams over it, the beams'
+    /// Tells every stage of a discontinuity, in the fixed order: says the
+    /// reference's block cut short, if one was filling, under `epoch`, the
+    /// one the frames before the discontinuity are in; then writes what the
+    /// other two flush: the canceller's tail, the beams over it, the beams'
     /// tail. Returns the cancelled span and the beams' span flushed.
-    fn flush(&mut self) -> Result<(Span, Span), PipelineError> {
+    fn flush(
+        &mut self,
+        epoch: EpochId,
+        said: &mut impl Tap,
+    ) -> Result<(Span, Span), PipelineError> {
+        self.clocks.shared(&[self.captured])?;
+        self.reference
+            .lost(&mut |m: Message<Block>| said.emit(Said::Reference(m.addressed(epoch))));
         self.clocks.shared(&[self.captured, self.cancelled_key])?;
         let cancelled = self.canceller.lost(&mut self.cancelled)?;
         self.cancelled.wrote(cancelled)?;
@@ -767,7 +831,7 @@ impl Pipeline {
         };
 
         self.usable = false;
-        let (cancelled_flushed, beams_flushed) = self.flush()?;
+        let (cancelled_flushed, beams_flushed) = self.flush(epoch, said)?;
         said.wrote(self.rings());
         let clock = self.clocks.shared(&[self.captured])?.id;
         match lost {
@@ -903,6 +967,8 @@ mod tests {
             array: LineArray::new(2, 1.0).unwrap(),
             beam_angles: &[std::f32::consts::FRAC_PI_2],
             retain_frames: 4_096,
+            reference_block: 256,
+            reference_floor: 0.0,
         };
         let mut pipeline = Pipeline::new(config, spec).unwrap();
         pipeline.epoch_began(EpochId(1), &mut |_| {}).unwrap();

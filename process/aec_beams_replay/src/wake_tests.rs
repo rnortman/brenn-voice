@@ -27,7 +27,7 @@ use super::*;
 /// microphones four frames apart, beams at 60 and 120 degrees, and a
 /// retention a scoring replay of [`BLOCK`]-frame blocks takes.
 const FRONT: [&str; FLAGS.len() - 1] = [
-    "8", "9", "1", "0.99", "2", "4.0", "60,120", "40000", "summary",
+    "8", "9", "1", "0.99", "2", "4.0", "60,120", "40000", "256", "0", "summary",
 ];
 /// The beams' stream key and the captured stream's, as [`FRONT`] and the
 /// recording give them.

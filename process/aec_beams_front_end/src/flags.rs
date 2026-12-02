@@ -1,9 +1,9 @@
-//! The front end's ten command-line flags: their names in the order a usage
+//! The front end's command-line flags: their names in the order a usage
 //! states them, their usage text, and their values read into [`FrontArgs`].
 //!
-//! Which words are flags and which are values, and whether the ten are given
-//! all or none, is the caller's command line's: [`parse`] is handed the ten
-//! values in [`FLAGS`]' order.
+//! Which words are flags and which are values, and whether the flags are
+//! given all or none, is the caller's command line's: [`parse`] is handed one
+//! value per flag in [`FLAGS`]' order.
 
 use std::ffi::OsString;
 use std::str::FromStr;
@@ -12,7 +12,7 @@ use front_end_lines::Detail;
 
 /// The front end's flags, in the order [`USAGE_FLAGS`] states them and
 /// [`parse`] takes their values.
-pub const FLAGS: [&str; 10] = [
+pub const FLAGS: [&str; 12] = [
     "--cancelled-stream-key",
     "--beams-stream-key",
     "--canceller-partitions",
@@ -21,23 +21,31 @@ pub const FLAGS: [&str; 10] = [
     "--array-spacing-frames",
     "--beam-angles-deg",
     "--retain-frames",
+    "--reference-block-frames",
+    "--reference-floor",
     "--front-end-lines",
     "--front-end-lines-out",
 ];
 
-/// The ten flags with the shapes of their values, in [`FLAGS`]' order, as a
-/// usage text states them.
+/// The flags with the shapes of their values, in [`FLAGS`]' order, as
+/// a usage text states them.
 pub const USAGE_FLAGS: &str = "--cancelled-stream-key <N> --beams-stream-key <N> \
     --canceller-partitions <N> --canceller-drift <F> \
     --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]> \
     --retain-frames <N> \
+    --reference-block-frames <N> --reference-floor <F> \
     --front-end-lines <summary|messages> --front-end-lines-out <PATH>";
 
-/// What a usage text says of the ten flags for any process that takes them.
-pub const USAGE_NOTES: &str = "--front-end-lines messages \
-    adds a line per microphone per block of the canceller's, about 250 lines \
-    a second at 16 kHz with four microphones. --front-end-lines-out must not \
-    be the process's stdout.";
+/// What a usage text says of the front end's flags for any process that
+/// takes them.
+pub const USAGE_NOTES: &str = "--reference-block-frames is the block, in \
+    frames, over which the playback reference's level is said, and \
+    --reference-floor the mean square, at the samples' scale of [-1, 1), \
+    above which a block of it is active. --front-end-lines messages \
+    adds a line per microphone per block of the canceller's and one per \
+    block of the reference's, about 312 lines a second at 16 kHz with four \
+    microphones and a reference block of 256 frames. --front-end-lines-out \
+    must not be the process's stdout.";
 
 /// How the front end is configured. The stages refuse what they cannot run
 /// when the front end is built; this holds what the command line could read.
@@ -59,6 +67,13 @@ pub struct FrontArgs {
     pub beam_angles_deg: Vec<f32>,
     /// Each ring's capacity, in frames of the capture's clock.
     pub retain_frames: usize,
+    /// The block over which the reference's level is said, in frames of the
+    /// capture's clock; the stage refuses zero.
+    pub reference_block_frames: usize,
+    /// The mean square above which a block of the reference is active, at
+    /// the reference samples' scale; finite, and the stage refuses a
+    /// negative one. On no clock.
+    pub reference_floor: f32,
     pub lines: Detail,
     /// Where the front end's per-frame lines are appended: UTF-8, so
     /// `front_end_started` names it.
@@ -75,7 +90,7 @@ impl FrontArgs {
     }
 }
 
-/// The ten flags' values, in [`FLAGS`]' order, read. `Err` says which value
+/// The flags' values, in [`FLAGS`]' order, read. `Err` says which value
 /// was not understood and why.
 pub fn parse(values: [OsString; FLAGS.len()]) -> Result<FrontArgs, String> {
     let mut texts = Vec::with_capacity(FLAGS.len());
@@ -95,6 +110,8 @@ pub fn parse(values: [OsString; FLAGS.len()]) -> Result<FrontArgs, String> {
         spacing,
         angles,
         retain,
+        reference_block,
+        reference_floor,
         lines,
         lines_out,
     ] = <[String; FLAGS.len()]>::try_from(texts).expect("one text per front-end flag");
@@ -119,6 +136,8 @@ pub fn parse(values: [OsString; FLAGS.len()]) -> Result<FrontArgs, String> {
         array_spacing_frames: parse_finite(&spacing, "--array-spacing-frames")?,
         beam_angles_deg: parse_angles(&angles)?,
         retain_frames: parse_decimal(&retain, "--retain-frames", COUNT)?,
+        reference_block_frames: parse_decimal(&reference_block, "--reference-block-frames", COUNT)?,
+        reference_floor: parse_finite(&reference_floor, "--reference-floor")?,
         lines,
         lines_out,
     })
@@ -176,7 +195,7 @@ mod tests {
     use super::*;
 
     /// The bench's values, in [`FLAGS`]' order.
-    const FRONT: [&str; 10] = [
+    const FRONT: [&str; 12] = [
         "8",
         "9",
         "16",
@@ -185,16 +204,18 @@ mod tests {
         "1.54",
         "30,90,150",
         "16000",
+        "256",
+        "1e-6",
         "messages",
         "/scratch/front.jsonl",
     ];
 
-    fn values(front: [&str; 10]) -> [OsString; 10] {
+    fn values(front: [&str; 12]) -> [OsString; 12] {
         front.map(OsString::from)
     }
 
     /// [`FRONT`] with `flag`'s value replaced by `value`.
-    fn front_with(flag: &str, value: &str) -> [OsString; 10] {
+    fn front_with(flag: &str, value: &str) -> [OsString; 12] {
         let mut v = values(FRONT);
         let at = FLAGS.iter().position(|f| *f == flag).unwrap();
         v[at] = OsString::from(value);
@@ -215,10 +236,16 @@ mod tests {
                 array_spacing_frames: 1.54,
                 beam_angles_deg: vec![30.0, 90.0, 150.0],
                 retain_frames: 16_000,
+                reference_block_frames: 256,
+                reference_floor: 1e-6,
                 lines: Detail::Messages,
                 lines_out: "/scratch/front.jsonl".to_owned(),
             }
         );
+        let edges = parse(front_with("--reference-block-frames", "1")).unwrap();
+        assert_eq!(edges.reference_block_frames, 1);
+        let zero = parse(front_with("--reference-floor", "0")).unwrap();
+        assert_eq!(zero.reference_floor, 0.0);
         let rad = front.beam_angles_rad();
         assert_eq!(rad.len(), 3);
         assert!((rad[0] - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
@@ -267,6 +294,18 @@ mod tests {
             ),
             ("--retain-frames", "16k", "\"16k\" is not a decimal count"),
             (
+                "--reference-block-frames",
+                "256.0",
+                "\"256.0\" is not a decimal count",
+            ),
+            (
+                "--reference-block-frames",
+                "",
+                "\"\" is not a decimal count",
+            ),
+            ("--reference-floor", "NaN", "\"NaN\" is not a finite number"),
+            ("--reference-floor", "", "\"\" is not a finite number"),
+            (
                 "--front-end-lines",
                 "all",
                 "\"all\" is not summary or messages",
@@ -311,7 +350,7 @@ mod tests {
     fn a_front_end_lines_path_that_is_not_utf8_is_refused() {
         use std::os::unix::ffi::OsStringExt;
         let mut v = values(FRONT);
-        v[9] = OsString::from_vec(b"/scratch/\xff".to_vec());
+        v[11] = OsString::from_vec(b"/scratch/\xff".to_vec());
         assert_eq!(
             parse(v).unwrap_err(),
             "--front-end-lines-out \"/scratch/\\xFF\" is not UTF-8"

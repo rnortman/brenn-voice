@@ -16,6 +16,7 @@
 //!      --canceller-partitions <N> --canceller-drift <F>
 //!      --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]>
 //!      --retain-frames <N>
+//!      --reference-block-frames <N> --reference-floor <F>
 //!      --front-end-lines <summary|messages> --front-end-lines-out <PATH>
 //!      --front-end-queue-blocks <N>]
 //!     [--wake-word <NAME> --wake-threshold <T> --wake-gain-db <DB>
@@ -26,11 +27,13 @@
 //!      --listen-command-wait-frames <N>]
 //! ```
 //!
-//! With the front-end flags, all eleven or none, the echo canceller and the
+//! With the front-end flags, all or none, the echo canceller and the
 //! fixed beams run behind the capture: the reference and `mic0` to the
 //! array's last microphone are taken by role, the canceller and the beams are
 //! configured as the flags say (angles in degrees within `[0, 180]`, each
-//! ring holding `--retain-frames` frames), and the cancelled microphones and
+//! ring holding `--retain-frames` frames), the reference's level is said over
+//! blocks of `--reference-block-frames` frames, active above the mean square
+//! `--reference-floor`, and the cancelled microphones and
 //! the beams are streams of their own keys on the capture's clock. A front
 //! end the pipeline refuses (a role missing, equal keys, a stage's refusal,
 //! a retention not above the stages' lags) is a command-line error. The file
@@ -44,7 +47,9 @@
 //! `front_end_stopped` go to stdout; the front end's per-frame lines
 //! (`front_end_depth`, `front_end_discontinuity`, `front_end_time`, and with
 //! `messages` about 250 `front_end_observation` lines a second at 16 kHz
-//! with four microphones, and the wake lines below) go to the file, which
+//! with four microphones and about 62 `front_end_reference` lines a second at
+//! a reference block of 256 frames, and the wake lines below) go to the
+//! file, which
 //! must not be stdout, is never rotated, and is outside
 //! `--record-budget-bytes`, which counts only the recording's series: with
 //! the wake flags it takes 75 `wake_score` lines a second with five beams and
@@ -1148,6 +1153,10 @@ mod tests {
             "30,90,150",
             "--retain-frames",
             "16000",
+            "--reference-block-frames",
+            "256",
+            "--reference-floor",
+            "0",
             "--front-end-queue-blocks",
             "100",
             "--front-end-lines",

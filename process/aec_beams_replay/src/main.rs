@@ -6,8 +6,8 @@
 //! aec_beams_replay --cancelled-stream-key <N> --beams-stream-key <N>
 //!     --canceller-partitions <N> --canceller-drift <F>
 //!     --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]>
-//!     --retain-frames <N> --front-end-lines <summary|messages>
-//!     --front-end-lines-out <PATH>
+//!     --retain-frames <N> --reference-block-frames <N> --reference-floor <F>
+//!     --front-end-lines <summary|messages> --front-end-lines-out <PATH>
 //!     [--wake-word <NAME> --wake-threshold <T> --wake-gain-db <DB>
 //!      --wake-mic <N>]
 //!     [--wake-meaning <command|address:ROUTE> --wake-saying-frames <N>
@@ -18,7 +18,7 @@
 //!     [--run <N>] <dir | log...>
 //! ```
 //!
-//! The ten front-end flags are `aec_beams_front_end`'s, all required. The
+//! The front-end flags are `aec_beams_front_end`'s, all required. The
 //! four wake flags are `wake_scoring_front_end`'s, given all or none: with
 //! them every beam is scored for the wake word and claims it, and microphone
 //! `--wake-mic` of the captured microphones is scored and never claims. The

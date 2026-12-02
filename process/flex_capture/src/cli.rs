@@ -1,7 +1,7 @@
 //! The command line: eleven flags required, four of the stream and seven of
 //! its recording, one optional, two that play a file, the second only with
 //! the first, four that say a text, all or none, and one that places its
-//! plays, only with them, eleven that run the front end, all or none, four
+//! plays, only with them, those that run the front end, all or none, four
 //! that score the wake word behind it, all or none and only with the front
 //! end's, and
 //! four that decide its claims, all or none and only with the wake flags,
@@ -9,7 +9,7 @@
 //! with the deciding flags; each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 //!
-//! The front end's ten flags, their values and their usage text are
+//! The front end's flags ([`FLAGS`]), their values and their usage text are
 //! `aec_beams_front_end`'s; `--front-end-queue-blocks`, the relay's, is this
 //! process's own. The four wake flags, the four deciding flags and the three
 //! listening flags, their values and their usage texts are
@@ -28,7 +28,7 @@ use wire_frames::wire::POD_ID_MAX_BYTES;
 use xvf_routing::OpAll;
 
 /// The usage text: this process's flags, then the front end's, the queue's
-/// after the library's ten, then the wake scoring's, then the deciding's,
+/// after the library's, then the wake scoring's, then the deciding's,
 /// then the listening's, and what holds of them.
 pub fn usage() -> String {
     format!(
@@ -70,8 +70,8 @@ pub fn usage() -> String {
 /// The relay's queue length: this process's own front-end flag.
 const QUEUE_FLAG: &str = "--front-end-queue-blocks";
 
-/// The front-end flags, given all or none: the library's ten in their order,
-/// then [`QUEUE_FLAG`].
+/// The front-end flags, given all or none: the library's in their order, then
+/// [`QUEUE_FLAG`].
 const FRONT_FLAGS: [&str; FLAGS.len() + 1] = {
     let mut all = [QUEUE_FLAG; FLAGS.len() + 1];
     let mut i = 0;
@@ -1032,6 +1032,7 @@ mod tests {
     const FRONT: &str = "--cancelled-stream-key 8 --beams-stream-key 9 \
         --canceller-partitions 16 --canceller-drift 0.99999 --array-mics 4 \
         --array-spacing-frames 1.54 --beam-angles-deg 30,90,150 --retain-frames 16000 \
+        --reference-block-frames 256 --reference-floor 1e-6 \
         --front-end-queue-blocks 100 --front-end-lines messages \
         --front-end-lines-out /scratch/front.jsonl";
 
@@ -1059,6 +1060,8 @@ mod tests {
                     array_spacing_frames: 1.54,
                     beam_angles_deg: vec![30.0, 90.0, 150.0],
                     retain_frames: 16_000,
+                    reference_block_frames: 256,
+                    reference_floor: 1e-6,
                     lines: Detail::Messages,
                     lines_out: "/scratch/front.jsonl".to_owned(),
                 },

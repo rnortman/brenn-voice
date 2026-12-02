@@ -1,4 +1,5 @@
-//! The process's tests with the wake flags and the deciding flags, through
+//! The process's tests with the wake flags and the deciding flags, and with
+//! the listening flags beside them, through
 //! [`main_with`], on one recording: silence, the test phrase arriving as a
 //! plane wave from the first beam's angle, silence, then a front-end loss, a
 //! capture's loss of known length, a break, and a loss and a break with no
@@ -10,9 +11,9 @@ use std::sync::OnceLock;
 use aec_beams_front_end::FLAGS;
 use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
 use serde_json::Value;
-use wake_lines::WAKE_EVENTS;
-use wake_scoring_front_end::DECIDE_FLAGS;
+use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
 use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
+use wake_scoring_front_end::{DECIDE_FLAGS, LISTEN_FLAGS};
 use wire_frames::wide::LossCause;
 
 use crate::tests::{Files, Ran, command, replay_given, reproducible, run_args, written};
@@ -51,18 +52,44 @@ const AFTER: u64 = 16_000;
 /// microphone 0 this many frames later: the spacing times cos 60 degrees.
 const ACROSS: u64 = 2;
 
-/// Replay `files` at [`FRONT`], with the wake flags and the deciding flags
-/// or without either, the lines in a fresh file.
-fn replay(files: &[(String, Vec<u8>)], wake: bool) -> Ran {
+/// The flag groups a replay is given beside the front end's.
+#[derive(Clone, Copy, PartialEq)]
+enum Given {
+    /// No group but the front end's.
+    FrontOnly,
+    /// The wake flags and the deciding flags.
+    Wake,
+    /// The wake, deciding and [`LISTEN`] flags, at a retention the
+    /// listening's read-back takes.
+    Listening,
+}
+
+/// Replay `files` at [`FRONT`] with the flag groups `given` names, the
+/// lines in a fresh file.
+fn replay(files: &[(String, Vec<u8>)], given: Given) -> Ran {
     let dir = written(files);
     let path = dir.path();
+    let mut front = FRONT;
+    if given == Given::Listening {
+        let retain = FLAGS
+            .iter()
+            .position(|f| *f == "--retain-frames")
+            .expect("the front end takes --retain-frames");
+        front[retain] = "96000";
+    }
     let mut rest: Vec<&dyn AsRef<std::ffi::OsStr>> = Vec::new();
-    if wake {
+    if given != Given::FrontOnly {
         rest.extend(DECIDE.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
     }
+    if given == Given::Listening {
+        rest.extend(LISTEN.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
+    }
     rest.push(&path);
-    replay_given(&FRONT, wake.then_some(&WAKE), &rest)
+    replay_given(&front, (given != Given::FrontOnly).then_some(&WAKE), &rest)
 }
+
+/// The two ways the recording is rolled, before the items each names.
+const ROLLS: [&[usize]; 2] = [&[1, 4], &[3, 8, 9]];
 
 /// Where the phrase starts on microphone 1, the first it reaches.
 fn phrase_at() -> u64 {
@@ -116,7 +143,7 @@ fn script(rolls: &[usize]) -> Files {
 fn scored() -> &'static Ran {
     static SCORED: OnceLock<Ran> = OnceLock::new();
     SCORED.get_or_init(|| {
-        let r = replay(&script(&[]), true);
+        let r = replay(&script(&[]), Given::Wake);
         assert_eq!(r.code, 0, "{}", r.err);
         assert!(r.err.is_empty(), "{}", r.err);
         r
@@ -270,18 +297,62 @@ fn the_wake_lines_of_a_recording_in_one_file_or_rolled_are_alike() {
         of_stream(&expected, "wake_claim", BEAMS).len(),
         of(&expected, "wake_request").len() + of(&expected, "wake_dropped").len()
     );
-    for rolls in [&[1, 4][..], &[3, 8, 9][..]] {
+    for rolls in ROLLS {
         let files = script(rolls);
         assert!(files.len() > 1);
-        let r = replay(&files, true);
+        let r = replay(&files, Given::Wake);
         assert_eq!(r.code, 0, "{}", r.err);
         assert_eq!(wake_lines(&r), expected, "rolled before {rolls:?}");
     }
 }
 
+/// The listening flags and their values: no gain, a tail of 8 000 frames and
+/// a wait of 128 000, so the window the phrase opens is still open at the
+/// loss after it.
+const LISTEN: [&str; 2 * LISTEN_FLAGS.len()] = [
+    "--listen-gain-db",
+    "0",
+    "--listen-wake-tail-frames",
+    "8000",
+    "--listen-command-wait-frames",
+    "128000",
+];
+
+/// With the listening flags, the wake and listening lines, as one sequence
+/// in order, are the same for the recording in one file and rolled. The
+/// phrase opens a window on the granted beam, which reads speech and is
+/// closed by the loss after the phrase.
+#[test]
+fn the_wake_and_listening_lines_of_a_recording_in_one_file_or_rolled_are_alike() {
+    let events: Vec<&str> = WAKE_EVENTS
+        .iter()
+        .chain(LISTEN_EVENTS.iter())
+        .copied()
+        .collect();
+    let compared = |r: &Ran| recorded_series::reproducible(r.front(), &events);
+    let one = replay(&script(&[]), Given::Listening);
+    assert_eq!(one.code, 0, "{}", one.err);
+    assert!(one.err.is_empty(), "{}", one.err);
+    let expected = compared(&one);
+    assert_eq!(of(&expected, "wake_grant").len(), 1, "{expected:?}");
+    assert_eq!(of(&expected, "listen_opened").len(), 1, "{expected:?}");
+    assert!(!of(&expected, "speech_probability").is_empty());
+    assert!(!of(&expected, "speech_onset").is_empty());
+    let closed = of(&expected, "listen_closed");
+    assert_eq!(closed.len(), 1, "{expected:?}");
+    assert_eq!(closed[0]["reason"], "discontinuity");
+    for rolls in ROLLS {
+        let files = script(rolls);
+        assert!(files.len() > 1);
+        let r = replay(&files, Given::Listening);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(compared(&r), expected, "rolled before {rolls:?}");
+    }
+}
+
 #[test]
 fn the_front_end_s_lines_are_the_same_with_the_wake_flags_and_without() {
-    let without = replay(&script(&[]), false);
+    let without = replay(&script(&[]), Given::FrontOnly);
     assert_eq!(without.code, 0, "{}", without.err);
     let expected = reproducible(without.front());
     assert!(!of(&expected, "front_end_discontinuity").is_empty());
@@ -345,7 +416,7 @@ fn a_retention_that_takes_no_block_with_the_wake_flags_is_a_usage_error() {
 fn a_block_too_long_for_the_retention_mid_replay_exits_1_as_refused() {
     let mut c = Capture::with_block(&ROLES, 9_000);
     c.blocks(1);
-    let r = replay(&c.end(), true);
+    let r = replay(&c.end(), Given::Wake);
     assert_eq!(r.code, 1, "{}", r.err);
     let ended = r.ended();
     assert_eq!(ended["end"], "refused");

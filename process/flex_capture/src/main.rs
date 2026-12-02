@@ -19,6 +19,8 @@
 //!      --wake-mic <N>]
 //!     [--wake-meaning <command|address:ROUTE> --wake-saying-frames <N>
 //!      --wake-level-floor-db <none|DB> --wake-source <N>]
+//!     [--listen-gain-db <DB> --listen-wake-tail-frames <N>
+//!      --listen-command-wait-frames <N>]
 //! ```
 //!
 //! With the front-end flags, all eleven or none, the echo canceller and the
@@ -86,8 +88,22 @@
 //! `wake_crossing`, `wake_clipped`, `wake_reset`, `wake_request`,
 //! `wake_dropped`, `wake_grant`, `wake_refusal`, `front_end_observation`,
 //! `front_end_depth` and `front_end_discontinuity` lines, in order, without
-//! `ts_ms`, but where the replay states its limits. The binary embeds openWakeWord's three
-//! graphs, which are under CC BY-NC-SA 4.0 (see `//sansio/openwakeword`'s
+//! `ts_ms`, but where the replay states its limits.
+//!
+//! With the three listening flags too, all or none and only with the
+//! deciding flags, each granted address opens a window of utterance capture
+//! on the granted beam, and the speech scorer reads that beam from the
+//! beams' ring at `--listen-gain-db`. `listening_started` follows
+//! `wake_deciding_started` on stdout; `speech_probability`,
+//! `speech_clipped`, `listen_opened`, `speech_onset`, `listen_held`,
+//! `utterance`, `utterance_withdrawn`, `utterance_settled` and
+//! `listen_closed` go to the lines file among the rest. A rule the listening
+//! flags describe that capture refuses is a command-line error, as is the
+//! group with `--wake-meaning command` or a `--retain-frames` that does not
+//! reach back as far as the listening reads, and a read that finds its
+//! frames gone fails the front end.
+//!
+//! The binary embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see `//sansio/openwakeword`'s
 //! `README.md`), and loads them only with the wake flags, before the
 //! directory is checked; it links ONNX Runtime either way, so it starts only
 //! where `libonnxruntime.so.1` is found through its runfiles and a C++

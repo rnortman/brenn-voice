@@ -12,6 +12,8 @@
 //!      --wake-mic <N>]
 //!     [--wake-meaning <command|address:ROUTE> --wake-saying-frames <N>
 //!      --wake-level-floor-db <none|DB> --wake-source <N>]
+//!     [--listen-gain-db <DB> --listen-wake-tail-frames <N>
+//!      --listen-command-wait-frames <N>]
 //!     [--run <N>] <dir | log...>
 //! ```
 //!
@@ -22,7 +24,12 @@
 //! four deciding flags are `wake_scoring_front_end`'s too, given all or none
 //! and only with the wake flags: with them the beams' claims are decided by
 //! a wake policy into requests, and each request is ruled on by the arbiter
-//! for source `--wake-source`. Without the wake flags the replay scores
+//! for source `--wake-source`. The three listening flags are
+//! `wake_scoring_front_end`'s too, given all or none and only with the
+//! deciding flags: with them each granted address opens a window on the
+//! granted beam, the speech scorer reads that beam from the beams' ring, and
+//! utterance capture says what was heard in it. Without the wake flags the
+//! replay scores
 //! nothing and loads no graph, but the
 //! binary links ONNX Runtime either way, so it starts only where
 //! `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
@@ -43,7 +50,13 @@
 //! scored stream over its span. With the deciding flags,
 //! `wake_deciding_started` follows `wake_scoring_started`, and the lines
 //! file carries `wake_request`, `wake_dropped`, `wake_grant` and
-//! `wake_refusal` among the rest. `--front-end-lines` governs observation
+//! `wake_refusal` among the rest. With the listening flags,
+//! `listening_started` follows `wake_deciding_started`, and the lines file
+//! carries `speech_probability`, `speech_clipped`, `listen_opened`,
+//! `speech_onset`, `listen_held`, `utterance`, `utterance_withdrawn`,
+//! `utterance_settled` and `listen_closed` among the rest; the retention
+//! must then reach back as far as the listening reads, as its usage text
+//! states. `--front-end-lines` governs observation
 //! lines only; wake lines are always written. A claim's level is read from
 //! the beams' ring, so `--retain-frames` must be at least the stages' lags
 //! plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest block
@@ -58,7 +71,8 @@
 //! replay's own lines: `replay_started` (the run, its files, its timebase, a
 //! missing prefix), `front_end_started` (the live line without
 //! `queue_blocks`), `wake_scoring_started` with the wake flags,
-//! `wake_deciding_started` with the deciding flags, a
+//! `wake_deciding_started` with the deciding flags, `listening_started` with
+//! the listening flags, a
 //! `replay_limit` at each place the replay stops being the live run's, and
 //! `replay_ended` (what was handed, why it stopped, how the recording's last
 //! file ends). No `front_end_time` line is written: the live host's time is

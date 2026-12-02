@@ -1,10 +1,12 @@
 """wake_scoring_front_end: the glue every process that runs the wake scoring
 behind //process/aec_beams_front_end shares. The four wake flags and the
-four deciding flags and their usage texts, and the consumer that runs the
-front end with //process/wake_scoring_pipeline's scoring over its rings,
-decides the beams' claims with //sansio/wake_policy and rules on its
-requests with //sansio/wake_arbiter, and writes their lines among the
-front end's.
+four deciding flags and the three listening flags and their usage texts,
+and the consumer that runs the front end with
+//process/wake_scoring_pipeline's scoring over its rings, decides the
+beams' claims with //sansio/wake_policy, rules on its requests with
+//sansio/wake_arbiter, listens after each granted address with
+//sansio/utterance_capture and //sansio/silero_vad, and writes their lines
+among the front end's.
 
 Glue, as a library: it names libraries under io/ for the lines and the
 relay's consumer seam, and none that opens a device or a file; the lines'
@@ -20,6 +22,7 @@ rust_library(
     srcs = [
         "src/flags.rs",
         "src/lib.rs",
+        "src/listen.rs",
         "src/tests.rs",
         "src/wake.rs",
     ],
@@ -35,6 +38,9 @@ rust_library(
         "//process/wake_scoring_pipeline",
         "//sansio/audio_input",
         "//sansio/openwakeword",
+        "//sansio/silero_vad",
+        "//sansio/speech_probability",
+        "//sansio/utterance_capture",
         "//sansio/wake_arbiter",
         "//sansio/wake_claim",
         "//sansio/wake_policy",

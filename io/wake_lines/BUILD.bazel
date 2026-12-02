@@ -1,9 +1,10 @@
-"""Wake lines: what a wake scoring said, as event lines.
+"""Wake lines: what follows a wake, the scoring, the deciding and the
+listening, as event lines.
 
 An I/O library: it writes the lines on the caller's writer, in the envelope
-of //io/event_lines. It takes the wake claim, what the wake policy and the
-wake arbiter say, and plain types of its own, and names no pipeline and no
-scorer.
+of //io/event_lines. It takes the wake claim, what the wake policy, the wake
+arbiter and utterance capture say, a speech probability, and plain types of
+its own, and names no pipeline and no scorer.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
@@ -15,6 +16,8 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//io/event_lines",
+        "//sansio/speech_probability",
+        "//sansio/utterance_capture",
         "//sansio/wake_arbiter",
         "//sansio/wake_claim",
         "//sansio/wake_policy",

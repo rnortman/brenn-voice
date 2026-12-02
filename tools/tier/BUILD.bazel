@@ -19,6 +19,8 @@ MEMBERS = [
     "//sansio/audio_input",
     "//sansio/audio_output",
     "//sansio/frame_retention",
+    "//sansio/speech_probability",
+    "//sansio/utterance_capture",
     "//sansio/wake_arbiter",
     "//sansio/wake_claim",
     "//sansio/wake_policy",

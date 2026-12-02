@@ -1571,6 +1571,7 @@ mod tests {
                     &wake_scoring_front_end::WakeConfig {
                         scoring: wake.clone(),
                         deciding: None,
+                        listening: None,
                     },
                     models,
                     recorded.captured,

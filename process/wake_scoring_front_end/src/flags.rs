@@ -1,17 +1,21 @@
-//! The wake scoring's four command-line flags, and the four of the deciding
-//! behind it: their names in the order a usage states them, their usage
-//! text, and their values read into [`WakeArgs`] and [`DecideArgs`], the two
-//! together a [`WakeConfig`].
+//! The wake scoring's four command-line flags, the four of the deciding
+//! behind it and the three of the listening behind that: their names in the
+//! order a usage states them, their usage text, and their values read into
+//! [`WakeArgs`], [`DecideArgs`] and [`ListenArgs`], the three together a
+//! [`WakeConfig`].
 //!
 //! Which words are flags and which are values is the caller's command
 //! line's, and so is whether the wake flags are given all or none: [`parse`]
 //! is handed the four values in [`FLAGS`]' order. [`parse_deciding_group`]
 //! is handed the deciding's four as found, in [`DECIDE_FLAGS`]' order, and
 //! holds the group's rule: all or none, and only with the wake flags.
+//! [`parse_listening_group`] is handed the listening's three as found, in
+//! [`LISTEN_FLAGS`]' order: all or none, and only with the deciding flags.
 
 use std::ffi::OsString;
 
 use aec_beams_front_end::{COUNT, IDENTITY, parse_decimal};
+use utterance_capture::Figures;
 
 /// The wake flags, in the order [`USAGE_FLAGS`] states them and [`parse`]
 /// takes their values.
@@ -78,35 +82,30 @@ pub fn parse_threshold(text: &str, flag: &str) -> Result<f32, String> {
 /// On no clock.
 pub fn parse_gain_db(text: &str, flag: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
-        Ok(db) if db.is_finite() => {
-            let gain = gain_factor(db);
-            if gain.is_finite() && gain > 0.0 {
-                Ok(db)
-            } else {
-                Err(format!(
-                    "{flag} {db}: a factor of {gain} is not finite and above zero"
-                ))
-            }
-        }
+        Ok(db) if db.is_finite() => checked_gain_db(db, flag),
         _ => Err(format!(
             "{flag} {text:?} is not a finite number of decibels"
         )),
     }
 }
 
+/// `db`, the value of `flag`, if its [`gain_factor`] is finite and above
+/// zero. `Err` names `flag`, the value and its factor. On no clock.
+pub(crate) fn checked_gain_db(db: f64, flag: &str) -> Result<f64, String> {
+    let gain = gain_factor(db);
+    if gain.is_finite() && gain > 0.0 {
+        Ok(db)
+    } else {
+        Err(format!(
+            "{flag} {db}: a factor of {gain} is not finite and above zero"
+        ))
+    }
+}
+
 /// The four flags' values, in [`FLAGS`]' order, read. `Err` says which value
 /// was not understood and why.
 pub fn parse(values: [OsString; FLAGS.len()]) -> Result<WakeArgs, String> {
-    let mut texts = Vec::with_capacity(FLAGS.len());
-    for (value, flag) in values.into_iter().zip(FLAGS) {
-        texts.push(
-            value
-                .into_string()
-                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
-        );
-    }
-    let [word, threshold, gain_db, mic] =
-        <[String; FLAGS.len()]>::try_from(texts).expect("one text per wake flag");
+    let [word, threshold, gain_db, mic] = texts(FLAGS, values)?;
     if word.is_empty() {
         return Err("--wake-word is empty".to_owned());
     }
@@ -181,13 +180,103 @@ fn level_floor(db: f64) -> f32 {
     10_f64.powf(db / 10.0) as f32
 }
 
-/// The wake scoring's configuration and the deciding of its claims behind
-/// it: what the wake flags and the deciding flags read.
+/// The wake scoring's configuration, the deciding of its claims behind it
+/// and the listening behind that: what the wake flags, the deciding flags
+/// and the listening flags read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WakeConfig {
     pub scoring: WakeArgs,
     /// The deciding of the scoring's claims; `None` decides nothing.
     pub deciding: Option<DecideArgs>,
+    /// The listening after each granted address; `None` listens to nothing.
+    pub listening: Option<ListenArgs>,
+}
+
+/// The listening's flags, in the order [`LISTEN_USAGE_FLAGS`] states them
+/// and [`parse_listening`] takes their values.
+pub const LISTEN_FLAGS: [&str; 3] = [
+    "--listen-gain-db",
+    "--listen-wake-tail-frames",
+    "--listen-command-wait-frames",
+];
+
+/// The listening's three flags with the shapes of their values, in
+/// [`LISTEN_FLAGS`]' order, as a usage text states them.
+pub const LISTEN_USAGE_FLAGS: &str = "--listen-gain-db <DB> --listen-wake-tail-frames <N> \
+    --listen-command-wait-frames <N>";
+
+/// What a usage text says of the listening's three flags for any process
+/// that takes them.
+pub const LISTEN_USAGE_NOTES: &str = "The listening flags open a window on \
+    the granted beam after each granted address and capture the utterance \
+    in it; they need the deciding flags, with an address. --listen-gain-db \
+    is the gain every sample is given on its way to 16 bits for the speech \
+    scorer. --listen-wake-tail-frames is above zero: a run of speech ending \
+    within that many frames of the wake's end is the wake word alone. \
+    --listen-command-wait-frames is above zero: how long a granted address \
+    waits for speech to begin. Every other figure of the rule is utterance \
+    capture's ported one, and listening_started states them all. With the \
+    listening flags, --retain-frames must be at least the stages' lags plus \
+    --wake-saying-frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, the \
+    rule's wake_back_frames and the speech scorer's context, plus the frames \
+    of the longest block handed.";
+
+/// How the listening is configured: what the command line could read. The
+/// rule refuses what it cannot take when the consumer is built.
+///
+/// **Clocks.** `wake_tail_frames` and `command_wait_frames` are frames of
+/// the captured stream's clock; the gain is on no clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListenArgs {
+    /// Finite decibels whose factor, [`ListenArgs::gain`], is finite and
+    /// above zero.
+    pub gain_db: f64,
+    /// Above zero.
+    pub wake_tail_frames: u64,
+    /// Above zero.
+    pub command_wait_frames: u64,
+}
+
+impl ListenArgs {
+    /// The factor `10^(gain_db / 20)`.
+    pub fn gain(&self) -> f64 {
+        gain_factor(self.gain_db)
+    }
+
+    /// The rule's figures: [`Figures::PORTED`] with the two the flags give.
+    pub fn figures(&self) -> Figures {
+        Figures {
+            wake_tail_frames: self.wake_tail_frames,
+            command_wait_frames: self.command_wait_frames,
+            ..Figures::PORTED
+        }
+    }
+}
+
+/// The listening's three values as a command line found them, in
+/// [`LISTEN_FLAGS`]' order, `deciding_given` whether it found the deciding
+/// flags: `None` when none is given, else all three read by
+/// [`parse_listening`]. `Err` names the first flag missing and the first
+/// given, or the first given when the deciding flags are not, or says which
+/// value was not understood and why.
+pub fn parse_listening_group(
+    values: [Option<OsString>; LISTEN_FLAGS.len()],
+    deciding_given: bool,
+) -> Result<Option<ListenArgs>, String> {
+    group(LISTEN_FLAGS, values, deciding_given, "deciding")?
+        .map(parse_listening)
+        .transpose()
+}
+
+/// The listening's three values, in [`LISTEN_FLAGS`]' order, read. `Err`
+/// says which value was not understood and why.
+pub fn parse_listening(values: [OsString; LISTEN_FLAGS.len()]) -> Result<ListenArgs, String> {
+    let [gain_db, wake_tail_frames, command_wait_frames] = texts(LISTEN_FLAGS, values)?;
+    Ok(ListenArgs {
+        gain_db: parse_gain_db(&gain_db, "--listen-gain-db")?,
+        wake_tail_frames: above_zero(&wake_tail_frames, "--listen-wake-tail-frames")?,
+        command_wait_frames: above_zero(&command_wait_frames, "--listen-command-wait-frames")?,
+    })
 }
 
 /// The deciding's four values as a command line found them, in
@@ -200,37 +289,15 @@ pub fn parse_deciding_group(
     values: [Option<OsString>; DECIDE_FLAGS.len()],
     wake_given: bool,
 ) -> Result<Option<DecideArgs>, String> {
-    let Some(given) = values.iter().position(Option::is_some) else {
-        return Ok(None);
-    };
-    if let Some(missing) = values.iter().position(Option::is_none) {
-        return Err(format!(
-            "{} is required with {}",
-            DECIDE_FLAGS[missing], DECIDE_FLAGS[given]
-        ));
-    }
-    if !wake_given {
-        return Err(format!(
-            "{} is given without the wake flags",
-            DECIDE_FLAGS[given]
-        ));
-    }
-    parse_deciding(values.map(|v| v.expect("every deciding flag is given"))).map(Some)
+    group(DECIDE_FLAGS, values, wake_given, "wake")?
+        .map(parse_deciding)
+        .transpose()
 }
 
 /// The deciding's four values, in [`DECIDE_FLAGS`]' order, read. `Err` says
 /// which value was not understood and why.
 pub fn parse_deciding(values: [OsString; DECIDE_FLAGS.len()]) -> Result<DecideArgs, String> {
-    let mut texts = Vec::with_capacity(DECIDE_FLAGS.len());
-    for (value, flag) in values.into_iter().zip(DECIDE_FLAGS) {
-        texts.push(
-            value
-                .into_string()
-                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
-        );
-    }
-    let [meaning, saying_frames, level_floor_db, source] =
-        <[String; DECIDE_FLAGS.len()]>::try_from(texts).expect("one text per deciding flag");
+    let [meaning, saying_frames, level_floor_db, source] = texts(DECIDE_FLAGS, values)?;
     let meaning = match meaning.strip_prefix("address:") {
         _ if meaning == "command" => MeaningArg::Command,
         Some("") => return Err("--wake-meaning \"address:\" has an empty route".to_owned()),
@@ -241,10 +308,7 @@ pub fn parse_deciding(values: [OsString; DECIDE_FLAGS.len()]) -> Result<DecideAr
             ));
         }
     };
-    let saying_frames: u64 = parse_decimal(&saying_frames, "--wake-saying-frames", COUNT)?;
-    if saying_frames == 0 {
-        return Err("--wake-saying-frames 0 is not above zero".to_owned());
-    }
+    let saying_frames = above_zero(&saying_frames, "--wake-saying-frames")?;
     let level_floor_db = match level_floor_db.as_str() {
         "none" => None,
         text => match text.parse::<f64>() {
@@ -270,6 +334,58 @@ pub fn parse_deciding(values: [OsString; DECIDE_FLAGS.len()]) -> Result<DecideAr
         level_floor_db,
         source: parse_decimal(&source, "--wake-source", IDENTITY)?,
     })
+}
+
+/// One group's values as a command line found them, in `flags`' order:
+/// `None` when none is given, else every one. `Err` names the first flag
+/// missing and the first given, or, when `prerequisite_given` is false, the
+/// first given without the `prerequisite` flags.
+fn group<const N: usize>(
+    flags: [&str; N],
+    values: [Option<OsString>; N],
+    prerequisite_given: bool,
+    prerequisite: &str,
+) -> Result<Option<[OsString; N]>, String> {
+    let Some(given) = values.iter().position(Option::is_some) else {
+        return Ok(None);
+    };
+    if let Some(missing) = values.iter().position(Option::is_none) {
+        return Err(format!(
+            "{} is required with {}",
+            flags[missing], flags[given]
+        ));
+    }
+    if !prerequisite_given {
+        return Err(format!(
+            "{} is given without the {prerequisite} flags",
+            flags[given]
+        ));
+    }
+    Ok(Some(
+        values.map(|v| v.expect("every flag of the group is given")),
+    ))
+}
+
+/// `values` as text, in `flags`' order. `Err` names the first value that is
+/// not UTF-8 by its flag.
+fn texts<const N: usize>(flags: [&str; N], values: [OsString; N]) -> Result<[String; N], String> {
+    let mut texts = Vec::with_capacity(N);
+    for (value, flag) in values.into_iter().zip(flags) {
+        texts.push(
+            value
+                .into_string()
+                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
+        );
+    }
+    Ok(texts.try_into().expect("one text per flag"))
+}
+
+/// `text`, `flag`'s value, as a decimal count above zero.
+fn above_zero(text: &str, flag: &str) -> Result<u64, String> {
+    match parse_decimal(text, flag, COUNT)? {
+        0 => Err(format!("{flag} 0 is not above zero")),
+        n => Ok(n),
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +676,122 @@ mod tests {
         assert!((gain_factor(20.0) - 10.0).abs() < 1e-12);
         assert!((gain_factor(-6.0) - 0.501_187_233_627_272_2).abs() < 1e-12);
         assert_eq!(gain_factor(7000.0), f64::INFINITY);
+    }
+
+    const LISTEN: [&str; 3] = ["-6", "8000", "32000"];
+
+    fn listening_with(flag: &str, value: &str) -> [OsString; 3] {
+        let mut v = LISTEN.map(OsString::from);
+        let at = LISTEN_FLAGS.iter().position(|f| *f == flag).unwrap();
+        v[at] = OsString::from(value);
+        v
+    }
+
+    #[test]
+    fn the_listening_flags_are_read_into_the_ported_rule() {
+        let listening = parse_listening(LISTEN.map(OsString::from)).unwrap();
+        assert_eq!(
+            listening,
+            ListenArgs {
+                gain_db: -6.0,
+                wake_tail_frames: 8_000,
+                command_wait_frames: 32_000,
+            }
+        );
+        assert!((listening.gain() - gain_factor(-6.0)).abs() < 1e-12);
+        assert_eq!(
+            listening.figures(),
+            Figures {
+                command_wait_frames: 32_000,
+                ..Figures::PORTED
+            }
+        );
+        let tail = parse_listening(listening_with("--listen-wake-tail-frames", "1")).unwrap();
+        assert_eq!(tail.figures().wake_tail_frames, 1);
+    }
+
+    #[test]
+    fn a_listening_value_it_cannot_read_is_refused() {
+        for (flag, value, why) in [
+            (
+                "--listen-gain-db",
+                "NaN",
+                "--listen-gain-db \"NaN\" is not a finite number of decibels",
+            ),
+            (
+                "--listen-gain-db",
+                "7000",
+                "--listen-gain-db 7000: a factor of inf is not finite and above zero",
+            ),
+            (
+                "--listen-wake-tail-frames",
+                "0",
+                "--listen-wake-tail-frames 0 is not above zero",
+            ),
+            (
+                "--listen-wake-tail-frames",
+                "-1",
+                "--listen-wake-tail-frames \"-1\" is not a decimal count",
+            ),
+            (
+                "--listen-command-wait-frames",
+                "0",
+                "--listen-command-wait-frames 0 is not above zero",
+            ),
+            (
+                "--listen-command-wait-frames",
+                "8 s",
+                "--listen-command-wait-frames \"8 s\" is not a decimal count",
+            ),
+        ] {
+            assert_eq!(
+                parse_listening(listening_with(flag, value)).unwrap_err(),
+                why,
+                "{flag} {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_listening_group_is_all_or_none_and_only_with_the_deciding_flags() {
+        let found = || LISTEN.map(|v| Some(OsString::from(v)));
+        assert_eq!(parse_listening_group(Default::default(), true), Ok(None));
+        assert_eq!(parse_listening_group(Default::default(), false), Ok(None));
+        assert_eq!(
+            parse_listening_group(found(), true),
+            Ok(Some(parse_listening(LISTEN.map(OsString::from)).unwrap()))
+        );
+        for (i, flag) in LISTEN_FLAGS.iter().enumerate() {
+            let mut values = found();
+            values[i] = None;
+            let given = LISTEN_FLAGS[usize::from(i == 0)];
+            assert_eq!(
+                parse_listening_group(values, true).unwrap_err(),
+                format!("{flag} is required with {given}")
+            );
+        }
+        assert_eq!(
+            parse_listening_group(found(), false).unwrap_err(),
+            "--listen-gain-db is given without the deciding flags"
+        );
+        let mut refused = found();
+        refused[1] = Some(OsString::from("0"));
+        assert_eq!(
+            parse_listening_group(refused, true).unwrap_err(),
+            "--listen-wake-tail-frames 0 is not above zero"
+        );
+    }
+
+    #[test]
+    fn the_listening_usage_states_the_flags_in_their_order() {
+        let mut from = 0;
+        for flag in LISTEN_FLAGS {
+            let at = LISTEN_USAGE_FLAGS[from..]
+                .find(&format!("{flag} <"))
+                .unwrap_or_else(|| panic!("{flag} after byte {from} of {LISTEN_USAGE_FLAGS:?}"));
+            from += at + flag.len();
+        }
+        assert_eq!(LISTEN_USAGE_FLAGS.matches("--").count(), LISTEN_FLAGS.len());
     }
 
     #[test]

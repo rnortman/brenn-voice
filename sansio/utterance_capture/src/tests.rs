@@ -1,0 +1,931 @@
+use super::*;
+use wake_claim::WakeClaim;
+
+const CHUNK: u64 = 512;
+/// The stream listened on.
+const HEARD: StreamKey = StreamKey(7);
+/// The stream the claim was scored on.
+const SCORED: StreamKey = StreamKey(4);
+const CHANNEL: usize = 2;
+const DIRECTION: Direction = Direction::FixedBeam { angle: 1.5 };
+/// The wake's end used unless a test says otherwise: chunk 100's start.
+const W: u64 = 100 * CHUNK;
+
+/// Short figures: onset two chunks, release three, continuation four,
+/// preroll 100 frames, cap forty chunks; a window from ten chunks before
+/// the wake's end, a tail of four chunks, waits of thirty.
+fn figures() -> Figures {
+    Figures {
+        onset: 0.5,
+        release: 0.35,
+        onset_frames: 2 * CHUNK,
+        release_frames: 3 * CHUNK,
+        continuation_frames: 4 * CHUNK,
+        preroll_frames: 100,
+        max_utterance_frames: 40 * CHUNK,
+        wake_back_frames: 10 * CHUNK,
+        wake_tail_frames: 4 * CHUNK,
+        command_wait_frames: 30 * CHUNK,
+        listen_wait_frames: 30 * CHUNK,
+    }
+}
+
+fn rule() -> Rule {
+    Rule::new(figures()).unwrap()
+}
+
+fn request(wake_end: u64, meaning: Meaning<'static>) -> Message<WakeRequest<'static>> {
+    Message {
+        stream: SCORED,
+        span: Span::new(wake_end - 20_000, wake_end + 1_280).unwrap(),
+        body: WakeRequest {
+            claim: WakeClaim {
+                word: "hey_brenn",
+                channel: CHANNEL,
+                score: 0.9,
+                level: 1e-4,
+                direction: DIRECTION,
+                wake_end,
+            },
+            meaning,
+            claims: 3,
+        },
+    }
+}
+
+fn address(wake_end: u64) -> Message<WakeRequest<'static>> {
+    request(wake_end, Meaning::Address { route: "assistant" })
+}
+
+fn on() -> Heard {
+    Heard {
+        stream: HEARD,
+        channel: CHANNEL,
+        direction: DIRECTION,
+    }
+}
+
+fn listen_request(end: u64, route: &str) -> Message<Listen<'_>> {
+    Message {
+        stream: HEARD,
+        span: Span::new(end - 1_000, end).unwrap(),
+        body: Listen {
+            channel: CHANNEL,
+            direction: DIRECTION,
+            route,
+        },
+    }
+}
+
+fn grant(capture: &mut Capture, wake_end: u64) -> Vec<Said> {
+    let mut said = Vec::new();
+    capture
+        .granted(&rule(), address(wake_end), on(), &mut |m| said.push(m))
+        .unwrap();
+    said
+}
+
+fn listen(capture: &mut Capture, end: u64) -> Vec<Said> {
+    let mut said = Vec::new();
+    capture
+        .listen(&rule(), listen_request(end, "assistant"), &mut |m| {
+            said.push(m)
+        })
+        .unwrap();
+    said
+}
+
+fn probability(span: Span, p: f32) -> Message<SpeechProbability> {
+    Message {
+        stream: HEARD,
+        span,
+        body: SpeechProbability { p },
+    }
+}
+
+/// Feeds `probs` as consecutive chunks from chunk `first`; returns each
+/// message with the chunk that said it.
+fn feed(capture: &mut Capture, first: u64, probs: &[f32]) -> Vec<(u64, Said)> {
+    let mut out = Vec::new();
+    for (i, &p) in probs.iter().enumerate() {
+        let i = first + i as u64;
+        let span = Span::from_len(i * CHUNK, CHUNK).unwrap();
+        capture
+            .probability(&rule(), probability(span, p), &mut |m| out.push((i, m)))
+            .unwrap();
+    }
+    out
+}
+
+/// `n` probabilities of `p`.
+fn run(p: f32, n: usize) -> Vec<f32> {
+    vec![p; n]
+}
+
+fn cat(parts: &[Vec<f32>]) -> Vec<f32> {
+    parts.concat()
+}
+
+fn span(start: u64, end: u64) -> Span {
+    Span::new(start, end).unwrap()
+}
+
+fn grant_opening(wake_end: u64) -> Opening {
+    Opening::Grant {
+        stream: SCORED,
+        span: address(wake_end).span,
+        wake_end,
+    }
+}
+
+fn route() -> Route {
+    Route::new("assistant").unwrap()
+}
+
+fn message<B>(span: Span, body: B) -> Message<B> {
+    Message {
+        stream: HEARD,
+        span,
+        body,
+    }
+}
+
+fn opened(from: u64, deadline: u64, opening: Opening) -> Said {
+    Said::Opened(message(
+        span(from, deadline),
+        Opened {
+            channel: CHANNEL,
+            direction: DIRECTION,
+            route: route(),
+            opening,
+        },
+    ))
+}
+
+fn onset(start: u64, end: u64) -> Said {
+    Said::Onset(message(span(start, end), Onset))
+}
+
+fn held(start: u64, end: u64, wake_end: u64, deadline: u64) -> Said {
+    Said::Held(message(span(start, end), Held { wake_end, deadline }))
+}
+
+fn utterance(start: u64, end: u64, opening: Opening, why: End) -> Said {
+    Said::Utterance(message(
+        span(start, end),
+        Utterance {
+            channel: CHANNEL,
+            direction: DIRECTION,
+            route: route(),
+            opening,
+            end: why,
+        },
+    ))
+}
+
+fn withdrawn(start: u64, end: u64) -> Said {
+    Said::Withdrawn(message(span(start, end), Withdrawn))
+}
+
+fn settled(start: u64, end: u64) -> Said {
+    Said::Settled(message(span(start, end), Settled))
+}
+
+fn closed(start: u64, end: u64, reason: Closing) -> Said {
+    Said::Closed(message(span(start, end), Closed { reason }))
+}
+
+/// The window a grant at `W` opens: from chunk 90 to chunk 130.
+const FROM: u64 = 90 * CHUNK;
+const DEADLINE: u64 = 130 * CHUNK;
+/// The start of speech whose onset run starts at chunk 96.
+const WAKE_RUN: u64 = 96 * CHUNK - 100;
+
+#[test]
+fn a_granted_address_opens_a_window_and_a_command_says_nothing() {
+    let mut capture = Capture::new();
+    assert_eq!(
+        grant(&mut capture, W),
+        vec![opened(FROM, DEADLINE, grant_opening(W))]
+    );
+    assert!(capture.window.is_some());
+
+    let mut idle = Capture::new();
+    let mut said = Vec::new();
+    idle.granted(&rule(), request(W, Meaning::Command), on(), &mut |m| {
+        said.push(m)
+    })
+    .unwrap();
+    assert_eq!(said, vec![]);
+    assert_eq!(idle, Capture::new());
+}
+
+#[test]
+fn a_command_in_one_breath_is_one_utterance_holding_the_wake_end() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    // Silence, then speech from chunk 96 through 110, then silence.
+    let probs = cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 7)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (
+                113,
+                utterance(WAKE_RUN, 111 * CHUNK, grant_opening(W), End::Speech)
+            ),
+            (117, settled(WAKE_RUN, 111 * CHUNK)),
+            (117, closed(FROM, 118 * CHUNK, Closing::Heard)),
+        ]
+    );
+    assert_eq!(capture, Capture::new());
+}
+
+#[test]
+fn the_wake_word_alone_is_held_with_the_deadline_re_dated() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    // Speech from chunk 96 through 99, ending at the wake's end.
+    let probs = cat(&[run(0.1, 6), run(0.9, 4), run(0.1, 3)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (102, held(WAKE_RUN, W, W, W + 30 * CHUNK)),
+        ]
+    );
+    assert!(capture.window.is_some());
+}
+
+#[test]
+fn a_wake_word_alone_onsetting_within_the_preroll_of_from_is_held_from_from() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    // Speech from `from`'s chunk through 93: the run reported starts the
+    // preroll before `from`, and its `Onset` and its `Held` both start at
+    // `from`.
+    let probs = cat(&[run(0.9, 4), run(0.1, 3)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (91, onset(FROM, 92 * CHUNK)),
+            (96, held(FROM, 94 * CHUNK, W, 94 * CHUNK + 30 * CHUNK)),
+        ]
+    );
+}
+
+/// The run of `the_wake_word_alone_is_held_with_the_deadline_re_dated`,
+/// ending at chunk 100's start, under a grant at `wake_end`.
+fn wake_run_under(wake_end: u64) -> Vec<(u64, Said)> {
+    let mut capture = Capture::new();
+    grant(&mut capture, wake_end);
+    let first = (wake_end - figures().wake_back_frames).div_ceil(CHUNK);
+    let mut probs = run(0.1, (96 - first) as usize);
+    probs.extend(cat(&[run(0.9, 4), run(0.1, 3)]));
+    feed(&mut capture, first, &probs)
+}
+
+#[test]
+fn a_run_ending_exactly_the_tail_past_the_wake_end_is_an_utterance() {
+    let tail = figures().wake_tail_frames;
+    let said = wake_run_under(W - tail);
+    assert!(
+        matches!(said.last(), Some((102, Said::Utterance(_)))),
+        "{said:?}"
+    );
+    let said = wake_run_under(W - tail + 1);
+    assert!(
+        matches!(said.last(), Some((102, Said::Held(_)))),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_run_ending_before_the_wake_end_is_held() {
+    let said = wake_run_under(W + 5 * CHUNK);
+    assert!(
+        matches!(said.last(), Some((102, Said::Held(_)))),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn wake_word_pause_command_is_one_utterance_from_the_first_run() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    // The wake word 96 to 99, a pause past the continuation, the command 110
+    // to 115.
+    let probs = cat(&[
+        run(0.1, 6),
+        run(0.9, 4),
+        run(0.1, 10),
+        run(0.9, 6),
+        run(0.1, 7),
+    ]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (102, held(WAKE_RUN, W, W, W + 30 * CHUNK)),
+            (111, onset(110 * CHUNK - 100, 112 * CHUNK)),
+            (
+                118,
+                utterance(WAKE_RUN, 116 * CHUNK, grant_opening(W), End::Speech)
+            ),
+            (122, settled(WAKE_RUN, 116 * CHUNK)),
+            (122, closed(FROM, 123 * CHUNK, Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn a_command_resuming_after_a_held_wake_joins_it_without_an_onset() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[
+        run(0.1, 6),
+        run(0.9, 4),
+        run(0.1, 3),
+        run(0.9, 6),
+        run(0.1, 3),
+    ]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (102, held(WAKE_RUN, W, W, W + 30 * CHUNK)),
+            (
+                111,
+                utterance(WAKE_RUN, 109 * CHUNK, grant_opening(W), End::Speech)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_wake_word_the_scorer_never_heard_starts_the_utterance_at_from() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[run(0.1, 15), run(0.9, 6), run(0.1, 3)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (106, onset(105 * CHUNK - 100, 107 * CHUNK)),
+            (
+                113,
+                utterance(FROM, 111 * CHUNK, grant_opening(W), End::Speech)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn nothing_following_closes_the_window_at_the_deadline() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let said = feed(&mut capture, 90, &run(0.1, 40));
+    assert_eq!(
+        said,
+        vec![(129, closed(FROM, DEADLINE, Closing::NothingHeard))]
+    );
+    assert_eq!(capture, Capture::new());
+    assert_eq!(
+        feed(&mut capture, 130, &run(0.9, 5)),
+        vec![],
+        "speech after the close says nothing"
+    );
+}
+
+#[test]
+fn an_onset_building_at_the_deadline_holds_the_window_and_is_heard_out() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[run(0.1, 39), run(0.9, 12), run(0.1, 7)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (130, onset(129 * CHUNK - 100, 131 * CHUNK)),
+            (
+                143,
+                utterance(FROM, 141 * CHUNK, grant_opening(W), End::Speech)
+            ),
+            (147, settled(FROM, 141 * CHUNK)),
+            (147, closed(FROM, 148 * CHUNK, Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn a_held_wake_with_nothing_after_closes_at_its_re_dated_deadline() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[run(0.1, 6), run(0.9, 4), run(0.1, 40)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (102, held(WAKE_RUN, W, W, W + 30 * CHUNK)),
+            (129, closed(FROM, DEADLINE, Closing::NothingHeard)),
+        ]
+    );
+}
+
+#[test]
+fn a_pause_inside_a_command_withdraws_and_says_a_longer_utterance() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[
+        run(0.1, 6),
+        run(0.9, 15),
+        run(0.1, 3),
+        run(0.9, 4),
+        run(0.1, 7),
+    ]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (
+                113,
+                utterance(WAKE_RUN, 111 * CHUNK, grant_opening(W), End::Speech)
+            ),
+            (114, withdrawn(WAKE_RUN, 111 * CHUNK)),
+            (
+                120,
+                utterance(WAKE_RUN, 118 * CHUNK, grant_opening(W), End::Speech)
+            ),
+            (124, settled(WAKE_RUN, 118 * CHUNK)),
+            (124, closed(FROM, 125 * CHUNK, Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn the_cap_says_the_utterance_settles_it_and_closes_in_one_call() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[run(0.1, 6), run(0.9, 50)]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, 98 * CHUNK)),
+            (
+                135,
+                utterance(WAKE_RUN, 136 * CHUNK, grant_opening(W), End::Capped)
+            ),
+            (135, settled(WAKE_RUN, 136 * CHUNK)),
+            (135, closed(FROM, 136 * CHUNK, Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn a_listen_request_opens_from_its_span_end_and_holds_nothing_as_a_wake() {
+    let from = 50 * CHUNK;
+    let deadline = 80 * CHUNK;
+    let mut capture = Capture::new();
+    assert_eq!(
+        listen(&mut capture, from),
+        vec![opened(from, deadline, Opening::Listen)]
+    );
+    // Speech from chunk 50, short enough that a grant would hold it.
+    let probs = cat(&[run(0.9, 2), run(0.1, 7)]);
+    let said = feed(&mut capture, 50, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (51, onset(from, 52 * CHUNK)),
+            (
+                54,
+                utterance(from, 52 * CHUNK, Opening::Listen, End::Speech)
+            ),
+            (58, settled(from, 52 * CHUNK)),
+            (58, closed(from, 59 * CHUNK, Closing::Heard)),
+        ]
+    );
+
+    let mut capture = Capture::new();
+    listen(&mut capture, from);
+    // A run starting later starts at its own start, not at `from`.
+    let probs = cat(&[run(0.1, 5), run(0.9, 3), run(0.1, 3)]);
+    let said = feed(&mut capture, 50, &probs);
+    assert_eq!(
+        said.last(),
+        Some(&(
+            60,
+            utterance(55 * CHUNK - 100, 58 * CHUNK, Opening::Listen, End::Speech)
+        ))
+    );
+
+    let mut capture = Capture::new();
+    listen(&mut capture, from);
+    let said = feed(&mut capture, 50, &run(0.1, 30));
+    assert_eq!(
+        said,
+        vec![(79, closed(from, deadline, Closing::NothingHeard))]
+    );
+}
+
+#[test]
+fn off_the_probabilities_grid_the_settling_comes_up_to_two_spans_past_the_lag() {
+    // Waits one frame past two and three chunks: each runs on to the next
+    // chunk's end, a chunk less a frame past it.
+    let off = Rule::new(Figures {
+        release_frames: 2 * CHUNK + 1,
+        continuation_frames: 3 * CHUNK + 1,
+        ..figures()
+    })
+    .unwrap();
+    let from = 50 * CHUNK;
+    let mut capture = Capture::new();
+    capture
+        .listen(&off, listen_request(from, "assistant"), &mut |_| {})
+        .unwrap();
+    let mut said = Vec::new();
+    for (i, p) in cat(&[run(0.9, 2), run(0.1, 9)]).into_iter().enumerate() {
+        let i = 50 + i as u64;
+        let span = Span::from_len(i * CHUNK, CHUNK).unwrap();
+        capture
+            .probability(&off, probability(span, p), &mut |m| said.push((i, m)))
+            .unwrap();
+    }
+    let speech_end = 52 * CHUNK;
+    assert_eq!(
+        said,
+        vec![
+            (51, onset(from, speech_end)),
+            (
+                54,
+                utterance(from, speech_end, Opening::Listen, End::Speech)
+            ),
+            (58, settled(from, speech_end)),
+            (58, closed(from, 59 * CHUNK, Closing::Heard)),
+        ]
+    );
+    let lag = off.timing().lag;
+    assert_eq!(lag, 5 * CHUNK + 2);
+    // Chunk 57 ends past the speech's end plus the lag; the settling comes
+    // with chunk 58, at the bound the documentation states.
+    assert!(58 * CHUNK >= speech_end + lag);
+    assert_eq!(59 * CHUNK, speech_end + lag + 2 * (CHUNK - 1));
+}
+
+#[test]
+fn a_listen_deadline_that_would_overflow_saturates_and_never_closes() {
+    let first = u64::MAX / CHUNK - 20;
+    let mut capture = Capture::new();
+    assert_eq!(
+        listen(&mut capture, first * CHUNK),
+        vec![opened(first * CHUNK, u64::MAX, Opening::Listen)]
+    );
+    assert_eq!(feed(&mut capture, first, &run(0.1, 19)), vec![]);
+    assert!(capture.window.is_some());
+}
+
+#[test]
+fn a_grant_over_a_run_in_progress_drops_the_run() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &cat(&[run(0.1, 6), run(0.9, 15)]));
+    let next = W + 20 * CHUNK;
+    assert_eq!(
+        grant(&mut capture, next),
+        vec![
+            closed(FROM, 111 * CHUNK, Closing::Superseded),
+            opened(next - 10 * CHUNK, next + 30 * CHUNK, grant_opening(next)),
+        ]
+    );
+}
+
+#[test]
+fn a_grant_over_an_unsettled_utterance_settles_it_closes_and_opens() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(
+        &mut capture,
+        90,
+        &cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 3)]),
+    );
+    let next = W + 20 * CHUNK;
+    let said = grant(&mut capture, next);
+    assert_eq!(
+        said,
+        vec![
+            settled(WAKE_RUN, 111 * CHUNK),
+            closed(FROM, 114 * CHUNK, Closing::Superseded),
+            opened(next - 10 * CHUNK, next + 30 * CHUNK, grant_opening(next)),
+        ]
+    );
+    // The new window listens again from its own `from`, before frames the
+    // old one heard, and anchors anew.
+    let said = feed(&mut capture, 110, &run(0.9, 2));
+    assert_eq!(said, vec![(111, onset(110 * CHUNK, 112 * CHUNK))]);
+}
+
+#[test]
+fn a_grant_inside_a_listen_window_opens_with_its_own_provenance() {
+    let mut capture = Capture::new();
+    listen(&mut capture, 50 * CHUNK);
+    assert_eq!(
+        grant(&mut capture, W),
+        vec![
+            closed(50 * CHUNK, 50 * CHUNK, Closing::Superseded),
+            opened(FROM, DEADLINE, grant_opening(W)),
+        ]
+    );
+}
+
+#[test]
+fn a_listen_request_over_an_open_window_supersedes_it() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.1, 5));
+    assert_eq!(
+        listen(&mut capture, 120 * CHUNK),
+        vec![
+            closed(FROM, 95 * CHUNK, Closing::Superseded),
+            opened(120 * CHUNK, 150 * CHUNK, Opening::Listen),
+        ]
+    );
+}
+
+#[test]
+fn a_granted_command_leaves_an_open_window_as_it_is() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &cat(&[run(0.1, 6), run(0.9, 4)]));
+    let before = capture.clone();
+    let mut said = Vec::new();
+    capture
+        .granted(
+            &rule(),
+            request(W + 5 * CHUNK, Meaning::Command),
+            on(),
+            &mut |m| said.push(m),
+        )
+        .unwrap();
+    assert_eq!(said, vec![]);
+    assert_eq!(capture, before);
+}
+
+#[test]
+fn a_discontinuity_drops_a_run_settles_an_utterance_and_closes() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &cat(&[run(0.1, 6), run(0.9, 15)]));
+    let mut said = Vec::new();
+    capture.discontinuity(&mut |m| said.push(m));
+    assert_eq!(
+        said,
+        vec![closed(FROM, 111 * CHUNK, Closing::Discontinuity)]
+    );
+
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(
+        &mut capture,
+        90,
+        &cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 3)]),
+    );
+    let mut said = Vec::new();
+    capture.discontinuity(&mut |m| said.push(m));
+    assert_eq!(
+        said,
+        vec![
+            settled(WAKE_RUN, 111 * CHUNK),
+            closed(FROM, 114 * CHUNK, Closing::Discontinuity),
+        ]
+    );
+
+    let mut said = Vec::new();
+    capture.discontinuity(&mut |m| said.push(m));
+    assert_eq!(said, vec![], "no window, nothing said");
+
+    // The next window anchors anew, at a frame before the last one read.
+    grant(&mut capture, W);
+    let said = feed(&mut capture, 92, &run(0.9, 2));
+    assert_eq!(said, vec![(93, onset(92 * CHUNK - 100, 94 * CHUNK))]);
+}
+
+#[test]
+fn probabilities_with_no_window_or_before_from_say_and_change_nothing() {
+    let mut capture = Capture::new();
+    assert_eq!(feed(&mut capture, 0, &run(0.9, 10)), vec![]);
+    assert_eq!(capture, Capture::new());
+
+    grant(&mut capture, W);
+    let before = capture.clone();
+    assert_eq!(feed(&mut capture, 80, &run(0.9, 10)), vec![]);
+    assert_eq!(capture, before);
+    // A span straddling `from` is before it too.
+    let mut said = Vec::new();
+    capture
+        .probability(
+            &rule(),
+            probability(span(FROM - 1, FROM + 511), 0.9),
+            &mut |m| said.push(m),
+        )
+        .unwrap();
+    assert_eq!(said, vec![]);
+    assert_eq!(capture, before);
+}
+
+#[test]
+fn a_gap_and_a_probability_out_of_range_are_refused_changing_nothing() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.9, 1));
+    let before = capture.clone();
+    let mut said = Vec::new();
+    let skipped = Span::from_len(92 * CHUNK, CHUNK).unwrap();
+    assert_eq!(
+        capture.probability(&rule(), probability(skipped, 0.9), &mut |m| said.push(m)),
+        Err(CaptureError::Gap(SpanError::NotContinuous {
+            expected: 91 * CHUNK,
+            got: 92 * CHUNK
+        }))
+    );
+    let next = Span::from_len(91 * CHUNK, CHUNK).unwrap();
+    for p in [f32::NAN, -0.1, 1.1, f32::INFINITY] {
+        for span in [next, skipped] {
+            assert_eq!(
+                capture.probability(&rule(), probability(span, p), &mut |m| said.push(m)),
+                Err(CaptureError::Probability)
+            );
+        }
+    }
+    assert_eq!(said, vec![]);
+    assert_eq!(capture, before);
+    assert_eq!(
+        feed(&mut capture, 91, &run(0.9, 1)),
+        vec![(91, onset(FROM, 92 * CHUNK))]
+    );
+}
+
+#[test]
+fn a_probability_out_of_range_is_refused_with_no_window_and_before_from() {
+    let bad = [f32::NAN, -0.1, 1.1, f32::INFINITY];
+    let mut said = Vec::new();
+
+    let mut idle = Capture::new();
+    let first = Span::from_len(0, CHUNK).unwrap();
+    for p in bad {
+        assert_eq!(
+            idle.probability(&rule(), probability(first, p), &mut |m| said.push(m)),
+            Err(CaptureError::Probability)
+        );
+    }
+    assert_eq!(idle, Capture::new());
+
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let before = capture.clone();
+    let early = Span::from_len(80 * CHUNK, CHUNK).unwrap();
+    for p in bad {
+        assert_eq!(
+            capture.probability(&rule(), probability(early, p), &mut |m| said.push(m)),
+            Err(CaptureError::Probability)
+        );
+    }
+    assert_eq!(capture, before);
+    assert_eq!(said, vec![]);
+}
+
+#[test]
+fn the_rule_refuses_bad_thresholds_and_zero_lengths() {
+    type Change = fn(&mut Figures);
+    let with = |change: Change| {
+        let mut f = figures();
+        change(&mut f);
+        Rule::new(f)
+    };
+    assert_eq!(with(|f| f.onset = f32::NAN), Err(InvalidRule::Onset));
+    assert_eq!(with(|f| f.onset = 1.0), Err(InvalidRule::Onset));
+    assert_eq!(with(|f| f.onset = 0.0), Err(InvalidRule::Onset));
+    assert_eq!(
+        with(|f| f.release = f32::INFINITY),
+        Err(InvalidRule::Release)
+    );
+    assert_eq!(with(|f| f.release = 0.0), Err(InvalidRule::Release));
+    assert_eq!(
+        with(|f| f.release = 0.6),
+        Err(InvalidRule::ReleaseAboveOnset)
+    );
+    assert!(with(|f| f.release = f.onset).is_ok());
+    let zeroed: [(&str, Change); 9] = [
+        ("onset_frames", |f| f.onset_frames = 0),
+        ("release_frames", |f| f.release_frames = 0),
+        ("continuation_frames", |f| f.continuation_frames = 0),
+        ("preroll_frames", |f| f.preroll_frames = 0),
+        ("max_utterance_frames", |f| f.max_utterance_frames = 0),
+        ("wake_back_frames", |f| f.wake_back_frames = 0),
+        ("wake_tail_frames", |f| f.wake_tail_frames = 0),
+        ("command_wait_frames", |f| f.command_wait_frames = 0),
+        ("listen_wait_frames", |f| f.listen_wait_frames = 0),
+    ];
+    for (figure, change) in zeroed {
+        assert_eq!(with(change), Err(InvalidRule::ZeroLength { figure }));
+    }
+    assert!(Rule::new(Figures::PORTED).is_ok());
+    assert_eq!(
+        rule().timing(),
+        Timing {
+            lag: 7 * CHUNK,
+            context: 0
+        }
+    );
+}
+
+#[test]
+fn a_route_too_long_or_empty_is_refused_changing_nothing() {
+    assert_eq!(Route::new(""), Err(RouteError::Empty));
+    let longest = "r".repeat(ROUTE_BYTES);
+    assert_eq!(Route::new(&longest).unwrap().as_str(), longest);
+    let long = "r".repeat(ROUTE_BYTES + 1);
+    assert_eq!(
+        Route::new(&long),
+        Err(RouteError::TooLong {
+            len: ROUTE_BYTES + 1
+        })
+    );
+
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let before = capture.clone();
+    let mut said = Vec::new();
+    let mut long_request = address(W + 40 * CHUNK);
+    long_request.body.meaning = Meaning::Address { route: &long };
+    assert_eq!(
+        capture.granted(&rule(), long_request, on(), &mut |m| said.push(m)),
+        Err(CaptureError::Route(RouteError::TooLong {
+            len: ROUTE_BYTES + 1
+        }))
+    );
+    assert_eq!(
+        capture.listen(&rule(), listen_request(W, ""), &mut |m| said.push(m)),
+        Err(CaptureError::Route(RouteError::Empty))
+    );
+    assert_eq!(said, vec![]);
+    assert_eq!(capture, before);
+}
+
+#[test]
+fn a_clone_mid_run_continues_to_the_same_messages() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &cat(&[run(0.1, 6), run(0.9, 8)]));
+    let mut twin = capture.clone();
+    let rest = cat(&[run(0.9, 7), run(0.1, 3), run(0.9, 2), run(0.1, 9)]);
+    assert_eq!(feed(&mut capture, 104, &rest), feed(&mut twin, 104, &rest));
+}
+
+#[test]
+fn one_call_never_says_more_than_three() {
+    let mut capture = Capture::new();
+    let mut most = 0;
+    let mut count = |said: &[Said]| most = most.max(said.len());
+    for round in 0..6u64 {
+        let wake_end = W + round * 100 * CHUNK;
+        count(&grant(&mut capture, wake_end));
+        let first = wake_end / CHUNK - 10;
+        let probs = cat(&[
+            run(0.1, 6),
+            run(0.9, 4 + round as usize * 3),
+            run(0.1, 3),
+            run(0.9, 3),
+            run(0.1, (round % 3) as usize * 4),
+        ]);
+        for (i, &p) in probs.iter().enumerate() {
+            let span = Span::from_len((first + i as u64) * CHUNK, CHUNK).unwrap();
+            let mut said = Vec::new();
+            capture
+                .probability(&rule(), probability(span, p), &mut |m| said.push(m))
+                .unwrap();
+            count(&said);
+        }
+    }
+    let mut said = Vec::new();
+    capture.discontinuity(&mut |m| said.push(m));
+    count(&said);
+    // A cap says three in one call.
+    grant(&mut capture, W);
+    for (i, p) in cat(&[run(0.1, 6), run(0.9, 50)]).into_iter().enumerate() {
+        let span = Span::from_len((90 + i as u64) * CHUNK, CHUNK).unwrap();
+        let mut said = Vec::new();
+        capture
+            .probability(&rule(), probability(span, p), &mut |m| said.push(m))
+            .unwrap();
+        count(&said);
+    }
+    assert_eq!(most, 3);
+}

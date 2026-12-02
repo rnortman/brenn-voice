@@ -2,7 +2,8 @@
 //! a beam's angle is claimed on that beam live, and its claims decided into
 //! one request and one grant; a live run and its replay write the same wake
 //! and front-end lines, the deciding's among them, across a front-end loss
-//! and a capture break; and a scoring failure on the relay's thread fails
+//! and a capture break, and the listening's beside them when its flags are
+//! given; and a scoring failure on the relay's thread fails
 //! the front end and leaves the capture and its record running.
 //!
 //! The capture never waits for the consumer or for the recorder's writer,
@@ -37,8 +38,8 @@ use front_end_lines::Detail;
 use openwakeword::{OwwModels, WAKE_READINESS_SAMPLES};
 use recorded_series::{of, parsed};
 use serde_json::Value;
-use wake_lines::WAKE_EVENTS;
-use wake_scoring_front_end::{DecideArgs, MeaningArg, WakeArgs, WakeConfig};
+use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
+use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig};
 use wire_frames::wide::StreamEndReason;
 
 use crate::front::{Behind, Front};
@@ -76,6 +77,29 @@ fn front_args() -> FrontArgs {
     }
 }
 
+/// [`front_args`] with a retention the listening's read-back takes when
+/// `listening` is given.
+fn front_for(listening: Option<&ListenArgs>) -> FrontArgs {
+    FrontArgs {
+        retain_frames: if listening.is_some() {
+            96_000
+        } else {
+            front_args().retain_frames
+        },
+        ..front_args()
+    }
+}
+
+/// No gain, a tail of 8 000 frames and a wait of 128 000, so a window the
+/// phrase alone opens is still open at the end of [`phrase_wave`].
+fn listen_args() -> ListenArgs {
+    ListenArgs {
+        gain_db: 0.0,
+        wake_tail_frames: 8_000,
+        command_wait_frames: 128_000,
+    }
+}
+
 /// Threshold 0.5, no gain, microphone 0 scored.
 fn wake_args() -> WakeArgs {
     WakeArgs {
@@ -104,29 +128,57 @@ fn phrase_wave() -> Vec<i16> {
     oww_test_data::phrase_across_two_mics(BEFORE, ACROSS, frames)
 }
 
+/// Silence between the phrase's end and the command, and after the command:
+/// long enough for its utterance to be said and settled.
+const PAUSE: usize = 8_000;
+const AFTER_COMMAND: usize = 48_000;
+
+/// The phrase, then the command [`PAUSE`] frames after it, from 60 degrees
+/// with the silence around them, in whole periods: interleaved frames of
+/// [`FRONT_ROLES`], the reference silent.
+fn phrase_and_command_wave() -> Vec<i16> {
+    let phrase = oww_test_data::phrase_s16();
+    let command = oww_test_data::command_s16();
+    let at = BEFORE + phrase.len() + PAUSE;
+    let frames =
+        (at + command.len() + ACROSS + AFTER_COMMAND).div_ceil(PERIOD as usize) * PERIOD as usize;
+    oww_test_data::across_two_mics(&[(BEFORE, phrase), (at, command)], ACROSS, frames)
+}
+
 /// Periods in `wave`.
 fn periods_in(wave: &[i16]) -> usize {
     wave.len() / FRONT_ROLES.len() / PERIOD as usize
 }
 
+/// The wake flags, deciding as [`deciding_args`] says, and listening as
+/// `listening` says when given.
+fn deciding_config(listening: Option<ListenArgs>) -> WakeConfig {
+    WakeConfig {
+        scoring: wake_args(),
+        deciding: Some(deciding_args()),
+        listening,
+    }
+}
+
 /// What a live run wrote: its exit status, stdout's lines, the lines file's,
-/// and the recording's first file.
+/// and the recording's first file; and the wake flags it ran with.
 struct Live {
     status: u8,
     out: Vec<Value>,
     front: Vec<Value>,
     path: PathBuf,
+    config: WakeConfig,
 }
 
 /// `script` captured from `samples` at 16 kHz and recorded in `dir`, with
-/// the wake front end on `models`, deciding as `deciding` says when given,
-/// behind a queue of `queue_blocks`, paced by `pace`.
+/// the wake front end on `models` and `config`, behind a queue of
+/// `queue_blocks`, paced by `pace`.
 fn live(
     dir: &Path,
     samples: &[i16],
     script: Vec<Turn>,
     models: OwwModels,
-    deciding: Option<DecideArgs>,
+    config: WakeConfig,
     queue_blocks: usize,
     pace: &Pace,
 ) -> Live {
@@ -138,11 +190,8 @@ fn live(
     let front: Front<Paced<Behind<SharedBuf>>> = wake_front_over(
         &FRONT_ROLES,
         RATE,
-        front_args(),
-        WakeConfig {
-            scoring: wake_args(),
-            deciding,
-        },
+        front_for(config.listening.as_ref()),
+        config.clone(),
         models,
         queue_blocks,
         lines_out.clone(),
@@ -157,25 +206,24 @@ fn live(
         out,
         front: parsed(&lines_out.bytes()),
         path,
+        config,
     }
 }
 
-/// The recording at `path` replayed through the wake glue's `build` and
-/// `start` with the live run's flags, the deciding flags among them: the
-/// front end's lines. The replay must reach the recording's end.
-fn replayed(path: &Path) -> Vec<Value> {
-    let selected = frame_log_file::select(&[path.to_owned()], None).unwrap();
+/// `live`'s recording replayed through the wake glue's `build` and `start`
+/// with the wake flags it ran with: the front end's lines. The replay must
+/// reach the recording's end.
+fn replayed(live: &Live) -> Vec<Value> {
+    let selected = frame_log_file::select(std::slice::from_ref(&live.path), None).unwrap();
     let walk = frame_log_file::walk_recording(&selected).unwrap();
     let out = SharedBuf::default();
     let lines = Lines::new("test", out.clone());
     let mut own = Lines::new("test", Vec::new());
+    let front = front_for(live.config.listening.as_ref());
     let end = replay_with(walk, &mut own, |recorded| {
         wake_scoring_front_end::build(
-            &front_args(),
-            &WakeConfig {
-                scoring: wake_args(),
-                deciding: Some(deciding_args()),
-            },
+            &front,
+            &live.config,
             oww_test_data::models(),
             recorded.captured,
             recorded.clock,
@@ -190,11 +238,13 @@ fn replayed(path: &Path) -> Vec<Value> {
     parsed(&out.bytes())
 }
 
-/// The compared lines: the wake events and the front end's reproducible
-/// ones, as one sequence in order, without `ts_ms`.
+/// The compared lines: the wake events, the listening's and the front end's
+/// reproducible ones, as one sequence in order, without `ts_ms`. A run
+/// without the listening writes no listening line.
 fn compared(lines: &[Value]) -> Vec<Value> {
     let events: Vec<&str> = WAKE_EVENTS
         .iter()
+        .chain(LISTEN_EVENTS.iter())
         .chain(REPRODUCIBLE_EVENTS.iter())
         .copied()
         .collect();
@@ -210,18 +260,23 @@ fn u(line: &Value, key: &str) -> u64 {
 /// The phrase captured whole, behind a queue longer than the script, its
 /// claims decided.
 fn phrase_run(dir: &Path) -> Live {
-    let wave = phrase_wave();
-    let n = periods_in(&wave);
+    whole_run(dir, &phrase_wave(), None)
+}
+
+/// `wave` captured whole, behind a queue longer than the script, its claims
+/// decided, listening as `listening` says when given.
+fn whole_run(dir: &Path, wave: &[i16], listening: Option<ListenArgs>) -> Live {
+    let n = periods_in(wave);
     let pace = Pace::open();
     let script: Vec<Turn> = periods_of(PERIOD, n)
         .chain([pace.handed(n as u64)])
         .collect();
     let live = live(
         dir,
-        &wave,
+        wave,
         script,
         oww_test_data::models(),
-        Some(deciding_args()),
+        deciding_config(listening),
         n + 1,
         &pace,
     );
@@ -309,18 +364,12 @@ const LOST_AFTER: u64 = 2;
 /// Periods of signal from the first of those offers, and after the break.
 const SIGNAL: usize = 20;
 
-#[test]
-fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
-    let dir = tempfile::tempdir().unwrap();
-    let whole = phrase_run(dir.path());
-    assert!(!of(&whole.front, "wake_claim").is_empty());
-    assert!(!of(&whole.front, "wake_grant").is_empty());
-    assert_eq!(compared(&replayed(&whole.path)), compared(&whole.front));
-
-    // The phrase, each block handed before the next is captured; then the
-    // gate closes on one block, two fill the queue of two and three are not
-    // taken; then signal, of which the first two blocks are not taken, a
-    // break and signal.
+/// The phrase, each block handed before the next is captured; then the gate
+/// closes on one block, two fill the queue of two and three are not taken;
+/// then signal, of which the first two blocks are not taken, a break and
+/// signal. Recorded in `dir`, its claims decided, listening as `listening`
+/// says when given.
+fn held_up_run(dir: &Path, listening: Option<ListenArgs>) -> Live {
     let wave = phrase_wave();
     let n = periods_in(&wave);
     let samples = [&wave[..], &wave[..]].concat();
@@ -360,16 +409,28 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
         blocks += 1;
         script.push(pace.handed(blocks));
     }
-    let dir = tempfile::tempdir().unwrap();
-    let held_up = live(
-        dir.path(),
+    live(
+        dir,
         &samples,
         script,
         oww_test_data::models(),
-        Some(deciding_args()),
+        deciding_config(listening),
         QUEUED as usize,
         &pace,
-    );
+    )
+}
+
+#[test]
+fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = phrase_run(dir.path());
+    assert!(!of(&whole.front, "wake_claim").is_empty());
+    assert!(!of(&whole.front, "wake_grant").is_empty());
+    assert_eq!(compared(&replayed(&whole)), compared(&whole.front));
+
+    let n = periods_in(&phrase_wave());
+    let dir = tempfile::tempdir().unwrap();
+    let held_up = held_up_run(dir.path(), None);
     assert_eq!(held_up.status, STOPPED, "{:?}", held_up.out);
     assert!(!of(&held_up.front, "wake_grant").is_empty());
     let stopped = of(&held_up.out, "front_end_stopped");
@@ -423,7 +484,38 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
     }
     assert_eq!(told, not_taken.len() + 1);
 
-    assert_eq!(compared(&replayed(&held_up.path)), compared(lines));
+    assert_eq!(compared(&replayed(&held_up)), compared(lines));
+}
+
+/// With the listening flags given, a live run and its replay write the same
+/// wake, listening and front-end lines: on the phrase and the command, whose
+/// window says one settled utterance and closes heard; and across the loss
+/// and the break, where the window the phrase opened is still open at the
+/// first loss and closes on it.
+#[test]
+fn with_the_listening_a_live_run_and_its_replay_write_the_same_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = whole_run(dir.path(), &phrase_and_command_wave(), Some(listen_args()));
+    let lines = compared(&whole.front);
+    assert_eq!(of(&lines, "wake_grant").len(), 1, "{lines:?}");
+    assert_eq!(of(&lines, "listen_opened").len(), 1, "{lines:?}");
+    assert!(!of(&lines, "speech_probability").is_empty());
+    assert_eq!(of(&lines, "utterance_settled").len(), 1, "{lines:?}");
+    let closed = of(&lines, "listen_closed");
+    assert_eq!(closed.len(), 1, "{lines:?}");
+    assert_eq!(closed[0]["reason"], "heard");
+    assert_eq!(compared(&replayed(&whole)), lines);
+
+    let dir = tempfile::tempdir().unwrap();
+    let held_up = held_up_run(dir.path(), Some(listen_args()));
+    assert_eq!(held_up.status, STOPPED, "{:?}", held_up.out);
+    let lines = compared(&held_up.front);
+    assert_eq!(of(&lines, "listen_opened").len(), 1, "{lines:?}");
+    assert!(!of(&lines, "speech_probability").is_empty());
+    let closed = of(&lines, "listen_closed");
+    assert_eq!(closed.len(), 1, "{lines:?}");
+    assert_eq!(closed[0]["reason"], "discontinuity");
+    assert_eq!(compared(&replayed(&held_up)), lines);
 }
 
 /// Periods of the broken head's run: enough for the wake head to run on its
@@ -449,7 +541,11 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
         &wave,
         script,
         oww_test_data::models_with_a_broken_wake_head(),
-        None,
+        WakeConfig {
+            scoring: wake_args(),
+            deciding: None,
+            listening: None,
+        },
         BROKEN_PERIODS + 1,
         &pace,
     );

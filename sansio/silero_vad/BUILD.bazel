@@ -1,7 +1,9 @@
-"""Silero VAD: P(speech) per 512-sample chunk of 16 kHz audio.
+"""Silero VAD: P(speech) per 512-frame chunk of 16 kHz audio, a stage on the
+brenn_stage protocol.
 
-A sans-I/O library: it is given the model as bytes and audio as samples, and
-opens nothing. It needs a model runtime, ONNX Runtime, so it is not front-end
+A sans-I/O library: it is given the model as bytes and audio as a span of a
+one-channel stream, and opens nothing. It embeds the committed graph, MIT
+licensed (model/LICENSE). It needs a model runtime, ONNX Runtime, so it is not front-end
 code and no front-end library depends on it.
 
 Every library that depends on ort lists //third_party/onnxruntime in its
@@ -13,11 +15,17 @@ load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
 
 rust_library(
     name = "silero_vad",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    compile_data = ["model/silero_vad.onnx"],
     edition = "2024",
     link_deps = ["//third_party/onnxruntime"],
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/speech_probability",
+        "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:ort",
         "@brenn_voice_crates//:thiserror",
     ],
@@ -31,9 +39,12 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-# A real recording, for the tests of other packages.
+# Two synthetic recordings, for the tests of other packages.
 exports_files(
-    ["testdata/wake-phrase.wav"],
+    [
+        "testdata/command-phrase.wav",
+        "testdata/wake-phrase.wav",
+    ],
     visibility = [
         "//process/wake_score:__pkg__",
         "//sansio/openwakeword:__pkg__",
@@ -46,11 +57,12 @@ onnxruntime_rust_test(
     name = "silero_vad_test",
     size = "small",
     compile_data = [
-        "model/silero_vad.onnx",
+        "testdata/command-phrase.wav",
         "testdata/wake-phrase.wav",
     ],
     crate = ":silero_vad",
     deps = [
+        "//sansio/utterance_capture",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:sha2",
     ],

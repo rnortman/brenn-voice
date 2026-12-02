@@ -7,16 +7,22 @@ use aec_beams_front_end::FrontArgs;
 use aec_beams_front_end::replay::Replayed;
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use block_relay::{Consumer, Handed};
-use brenn_stage::{ClockId, ClockSpec, EpochId, StreamKey};
+use brenn_stage::{ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
 use event_lines::Lines;
 use front_end_lines::Detail;
 use openwakeword::{OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES};
 use oww_test_data::{models, models_with_a_broken_wake_head};
 use recorded_series::Shared;
 use serde_json::Value;
+use wake_claim::{Direction, WakeClaim};
+use wake_policy::{Meaning, WakeRequest};
 use wake_scoring_pipeline::ScoringError;
 
-use crate::{Built, DecideArgs, MeaningArg, WakeArgs, WakeConfig, WakeError, WakeFrontEnd, build};
+use crate::listen::Listening;
+use crate::{
+    Built, DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig, WakeError, WakeFrontEnd,
+    build, gain_factor,
+};
 
 const ROLES: [ChannelRole; 3] = [
     ChannelRole::PlaybackReference,
@@ -47,6 +53,7 @@ fn build_at(
     let wake = WakeConfig {
         scoring: wake.clone(),
         deciding: None,
+        listening: None,
     };
     build(front, &wake, models, CAPTURED, clock(hz), spec(hz))
 }
@@ -62,6 +69,7 @@ fn build_deciding(
         &WakeConfig {
             scoring: wake(),
             deciding: Some(deciding.clone()),
+            listening: None,
         },
         models,
         CAPTURED,
@@ -756,4 +764,613 @@ fn a_deciding_the_policy_refuses_is_its_usage_text() {
         .err()
         .unwrap();
     assert_eq!(refused, "the wake policy: word 0 has an empty route");
+}
+
+/// No gain, the ported tail, and a wait of `command_wait_frames`.
+fn listening(command_wait_frames: u64) -> ListenArgs {
+    ListenArgs {
+        gain_db: 0.0,
+        wake_tail_frames: 8_000,
+        command_wait_frames,
+    }
+}
+
+/// [`build`] at 16 kHz with `deciding` and `listening`, either absent.
+fn build_listening(
+    front: &FrontArgs,
+    deciding: Option<&DecideArgs>,
+    listening: &ListenArgs,
+) -> Result<Built, String> {
+    build(
+        front,
+        &WakeConfig {
+            scoring: wake(),
+            deciding: deciding.cloned(),
+            listening: Some(listening.clone()),
+        },
+        models(),
+        CAPTURED,
+        clock(16_000),
+        spec(16_000),
+    )
+}
+
+/// How far the listening of [`listening`] behind [`deciding`] reads back.
+fn listen_reach() -> u64 {
+    deciding(None).saying_frames
+        + OWW_TIMING.lag
+        + WAKE_HEARD_SAMPLES
+        + utterance_capture::Figures::PORTED.wake_back_frames
+        + silero_vad::SILERO_TIMING.context
+}
+
+#[test]
+fn the_pending_bound_with_the_listening_advances_by_the_block_it_leaves() {
+    // A showing's ring end advances by at most the retention less the
+    // listening's reach back, so the claims pending at once end within a
+    // stretch of the saying, the scorer's lag and that advance.
+    let decide = deciding(None);
+    let retain = 32 * REFRACTORY_SAMPLES + listen_reach() - decide.saying_frames - OWW_TIMING.lag;
+    assert!(build_listening(&front(retain as usize), Some(&decide), &listening(128_000)).is_ok());
+    let refused = build_listening(
+        &front(retain as usize + 1),
+        Some(&decide),
+        &listening(128_000),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        refused,
+        format!(
+            "--wake-saying-frames {} with 2 beams and --retain-frames {} could leave 66 claims \
+             pending, more than the wake policy's 64",
+            decide.saying_frames,
+            retain + 1
+        )
+    );
+}
+
+#[test]
+fn the_listening_without_the_deciding_or_with_a_command_is_refused() {
+    let refused = build_listening(&front(160_000), None, &listening(128_000))
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused,
+        "the listening flags are given without the deciding flags"
+    );
+    let mut command = deciding(None);
+    command.meaning = MeaningArg::Command;
+    let refused = build_listening(&front(160_000), Some(&command), &listening(128_000))
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused,
+        "the listening flags with --wake-meaning command: no window could open"
+    );
+}
+
+#[test]
+fn a_route_or_a_rule_capture_refuses_is_the_listening_s_usage_text() {
+    let mut long = deciding(None);
+    long.meaning = MeaningArg::Address("r".repeat(65));
+    let refused = build_listening(&front(160_000), Some(&long), &listening(128_000))
+        .err()
+        .unwrap();
+    assert_eq!(refused, "--wake-meaning: a route of 65 bytes, more than 64");
+    let no_tail = ListenArgs {
+        wake_tail_frames: 0,
+        ..listening(128_000)
+    };
+    let refused = build_listening(&front(160_000), Some(&deciding(None)), &no_tail)
+        .err()
+        .unwrap();
+    assert_eq!(refused, "the listening's rule: wake_tail_frames is zero");
+}
+
+#[test]
+fn a_listening_gain_whose_factor_is_not_finite_and_above_zero_is_refused() {
+    for (gain_db, refused) in [
+        (
+            f64::NAN,
+            "--listen-gain-db NaN: a factor of NaN is not finite and above zero",
+        ),
+        (
+            1e4,
+            "--listen-gain-db 10000: a factor of inf is not finite and above zero",
+        ),
+        (
+            f64::NEG_INFINITY,
+            "--listen-gain-db -inf: a factor of 0 is not finite and above zero",
+        ),
+    ] {
+        let listen = ListenArgs {
+            gain_db,
+            ..listening(128_000)
+        };
+        let got = build_listening(&front(160_000), Some(&deciding(None)), &listen)
+            .err()
+            .unwrap();
+        assert_eq!(got, refused);
+    }
+}
+
+#[test]
+fn a_saying_no_retention_holds_is_the_retention_s_refusal() {
+    let longest = DecideArgs {
+        saying_frames: u64::MAX,
+        ..deciding(None)
+    };
+    let refused = build_listening(&front(160_000), Some(&longest), &listening(128_000))
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused,
+        format!(
+            "--retain-frames 160000 takes no block with the listening flags: it must be at \
+             least the stages' lags ({} frames) plus the listening's reach back ({} \
+             frames: --wake-saying-frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
+             wake_back_frames and the speech scorer's context) plus the frames of the longest \
+             block handed",
+            lags(),
+            u64::MAX
+        )
+    );
+}
+
+#[test]
+fn a_retention_that_takes_no_block_with_the_listening_is_refused_naming_its_reach() {
+    let lags = lags();
+    let reach = listen_reach();
+    let least = lags + reach;
+    let refused = build_listening(
+        &front(least as usize),
+        Some(&deciding(None)),
+        &listening(128_000),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        refused,
+        format!(
+            "--retain-frames {least} takes no block with the listening flags: it must be at \
+             least the stages' lags ({lags} frames) plus the listening's reach back ({reach} \
+             frames: --wake-saying-frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
+             wake_back_frames and the speech scorer's context) plus the frames of the longest \
+             block handed"
+        )
+    );
+    let built = build_listening(
+        &front(least as usize + 1),
+        Some(&deciding(None)),
+        &listening(128_000),
+    )
+    .unwrap();
+    assert_eq!(built.longest_block(), 1);
+}
+
+#[test]
+fn with_the_listening_the_opening_lines_end_with_listening_started() {
+    let consumer = build_listening(&front(160_000), Some(&deciding(None)), &listening(16_000))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .start(EPOCH, Lines::new("test", Shared::default()));
+    let events = |out: &Shared| -> Vec<String> {
+        out.lines()
+            .iter()
+            .map(|l| l["event"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let announced = Shared::default();
+    consumer
+        .announcement()
+        .started(&mut Lines::new("test", announced.clone()), None);
+    let replayed = Shared::default();
+    consumer.started(&mut Lines::new("test", replayed.clone()));
+    for out in [&announced, &replayed] {
+        assert_eq!(
+            events(out),
+            [
+                "front_end_started",
+                "wake_scoring_started",
+                "wake_deciding_started",
+                "listening_started"
+            ]
+        );
+        let started = &out.lines()[3];
+        assert_eq!(started["gain_db"], 0.0);
+        assert_eq!(started["rule"]["command_wait_frames"], 16_000);
+        assert_eq!(
+            started["scorer"]["context_frames"],
+            silero_vad::SILERO_TIMING.context
+        );
+    }
+}
+
+/// The retention the listening's runs take: room for a block of either
+/// length they hand.
+const LISTEN_RETAIN: usize = 160_000;
+/// Silence between the wake phrase's end and the command.
+const PAUSE: usize = 8_000;
+/// Silence after the last clip, long enough for an utterance to be released
+/// and its continuation to run out.
+const AFTER_LAST: usize = 48_000;
+
+/// The wake phrase from [`BEFORE`], then the command [`PAUSE`] frames after
+/// it when `command`, then [`AFTER_LAST`] of silence, as a plane wave from
+/// the first beam's angle [`ACROSS`] frames apart: the wave, and the
+/// command's first frame.
+fn phrase_then(command: bool) -> (Vec<i16>, usize) {
+    let phrase = oww_test_data::phrase_s16();
+    let at = BEFORE + phrase.len() + PAUSE;
+    let mut placed = vec![(BEFORE, phrase)];
+    let mut end = BEFORE + phrase.len();
+    if command {
+        let clip = oww_test_data::command_s16();
+        placed.push((at, clip));
+        end = at + clip.len();
+    }
+    (
+        oww_test_data::across_two_mics(&placed, ACROSS, end + AFTER_LAST),
+        at,
+    )
+}
+
+/// `wave` handed in blocks of `frames` frames to the consumer listening by
+/// `listen` behind [`deciding`], with `lost` frames lost before the block
+/// at frame `at` of the wave where given: every line it wrote.
+fn listen_lines(
+    listen: &ListenArgs,
+    wave: &[i16],
+    frames: usize,
+    lost: Option<(usize, u64)>,
+) -> Vec<Value> {
+    let front = FrontArgs {
+        array_spacing_frames: 4.0,
+        ..front(LISTEN_RETAIN)
+    };
+    let out = Shared::default();
+    let mut consumer = build_listening(&front, Some(&deciding(None)), listen)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .start(EPOCH, Lines::new("test", out.clone()));
+    let mut skipped = 0;
+    for (k, samples) in wave.chunks(frames * ROLES.len()).enumerate() {
+        let at = k * frames;
+        if let Some((lost_at, lost_frames)) = lost
+            && lost_at == at
+        {
+            consumer
+                .handed(Handed::Gap(Gap {
+                    at_frame: at as u64,
+                    frames: Some(lost_frames),
+                    cause: LossCause::Overrun,
+                }))
+                .unwrap();
+            skipped = lost_frames;
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        consumer
+            .handed(block(at as u64 + skipped, &bytes))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    out.lines()
+}
+
+/// Every `speech_probability` line lies inside a window's lines, at or
+/// after the opening's start less the speech scorer's context.
+fn every_probability_is_inside_a_window(lines: &[Value]) {
+    let mut open: Option<u64> = None;
+    for line in lines {
+        match line["event"].as_str().unwrap() {
+            "listen_opened" => open = Some(line["start_frame"].as_u64().unwrap()),
+            "listen_closed" => open = None,
+            "speech_probability" => {
+                let from = open.unwrap_or_else(|| panic!("{line} outside a window"));
+                assert!(
+                    line["start_frame"].as_u64().unwrap()
+                        >= from.saturating_sub(silero_vad::SILERO_TIMING.context),
+                    "{line} before the window's read from {from}"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn the_wake_phrase_a_pause_and_the_command_are_one_settled_utterance() {
+    let (wave, command_at) = phrase_then(true);
+    let lines = listen_lines(&listening(128_000), &wave, PHRASE_BLOCK, None);
+    let of = |event| recorded_series::of(&lines, event);
+    let at = |event: &str| lines.iter().position(|l| l["event"] == event).unwrap();
+    let grants = of("wake_grant");
+    assert_eq!(grants.len(), 1, "{lines:?}");
+    let grant = grants[0];
+
+    let opened = of("listen_opened");
+    assert_eq!(opened.len(), 1, "{lines:?}");
+    assert!(at("listen_opened") > at("wake_grant"));
+    let opened = opened[0];
+    assert_eq!(opened["opening"], "grant");
+    assert_eq!(opened["route"], "assistant");
+    assert_eq!(opened["channel"], grant["channel"]);
+    assert_eq!(opened["stream_key"], grant["stream_key"]);
+    assert_eq!(opened["claim_stream_key"], grant["stream_key"]);
+    assert_eq!(opened["claim_start_frame"], grant["start_frame"]);
+    assert_eq!(opened["claim_end_frame"], grant["end_frame"]);
+    assert_eq!(opened["wake_end_frame"], grant["wake_end_frame"]);
+    let wake_end = grant["wake_end_frame"].as_u64().unwrap();
+
+    let utterances = of("utterance");
+    assert!(!utterances.is_empty(), "{lines:?}");
+    let settled = of("utterance_settled");
+    assert_eq!(settled.len(), 1, "{lines:?}");
+    let last = utterances.last().unwrap();
+    for utterance in &utterances {
+        assert_eq!(utterance["start_frame"], last["start_frame"], "{utterance}");
+    }
+    assert_eq!(last["end"], "speech");
+    assert_eq!(last["wake_end_frame"], wake_end);
+    assert_eq!(settled[0]["start_frame"], last["start_frame"]);
+    assert_eq!(settled[0]["end_frame"], last["end_frame"]);
+    let start = last["start_frame"].as_u64().unwrap();
+    let end = last["end_frame"].as_u64().unwrap();
+    assert!(start <= wake_end && wake_end < end, "{last}");
+    // The command comes out whole: the utterance ends at or past the clip's
+    // audible end as played on the later microphone, and within the clip.
+    let later = (command_at + ACROSS) as u64;
+    assert!(
+        end >= later + oww_test_data::COMMAND_AUDIBLE_END as u64,
+        "{last} ends before the command's audible end"
+    );
+    assert!(
+        end <= later + oww_test_data::command_s16().len() as u64,
+        "{last} ends past the command"
+    );
+
+    let closed = of("listen_closed");
+    assert_eq!(closed.len(), 1, "{lines:?}");
+    assert_eq!(closed[0]["reason"], "heard");
+    assert!(at("listen_closed") > at("utterance_settled"));
+    every_probability_is_inside_a_window(&lines);
+}
+
+#[test]
+fn the_wake_phrase_alone_with_a_short_wait_is_nothing_heard() {
+    let (wave, _) = phrase_then(false);
+    let lines = listen_lines(&listening(16_000), &wave, PHRASE_BLOCK, None);
+    let of = |event| recorded_series::of(&lines, event);
+    assert_eq!(of("listen_opened").len(), 1, "{lines:?}");
+    assert!(of("utterance").is_empty(), "{lines:?}");
+    let closed = of("listen_closed");
+    assert_eq!(closed.len(), 1, "{lines:?}");
+    assert_eq!(closed[0]["reason"], "nothing_heard");
+    assert!(!of("speech_probability").is_empty());
+    assert!(of("speech_clipped").is_empty(), "{lines:?}");
+    every_probability_is_inside_a_window(&lines);
+}
+
+#[test]
+fn the_listening_s_gain_is_its_own_and_its_clips_are_the_window_s() {
+    let (wave, _) = phrase_then(false);
+    let loud = ListenArgs {
+        gain_db: 20.0,
+        ..listening(16_000)
+    };
+    let lines = listen_lines(&loud, &wave, PHRASE_BLOCK, None);
+    let context = silero_vad::SILERO_TIMING.context;
+    let mut open: Option<&Value> = None;
+    let mut clips = 0;
+    for line in &lines {
+        match line["event"].as_str().unwrap() {
+            "listen_opened" => open = Some(line),
+            "listen_closed" => open = None,
+            "speech_clipped" => {
+                let opened = open.unwrap_or_else(|| panic!("{line} outside a window"));
+                assert_eq!(line["stream_key"], opened["stream_key"], "{line}");
+                assert_eq!(line["channel"], opened["channel"], "{line}");
+                let from = opened["start_frame"].as_u64().unwrap();
+                assert!(
+                    line["start_frame"].as_u64().unwrap() >= from.saturating_sub(context),
+                    "{line} before the window's read from {from}"
+                );
+                assert!(line["samples"].as_u64().unwrap() > 0, "{line}");
+                clips += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(clips > 0, "{lines:?}");
+    // The wake scoring kept its own gain of 0 dB.
+    assert!(
+        recorded_series::of(&lines, "wake_clipped").is_empty(),
+        "{lines:?}"
+    );
+    every_probability_is_inside_a_window(&lines);
+}
+
+/// The beams' stream of the listening's own tests.
+const BEAMS: StreamKey = StreamKey(9);
+/// The wake's end of the claim [`granted_listening`] grants.
+const LISTEN_WAKE_END: u64 = 40_000;
+/// The first frame that grant's window reads: the wake's end less the
+/// rule's `wake_back_frames` less the speech scorer's context.
+const READ_FROM: u64 = LISTEN_WAKE_END
+    - utterance_capture::Figures::PORTED.wake_back_frames
+    - silero_vad::SILERO_TIMING.context;
+
+/// A listening by [`listening`]'s rule at `gain_db` over a beams' ring of
+/// `retain_frames`, shown a ring from frame 0 and granted, on beam 1, a
+/// claim whose wake ends at [`LISTEN_WAKE_END`], writing on `lines`.
+fn granted_listening(gain_db: f64, retain_frames: usize, lines: &mut Lines<Shared>) -> Listening {
+    let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
+    let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
+    let mut listen = Listening::new(model, rule, gain_factor(gain_db), retain_frames, EPOCH);
+    let first: [&[f32]; 1] = [&[0.0]];
+    listen.shown(&Planar::new(BEAMS, 0, &first).unwrap());
+    listen.granted(
+        lines,
+        Message {
+            stream: BEAMS,
+            span: Span::new(LISTEN_WAKE_END - 1_280, LISTEN_WAKE_END).unwrap(),
+            body: WakeRequest {
+                claim: WakeClaim {
+                    word: "hey_jarvis",
+                    channel: 1,
+                    score: 0.9,
+                    level: 1e-3,
+                    direction: Direction::FixedBeam { angle: 0.0 },
+                    wake_end: LISTEN_WAKE_END,
+                },
+                meaning: Meaning::Address { route: "assistant" },
+                claims: 1,
+            },
+        },
+    );
+    listen
+}
+
+#[test]
+fn a_ring_past_the_frame_to_read_names_the_least_retention_that_holds_it() {
+    let mut lines = Lines::new("test", Shared::default());
+    let mut listen = granted_listening(0.0, 1_000, &mut lines);
+    let beam = vec![0.0f32; 1_000];
+    let channels: [&[f32]; 2] = [&beam, &beam];
+    let ring = Planar::new(BEAMS, 20_000, &channels).unwrap();
+    let error = listen.read(&ring, &mut lines).unwrap_err();
+    // A ring of `least` frames ending where this one ends begins at the
+    // frame to read.
+    let least = 21_000 - READ_FROM;
+    assert!(
+        matches!(
+            error,
+            WakeError::ListenUnread {
+                frame: READ_FROM,
+                retain_frames: 1_000,
+                least: l,
+            } if l == least
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the listening had to read frame {READ_FROM}, which --retain-frames 1000 no \
+             longer holds; it needed --retain-frames {least} or more"
+        )
+    );
+}
+
+#[test]
+fn a_sample_not_finite_on_the_window_s_beam_names_its_frame() {
+    let mut lines = Lines::new("test", Shared::default());
+    let mut listen = granted_listening(0.0, 20_000, &mut lines);
+    let quiet = vec![0.0f32; 20_000];
+    let mut beam = quiet.clone();
+    beam[15_000] = f32::NAN;
+    let channels: [&[f32]; 2] = [&quiet, &beam];
+    let ring = Planar::new(BEAMS, 0, &channels).unwrap();
+    let error = listen.read(&ring, &mut lines).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WakeError::ListenNonFinite {
+                channel: 1,
+                frame: 15_000
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// The `speech_clipped` lines a listening at `gain_db` writes, reading a
+/// ring of 20 000 frames from frame 0 whose window's beam is 0.5 throughout
+/// and whose other beam is silent.
+fn clipped_at(gain_db: f64) -> Vec<Value> {
+    let out = Shared::default();
+    let mut lines = Lines::new("test", out.clone());
+    let mut listen = granted_listening(gain_db, 20_000, &mut lines);
+    let quiet = vec![0.0f32; 20_000];
+    let half = vec![0.5f32; 20_000];
+    let channels: [&[f32]; 2] = [&quiet, &half];
+    listen
+        .read(&Planar::new(BEAMS, 0, &channels).unwrap(), &mut lines)
+        .unwrap_or_else(|e| panic!("{e}"));
+    out.lines()
+        .into_iter()
+        .filter(|l| l["event"] == "speech_clipped")
+        .collect()
+}
+
+#[test]
+fn the_listening_converts_the_window_s_beam_at_its_gain() {
+    assert_eq!(clipped_at(0.0), Vec::<Value>::new());
+    let clipped = clipped_at(20.0);
+    assert_eq!(clipped.len(), 1, "{clipped:?}");
+    let line = &clipped[0];
+    assert_eq!(line["stream_key"], BEAMS.0);
+    assert_eq!(line["channel"], 1);
+    assert_eq!(line["start_frame"], READ_FROM);
+    assert_eq!(line["end_frame"], 20_000);
+    assert_eq!(line["samples"], 20_000 - READ_FROM);
+}
+
+#[test]
+fn the_listening_s_lines_do_not_depend_on_the_block_length() {
+    let (wave, _) = phrase_then(true);
+    let listened = |block| -> Vec<Value> {
+        listen_lines(&listening(128_000), &wave, block, None)
+            .into_iter()
+            .filter(|l| {
+                let event = l["event"].as_str().unwrap();
+                wake_lines::LISTEN_EVENTS.contains(&event) && event != "speech_clipped"
+            })
+            .map(|mut l| {
+                l.as_object_mut().unwrap().remove("ts_ms");
+                l
+            })
+            .collect()
+    };
+    let short = listened(PHRASE_BLOCK);
+    assert!(!recorded_series::of(&short, "utterance").is_empty());
+    assert_eq!(short, listened(1_300));
+}
+
+#[test]
+fn a_loss_between_the_wake_phrase_and_the_command_closes_the_window() {
+    let (wave, command_at) = phrase_then(true);
+    let lost_at = (command_at - PAUSE / 2) / PHRASE_BLOCK * PHRASE_BLOCK;
+    let lines = listen_lines(
+        &listening(128_000),
+        &wave,
+        PHRASE_BLOCK,
+        Some((lost_at, 320)),
+    );
+    let of = |event| recorded_series::of(&lines, event);
+    assert_eq!(of("listen_opened").len(), 1, "{lines:?}");
+    let closed = of("listen_closed");
+    assert_eq!(closed.len(), 1, "{lines:?}");
+    assert_eq!(closed[0]["reason"], "discontinuity");
+    let at = |event: &str| lines.iter().position(|l| l["event"] == event).unwrap();
+    let closing = at("listen_closed");
+    assert!(closing > at("front_end_discontinuity"));
+    // Nothing after the loss is listened to: no window is open.
+    assert!(
+        !lines[closing + 1..]
+            .iter()
+            .any(|l| { wake_lines::LISTEN_EVENTS.contains(&l["event"].as_str().unwrap()) }),
+        "{:?}",
+        &lines[closing + 1..]
+    );
+    every_probability_is_inside_a_window(&lines);
+}
+
+#[test]
+fn without_the_listening_nothing_is_listened_to() {
+    let lines = phrase_lines(Some(&deciding(None)));
+    assert!(!recorded_series::of(&lines, "wake_grant").is_empty());
+    assert!(
+        !lines
+            .iter()
+            .any(|l| wake_lines::LISTEN_EVENTS.contains(&l["event"].as_str().unwrap()))
+    );
 }

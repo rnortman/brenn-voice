@@ -53,9 +53,12 @@ Thirty-two libraries and four processes:
   put on both channels of a two-channel stream; nothing is resampled or
   converted.
 - `//sansio/silero_vad`, a sans-I/O library: the Silero voice activity
-  detector on ONNX Runtime. It is given the model as bytes and audio as
-  samples, and returns the probability of speech per chunk. The model is
-  bundled.
+  detector on ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is
+  given the model as bytes and a span of a one-channel stream of 16-bit
+  samples, and emits a speech probability per 512-frame chunk, stamped with
+  the chunk's span. The model is bundled, and embedded as `GRAPH`. Its
+  timing, `SILERO_TIMING`, states a context of five chunks and the state it
+  is for.
 - `//sansio/openwakeword`, a sans-I/O library: the openWakeWord wake-word
   chain on ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is
   given its three graphs as bytes and a span of a one-channel stream of
@@ -77,6 +80,19 @@ Thirty-two libraries and four processes:
   other), keeping the highest score, and reports every claim it does not act
   on with the reason: below the floor, another claim of its saying kept, or
   late. Its state is a fixed array; it allocates nothing.
+- `//sansio/speech_probability`, a sans-I/O library: how likely a span of
+  one channel of a stream holds speech; the body of a speech scorer's
+  message. Plain data, `no_std` and with no dependency.
+- `//sansio/utterance_capture`, a sans-I/O library and a stage on
+  brenn-acoustics' stage protocol: where an utterance starts and ends. A
+  granted address, or a turn's request to listen again, opens a listen
+  window on a stream and channel; speech probabilities of it are endpointed
+  by the legacy listener's rule, re-expressed in frames, and the stage says
+  an utterance as the address of its audio (stream, span, channel) with the
+  direction and route that opened the window, withdraws and settles it, holds
+  a wake word said alone and waits for the command after it, and says when a
+  window closed with nothing heard. The rule is data; its state is plain data
+  and it allocates nothing. Nothing in a process calls it yet.
 - `//sansio/wake_arbiter`, a sans-I/O library: which source answers a wake.
   It takes wake requests, each from one source and under its full address,
   and says a grant or a refusal carrying the request whole. The arbiter for
@@ -226,8 +242,14 @@ Thirty-two libraries and four processes:
   wake flags, it decides the beams' claims into wake requests and has each
   ruled on by the arbiter for its one source: `wake_deciding_started`
   follows `wake_scoring_started` on stdout, and `wake_request`,
-  `wake_dropped`, `wake_grant` and `wake_refusal` go to the lines file. A
-  grant ends in its line: nothing yet acts on it. A live run and
+  `wake_dropped`, `wake_grant` and `wake_refusal` go to the lines file.
+  Given the three listening flags too, all or none and only with the
+  deciding flags, each granted address opens a window of
+  `//sansio/utterance_capture` on the granted beam, read by the speech
+  scorer from the beams' ring: `listening_started` follows
+  `wake_deciding_started` on stdout, and the nine kinds of
+  `LISTEN_EVENTS` go to the lines file; an utterance ends in its line.
+  Without them a grant ends in its line. A live run and
   `//process/aec_beams_replay` over its recording with the same flags write
   the same `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped`,
   `wake_reset`, `wake_request`, `wake_dropped`, `wake_grant`,
@@ -291,7 +313,11 @@ Thirty-two libraries and four processes:
   with the wake flags, the claims are decided and ruled on as
   `flex_capture` decides them, `wake_deciding_started` follows
   `wake_scoring_started`, and `wake_request`, `wake_dropped`, `wake_grant`
-  and `wake_refusal` go among the wake lines. The front end's lines are the
+  and `wake_refusal` go among the wake lines. With the three listening
+  flags too, all or none and only with the deciding flags, it listens after
+  each granted address as `flex_capture` does, `listening_started` follows
+  `wake_deciding_started`, and the listening's lines go among the rest. The
+  front end's lines are the
   same with the wake flags and without. A scoring replay needs `--retain-frames` at least the stages'
   lags plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest
   block handed, since a claim's level is read from the beams' ring over the
@@ -381,6 +407,7 @@ it, when given their flags, and `//process/aec_beams_replay` runs them over
 what `flex_capture` recorded.
 
 `//sansio/audio_input`, `//sansio/audio_output`, `//sansio/frame_retention`,
+`//sansio/speech_probability`, `//sansio/utterance_capture`,
 `//sansio/wake_arbiter`, `//sansio/wake_claim`, `//sansio/wake_policy` and
 `//sansio/xvf3800_ctrl` form the constrained tier, libraries fit to run on a microcontroller, and the
 build fails if one of them depends on anything but another member or

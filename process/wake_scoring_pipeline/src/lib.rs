@@ -71,6 +71,44 @@ use openwakeword::{
 };
 use wake_claim::{Direction, WakeClaim};
 
+/// Channel `channel` of `span` of `source`, converted by [`f32_to_s16`] at
+/// `gain` into `out`, which is resized to the span's length: `out[i]` is
+/// frame `span.start() + i`. Returns how many samples saturated. Refuses as
+/// [`f32_to_s16`] does, with a [`ConvertError::NonFinite`]'s `at` counted
+/// from the span's start; `out`'s contents are then unspecified. Allocates
+/// only to grow `out`.
+///
+/// **Clocks.** `span` is in `source`'s stream's indices; it reads nothing
+/// else of a clock and assumes nothing of one call after another.
+///
+/// # Panics
+///
+/// As [`chunks`]: on a channel the source does not have or a span it does
+/// not hold.
+pub fn channel_to_s16(
+    source: &(impl FrameSource<f32> + ?Sized),
+    channel: usize,
+    span: Span,
+    gain: f64,
+    out: &mut Vec<i16>,
+) -> Result<u64, ConvertError> {
+    out.clear();
+    out.resize(span.len() as usize, 0);
+    let mut at = 0;
+    let mut saturated = 0;
+    for piece in chunks(source, channel, span) {
+        saturated +=
+            f32_to_s16(piece, gain, &mut out[at..at + piece.len()]).map_err(|e| match e {
+                ConvertError::NonFinite { at: in_piece } => {
+                    ConvertError::NonFinite { at: at + in_piece }
+                }
+                e => e,
+            })?;
+        at += piece.len();
+    }
+    Ok(saturated)
+}
+
 /// A word scored, and the threshold its scores are armed at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Word<'a> {
@@ -661,22 +699,15 @@ impl Scoring {
         let scored = &mut streams[index];
         for scorer in &mut scored.scorers {
             let channel = scorer.channel;
-            samples.clear();
-            samples.resize(span.len() as usize, 0);
-            let mut at = 0;
-            let mut saturated = 0;
-            for piece in chunks(source, channel, span) {
-                let out = &mut samples[at..at + piece.len()];
-                saturated += f32_to_s16(piece, *gain, out).map_err(|e| match e {
-                    ConvertError::NonFinite { at: in_piece } => ScoringError::NonFinite {
+            let saturated =
+                channel_to_s16(source, channel, span, *gain, samples).map_err(|e| match e {
+                    ConvertError::NonFinite { at } => ScoringError::NonFinite {
                         stream,
                         channel,
-                        frame: from + (at + in_piece) as u64,
+                        frame: from + at as u64,
                     },
-                    e => unreachable!("a gain checked by new, a buffer of the piece's length: {e}"),
+                    e => unreachable!("a gain checked by new: {e}"),
                 })?;
-                at += piece.len();
-            }
             if saturated > 0 {
                 said.emit(Said::Clipped(Addressed {
                     address: Address {

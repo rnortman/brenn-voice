@@ -2,14 +2,16 @@
 //! its recording, one optional, two that play a file, the second only with
 //! the first, eleven that run the front end, all or none, four that score
 //! the wake word behind it, all or none and only with the front end's, and
-//! four that decide its claims, all or none and only with the wake flags;
-//! each at most once, in any order.
+//! four that decide its claims, all or none and only with the wake flags,
+//! and three that listen after each granted address, all or none and only
+//! with the deciding flags; each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 //!
 //! The front end's ten flags, their values and their usage text are
 //! `aec_beams_front_end`'s; `--front-end-queue-blocks`, the relay's, is this
-//! process's own. The four wake flags and the four deciding flags, their
-//! values and their usage texts are `wake_scoring_front_end`'s.
+//! process's own. The four wake flags, the four deciding flags and the three
+//! listening flags, their values and their usage texts are
+//! `wake_scoring_front_end`'s.
 
 use std::ffi::OsString;
 
@@ -19,13 +21,13 @@ use aec_beams_front_end::{
 use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
 use block_relay::MIN_QUEUE_BLOCKS;
 use frame_log::capture_stream::Limits;
-use wake_scoring_front_end::{DECIDE_FLAGS, FLAGS as WAKE_FLAGS, WakeConfig};
+use wake_scoring_front_end::{DECIDE_FLAGS, FLAGS as WAKE_FLAGS, LISTEN_FLAGS, WakeConfig};
 use wire_frames::wire::POD_ID_MAX_BYTES;
 use xvf_routing::OpAll;
 
 /// The usage text: this process's flags, then the front end's, the queue's
 /// after the library's ten, then the wake scoring's, then the deciding's,
-/// and what holds of them.
+/// then the listening's, and what holds of them.
 pub fn usage() -> String {
     format!(
         "usage: flex_capture --card <NAME> --rate <HZ> \
@@ -35,18 +37,22 @@ pub fn usage() -> String {
          [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
          [--play <WAV> [--play-at <S[,S...]>]] \
          [{USAGE_FLAGS} {QUEUE_FLAG} <N>] \
-         [{wake_usage}] [{decide_usage}]\n\
+         [{wake_usage}] [{decide_usage}] [{listen_usage}]\n\
          The front-end flags are given all or none. {QUEUE_FLAG} is at least \
          {MIN_QUEUE_BLOCKS}: with one place, a front end that fell behind once \
          would take no block again. {USAGE_NOTES} \
          The wake flags are given all or none, and only with the front-end flags. \
          {wake_notes} \
          The deciding flags are given all or none, and only with the wake flags. \
-         {decide_notes}",
+         {decide_notes} \
+         The listening flags are given all or none, and only with the deciding flags. \
+         {listen_notes}",
         wake_usage = wake_scoring_front_end::USAGE_FLAGS,
         wake_notes = wake_scoring_front_end::USAGE_NOTES,
         decide_usage = wake_scoring_front_end::DECIDE_USAGE_FLAGS,
         decide_notes = wake_scoring_front_end::DECIDE_USAGE_NOTES,
+        listen_usage = wake_scoring_front_end::LISTEN_USAGE_FLAGS,
+        listen_notes = wake_scoring_front_end::LISTEN_USAGE_NOTES,
     )
 }
 
@@ -73,8 +79,9 @@ pub struct FrontFlags {
     /// The queue between the capture and the front end, in blocks; at least
     /// [`MIN_QUEUE_BLOCKS`].
     pub queue_blocks: usize,
-    /// The wake scoring over the front end's rings, and the deciding of its
-    /// claims when the deciding flags are given; `None` scores nothing.
+    /// The wake scoring over the front end's rings, the deciding of its
+    /// claims when the deciding flags are given, and the listening behind it
+    /// when the listening flags are; `None` scores nothing.
     pub wake: Option<WakeConfig>,
 }
 
@@ -164,6 +171,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut front: [Option<OsString>; FRONT_FLAGS.len()] = Default::default();
     let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
     let mut deciding: [Option<OsString>; DECIDE_FLAGS.len()] = Default::default();
+    let mut listening: [Option<OsString>; LISTEN_FLAGS.len()] = Default::default();
     let mut words = args.iter();
     // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): aec_beams_replay
     // repeats this loop's scan of the front end's flags and its refusal texts.
@@ -190,11 +198,13 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
                 FRONT_FLAGS.iter().position(|f| *f == other),
                 WAKE_FLAGS.iter().position(|f| *f == other),
                 DECIDE_FLAGS.iter().position(|f| *f == other),
+                LISTEN_FLAGS.iter().position(|f| *f == other),
             ) {
-                (Some(at), _, _) => &mut front[at],
-                (None, Some(at), _) => &mut wake[at],
-                (None, None, Some(at)) => &mut deciding[at],
-                (None, None, None) => {
+                (Some(at), _, _, _) => &mut front[at],
+                (None, Some(at), _, _) => &mut wake[at],
+                (None, None, Some(at), _) => &mut deciding[at],
+                (None, None, None, Some(at)) => &mut listening[at],
+                (None, None, None, None) => {
                     return Err(format!("{other:?} is not a flag this understands"));
                 }
             },
@@ -216,6 +226,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         ));
     }
     let deciding = wake_scoring_front_end::parse_deciding_group(deciding, wake.is_some())?;
+    let listening = wake_scoring_front_end::parse_listening_group(listening, deciding.is_some())?;
     let required =
         |slot: Option<OsString>, flag: &str| slot.ok_or_else(|| format!("{flag} is required"));
     let text = |value: OsString, flag: &str| {
@@ -290,6 +301,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             wake: Some(WakeConfig {
                 scoring: wake_scoring_front_end::parse(wake)?,
                 deciding,
+                listening,
             }),
             ..front
         }),
@@ -425,7 +437,7 @@ fn parse_roles(value: &str) -> Result<Vec<ChannelRole>, String> {
 #[cfg(test)]
 mod tests {
     use front_end_lines::Detail;
-    use wake_scoring_front_end::{DecideArgs, WakeArgs};
+    use wake_scoring_front_end::{DecideArgs, ListenArgs, WakeArgs};
 
     use super::*;
 
@@ -888,9 +900,10 @@ mod tests {
         let usage = usage();
         assert!(
             usage.contains(&format!(
-                "[{USAGE_FLAGS} --front-end-queue-blocks <N>] [{}] [{}]\n",
+                "[{USAGE_FLAGS} --front-end-queue-blocks <N>] [{}] [{}] [{}]\n",
                 wake_scoring_front_end::USAGE_FLAGS,
-                wake_scoring_front_end::DECIDE_USAGE_FLAGS
+                wake_scoring_front_end::DECIDE_USAGE_FLAGS,
+                wake_scoring_front_end::LISTEN_USAGE_FLAGS
             )),
             "{usage}"
         );
@@ -898,9 +911,12 @@ mod tests {
         assert!(
             usage.ends_with(&format!(
                 "The wake flags are given all or none, and only with the front-end flags. {} \
-                 The deciding flags are given all or none, and only with the wake flags. {}",
+                 The deciding flags are given all or none, and only with the wake flags. {} \
+                 The listening flags are given all or none, and only with the deciding \
+                 flags. {}",
                 wake_scoring_front_end::USAGE_NOTES,
-                wake_scoring_front_end::DECIDE_USAGE_NOTES
+                wake_scoring_front_end::DECIDE_USAGE_NOTES,
+                wake_scoring_front_end::LISTEN_USAGE_NOTES
             )),
             "{usage}"
         );
@@ -1001,6 +1017,7 @@ mod tests {
                     mic: 1,
                 },
                 deciding: None,
+                listening: None,
             })
         );
         let plain = parse(&words(&format!("{FULL} {FRONT}"))).unwrap();
@@ -1117,6 +1134,78 @@ mod tests {
         assert_eq!(
             parse(&words(&format!("{FULL} {FRONT} {WAKE} {refused}"))).unwrap_err(),
             "--wake-meaning \"address:\" has an empty route"
+        );
+    }
+
+    const LISTEN: &str = "--listen-gain-db 6 --listen-wake-tail-frames 8000 \
+                          --listen-command-wait-frames 128000";
+
+    #[test]
+    fn the_listening_flags_in_any_place_with_the_deciding_flags() {
+        let args = parse(&words(&format!("{FULL} {FRONT} {WAKE} {DECIDE} {LISTEN}"))).unwrap();
+        let wake = args.front.clone().unwrap().wake.unwrap();
+        assert!(wake.deciding.is_some());
+        assert_eq!(
+            wake.listening,
+            Some(ListenArgs {
+                gain_db: 6.0,
+                wake_tail_frames: 8_000,
+                command_wait_frames: 128_000,
+            })
+        );
+        let plain = parse(&words(&format!("{FULL} {FRONT} {WAKE} {DECIDE}"))).unwrap();
+        assert_eq!(
+            WakeConfig {
+                listening: None,
+                ..wake
+            },
+            plain.front.unwrap().wake.unwrap()
+        );
+        assert_eq!(
+            parse(&words(&format!("{LISTEN} {DECIDE} {FULL} {WAKE} {FRONT}"))).unwrap(),
+            args
+        );
+    }
+
+    #[test]
+    fn the_listening_flags_are_all_or_none_and_only_with_the_deciding_flags() {
+        for (i, flag) in LISTEN_FLAGS.iter().enumerate() {
+            let mut w = words(&format!("{FULL} {FRONT} {WAKE} {DECIDE} {LISTEN}"));
+            let at = w.iter().position(|x| x == flag).unwrap();
+            w.drain(at..at + 2);
+            let given = if i == 0 {
+                LISTEN_FLAGS[1]
+            } else {
+                LISTEN_FLAGS[0]
+            };
+            assert_eq!(
+                parse(&w).unwrap_err(),
+                format!("{flag} is required with {given}")
+            );
+        }
+        for without in [
+            format!("{FULL} {FRONT} {WAKE} {LISTEN}"),
+            format!("{FULL} {FRONT} {LISTEN}"),
+        ] {
+            assert_eq!(
+                parse(&words(&without)).unwrap_err(),
+                "--listen-gain-db is given without the deciding flags"
+            );
+        }
+        assert_eq!(
+            parse(&words(&format!(
+                "{FULL} {FRONT} {WAKE} {DECIDE} {LISTEN} --listen-gain-db 0"
+            )))
+            .unwrap_err(),
+            "--listen-gain-db is given more than once"
+        );
+        let refused = LISTEN.replace(
+            "--listen-command-wait-frames 128000",
+            "--listen-command-wait-frames 0",
+        );
+        assert_eq!(
+            parse(&words(&format!("{FULL} {FRONT} {WAKE} {DECIDE} {refused}"))).unwrap_err(),
+            "--listen-command-wait-frames 0 is not above zero"
         );
     }
 }

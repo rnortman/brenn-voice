@@ -1,0 +1,63 @@
+"""Utterance capture: where an utterance starts and ends. A brenn_stage stage
+that owns the endpointing rule and the listen window: a granted address or a
+turn's request to listen again opens a window, speech probabilities of the
+stream and channel it names are endpointed, and it says an utterance as the
+address of its audio, or that the window closed with nothing heard. Holds
+the hold after a wake and the wake-alone rule.
+
+A sans-I/O library and a member of the constrained tier: its state is plain
+data its caller owns, and it starts no thread, reads no clock and allocates
+nothing.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "utterance_capture",
+    srcs = [
+        "src/endpointer.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/speech_probability",
+        "//sansio/wake_claim",
+        "//sansio/wake_policy",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "utterance_capture_test",
+    size = "small",
+    crate = ":utterance_capture",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":utterance_capture",
+        "//sansio/speech_probability",
+        "//sansio/wake_claim",
+        "//sansio/wake_policy",
+        "//tools/counting_alloc",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":utterance_capture",
+        ":utterance_capture_test",
+        ":no_alloc_test",
+    ],
+)

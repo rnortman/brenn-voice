@@ -14,6 +14,8 @@ use event_lines::Lines;
 use openwakeword::{
     ChunkScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
 };
+use silero_vad::{GRAPH, SILERO_SAMPLE_RATE, SILERO_TIMING, SileroError, SileroModel};
+use utterance_capture::{CaptureError, Route, Rule};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, PolicyError, Said as PolicySaid, WordPolicy};
@@ -21,7 +23,8 @@ use wake_scoring_pipeline::{
     Clipped, Config, Crossing, Reset, Said, Scored, Scoring, ScoringError, Word,
 };
 
-use crate::flags::{DecideArgs, MeaningArg, WakeArgs, WakeConfig};
+use crate::flags::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig, checked_gain_db};
+use crate::listen::Listening;
 
 /// Claims the wake policy holds pending at most. [`build`] refuses a deciding
 /// under which more could pend ([`most_pending`]).
@@ -44,6 +47,21 @@ pub enum WakeError {
         retain_frames: usize,
         least: u64,
     },
+    /// The speech scorer failed.
+    Speech(SileroError),
+    /// Utterance capture refused a speech probability.
+    Listening(CaptureError),
+    /// The beams' ring no longer held `frame`, the next frame the listening
+    /// had to read: `least` is the least `--retain-frames` under which it
+    /// would have, frames of the captured stream's clock.
+    ListenUnread {
+        frame: u64,
+        retain_frames: usize,
+        least: u64,
+    },
+    /// A beam's sample at `frame` of the captured stream's clock was not
+    /// finite.
+    ListenNonFinite { channel: usize, frame: u64 },
 }
 
 impl fmt::Display for WakeError {
@@ -61,6 +79,21 @@ impl fmt::Display for WakeError {
                 "a block of {frames} frames is longer than --retain-frames {retain_frames} \
                  lets the wake scoring read; a block of that length needs --retain-frames \
                  {least} or more"
+            ),
+            Self::Speech(error) => write!(f, "the speech scorer: {error}"),
+            Self::Listening(error) => write!(f, "utterance capture: {error}"),
+            Self::ListenUnread {
+                frame,
+                retain_frames,
+                least,
+            } => write!(
+                f,
+                "the listening had to read frame {frame}, which --retain-frames \
+                 {retain_frames} no longer holds; it needed --retain-frames {least} or more"
+            ),
+            Self::ListenNonFinite { channel, frame } => write!(
+                f,
+                "the listening: beam {channel} at frame {frame} is not finite"
             ),
         }
     }
@@ -87,15 +120,20 @@ impl std::error::Error for WakeError {}
 /// With `wake.deciding`, every claim is handed to a wake policy of the one
 /// word `wake.scoring.word` names, as `wake.deciding` describes it, and
 /// every request it says to the arbiter for its source; without it, claims
-/// are written and nothing is decided.
+/// are written and nothing is decided. With `wake.listening` as well, every
+/// granted address opens a window of utterance capture on the granted beam,
+/// and the speech scorer, loaded from [`GRAPH`], reads it.
 ///
 /// `Err` is a usage error's text, and nothing has been written: a
 /// `--wake-mic` not below `--array-mics`; a captured rate other than the
 /// scorer's; whatever the front end refuses to build; a `--retain-frames`
-/// not above the stages' lags plus [`WAKE_HEARD_SAMPLES`], under which no
-/// block could be taken; whatever the scoring refuses; whatever the policy
-/// refuses; and a deciding under which the policy could be handed more
-/// claims pending than it holds ([`most_pending`]).
+/// not above the stages' lags plus the reach back of [`reach`], under which
+/// no block could be taken; whatever the scoring refuses; whatever the
+/// policy refuses; a deciding under which the policy could be handed more
+/// claims pending than it holds ([`most_pending`]); the listening without
+/// the deciding or with a command, under which no window could open; a
+/// route utterance capture does not take; a listening gain whose factor is
+/// not finite and above zero; and a rule capture refuses.
 pub fn build(
     front: &FrontArgs,
     wake: &WakeConfig,
@@ -107,6 +145,7 @@ pub fn build(
     let WakeConfig {
         scoring: wake,
         deciding,
+        listening,
     } = wake;
     if wake.mic >= front.array_mics {
         return Err(format!(
@@ -121,15 +160,29 @@ pub fn build(
              stream is at {rate_hz} Hz"
         ));
     }
+    let listen = listening
+        .as_ref()
+        .map(|l| Listen::of(l, deciding.as_ref()))
+        .transpose()?;
     let front_built = aec_beams_front_end::build(front, captured, clock, spec)?;
     let lags = front_built.lags();
     let retain_frames = front.retain_frames as u64;
-    if retain_frames <= lags + WAKE_HEARD_SAMPLES {
-        return Err(format!(
-            "--retain-frames {retain_frames} takes no block with the wake flags: it must be at \
-             least the stages' lags ({lags} frames) plus WAKE_HEARD_SAMPLES \
-             ({WAKE_HEARD_SAMPLES}) plus the frames of the longest block handed"
-        ));
+    let reach = reach(deciding.as_ref(), listen.as_ref());
+    if retain_frames <= lags.saturating_add(reach) {
+        return Err(match &listen {
+            None => format!(
+                "--retain-frames {retain_frames} takes no block with the wake flags: it must be \
+                 at least the stages' lags ({lags} frames) plus WAKE_HEARD_SAMPLES \
+                 ({WAKE_HEARD_SAMPLES}) plus the frames of the longest block handed"
+            ),
+            Some(_) => format!(
+                "--retain-frames {retain_frames} takes no block with the listening flags: it \
+                 must be at least the stages' lags ({lags} frames) plus the listening's reach \
+                 back ({reach} frames: --wake-saying-frames, the wake scorer's lag, \
+                 WAKE_HEARD_SAMPLES, wake_back_frames and the speech scorer's context) plus \
+                 the frames of the longest block handed"
+            ),
+        });
     }
 
     let angles_rad = front.beam_angles_rad();
@@ -159,7 +212,7 @@ pub fn build(
             directions.len() as u64,
             decide.saying_frames,
             scoring.timing().lag,
-            retain_frames - WAKE_HEARD_SAMPLES,
+            retain_frames - reach,
         );
         if most > PENDING_CLAIMS as u64 {
             return Err(format!(
@@ -175,15 +228,91 @@ pub fn build(
         front: front_built,
         scoring,
         decide,
+        listen,
         wake: wake.clone(),
         angles_rad,
         beams,
         mics: captured,
         clock,
         retain_frames: front.retain_frames,
-        longest_block: retain_frames - lags - WAKE_HEARD_SAMPLES,
+        longest_block: retain_frames - lags - reach,
         lags,
+        reach,
     })
+}
+
+/// How far behind a showing's ring end a read reaches, in frames of the
+/// captured stream's clock, less the stages' lags and the block's length.
+///
+/// The wake scoring's: [`WAKE_HEARD_SAMPLES`], a claim's span back from a
+/// chunk's end. With the listening, an opening reads from the claim's
+/// `wake_end` less the rule's `wake_back_frames` less the speech scorer's
+/// context, at a showing as late as the saying's window, the wake scorer's
+/// lag and one block after the saying's first claim ended; and `wake_end`
+/// is no earlier than its claim's span's start, at most
+/// [`WAKE_HEARD_SAMPLES`] before its end. Conservative by the frames
+/// between a claim's span's start and its `wake_end`.
+fn reach(deciding: Option<&DecideArgs>, listen: Option<&Listen>) -> u64 {
+    match (deciding, listen) {
+        (Some(deciding), Some(listen)) => deciding
+            .saying_frames
+            .saturating_add(OWW_TIMING.lag)
+            .saturating_add(WAKE_HEARD_SAMPLES)
+            .saturating_add(listen.rule.figures().wake_back_frames)
+            .saturating_add(SILERO_TIMING.context),
+        _ => WAKE_HEARD_SAMPLES,
+    }
+}
+
+/// The listening's configuration: the rule, the gain, and the speech model.
+struct Listen {
+    args: ListenArgs,
+    rule: Rule,
+    model: SileroModel,
+}
+
+impl Listen {
+    /// The listening `listening` describes behind `deciding`. `Err` is a
+    /// usage error's text: no deciding; a deciding whose word is a command;
+    /// a route utterance capture does not take; a gain whose factor is not
+    /// finite and above zero; a rule capture refuses; a speech model that
+    /// does not load.
+    fn of(listening: &ListenArgs, deciding: Option<&DecideArgs>) -> Result<Self, String> {
+        let Some(deciding) = deciding else {
+            return Err("the listening flags are given without the deciding flags".to_owned());
+        };
+        match &deciding.meaning {
+            MeaningArg::Command => {
+                return Err(
+                    "the listening flags with --wake-meaning command: no window could open"
+                        .to_owned(),
+                );
+            }
+            MeaningArg::Address(route) => {
+                Route::new(route).map_err(|e| format!("--wake-meaning: {e}"))?;
+            }
+        }
+        checked_gain_db(listening.gain_db, "--listen-gain-db")?;
+        let rule =
+            Rule::new(listening.figures()).map_err(|e| format!("the listening's rule: {e}"))?;
+        let model =
+            SileroModel::from_bytes(GRAPH).map_err(|e| format!("the speech scorer: {e}"))?;
+        Ok(Self {
+            args: listening.clone(),
+            rule,
+            model,
+        })
+    }
+
+    /// What `listening_started` states of it.
+    fn started(&self) -> wake_lines::Listening {
+        wake_lines::Listening {
+            gain_db: self.args.gain_db,
+            rate_hz: SILERO_SAMPLE_RATE as u32,
+            timing: SILERO_TIMING,
+            figures: *self.rule.figures(),
+        }
+    }
 }
 
 /// The most claims the wake policy can hold pending when `beams` beams claim,
@@ -203,11 +332,12 @@ fn most_pending(beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
     beams.saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
 }
 
-/// The least `--retain-frames` under which the scoring reads a block of
-/// `frames` frames whole behind stages lagging `lags` frames, all frames of
-/// the captured stream's clock.
-fn least_retain_frames(lags: u64, frames: u64) -> u64 {
-    lags + WAKE_HEARD_SAMPLES + frames
+/// The least `--retain-frames` under which the scoring and the listening
+/// read a block of `frames` frames whole behind stages lagging `lags`
+/// frames, reaching back `reach` frames ([`reach`]), all frames of the
+/// captured stream's clock.
+fn least_retain_frames(lags: u64, reach: u64, frames: u64) -> u64 {
+    lags.saturating_add(reach).saturating_add(frames)
 }
 
 /// The deciding's configuration: the one word's policy, owned, and the
@@ -267,6 +397,7 @@ pub struct Built {
     front: aec_beams_front_end::Built,
     scoring: Scoring,
     decide: Option<Decide>,
+    listen: Option<Listen>,
     wake: WakeArgs,
     angles_rad: Vec<f32>,
     beams: StreamKey,
@@ -275,21 +406,25 @@ pub struct Built {
     retain_frames: usize,
     longest_block: u64,
     lags: u64,
+    reach: u64,
 }
 
 impl Built {
     /// The longest block the consumer will take, in frames of the captured
-    /// stream's clock: `--retain-frames` less the stages' lags less
-    /// [`WAKE_HEARD_SAMPLES`].
+    /// stream's clock: `--retain-frames` less the stages' lags less the
+    /// reach back: [`WAKE_HEARD_SAMPLES`], and with the listening the
+    /// saying's window, the wake scorer's lag, `wake_back_frames` and the
+    /// speech scorer's context besides.
     pub fn longest_block(&self) -> u64 {
         self.longest_block
     }
 
     /// The least `--retain-frames` under which the consumer takes a block of
     /// `frames` frames, all in frames of the captured stream's clock: the
-    /// stages' lags plus [`WAKE_HEARD_SAMPLES`] plus `frames`.
+    /// stages' lags plus the reach back of [`Built::longest_block`] plus
+    /// `frames`.
     pub fn least_retain_frames(&self, frames: u64) -> u64 {
-        least_retain_frames(self.lags, frames)
+        least_retain_frames(self.lags, self.reach, frames)
     }
 
     /// The consumer: the front end started in `epoch` of the captured
@@ -301,6 +436,7 @@ impl Built {
             front,
             mut scoring,
             decide,
+            listen,
             wake,
             angles_rad,
             beams,
@@ -309,7 +445,9 @@ impl Built {
             retain_frames,
             longest_block,
             lags,
+            reach,
         } = self;
+        let listening_started = listen.as_ref().map(Listen::started);
         let (front, announcement) = front.start(epoch, lines);
         scoring
             .epoch_began(clock.id, epoch, &mut |_: Said<'_>| {})
@@ -322,12 +460,22 @@ impl Built {
                 epoch,
             },
             decide,
+            listening: listen.map(|listen| {
+                Listening::new(
+                    listen.model,
+                    listen.rule,
+                    listen.args.gain(),
+                    retain_frames,
+                    epoch,
+                )
+            }),
         });
         WakeFrontEnd {
             front,
             announcement: Announcement {
                 front: announcement,
                 decide,
+                listening: listening_started,
                 wake,
                 angles_rad,
                 beams,
@@ -342,12 +490,14 @@ impl Built {
             retain_frames,
             longest_block,
             lags,
+            reach,
         }
     }
 }
 
-/// What `front_end_started`, `wake_scoring_started` and, with the deciding,
-/// `wake_deciding_started` state of a [`WakeFrontEnd`].
+/// What `front_end_started`, `wake_scoring_started`, with the deciding
+/// `wake_deciding_started`, and with the listening `listening_started`
+/// state of a [`WakeFrontEnd`].
 ///
 /// **Clocks.** Both scored streams are stated on the captured stream's clock
 /// in the one epoch the consumer was told; the lengths stated are frames of
@@ -356,6 +506,7 @@ impl Built {
 pub struct Announcement {
     front: aec_beams_front_end::Announcement,
     decide: Option<Decide>,
+    listening: Option<wake_lines::Listening>,
     wake: WakeArgs,
     angles_rad: Vec<f32>,
     beams: StreamKey,
@@ -368,7 +519,9 @@ impl Announcement {
     /// `front_end_started`, with `queue_blocks` the queue between the
     /// capture and the consumer, `None` where none stands between them; then
     /// `wake_scoring_started`, the scoring's configuration; then, with the
-    /// deciding, `wake_deciding_started`, the policy and the source.
+    /// deciding, `wake_deciding_started`, the policy and the source; then,
+    /// with the listening, `listening_started`, the speech scorer and the
+    /// rule.
     pub fn started<W: Write>(&self, out: &mut Lines<W>, queue_blocks: Option<usize>) {
         front_end_lines::started(out, &self.front.started(queue_blocks));
         let words = [wake_lines::Word {
@@ -408,6 +561,9 @@ impl Announcement {
             let words = decide.words();
             wake_lines::deciding_started(out, decide.source, &policy(&words, decide.saying_frames));
         }
+        if let Some(listening) = &self.listening {
+            wake_lines::listening_started(out, listening);
+        }
     }
 }
 
@@ -417,17 +573,21 @@ struct Deciding {
     decide: Decide,
     pending: Pending<PENDING_CLAIMS>,
     requests: Requests,
+    /// The listening after each grant; `None` listens to nothing.
+    listening: Option<Listening>,
 }
 
 impl Deciding {
     /// `then` handed the deciding inside one call: the policy made of its
-    /// words, with the claims pending.
+    /// words, with the claims pending, and the listening each grant is
+    /// handed to.
     fn with<R>(&mut self, then: impl FnOnce(&mut Decider<'_, '_>) -> R) -> R {
         let words = self.decide.words();
         then(&mut Decider {
             policy: policy(&words, self.decide.saying_frames),
             pending: &mut self.pending,
             requests: self.requests,
+            listening: self.listening.as_mut(),
         })
     }
 }
@@ -448,7 +608,7 @@ impl Deciding {
 /// advances by at most the block's length plus the stages' lags, and a
 /// claim's span reaches [`WAKE_HEARD_SAMPLES`] back from a chunk's end, so
 /// a block of at most `--retain-frames` less both keeps every claim's span
-/// held.
+/// held. With the listening the reach back is longer ([`Built::longest_block`]).
 ///
 /// With the deciding, each claim is written and then handed to the wake
 /// policy; after the beams are scored at a showing of the rings, the policy
@@ -459,15 +619,29 @@ impl Deciding {
 /// and the ruling written after it. A run that ends says nothing of a saying
 /// whose window has not closed.
 ///
+/// With the listening, each grant is handed to utterance capture, listening
+/// on the granted claim's beam, and what it says is written after the grant.
+/// At each showing of the rings, after the policy is told its bound and
+/// before the microphones are scored, an open window's beam is scored for
+/// speech from where the window's opening says, less the speech scorer's
+/// context, to the ring's end, and each probability written and handed to
+/// capture; those after a window closes in that call are dropped unwritten.
+/// At each discontinuity, after the policy, capture is told of it, which
+/// closes an open window. A frame the listening had to read and the ring no
+/// longer holds fails the consumer, naming the least `--retain-frames`. A
+/// run that ends says nothing of a window still open.
+///
 /// **Clocks.** Both scored streams are on the captured stream's clock in the
 /// one epoch it is told at [`Built::start`], and it is told no other. The
 /// beams keep the capture's clock, epoch and indices, so the span of a
 /// discontinuity the pipeline addresses to the captured stream is the same
 /// indices of the beams' stream; this is the one place the consumer relies
 /// on it. The policy is handed the beams' claims alone, all on that clock in
-/// that epoch, and each request is given that epoch for the arbiter. Every
-/// line carries its stream, that epoch and its span; `ts_ms` is the host's
-/// wall clock.
+/// that epoch, and each request is given that epoch for the arbiter. The
+/// listening listens on the granted claim's own stream, the beams', so a
+/// window's indices and the claim's are of that one clock in that one epoch.
+/// Every line carries its stream, that epoch and its span; `ts_ms` is the
+/// host's wall clock.
 pub struct WakeFrontEnd<F: Write> {
     front: FrontEnd<F>,
     announcement: Announcement,
@@ -480,6 +654,9 @@ pub struct WakeFrontEnd<F: Write> {
     longest_block: u64,
     /// The stages' lags together, in frames of the captured stream's clock.
     lags: u64,
+    /// How far a read reaches back besides, in frames of the captured
+    /// stream's clock ([`reach`]).
+    reach: u64,
 }
 
 impl<F: Write> WakeFrontEnd<F> {
@@ -499,7 +676,7 @@ impl<F: Write + Send + 'static> Consumer for WakeFrontEnd<F> {
                 return Err(WakeError::BlockTooLong {
                     frames,
                     retain_frames: self.retain_frames,
-                    least: least_retain_frames(self.lags, frames),
+                    least: least_retain_frames(self.lags, self.reach, frames),
                 });
             }
         }
@@ -531,7 +708,7 @@ impl<F: Write + Send + 'static> Consumer for WakeFrontEnd<F> {
 impl<F: Write + Send + 'static> Replayed for WakeFrontEnd<F> {
     /// `front_end_started` without `queue_blocks`, then
     /// `wake_scoring_started`, then with the deciding
-    /// `wake_deciding_started`.
+    /// `wake_deciding_started`, then with the listening `listening_started`.
     fn started<W: Write>(&self, out: &mut Lines<W>) {
         self.announcement().started(out, None);
     }
@@ -545,8 +722,10 @@ impl<F: Write + Send + 'static> Replayed for WakeFrontEnd<F> {
 /// captured microphones read at every showing of the rings, and both streams
 /// told of each discontinuity, in that order; with the deciding, the policy
 /// handed each claim, told the bound after the beams are read, and told each
-/// discontinuity after the scoring. The first failure is kept and nothing is
-/// done after it.
+/// discontinuity after the scoring; with the listening, an open window's
+/// beam read after the bound and before the microphones, and capture told
+/// each discontinuity after the policy. The first failure is kept and
+/// nothing is done after it.
 struct Scorer<'a> {
     scoring: &'a mut Scoring,
     deciding: Option<&'a mut Deciding>,
@@ -555,12 +734,21 @@ struct Scorer<'a> {
     failed: Option<WakeError>,
 }
 
+impl Scorer<'_> {
+    fn listening(&mut self) -> Option<&mut Listening> {
+        self.deciding.as_deref_mut()?.listening.as_mut()
+    }
+}
+
 impl<F: Write> Follow<F> for Scorer<'_> {
     fn wrote(&mut self, rings: Rings<'_>, lines: &mut Lines<F>) {
         if self.failed.is_some() {
             return;
         }
         let lag = self.scoring.timing().lag;
+        if let Some(listening) = self.listening() {
+            listening.shown(rings.beams);
+        }
         let scoring = &mut *self.scoring;
         let beams = match self.deciding.as_deref_mut() {
             None => score(scoring, rings.beams, lines, None),
@@ -572,7 +760,13 @@ impl<F: Write> Follow<F> for Scorer<'_> {
                     .map_err(WakeError::Policy)
             }),
         };
-        if let Err(error) = beams.and_then(|()| score(scoring, rings.captured_mics, lines, None)) {
+        let listened = beams.and_then(|()| match self.listening() {
+            None => Ok(()),
+            Some(listening) => listening.read(rings.beams, lines),
+        });
+        if let Err(error) =
+            listened.and_then(|()| score(&mut *self.scoring, rings.captured_mics, lines, None))
+        {
             self.failed = Some(error);
         }
     }
@@ -598,6 +792,10 @@ impl<F: Write> Follow<F> for Scorer<'_> {
             && let Err(error) = deciding.with(|decider| decider.discontinuity(lines))
         {
             self.failed = Some(WakeError::Policy(error));
+            return;
+        }
+        if let Some(listening) = self.listening() {
+            listening.discontinuity(lines, span.end());
         }
     }
 }
@@ -621,11 +819,13 @@ fn score<F: Write>(
 }
 
 /// The deciding inside one call: the policy made of its words, the claims
-/// pending, and where its requests go.
+/// pending, where its requests go, and the listening each grant is handed
+/// to.
 struct Decider<'p, 's> {
     policy: Policy<'p>,
     pending: &'s mut Pending<PENDING_CLAIMS>,
     requests: Requests,
+    listening: Option<&'s mut Listening>,
 }
 
 impl Decider<'_, '_> {
@@ -636,8 +836,9 @@ impl Decider<'_, '_> {
         claim: Message<wake_claim::WakeClaim<'_>>,
     ) -> Result<(), PolicyError> {
         let requests = self.requests;
+        let listening = &mut self.listening;
         self.pending.claim(self.policy, claim, &mut |said| {
-            requests.decided(lines, said)
+            requests.decided(lines, listening.as_deref_mut(), said)
         })
     }
 
@@ -649,15 +850,19 @@ impl Decider<'_, '_> {
         end: u64,
     ) -> Result<(), PolicyError> {
         let requests = self.requests;
-        self.pending
-            .heard_through(self.policy, end, &mut |said| requests.decided(lines, said))
+        let listening = &mut self.listening;
+        self.pending.heard_through(self.policy, end, &mut |said| {
+            requests.decided(lines, listening.as_deref_mut(), said)
+        })
     }
 
     /// Tells the policy of a discontinuity, writing what it says.
     fn discontinuity<F: Write>(&mut self, lines: &mut Lines<F>) -> Result<(), PolicyError> {
         let requests = self.requests;
-        self.pending
-            .discontinuity(self.policy, &mut |said| requests.decided(lines, said))
+        let listening = &mut self.listening;
+        self.pending.discontinuity(self.policy, &mut |said| {
+            requests.decided(lines, listening.as_deref_mut(), said)
+        })
     }
 }
 
@@ -674,8 +879,14 @@ struct Requests {
 impl Requests {
     /// One thing the policy said, as its line: a request is given the epoch,
     /// written, wrapped with the source and ruled on by the arbiter, whose
-    /// ruling is written after it.
-    fn decided<F: Write>(self, lines: &mut Lines<F>, said: PolicySaid<'_>) {
+    /// ruling is written after it; with `listening`, a grant is then handed
+    /// to it under its address less the epoch.
+    fn decided<F: Write>(
+        self,
+        lines: &mut Lines<F>,
+        mut listening: Option<&mut Listening>,
+        said: PolicySaid<'_>,
+    ) {
         let Self {
             arbiter,
             source,
@@ -687,7 +898,18 @@ impl Requests {
                 let request = request.addressed(epoch);
                 wake_lines::request(lines, &request);
                 arbiter.request(Sourced { source, request }, &mut |ruling: Ruling<'_>| {
-                    wake_lines::ruling(lines, &ruling)
+                    wake_lines::ruling(lines, &ruling);
+                    if let (Ruling::Granted(granted), Some(listening)) =
+                        (ruling, listening.as_deref_mut())
+                    {
+                        let address = granted.request.address;
+                        let request = Message {
+                            stream: address.stream,
+                            span: address.span,
+                            body: granted.request.body,
+                        };
+                        listening.granted(lines, request);
+                    }
                 });
             }
         }
@@ -833,6 +1055,7 @@ mod tests {
                 epoch: EPOCH,
             },
             decide,
+            listening: None,
         };
         let out = Shared::default();
         let mut lines = Lines::new("test", out.clone());

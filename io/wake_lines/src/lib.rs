@@ -1,10 +1,11 @@
-//! What a wake scoring said, as event lines.
+//! What follows a wake, as event lines: the scoring, the deciding and the
+//! listening.
 //!
 //! Functions over the caller's [`Lines`], in the envelope of [`event_lines`].
 //! Which writer each line goes to is the caller's: each function takes the
 //! `Lines` it is given. Each takes a body of this library's own plain types,
-//! a [`WakeClaim`], or what `wake_policy` and `wake_arbiter` say, under its
-//! address.
+//! a [`WakeClaim`], what `wake_policy` and `wake_arbiter` say, a
+//! [`SpeechProbability`] or what `utterance_capture` says, under its address.
 //!
 //! - `wake_scoring_started`: the scoring's configuration, once.
 //! - `wake_score`: one chunk of one channel, its score or `null` for a
@@ -22,6 +23,24 @@
 //!   floor), `same_saying` or `late`.
 //! - `wake_grant`, `wake_refusal`: an arbiter's ruling on a request, with
 //!   the source; a refusal with its reason.
+//! - `listening_started`: the speech scorer's gain, rate and timing, and
+//!   every figure of the endpointing rule by its name, once.
+//! - `speech_probability`: one chunk of the channel listened on, its
+//!   probability of speech.
+//! - `speech_clipped`: samples of the channel listened on saturated under
+//!   the gain, in the span one call converted.
+//! - `listen_opened`: a window opened, from where listening begins to its
+//!   deadline; the channel, direction and route, and what opened it: a
+//!   grant, with the granted claim's stream, span and `wake_end_frame`, or a
+//!   listen request.
+//! - `speech_onset`: speech began; the speech so far.
+//! - `listen_held`: a run that was the wake word alone, with the window's
+//!   new deadline.
+//! - `utterance`: the address of an utterance's audio, as `listen_opened`
+//!   states its window, and why its speech ended.
+//! - `utterance_withdrawn`, `utterance_settled`: an utterance already said
+//!   is withdrawn, or will not be.
+//! - `listen_closed`: a window closed, and why.
 //!
 //! **What a comparison may use.** Of the nine per-frame and per-saying
 //! events ([`WAKE_EVENTS`]), two runs that cut the same frames into calls
@@ -34,6 +53,13 @@
 //! among themselves; where those fall among the score lines depends on the
 //! cuts. Two runs with the same cuts agree on every line in order.
 //!
+//! Of the nine per-frame events of the listening ([`LISTEN_EVENTS`]), two
+//! runs that cut the same frames into calls differently agree on the lines
+//! in order among themselves, except `speech_clipped`'s spans and counts,
+//! and except where an opening found a window open, since which frames the
+//! superseded window had heard by then depends on the cut. Two runs with
+//! the same cuts agree on every line in order.
+//!
 //! **Clocks.** Every line about frames carries the full address: the stream
 //! key, the epoch (`epoch_id`, 16 hex digits) and the span, as `start_frame`
 //! and `end_frame`, in frames of that stream's clock in that epoch. The
@@ -44,14 +70,23 @@
 //! the scorer's lag, context and heard span in frames of a scored stream's
 //! clock; `wake_deciding_started`'s `saying_frames` is frames of the claims'
 //! streams' clock. A threshold, a gain, a score, a level, a level floor and
-//! a source are on no clock. An `f32` is printed in its shortest form that
-//! reads back to the same value.
+//! a source are on no clock. A listening line's address is of the stream
+//! listened on; a grant's `claim_stream_key`, `claim_start_frame`,
+//! `claim_end_frame` and `wake_end_frame`, and `listen_held`'s
+//! `wake_end_frame` and `deadline_frame`, are indices of the same clock in
+//! the same epoch, which the listening's caller holds.
+//! `listening_started`'s timing and every length of its rule are frames of
+//! the stream listened on's clock. A probability and a route are on no
+//! clock. An `f32` is printed in its shortest form that reads back to the
+//! same value.
 
 use std::io::Write;
 
-use brenn_stage::{Addressed, ClockId, EpochId, StreamKey, Timing};
+use brenn_stage::{Address, Addressed, ClockId, EpochId, Message, StreamKey, Timing};
 use event_lines::{AddressLine, Lines};
 use serde::Serialize;
+use speech_probability::SpeechProbability;
+use utterance_capture::{Closing, End, Figures, Opening, Said};
 use wake_arbiter::{Refusal, Ruling, SourceId};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Dropped, Meaning, Policy, Reason, WakeRequest};
@@ -69,6 +104,20 @@ pub const WAKE_EVENTS: [&str; 9] = [
     "wake_dropped",
     "wake_grant",
     "wake_refusal",
+];
+
+/// The per-frame events the listening writes: a comparison of two runs'
+/// listening lines reads these, each without its `ts_ms`.
+pub const LISTEN_EVENTS: [&str; 9] = [
+    "speech_probability",
+    "speech_clipped",
+    "listen_opened",
+    "speech_onset",
+    "listen_held",
+    "utterance",
+    "utterance_withdrawn",
+    "utterance_settled",
+    "listen_closed",
 ];
 
 /// A word scored and its threshold, as `wake_scoring_started` states it.
@@ -203,6 +252,14 @@ enum DirectionLine {
     FixedBeam { angle_rad: f32 },
 }
 
+impl From<Direction> for DirectionLine {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::FixedBeam { angle } => Self::FixedBeam { angle_rad: angle },
+        }
+    }
+}
+
 /// A claim's fields, as every line about a claim states them.
 #[derive(Serialize)]
 struct ClaimFields<'w> {
@@ -216,15 +273,12 @@ struct ClaimFields<'w> {
 
 impl<'w> ClaimFields<'w> {
     fn of(claim: &WakeClaim<'w>) -> Self {
-        let direction = match claim.direction {
-            Direction::FixedBeam { angle } => DirectionLine::FixedBeam { angle_rad: angle },
-        };
         Self {
             channel: claim.channel,
             word: claim.word,
             score: claim.score,
             level: claim.level,
-            direction,
+            direction: claim.direction.into(),
             wake_end_frame: claim.wake_end,
         }
     }
@@ -554,6 +608,312 @@ pub fn clipped<W: Write>(lines: &mut Lines<W>, clipped: &Addressed<Clipped>) {
 /// the discontinuity they were told of.
 pub fn reset<W: Write>(lines: &mut Lines<W>, reset: &Addressed<Reset>) {
     lines.emit("wake_reset", &AddressLine::of(&reset.address));
+}
+
+/// The listening's configuration, as `listening_started` states it.
+///
+/// `rate_hz` is the rate the speech scorer takes; `timing` and every length
+/// of `figures` are frames of the stream listened on's clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Listening {
+    pub gain_db: f64,
+    pub rate_hz: u32,
+    pub timing: Timing,
+    pub figures: Figures,
+}
+
+#[derive(Serialize)]
+struct SpeechScorerLine {
+    rate_hz: u32,
+    lag_frames: u64,
+    context_frames: u64,
+}
+
+#[derive(Serialize)]
+struct RuleLine {
+    onset: f32,
+    release: f32,
+    onset_frames: u64,
+    release_frames: u64,
+    continuation_frames: u64,
+    preroll_frames: u64,
+    max_utterance_frames: u64,
+    wake_back_frames: u64,
+    wake_tail_frames: u64,
+    command_wait_frames: u64,
+    listen_wait_frames: u64,
+}
+
+#[derive(Serialize)]
+struct ListeningLine {
+    gain_db: f64,
+    scorer: SpeechScorerLine,
+    rule: RuleLine,
+}
+
+#[derive(Serialize)]
+struct ProbabilityLine {
+    #[serde(flatten)]
+    at: AddressLine,
+    channel: usize,
+    p: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OpeningName {
+    Grant,
+    Listen,
+}
+
+/// What opened a window, as `listen_opened` and `utterance` state it.
+#[derive(Serialize)]
+struct OpeningFields {
+    opening: OpeningName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_stream_key: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_start_frame: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_end_frame: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wake_end_frame: Option<u64>,
+}
+
+impl OpeningFields {
+    fn of(opening: Opening) -> Self {
+        match opening {
+            Opening::Grant {
+                stream,
+                span,
+                wake_end,
+            } => Self {
+                opening: OpeningName::Grant,
+                claim_stream_key: Some(stream.0),
+                claim_start_frame: Some(span.start()),
+                claim_end_frame: Some(span.end()),
+                wake_end_frame: Some(wake_end),
+            },
+            Opening::Listen => Self {
+                opening: OpeningName::Listen,
+                claim_stream_key: None,
+                claim_start_frame: None,
+                claim_end_frame: None,
+                wake_end_frame: None,
+            },
+        }
+    }
+}
+
+/// A window's fields: what it listens on, where it goes and what opened it.
+#[derive(Serialize)]
+struct WindowFields<'r> {
+    channel: usize,
+    direction: DirectionLine,
+    route: &'r str,
+    #[serde(flatten)]
+    opening: OpeningFields,
+}
+
+impl<'r> WindowFields<'r> {
+    fn of(channel: usize, direction: Direction, route: &'r str, opening: Opening) -> Self {
+        Self {
+            channel,
+            direction: direction.into(),
+            route,
+            opening: OpeningFields::of(opening),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OpenedLine<'r> {
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(flatten)]
+    window: WindowFields<'r>,
+}
+
+#[derive(Serialize)]
+struct HeldLine {
+    #[serde(flatten)]
+    at: AddressLine,
+    wake_end_frame: u64,
+    deadline_frame: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EndName {
+    Speech,
+    Capped,
+}
+
+#[derive(Serialize)]
+struct UtteranceLine<'r> {
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(flatten)]
+    window: WindowFields<'r>,
+    end: EndName,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ClosingName {
+    Heard,
+    NothingHeard,
+    Superseded,
+    Discontinuity,
+}
+
+#[derive(Serialize)]
+struct ClosedLine {
+    #[serde(flatten)]
+    at: AddressLine,
+    reason: ClosingName,
+}
+
+/// `listening_started`: the listening's configuration.
+pub fn listening_started<W: Write>(lines: &mut Lines<W>, l: &Listening) {
+    let Figures {
+        onset,
+        release,
+        onset_frames,
+        release_frames,
+        continuation_frames,
+        preroll_frames,
+        max_utterance_frames,
+        wake_back_frames,
+        wake_tail_frames,
+        command_wait_frames,
+        listen_wait_frames,
+    } = l.figures;
+    lines.emit(
+        "listening_started",
+        &ListeningLine {
+            gain_db: l.gain_db,
+            scorer: SpeechScorerLine {
+                rate_hz: l.rate_hz,
+                lag_frames: l.timing.lag,
+                context_frames: l.timing.context,
+            },
+            rule: RuleLine {
+                onset,
+                release,
+                onset_frames,
+                release_frames,
+                continuation_frames,
+                preroll_frames,
+                max_utterance_frames,
+                wake_back_frames,
+                wake_tail_frames,
+                command_wait_frames,
+                listen_wait_frames,
+            },
+        },
+    );
+}
+
+/// `speech_probability`: one chunk of `channel` of the stream listened on,
+/// under the chunk's address.
+pub fn speech_probability<W: Write>(
+    lines: &mut Lines<W>,
+    channel: usize,
+    probability: &Addressed<SpeechProbability>,
+) {
+    lines.emit(
+        "speech_probability",
+        &ProbabilityLine {
+            at: AddressLine::of(&probability.address),
+            channel,
+            p: probability.body.p,
+        },
+    );
+}
+
+/// `speech_clipped`: samples of the channel listened on saturated in the
+/// span its address names, the span one call converted.
+pub fn speech_clipped<W: Write>(lines: &mut Lines<W>, clipped: &Addressed<Clipped>) {
+    lines.emit(
+        "speech_clipped",
+        &ClippedLine {
+            at: AddressLine::of(&clipped.address),
+            channel: clipped.body.channel,
+            samples: clipped.body.samples,
+        },
+    );
+}
+
+/// One thing utterance capture said, as its line, under its stream and span
+/// and `epoch`, the epoch of the stream listened on's clock when it was
+/// said: `listen_opened`, `speech_onset`, `listen_held`, `utterance`,
+/// `utterance_withdrawn`, `utterance_settled` or `listen_closed`.
+pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
+    let at = |stream: StreamKey, span| {
+        AddressLine::of(&Address {
+            stream,
+            epoch,
+            span,
+        })
+    };
+    match *said {
+        Said::Opened(Message { stream, span, body }) => lines.emit(
+            "listen_opened",
+            &OpenedLine {
+                at: at(stream, span),
+                window: WindowFields::of(
+                    body.channel,
+                    body.direction,
+                    body.route.as_str(),
+                    body.opening,
+                ),
+            },
+        ),
+        Said::Onset(Message { stream, span, .. }) => lines.emit("speech_onset", &at(stream, span)),
+        Said::Held(Message { stream, span, body }) => lines.emit(
+            "listen_held",
+            &HeldLine {
+                at: at(stream, span),
+                wake_end_frame: body.wake_end,
+                deadline_frame: body.deadline,
+            },
+        ),
+        Said::Utterance(Message { stream, span, body }) => lines.emit(
+            "utterance",
+            &UtteranceLine {
+                at: at(stream, span),
+                window: WindowFields::of(
+                    body.channel,
+                    body.direction,
+                    body.route.as_str(),
+                    body.opening,
+                ),
+                end: match body.end {
+                    End::Speech => EndName::Speech,
+                    End::Capped => EndName::Capped,
+                },
+            },
+        ),
+        Said::Withdrawn(Message { stream, span, .. }) => {
+            lines.emit("utterance_withdrawn", &at(stream, span))
+        }
+        Said::Settled(Message { stream, span, .. }) => {
+            lines.emit("utterance_settled", &at(stream, span))
+        }
+        Said::Closed(Message { stream, span, body }) => lines.emit(
+            "listen_closed",
+            &ClosedLine {
+                at: at(stream, span),
+                reason: match body.reason {
+                    Closing::Heard => ClosingName::Heard,
+                    Closing::NothingHeard => ClosingName::NothingHeard,
+                    Closing::Superseded => ClosingName::Superseded,
+                    Closing::Discontinuity => ClosingName::Discontinuity,
+                },
+            },
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1000,6 +1360,278 @@ mod tests {
             )),
             claim_fields("wake_refusal", refused)
         );
+    }
+
+    #[test]
+    fn listening_started_states_the_gain_the_scorer_and_every_figure() {
+        let l = Listening {
+            gain_db: 6.0,
+            rate_hz: 16_000,
+            timing: Timing {
+                lag: 511,
+                context: 2_560,
+            },
+            figures: Figures::PORTED,
+        };
+        assert_eq!(
+            one(|lines| listening_started(lines, &l)),
+            json!({
+                "event": "listening_started",
+                "gain_db": 6.0,
+                "scorer": { "rate_hz": 16_000, "lag_frames": 511, "context_frames": 2_560 },
+                "rule": {
+                    "onset": 0.5,
+                    "release": 0.35,
+                    "onset_frames": 1_536,
+                    "release_frames": 4_096,
+                    "continuation_frames": 15_872,
+                    "preroll_frames": 8_000,
+                    "max_utterance_frames": 960_000,
+                    "wake_back_frames": 24_000,
+                    "wake_tail_frames": 8_000,
+                    "command_wait_frames": 128_000,
+                    "listen_wait_frames": 128_000,
+                },
+            })
+        );
+    }
+
+    /// The address every listening line below is under: stream 9, frames
+    /// `start..end`.
+    fn address(event: &str, start: u64, end: u64, more: Value) -> Value {
+        let mut line = json!({
+            "event": event,
+            "stream_key": 9,
+            "epoch_id": "00abcdef01234567",
+            "start_frame": start,
+            "end_frame": end,
+        });
+        let fields = line.as_object_mut().unwrap();
+        for (key, value) in more.as_object().unwrap() {
+            fields.insert(key.clone(), value.clone());
+        }
+        line
+    }
+
+    fn message<B>(start: u64, end: u64, body: B) -> Message<B> {
+        Message {
+            stream: StreamKey(9),
+            span: Span::new(start, end).unwrap(),
+            body,
+        }
+    }
+
+    #[test]
+    fn a_probability_and_a_clip_carry_their_spans_and_channel() {
+        assert_eq!(
+            one(|l| speech_probability(l, 2, &at(512, 1_024, SpeechProbability { p: 0.875 }))),
+            address(
+                "speech_probability",
+                512,
+                1_024,
+                json!({ "channel": 2, "p": 0.875 })
+            )
+        );
+        assert_eq!(
+            one(|l| speech_clipped(
+                l,
+                &at(
+                    512,
+                    4_096,
+                    Clipped {
+                        channel: 2,
+                        samples: 3
+                    }
+                )
+            )),
+            address(
+                "speech_clipped",
+                512,
+                4_096,
+                json!({ "channel": 2, "samples": 3 })
+            )
+        );
+    }
+
+    /// A grant of the claim at 14 400..46 240 of stream 9, its word ending
+    /// at 40 000.
+    fn grant() -> Opening {
+        Opening::Grant {
+            stream: StreamKey(9),
+            span: Span::new(14_400, 46_240).unwrap(),
+            wake_end: 40_000,
+        }
+    }
+
+    /// A window's fields on beam 2 at 1.5 rad to `assistant`, opened by
+    /// `opening`, with `more`.
+    fn window(opening: Opening, more: Value) -> Value {
+        let mut fields = json!({
+            "channel": 2,
+            "direction": { "kind": "fixed_beam", "angle_rad": 1.5 },
+            "route": "assistant",
+        });
+        let opened = match opening {
+            Opening::Grant { .. } => json!({
+                "opening": "grant",
+                "claim_stream_key": 9,
+                "claim_start_frame": 14_400,
+                "claim_end_frame": 46_240,
+                "wake_end_frame": 40_000,
+            }),
+            Opening::Listen => json!({ "opening": "listen" }),
+        };
+        let all = fields.as_object_mut().unwrap();
+        for extra in [opened, more] {
+            for (key, value) in extra.as_object().unwrap() {
+                all.insert(key.clone(), value.clone());
+            }
+        }
+        fields
+    }
+
+    #[test]
+    fn an_opening_and_an_utterance_state_the_window_for_a_grant_and_a_listen() {
+        let route = utterance_capture::Route::new("assistant").unwrap();
+        let direction = Direction::FixedBeam { angle: 1.5 };
+        for opening in [grant(), Opening::Listen] {
+            let opened = utterance_capture::Opened {
+                channel: 2,
+                direction,
+                route,
+                opening,
+            };
+            assert_eq!(
+                one(|l| listened(l, EPOCH, &Said::Opened(message(16_000, 168_000, opened)))),
+                address("listen_opened", 16_000, 168_000, window(opening, json!({})))
+            );
+            for (end, name) in [(End::Speech, "speech"), (End::Capped, "capped")] {
+                let utterance = utterance_capture::Utterance {
+                    channel: 2,
+                    direction,
+                    route,
+                    opening,
+                    end,
+                };
+                assert_eq!(
+                    one(|l| listened(
+                        l,
+                        EPOCH,
+                        &Said::Utterance(message(30_000, 60_000, utterance))
+                    )),
+                    address(
+                        "utterance",
+                        30_000,
+                        60_000,
+                        window(opening, json!({ "end": name }))
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_listening_lines_carry_their_spans() {
+        let held = utterance_capture::Held {
+            wake_end: 40_000,
+            deadline: 170_000,
+        };
+        for (said, line) in [
+            (
+                Said::Onset(message(30_000, 32_000, utterance_capture::Onset)),
+                address("speech_onset", 30_000, 32_000, json!({})),
+            ),
+            (
+                Said::Held(message(30_000, 42_000, held)),
+                address(
+                    "listen_held",
+                    30_000,
+                    42_000,
+                    json!({ "wake_end_frame": 40_000, "deadline_frame": 170_000 }),
+                ),
+            ),
+            (
+                Said::Withdrawn(message(30_000, 60_000, utterance_capture::Withdrawn)),
+                address("utterance_withdrawn", 30_000, 60_000, json!({})),
+            ),
+            (
+                Said::Settled(message(30_000, 60_000, utterance_capture::Settled)),
+                address("utterance_settled", 30_000, 60_000, json!({})),
+            ),
+        ] {
+            assert_eq!(one(|l| listened(l, EPOCH, &said)), line);
+        }
+        for (reason, name) in [
+            (Closing::Heard, "heard"),
+            (Closing::NothingHeard, "nothing_heard"),
+            (Closing::Superseded, "superseded"),
+            (Closing::Discontinuity, "discontinuity"),
+        ] {
+            let closed = utterance_capture::Closed { reason };
+            assert_eq!(
+                one(|l| listened(l, EPOCH, &Said::Closed(message(16_000, 76_000, closed)))),
+                address("listen_closed", 16_000, 76_000, json!({ "reason": name }))
+            );
+        }
+    }
+
+    #[test]
+    fn the_listen_events_are_the_per_frame_lines_written() {
+        let mut lines = Lines::new("test", Vec::new());
+        speech_probability(&mut lines, 0, &at(0, 512, SpeechProbability { p: 0.5 }));
+        speech_clipped(
+            &mut lines,
+            &at(
+                0,
+                512,
+                Clipped {
+                    channel: 0,
+                    samples: 1,
+                },
+            ),
+        );
+        let route = utterance_capture::Route::new("a").unwrap();
+        let direction = Direction::FixedBeam { angle: 0.0 };
+        let opened = utterance_capture::Opened {
+            channel: 0,
+            direction,
+            route,
+            opening: grant(),
+        };
+        let utterance = utterance_capture::Utterance {
+            channel: 0,
+            direction,
+            route,
+            opening: grant(),
+            end: End::Speech,
+        };
+        let held = utterance_capture::Held {
+            wake_end: 0,
+            deadline: 1,
+        };
+        let closed = utterance_capture::Closed {
+            reason: Closing::Heard,
+        };
+        for said in [
+            Said::Opened(message(0, 1, opened)),
+            Said::Onset(message(0, 1, utterance_capture::Onset)),
+            Said::Held(message(0, 1, held)),
+            Said::Utterance(message(0, 1, utterance)),
+            Said::Withdrawn(message(0, 1, utterance_capture::Withdrawn)),
+            Said::Settled(message(0, 1, utterance_capture::Settled)),
+            Said::Closed(message(0, 1, closed)),
+        ] {
+            listened(&mut lines, EPOCH, &said);
+        }
+        let out = String::from_utf8(lines.into_inner()).unwrap();
+        let events: Vec<String> = out
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                v["event"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(events, LISTEN_EVENTS);
     }
 
     #[test]

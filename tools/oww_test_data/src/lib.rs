@@ -1,7 +1,8 @@
-//! openWakeWord's three graphs and the "Hey Jarvis" test phrase, embedded,
-//! for tests that score audio.
+//! openWakeWord's three graphs, the "Hey Jarvis" test phrase and the "What
+//! time is it?" test command, embedded, for tests that score audio.
 //!
-//! **Clocks:** the phrase is frames of no stream; its samples are in the
+//! **Clocks:** the phrase and the command are frames of no stream; their
+//! samples are in the
 //! order they were recorded at [`OWW_SAMPLE_RATE_HZ`], and placing them at an
 //! index of a clock is the caller's.
 
@@ -35,29 +36,49 @@ pub fn models_with_a_broken_wake_head() -> OwwModels {
     .expect("load the pinned graphs with the embedding graph as the wake head")
 }
 
+const COMMAND_WAV: &[u8] = include_bytes!(env!("COMMAND_PHRASE_WAV"));
+
+/// The command's audible end: one past the last frame of [`command_s16`]
+/// whose sample has a magnitude of 100 or more. What follows it is the
+/// synthesiser's floor. Frames of the clip, of no stream.
+pub const COMMAND_AUDIBLE_END: usize = 15_631;
+
 /// The test phrase as recorded: mono S16 at [`OWW_SAMPLE_RATE_HZ`]. A fixture
 /// of another shape fails here and is never scored.
 pub fn phrase_s16() -> &'static [i16] {
     static PHRASE: OnceLock<Vec<i16>> = OnceLock::new();
-    PHRASE.get_or_init(|| {
-        let mut reader = hound::WavReader::new(Cursor::new(PHRASE_WAV)).expect("read the phrase");
-        let spec = reader.spec();
-        assert_eq!(spec.channels, 1, "the phrase must be mono");
-        assert_eq!(
-            spec.sample_rate, OWW_SAMPLE_RATE_HZ,
-            "the phrase must be at the scorer's rate"
-        );
-        assert_eq!(spec.bits_per_sample, 16, "the phrase must be S16");
-        assert_eq!(
-            spec.sample_format,
-            hound::SampleFormat::Int,
-            "the phrase must be S16"
-        );
-        reader
-            .samples::<i16>()
-            .map(|s| s.expect("a sample of the phrase"))
-            .collect()
-    })
+    PHRASE.get_or_init(|| read_s16(PHRASE_WAV, "the phrase"))
+}
+
+/// The test command, "What time is it?", as recorded: mono S16 at
+/// [`OWW_SAMPLE_RATE_HZ`]. A fixture of another shape fails here and is never
+/// scored.
+pub fn command_s16() -> &'static [i16] {
+    static COMMAND: OnceLock<Vec<i16>> = OnceLock::new();
+    COMMAND.get_or_init(|| read_s16(COMMAND_WAV, "the command"))
+}
+
+/// The samples of `wav`, which must be mono S16 at [`OWW_SAMPLE_RATE_HZ`];
+/// `what` names it in a failure.
+fn read_s16(wav: &[u8], what: &str) -> Vec<i16> {
+    let mut reader =
+        hound::WavReader::new(Cursor::new(wav)).unwrap_or_else(|e| panic!("read {what}: {e}"));
+    let spec = reader.spec();
+    assert_eq!(spec.channels, 1, "{what} must be mono");
+    assert_eq!(
+        spec.sample_rate, OWW_SAMPLE_RATE_HZ,
+        "{what} must be at the scorer's rate"
+    );
+    assert_eq!(spec.bits_per_sample, 16, "{what} must be S16");
+    assert_eq!(
+        spec.sample_format,
+        hound::SampleFormat::Int,
+        "{what} must be S16"
+    );
+    reader
+        .samples::<i16>()
+        .map(|s| s.unwrap_or_else(|e| panic!("a sample of {what}: {e}")))
+        .collect()
 }
 
 /// The test phrase at full scale 1, as the capture's block conversion
@@ -89,18 +110,34 @@ pub fn phrase_f32() -> &'static [f32] {
 /// **Clocks:** the frames are of no stream; placing frame 0 at an index of a
 /// clock is the caller's.
 pub fn phrase_across_two_mics(before: usize, across: usize, frames: usize) -> Vec<i16> {
-    let phrase = phrase_s16();
-    assert!(
-        before + across + phrase.len() <= frames,
-        "{frames} frames do not hold the phrase from frame {before} plus {across}"
-    );
-    let sample = |mic_at: usize, i: usize| -> i16 {
-        i.checked_sub(mic_at)
-            .and_then(|k| phrase.get(k).copied())
-            .unwrap_or(0)
-    };
+    across_two_mics(&[(before, phrase_s16())], across, frames)
+}
+
+/// Clips as one plane wave across two microphones: `frames` frames of three
+/// channels interleaved, in the order reference, microphone 0, microphone 1.
+/// The reference is silent; microphone 1 carries each `(at, clip)` of
+/// `placed` from frame `at`, and microphone 0 the same from frame
+/// `at + across`; every other sample is silence. Where two clips overlap,
+/// the later in `placed` is heard.
+///
+/// Panics if `frames` does not hold every clip on both microphones.
+///
+/// **Clocks:** the frames are of no stream; placing frame 0 at an index of a
+/// clock is the caller's.
+pub fn across_two_mics(placed: &[(usize, &[i16])], across: usize, frames: usize) -> Vec<i16> {
+    let mut mic1 = vec![0i16; frames];
+    for &(at, clip) in placed {
+        assert!(
+            at + across + clip.len() <= frames,
+            "{frames} frames do not hold a clip from frame {at} plus {across}"
+        );
+        mic1[at..at + clip.len()].copy_from_slice(clip);
+    }
     (0..frames)
-        .flat_map(|i| [0, sample(before + across, i), sample(before, i)])
+        .flat_map(|i| {
+            let mic0 = i.checked_sub(across).map_or(0, |k| mic1[k]);
+            [0, mic0, mic1[i]]
+        })
         .collect()
 }
 
@@ -135,7 +172,18 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "do not hold the phrase")]
+    fn the_plane_wave_carries_each_clip_where_it_is_placed() {
+        let (first, second): (&[i16], &[i16]) = (&[1, 2, 3], &[4, 5]);
+        let wave = across_two_mics(&[(1, first), (6, second)], 2, 10);
+        assert_eq!(wave.len(), 30);
+        let channel = |c: usize| -> Vec<i16> { wave.iter().skip(c).step_by(3).copied().collect() };
+        assert_eq!(channel(0), [0; 10]);
+        assert_eq!(channel(2), [0, 1, 2, 3, 0, 0, 4, 5, 0, 0]);
+        assert_eq!(channel(1), [0, 0, 0, 1, 2, 3, 0, 0, 4, 5]);
+    }
+
+    #[test]
+    #[should_panic(expected = "do not hold a clip")]
     fn a_plane_wave_too_short_for_the_phrase_panics() {
         phrase_across_two_mics(5, 2, phrase_s16().len() + 6);
     }
@@ -149,6 +197,19 @@ mod tests {
         for (&s, &x) in s16.iter().zip(f32) {
             assert_eq!(x, f32::from(s) / 32_768.0);
         }
+    }
+
+    #[test]
+    fn the_command_is_the_committed_clip() {
+        assert_eq!(command_s16().len(), 17_408);
+        assert_ne!(command_s16(), phrase_s16());
+        let command = command_s16();
+        assert!(
+            command[COMMAND_AUDIBLE_END..]
+                .iter()
+                .all(|s| s.unsigned_abs() < 100)
+        );
+        assert!(command[COMMAND_AUDIBLE_END - 1].unsigned_abs() >= 100);
     }
 
     #[test]

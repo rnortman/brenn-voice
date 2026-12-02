@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU32;
 
-use audio_input::f32_to_s16;
+use audio_input::{ConvertError, f32_to_s16};
 use brenn_acoustics::level::mean_square;
 use brenn_stage::{
     Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message, Planar, Span,
@@ -12,7 +12,7 @@ use brenn_stage::{
 use openwakeword::{ChunkScore, OwwStream};
 use oww_test_data::{models, phrase_f32};
 use wake_claim::Direction;
-use wake_scoring_pipeline::{Config, Said, Scoring, ScoringError, Word};
+use wake_scoring_pipeline::{Config, Said, Scoring, ScoringError, Word, channel_to_s16};
 
 const WORD: &str = "hey_jarvis";
 const THRESHOLD: f32 = 0.5;
@@ -628,6 +628,38 @@ fn a_sample_not_finite_is_refused_at_its_frame() {
         scoring.score(&source, &mut |_: Said<'_>| {}),
         Err(ScoringError::Unusable)
     ));
+}
+
+/// One channel of a span read across pieces converts as one call of
+/// `f32_to_s16` on its frames, counting its saturations; a sample not
+/// finite is named from the span's start.
+#[test]
+fn a_channel_converts_across_pieces_as_one_span() {
+    let mut beams = beam_signals();
+    beams[1][1_500] = 2.0;
+    beams[1][3_100] = -2.0;
+    let slices: Vec<&[f32]> = beams.iter().map(|s| &s[1_000..4_000]).collect();
+    let source = Pieces {
+        inner: Planar::new(BEAMS, 1_000, &slices).unwrap(),
+        piece: 1_024,
+    };
+    let mut out = vec![7; 5];
+    let saturated = channel_to_s16(&source, 1, span(1_200, 3_900), 1.5, &mut out).unwrap();
+    let mut whole = vec![0; 2_700];
+    let expected = f32_to_s16(&beams[1][1_200..3_900], 1.5, &mut whole).unwrap();
+    assert_eq!((saturated, &out), (expected, &whole));
+    assert!(saturated >= 2);
+
+    beams[1][2_345] = f32::INFINITY;
+    let slices: Vec<&[f32]> = beams.iter().map(|s| &s[1_000..4_000]).collect();
+    let source = Pieces {
+        inner: Planar::new(BEAMS, 1_000, &slices).unwrap(),
+        piece: 1_024,
+    };
+    assert_eq!(
+        channel_to_s16(&source, 1, span(1_200, 3_900), 1.0, &mut out),
+        Err(ConvertError::NonFinite { at: 1_145 })
+    );
 }
 
 /// A new epoch resets the streams on its clock and says a reset, under the

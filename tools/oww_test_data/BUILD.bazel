@@ -1,8 +1,9 @@
-"""openWakeWord's three graphs and the "Hey Jarvis" test phrase, for tests.
+"""openWakeWord's three graphs, the "Hey Jarvis" test phrase and the "What
+time is it?" test command, for tests.
 
 Test-only: a test outside //sansio/openwakeword that scores audio takes its
-models and its phrase here in place of a loader of its own. The graphs and
-the phrase are embedded in the library. //sansio/openwakeword's own tests
+models, its phrase and its command here in place of a loader of its own. The
+graphs and both clips are embedded in the library. //sansio/openwakeword's own tests
 cannot: a crate's unit tests do not share types with a library built on that
 crate.
 
@@ -22,10 +23,12 @@ rust_library(
         "//sansio/openwakeword:embedding_model",
         "//sansio/openwakeword:hey_jarvis",
         "//sansio/openwakeword:melspectrogram",
+        "//sansio/silero_vad:testdata/command-phrase.wav",
         "//sansio/silero_vad:testdata/wake-phrase.wav",
     ],
     edition = "2024",
     rustc_env = {
+        "COMMAND_PHRASE_WAV": "$(execpath //sansio/silero_vad:testdata/command-phrase.wav)",
         "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
         "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
         "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",

@@ -57,9 +57,7 @@
 //! among the front end's lines, at the point each was said, each
 //! `front_end_discontinuity` followed by one `wake_reset` per scored stream;
 //! `front_end_time` then includes the scorers, which run once per 1280-frame
-//! chunk. `TODO(wake-claims-on-no-play-cause-unknown)`: a `wake_claim` has
-//! been written where no phrase was played, and the cause is not established.
-//! A scorer too slow for the capture loses blocks to the front end as
+//! chunk. A scorer too slow for the capture loses blocks to the front end as
 //! any slow front end does. The scoring takes only a stream at 16 kHz, and
 //! `--retain-frames` must be at least the stages' lags plus
 //! `WAKE_HEARD_SAMPLES` (31 840) plus one 20 ms period, the longest block a

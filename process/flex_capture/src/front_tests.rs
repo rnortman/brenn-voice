@@ -185,22 +185,54 @@ fn a_live_run_recorded_into_several_files_replays_to_its_front_end_s_lines() {
     // run writes, so none is deleted.
     let bench = Bench::with_limits(Limits::new(MIN_FILE_BYTES, 8 * MIN_FILE_BYTES).unwrap());
     let pace = Pace::default();
-    let (holding, open, caught_up) = (pace.clone(), pace.clone(), pace.clone());
+    let (holding, open) = (pace.clone(), pace.clone());
     // As the held-up front end's test: block 0 is held at the gate, 1 and 2
     // fill the queue of two, 3 to 6 are not taken. Every block waits for the
     // recorder's writer, so the recorder drops none.
-    let script: Vec<Turn> = bench
+    let mut script: Vec<Turn> = bench
         .paced_from(0, 1, stop, false)
         .chain([act(move || holding.wait_until(|s| s.waiting))])
         .chain(bench.paced_from(1, 6, stop, false))
-        .chain([
-            act(move || open.change(|s| s.open = true)),
-            act(move || caught_up.wait_until(|s| s.events >= 3)),
-        ])
-        .chain(bench.paced_from(7, OVERRUN_AFTER - 7, stop, false))
-        .chain([overrun()])
-        .chain(bench.paced_from(OVERRUN_AFTER, ROLLING_BLOCKS - OVERRUN_AFTER, stop, false))
+        .chain([act(move || open.change(|s| s.open = true))])
         .collect();
+    // From block 7 on, each offer and the overrun's gap first wait until the
+    // consumer has been handed `sent` items, so the front end is not left
+    // behind a script that runs faster than it. `sent` and `pending` count
+    // the relay as if its queue of two were empty at every offer and the
+    // consumer took nothing while the relay sends: by `Relay::block`'s order,
+    // up to two pending items, then the block if none is left pending, and
+    // the block not taken otherwise; a gap pending first. Blocks 0 to 2 are
+    // sent, 3 to 6 pending. The relay sends at least as many items as this counts: the
+    // consumer can take an item between two of the relay's sends, and the
+    // relay then sends more. So the waits always end, the queue may hold an
+    // item at an offer, and which blocks from 7 on are not taken depends on
+    // when the consumer's thread wakes; no assertion depends on it.
+    let (mut sent, mut pending) = (3u64, 4u64);
+    let caught_up = |script: &mut Vec<Turn>, sent: u64| {
+        let pace = pace.clone();
+        script.push(act(move || {
+            pace.wait_until(|s| s.events >= sent || s.ended)
+        }));
+    };
+    for block in 7..ROLLING_BLOCKS {
+        if block == OVERRUN_AFTER {
+            caught_up(&mut script, sent);
+            script.push(overrun());
+            pending += 1;
+            let n = pending.min(2);
+            (sent, pending) = (sent + n, pending - n);
+        }
+        caught_up(&mut script, sent);
+        script.extend(bench.paced_from(block, 1, stop, false));
+        let n = pending.min(2);
+        (sent, pending) = (sent + n, pending - n);
+        if pending == 0 && n < 2 {
+            sent += 1;
+        } else {
+            pending += 1;
+        }
+    }
+    caught_up(&mut script, sent);
     let mut stream = scripted(stop, &WIDE_FRONT_ROLES, SampleFormat::S32Le, script);
     let out = SharedBuf::default();
     let live = front_over(

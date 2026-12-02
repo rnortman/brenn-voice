@@ -201,7 +201,18 @@ runs `cargo`.
   are ordinary dependencies and everything else is a dev dependency. A
   dependant brings its own C toolchain, whose sysroot holds libasound if it
   links `//io/alsa_pcm`, and states its own override for brenn-acoustics,
-  since an override of any kind takes effect only in the root module.
+  since an override of any kind takes effect only in the root module. It
+  also chooses its own compilation mode: no library target carries an
+  optimisation flag, and this repository's `.bazelrc` binds only a build
+  whose root module is this one.
+- Compilation mode: the tracked `.bazelrc` builds everything in `opt`, the
+  crate hub's crates and brenn-acoustics included, for `build`, `test` and
+  `run` alike. Tests run the optimised code, without debug assertions or
+  integer overflow checks, and a no-allocation test therefore holds its
+  property of the optimised build and of no other. A debug build is
+  `-c dbg` or `-c fastbuild` on the command line, or a
+  `build --compilation_mode=...` line in `.bazelrc.user`. A run-time figure
+  is taken from the default build, never from a debug one.
 - The repository's Rust is held to rustfmt by a test in the default check and
   to clippy, every warning an error, under `make check`'s lint config.
 - The constrained tier is checked at analysis by `//tools/tier:constrained`,

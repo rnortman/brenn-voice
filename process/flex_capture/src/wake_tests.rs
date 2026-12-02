@@ -4,11 +4,27 @@
 //! capture break; and a scoring failure on the relay's thread fails the
 //! front end and leaves the capture and its record running.
 //!
-//! The capture never waits for the consumer and a script runs faster than
-//! real time, so each run is paced by its script: a turn waits until the
-//! consumer has been handed the blocks before it, and the last turn waits
-//! until it has been handed every block, so the stop's bound is never
-//! reached.
+//! The capture never waits for the consumer or for the recorder's writer,
+//! and a script runs faster than real time, so each run is paced by its
+//! script, and no outcome is left to how soon a thread wakes.
+//!
+//! - The recorder: before every turn that offers the recorder an item, a
+//!   block (whatever the relay did with it) or a gap the script's source
+//!   reports, the items offered and not yet written number fewer than
+//!   `capture_recorder::queue_capacity` of the granted stream, so no offer
+//!   finds the recorder's queue full and the recorder drops nothing.
+//!   [`Scripted::pace_writer`](crate::scripted::Scripted::pace_writer)
+//!   inserts the waits, on the items a
+//!   [`CountedDir`](crate::scripted::CountedDir) counts written.
+//! - The consumer: a turn waits until the consumer has been handed the
+//!   blocks before it, and the last turn waits until it has been handed
+//!   every block, so the stop's bound is never reached; in a run whose
+//!   consumer fails, that wait ends on the failure. Where a script needs a
+//!   block not taken, the consumer
+//!   is held at the gate at the offer, so what the relay's queue holds then
+//!   is set by the script.
+//! - No turn waits on a count that only a later offer of the capture's
+//!   thread can advance.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -28,7 +44,7 @@ use crate::front::{Behind, Front};
 use crate::run::{FAILED, STOPPED};
 use crate::scripted::{
     BEAMS_KEY, CANCELLED_KEY, EPOCH_ID, FRONT_ROLES, Pace, Paced, STREAM_KEY, SharedBuf, Turn, act,
-    dir_record, overrun, periods_of, run_with, scripted_at, wake_front_over,
+    counted_dir_record, overrun, periods_of, run_with, scripted_at, wake_front_over,
 };
 
 /// The scorer's rate, and a 20 ms period at it, in frames.
@@ -104,7 +120,8 @@ fn live(
 ) -> Live {
     let stop = AtomicBool::new(false);
     let mut stream = scripted_at(&stop, &FRONT_ROLES, RATE, PERIOD, samples, script);
-    let (record, path) = dir_record(dir, stream.recording());
+    stream.pace_writer(pace);
+    let (record, path) = counted_dir_record(dir, stream.recording(), pace);
     let lines_out = SharedBuf::default();
     let front: Front<Paced<Behind<SharedBuf>>> = wake_front_over(
         &FRONT_ROLES,
@@ -245,17 +262,18 @@ fn a_phrase_from_a_beam_s_angle_is_claimed_live_on_that_beam() {
     );
 }
 
-/// Blocks held at the gate, queued behind it, and not taken while it is
-/// closed.
+/// Blocks held at the gate, queued behind it, and not taken while it holds
+/// the consumer.
 const HELD: u64 = 1;
 const QUEUED: u64 = 2;
 const NOT_TAKEN: u64 = 3;
-/// Blocks not taken after the gate opens: the relay hands its pending
-/// losses one place each before a block, so with the queue drained before
-/// each offer, the first offer queues two of the three and is not taken,
-/// and the second queues the third and the first's and is not taken.
+/// Blocks not taken after the first three: the relay queues its pending
+/// losses one place each before a block, so with the queue empty and the
+/// consumer held at each offer, the first offer queues two of the three and
+/// is not taken, and the second queues the third and the first's and is not
+/// taken.
 const LOST_AFTER: u64 = 2;
-/// Periods of signal after the gate opens, and after the break.
+/// Periods of signal from the first of those offers, and after the break.
 const SIGNAL: usize = 20;
 
 #[test]
@@ -267,9 +285,8 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
 
     // The phrase, each block handed before the next is captured; then the
     // gate closes on one block, two fill the queue of two and three are not
-    // taken; then, the gate open and the queue drained before each offer,
-    // signal, of which the first two blocks are not taken, a break and
-    // signal.
+    // taken; then signal, of which the first two blocks are not taken, a
+    // break and signal.
     let wave = phrase_wave();
     let n = periods_in(&wave);
     let samples = [&wave[..], &wave[..]].concat();
@@ -284,15 +301,23 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
     script.extend(periods_of(PERIOD, 1));
     script.push(act(move || held.wait_until(|s| s.waiting)));
     script.extend(periods_of(PERIOD, (QUEUED + NOT_TAKEN) as usize));
+    // Before each of the next two offers the gate admits two items and holds
+    // the consumer on the third, taken from the queue, which is then empty
+    // and stays so until the offer: the first offer queues two losses and is
+    // not taken, the second two more and is not taken. A third admission
+    // leaves the queue empty again and the gate opens, so the next offer
+    // queues the last loss and its block, whether or not the consumer takes
+    // the loss in between.
+    let mut events = n as u64;
+    for _ in 0..LOST_AFTER {
+        events += 2;
+        script.push(pace.admit_until_held(events));
+        script.extend(periods_of(PERIOD, 1));
+    }
+    events += 2;
+    script.push(pace.admit_until_held(events));
     script.push(act(move || open.change(|s| s.open = true)));
     let mut blocks = n as u64 + HELD + QUEUED;
-    script.push(pace.handed(blocks));
-    // Each offer finds the queue empty: the first queues two losses, the
-    // second two more, the third the last and is taken.
-    script.extend(periods_of(PERIOD, 1));
-    script.push(pace.handed_events(blocks + 2));
-    script.extend(periods_of(PERIOD, 1));
-    script.push(pace.handed_events(blocks + 4));
     for i in LOST_AFTER as usize..2 * SIGNAL {
         if i == SIGNAL {
             script.push(overrun());
@@ -327,7 +352,7 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
     let expected: Vec<(u64, u64)> = (0..lost)
         .map(|k| (first + k * u64::from(PERIOD), u64::from(PERIOD)))
         .collect();
-    assert_eq!(recorded, expected);
+    assert_eq!(recorded, expected, "{:?}", held_up.out);
     let breaks: Vec<u64> = summary.discontinuities.iter().map(|d| d.at_frame).collect();
     let at_break = first + (NOT_TAKEN + SIGNAL as u64) * u64::from(PERIOD);
     assert_eq!(breaks, [at_break]);
@@ -378,7 +403,11 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let wave = phrase_wave();
     let pace = Pace::open();
-    let script: Vec<Turn> = periods_of(PERIOD, BROKEN_PERIODS).collect();
+    // The last turn waits for every block, which the consumer, failed on an
+    // early one, is never handed: the wait ends on the failure.
+    let script: Vec<Turn> = periods_of(PERIOD, BROKEN_PERIODS)
+        .chain([pace.handed(BROKEN_PERIODS as u64)])
+        .collect();
     let live = live(
         dir.path(),
         &wave,

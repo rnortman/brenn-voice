@@ -5,25 +5,27 @@
 //! summary.
 
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use audio_input::{ChannelLevel, SampleFormat};
 use block_relay::Consumer;
 use capture_lines::CaptureLines;
-use capture_recorder::{Destination, RecordDir, STOP_BOUND, SeriesDir};
+use capture_recorder::{STOP_BOUND, SeriesDir};
 use event_lines::Lines;
-use frame_log::capture_stream::{Limits, MIN_FILE_BYTES, SeriesName, Truncate};
+use frame_log::capture_stream::{Limits, MIN_FILE_BYTES, SeriesName};
 use frame_log::{Step, Summary, walk};
 use serde_json::Value;
 use wire_frames::wide::StreamEndReason;
 
 use crate::front::Front;
 use crate::run::{self, Stream, open_record};
-use crate::scripted::{PERIOD, RECORD_ID, SIX, Scripted, Turn, act, late, read_state, scripted};
+use crate::scripted::{
+    CountedDir, CountedFile, PERIOD, Pace, RECORD_ID, SIX, Scripted, Turn, act, late, read_state,
+    scripted,
+};
 
 /// The smallest file and a budget of two of them: a file closes a little
 /// past 196 KB, so a run of these blocks rolls every few hundred periods and
@@ -33,37 +35,21 @@ fn limits() -> Limits {
     Limits::new(MIN_FILE_BYTES, 2 * MIN_FILE_BYTES).unwrap()
 }
 
-/// What a [`Watched`] directory's files have seen, shared with the script.
+/// What a [`Watched`] directory refuses, set by the test.
 #[derive(Default)]
-struct Seen {
-    /// Flushes of every file: a head, then one per item.
-    flushes: AtomicU64,
-    /// Files whose head has been flushed.
-    heads: AtomicU64,
-    /// Files created.
-    creates: AtomicU32,
-    /// Bytes written to the newest file.
-    newest_bytes: AtomicU64,
-    /// An operation was refused as the test asked.
-    refused: AtomicBool,
+struct Refusals {
     /// A recording whose deletion is refused.
     refuse_remove: Mutex<Option<String>>,
     /// Creates allowed before one is refused.
     creates_left: Mutex<Option<u32>>,
 }
 
-impl Seen {
-    /// Items written to the files: every flush that is not a head's.
-    fn items(&self) -> u64 {
-        self.flushes.load(Ordering::SeqCst) - self.heads.load(Ordering::SeqCst)
-    }
-}
-
-/// A [`RecordDir`] whose files count their writes into a [`Seen`], and that
-/// refuses a deletion or a create when told to.
+/// A [`CountedDir`] that refuses a deletion or a create when told to, and
+/// marks the refusal in its [`Pace`].
 struct Watched {
-    dir: RecordDir,
-    seen: Arc<Seen>,
+    dir: CountedDir,
+    pace: Pace,
+    refusals: Arc<Refusals>,
 }
 
 impl fmt::Display for Watched {
@@ -73,77 +59,29 @@ impl fmt::Display for Watched {
 }
 
 impl SeriesDir for Watched {
-    type File = Counted;
+    type File = CountedFile;
 
     fn list(&self) -> io::Result<Vec<(String, Option<u64>)>> {
         self.dir.list()
     }
 
-    fn create(&mut self, name: &str) -> io::Result<Counted> {
-        if let Some(left) = self.seen.creates_left.lock().unwrap().as_mut() {
+    fn create(&mut self, name: &str) -> io::Result<CountedFile> {
+        if let Some(left) = self.refusals.creates_left.lock().unwrap().as_mut() {
             if *left == 0 {
-                self.seen.refused.store(true, Ordering::SeqCst);
+                self.pace.change(|s| s.refused = true);
                 return Err(io::Error::other("scripted: no room for a new file"));
             }
             *left -= 1;
         }
-        let file = self.dir.create(name)?;
-        self.seen.newest_bytes.store(0, Ordering::SeqCst);
-        self.seen.creates.fetch_add(1, Ordering::SeqCst);
-        Ok(Counted {
-            file,
-            seen: self.seen.clone(),
-            headed: false,
-        })
+        self.dir.create(name)
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
-        if self.seen.refuse_remove.lock().unwrap().as_deref() == Some(name) {
-            self.seen.refused.store(true, Ordering::SeqCst);
+        if self.refusals.refuse_remove.lock().unwrap().as_deref() == Some(name) {
+            self.pace.change(|s| s.refused = true);
             return Err(io::Error::other("scripted: the file is busy"));
         }
         self.dir.remove(name)
-    }
-}
-
-/// A file of a [`Watched`] directory.
-struct Counted {
-    file: <RecordDir as SeriesDir>::File,
-    seen: Arc<Seen>,
-    headed: bool,
-}
-
-impl Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.file.write(buf)?;
-        self.seen.newest_bytes.fetch_add(n as u64, Ordering::SeqCst);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        if !self.headed {
-            self.headed = true;
-            self.seen.heads.fetch_add(1, Ordering::SeqCst);
-        }
-        self.seen.flushes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-impl Truncate for Counted {
-    fn truncate(&mut self, len: u64) -> io::Result<()> {
-        self.file.truncate(len)
-    }
-}
-
-impl Destination for Counted {
-    fn free_bytes(&self) -> io::Result<u64> {
-        self.file.free_bytes()
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        self.file.sync()
     }
 }
 
@@ -168,7 +106,8 @@ fn recordings(dir: &Path) -> Vec<(String, u64)> {
 /// the largest total of its recordings the script read.
 pub(crate) struct Bench {
     tmp: tempfile::TempDir,
-    seen: Arc<Seen>,
+    pace: Pace,
+    refusals: Arc<Refusals>,
     peak: Arc<AtomicU64>,
     limits: Limits,
 }
@@ -182,7 +121,8 @@ impl Bench {
     pub(crate) fn with_limits(limits: Limits) -> Self {
         Bench {
             tmp: tempfile::tempdir().unwrap(),
-            seen: Arc::default(),
+            pace: Pace::default(),
+            refusals: Arc::default(),
             peak: Arc::default(),
             limits,
         }
@@ -194,16 +134,17 @@ impl Bench {
 
     fn watched(&self) -> Watched {
         Watched {
-            dir: RecordDir::open(self.path()).unwrap(),
-            seen: self.seen.clone(),
+            dir: CountedDir::open(self.path(), &self.pace),
+            pace: self.pace.clone(),
+            refusals: self.refusals.clone(),
         }
     }
 
     /// `n` periods, each followed by a step that waits until the writer has
     /// written every block delivered and made any roll it owes, unless the
-    /// directory refused something, and reads the directory's total; then a
-    /// timed-out wait, so a stop set by the step is read before another block
-    /// is delivered. With `stop_after_roll`, the step after the first roll
+    /// directory refused something or the writer has ended, and reads the
+    /// directory's total; then a timed-out wait, so a stop set by the step is
+    /// read before another block is delivered. With `stop_after_roll`, the step after the first roll
     /// sets `stop`.
     fn paced(
         &self,
@@ -223,24 +164,21 @@ impl Bench {
         stop: &'static AtomicBool,
         stop_after_roll: bool,
     ) -> impl Iterator<Item = Turn> + use<> {
-        let (seen, peak, dir) = (self.seen.clone(), self.peak.clone(), self.path().to_owned());
+        let (pace, peak, dir) = (self.pace.clone(), self.peak.clone(), self.path().to_owned());
         let limits = self.limits;
         (before + 1..=before + n).flat_map(move |delivered| {
-            let (seen, peak, dir) = (seen.clone(), peak.clone(), dir.clone());
+            let (pace, peak, dir) = (pace.clone(), peak.clone(), dir.clone());
             [
                 late(0),
                 act(move || {
-                    let settled = || {
-                        seen.refused.load(Ordering::SeqCst)
-                            || (seen.items() >= delivered
-                                && !limits.closes(seen.newest_bytes.load(Ordering::SeqCst)))
-                    };
-                    while !settled() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    pace.wait_until(|s| {
+                        s.refused
+                            || s.writer_ended
+                            || (s.written >= delivered && !limits.closes(s.newest_bytes))
+                    });
                     let total = recordings(&dir).iter().map(|(_, len)| len).sum();
                     peak.fetch_max(total, Ordering::SeqCst);
-                    if stop_after_roll && seen.creates.load(Ordering::SeqCst) >= 2 {
+                    if stop_after_roll && pace.read(|s| s.creates) >= 2 {
                         stop.store(true, Ordering::SeqCst);
                     }
                 }),
@@ -573,7 +511,7 @@ fn a_run_over_an_earlier_run_deletes_its_oldest_and_leaves_a_foreign_file() {
 fn a_deletion_that_fails_at_the_start_fails_the_capture_before_it_starts() {
     let bench = Bench::new();
     plant_earlier_run(bench.path(), &[400_000, 300_000, 300_000]);
-    *bench.seen.refuse_remove.lock().unwrap() = Some(earlier(3, 1));
+    *bench.refusals.refuse_remove.lock().unwrap() = Some(earlier(3, 1));
     let stop = stop_flag();
     let mut stream = scripted(
         stop,
@@ -594,7 +532,7 @@ fn a_deletion_that_fails_at_the_start_fails_the_capture_before_it_starts() {
     assert!(detail.contains(&earlier(3, 1)), "{detail}");
     assert!(detail.contains("scripted: the file is busy"), "{detail}");
     assert!(!stream.stopped, "the stream was never started");
-    assert_eq!(bench.seen.creates.load(Ordering::SeqCst), 0);
+    assert_eq!(bench.pace.read(|s| s.creates), 0);
     assert_eq!(
         recordings(bench.path()),
         [(earlier(3, 1), 300_000), (earlier(3, 2), 300_000)]
@@ -613,7 +551,7 @@ fn a_deletion_that_fails_at_a_roll_ends_the_file_with_destination_full() {
     };
     let second = first.next().unwrap();
     let third = second.next().unwrap();
-    *bench.seen.refuse_remove.lock().unwrap() = Some(first.to_string());
+    *bench.refusals.refuse_remove.lock().unwrap() = Some(first.to_string());
     let stop = stop_flag();
     let mut stream = scripted(
         stop,
@@ -664,7 +602,7 @@ fn a_deletion_that_fails_at_a_roll_ends_the_file_with_destination_full() {
 #[test]
 fn a_next_file_that_cannot_be_created_ends_the_file_with_write_failed() {
     let bench = Bench::new();
-    *bench.seen.creates_left.lock().unwrap() = Some(1);
+    *bench.refusals.creates_left.lock().unwrap() = Some(1);
     let first = SeriesName {
         run: 1,
         record_id: RECORD_ID.to_owned(),

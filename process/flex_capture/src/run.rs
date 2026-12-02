@@ -454,9 +454,9 @@ mod tests {
     use crate::cli::{Args, FrontFlags, RecordArgs};
     use crate::scripted::{BEAMS_KEY, CANCELLED_KEY, FRONT_ROLES, SharedBuf};
     use crate::scripted::{
-        BOOT_ID, CLOCK_ID, EPOCH_ID, FakeOut, MemDest, MemDir, OutWrite, RECORD_ID, STREAM_KEY,
-        Scripted, TWO, Turn, cut_short_state, die, dir_record, fake_out_opened, flex_location,
-        loaded, mem_record, no_front, overrun, recording_for, recording_read_as,
+        BOOT_ID, CLOCK_ID, EPOCH_ID, FakeOut, MemDest, MemDir, OutWrite, Pace, Paced, RECORD_ID,
+        STREAM_KEY, Scripted, TWO, Turn, cut_short_state, die, dir_record, fake_out_opened,
+        flex_location, loaded, mem_record, no_front, overrun, recording_for, recording_read_as,
     };
     use crate::scripted::{COMMIT, MEM_DIR, POD_ID, unreached};
     use aec_beams_front_end::FrontArgs;
@@ -487,12 +487,17 @@ mod tests {
 
     /// Event lines that set `stop` once `count` lines of `event` are written:
     /// `null` delivers without pacing, so a run on it is bounded by what it
-    /// has written.
+    /// has written. With `drained`, before it sets `stop` it waits until the
+    /// [`Paced`] consumer counting there has been handed the `frames` the
+    /// last line of `event` states, or has ended: written on the capture's
+    /// thread, that line is the capture's position, every frame before it
+    /// already offered.
     struct StopAfter<'a> {
         written: Vec<u8>,
         event: &'static str,
         count: usize,
         stop: &'a AtomicBool,
+        drained: Option<Pace>,
     }
 
     impl Write for StopAfter<'_> {
@@ -502,11 +507,18 @@ mod tests {
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            let seen = parsed(&self.written)
+            let lines = parsed(&self.written);
+            let seen: Vec<&Value> = lines
                 .iter()
                 .filter(|line| line["event"] == self.event)
-                .count();
-            if seen >= self.count {
+                .collect();
+            if seen.len() >= self.count {
+                if let Some(pace) = &self.drained {
+                    let frames = seen[seen.len() - 1]["frames"]
+                        .as_u64()
+                        .unwrap_or_else(|| panic!("{} states its frames", self.event));
+                    pace.wait_until(|s| s.frames >= frames || s.ended);
+                }
                 self.stop.store(true, Ordering::SeqCst);
             }
             Ok(())
@@ -551,6 +563,7 @@ mod tests {
                 event: "capture_level",
                 count: 3,
                 stop: &stop,
+                drained: None,
             },
         ));
         let mut levels = [ChannelLevel::default(); 6];
@@ -1097,6 +1110,7 @@ mod tests {
                 event: "playback_ended",
                 count: 1,
                 stop: &stop,
+                drained: None,
             },
         ));
         let mut levels = [ChannelLevel::default(); 6];
@@ -1201,12 +1215,20 @@ mod tests {
         let built = crate::front::build(&args, &front_args, None).expect("the front end builds");
         let file =
             front_end_lines::open_lines_out(&front_args.lines_out).expect("the lines file opens");
+        // The queue takes every block, so each reaches the consumer without a
+        // later offer; the stop waits until every one has, and the stop's
+        // bound has nothing left to drain.
+        let pace = Pace::open();
         let front = Front::new(
             built,
             brenn_stage::EpochId(EPOCH_ID),
             queue_blocks,
             Lines::new("flex_capture", file),
-        );
+        )
+        .wrapped(|inner| Paced {
+            inner,
+            pace: pace.clone(),
+        });
         let stop = AtomicBool::new(false);
         let mut lines = CaptureLines::new(Lines::new(
             "flex_capture",
@@ -1215,6 +1237,7 @@ mod tests {
                 event: "capture_level",
                 count: 1,
                 stop: &stop,
+                drained: Some(pace),
             },
         ));
         let mut levels = [ChannelLevel::default(); NULL_FRONT_ROLES.len()];
@@ -1229,8 +1252,8 @@ mod tests {
             no_play(),
             Some(front),
         );
-        assert_eq!(status, STOPPED);
         let lines = parsed(&lines.into_inner().written);
+        assert_eq!(status, STOPPED, "{lines:?}");
 
         let started = of(&lines, "front_end_started");
         assert_eq!(started.len(), 1, "{lines:?}");

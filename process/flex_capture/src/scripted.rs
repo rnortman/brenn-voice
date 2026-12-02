@@ -2,9 +2,10 @@
 //! accounting, a playback device that follows a script, a destination in
 //! memory that can hold its writes, refuse its header or report itself under
 //! the floor, a series' directory in memory whose one file is such a
-//! destination, records over it or over a real directory, the device states
-//! a recording carries, a consumer that counts what it is handed and can
-//! hold blocks at a gate, and a run of a scripted capture to its end.
+//! destination, records over it or over a real directory, a real directory
+//! that counts the items the recorder's writer has written, the device
+//! states a recording carries, a consumer that counts what it is handed and
+//! can hold items at a gate, and a run of a scripted capture to its end.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -31,6 +32,7 @@ use frame_log::{
     CutShortWhy, DeviceState, Epoch, RegisterEntry, RegisterReading, RegisterRefusal, Timebase,
     UsbLocation,
 };
+use frame_log_file::LogFile;
 use openwakeword::OwwModels;
 use wake_scoring_front_end::WakeArgs;
 use wav_frames::WavFrames;
@@ -124,16 +126,44 @@ pub fn act(f: impl FnMut() + 'static) -> Turn {
 #[derive(Default)]
 pub struct PaceState {
     pub open: bool,
-    /// A block is held at the closed gate.
+    /// While the gate is closed, items are let through it until `events`
+    /// reaches this.
+    pub admitted: u64,
+    /// An item taken from the relay's queue is held at the gate.
     pub waiting: bool,
     /// Blocks handed on.
     pub blocks: u64,
+    /// The frames of the blocks handed on.
+    pub frames: u64,
     /// Blocks, gaps and losses handed on.
     pub events: u64,
+    /// The consumer is handed nothing more: an item it was handed failed, or
+    /// it was finished.
+    pub ended: bool,
+    /// Items, blocks and events, the recorder's writer has written to a
+    /// [`CountedDir`]'s files.
+    pub written: u64,
+    /// Files a [`CountedDir`] has created.
+    pub creates: u32,
+    /// Files of a [`CountedDir`] not yet dropped.
+    pub files_open: u32,
+    /// The last open file of a [`CountedDir`] has been dropped: a roll
+    /// creates the next file before it drops the last, so the series writing
+    /// to it is gone and its writer writes nothing more.
+    pub writer_ended: bool,
+    /// Bytes written to the file a [`CountedDir`] created last.
+    pub newest_bytes: u64,
+    /// A directory over a [`CountedDir`] refused an operation as its test
+    /// asked.
+    pub refused: bool,
 }
 
-/// What a [`Paced`] consumer has been handed, and the gate it waits at while
-/// closed; its clones share it.
+/// What a [`Paced`] consumer has been handed, the gate it waits at while
+/// closed, and what the recorder's writer has written to a [`CountedDir`];
+/// its clones share it. A wait on the consumer's counts also ends once the
+/// consumer has ended, by failing an item, by being finished or by a panic
+/// on the relay's thread, and a wait on the writer's once the writer has, so
+/// a failure reaches the test's assertions instead of holding the run.
 #[derive(Clone, Default)]
 pub struct Pace(Arc<(Mutex<PaceState>, Condvar)>);
 
@@ -159,22 +189,42 @@ impl Pace {
         changed.notify_all();
     }
 
-    /// A turn that waits until `blocks` blocks have been handed.
-    pub fn handed(&self, blocks: u64) -> Turn {
-        let pace = self.clone();
-        act(move || pace.wait_until(|s| s.blocks >= blocks))
+    /// `f` applied to the current state.
+    pub fn read<T>(&self, f: impl FnOnce(&PaceState) -> T) -> T {
+        f(&self.0.0.lock().unwrap())
     }
 
-    /// A turn that waits until `events` blocks, gaps and losses have been
-    /// handed.
-    pub fn handed_events(&self, events: u64) -> Turn {
+    /// A turn that waits until `blocks` blocks have been handed or the
+    /// consumer has ended.
+    pub fn handed(&self, blocks: u64) -> Turn {
         let pace = self.clone();
-        act(move || pace.wait_until(|s| s.events >= events))
+        act(move || pace.wait_until(|s| s.blocks >= blocks || s.ended))
+    }
+
+    /// A turn that, the gate closed, lets items through it until `events`
+    /// blocks, gaps and losses have been handed, then waits until they have
+    /// and the next item is held at the gate: the consumer then takes nothing
+    /// from the relay's queue until the gate admits more. The wait also ends
+    /// once the consumer has ended.
+    pub fn admit_until_held(&self, events: u64) -> Turn {
+        let pace = self.clone();
+        act(move || {
+            pace.change(|s| s.admitted = events);
+            pace.wait_until(|s| (s.events >= events && s.waiting) || s.ended);
+        })
+    }
+
+    /// A turn that waits until the recorder's writer has written `items`
+    /// blocks and events to a [`CountedDir`] or has ended.
+    pub fn written(&self, items: u64) -> Turn {
+        let pace = self.clone();
+        act(move || pace.wait_until(|s| s.written >= items || s.writer_ended))
     }
 }
 
-/// A consumer that holds each block at the gate while it is closed, and
-/// counts the blocks and events it has handed on.
+/// A consumer that holds each item, block, gap or loss, at the gate while it
+/// is closed and admits none, counts the blocks and events it has handed on,
+/// and marks its end.
 pub struct Paced<K> {
     pub inner: K,
     pub pace: Pace,
@@ -184,16 +234,21 @@ impl<K: Consumer> Consumer for Paced<K> {
     type Error = K::Error;
 
     fn handed(&mut self, handed: Handed<'_>) -> Result<(), K::Error> {
-        let block = matches!(handed, Handed::Block(_));
-        if block {
-            self.pace.change(|s| s.waiting = true);
-            self.pace.wait_until(|s| s.open);
-            self.pace.change(|s| s.waiting = false);
-        }
+        let frames = match &handed {
+            Handed::Block(block) => Some(block.frames() as u64),
+            Handed::Gap(_) | Handed::NotTaken(_) => None,
+        };
+        self.pace.change(|s| s.waiting = true);
+        self.pace.wait_until(|s| s.open || s.events < s.admitted);
+        self.pace.change(|s| s.waiting = false);
         let result = self.inner.handed(handed);
         self.pace.change(|s| {
             s.events += 1;
-            s.blocks += u64::from(block);
+            if let Some(frames) = frames {
+                s.blocks += 1;
+                s.frames += frames;
+            }
+            s.ended |= result.is_err();
         });
         result
     }
@@ -204,6 +259,16 @@ impl<K: Consumer> Consumer for Paced<K> {
 
     fn finish(&mut self) {
         self.inner.finish();
+        self.pace.change(|s| s.ended = true);
+    }
+}
+
+/// A consumer dropped has ended, whether it was finished, failed an item, or
+/// its thread unwound from a panic; the pace's lock is not held while the
+/// inner consumer runs, so a panic there leaves it usable.
+impl<K> Drop for Paced<K> {
+    fn drop(&mut self) {
+        self.pace.change(|s| s.ended = true);
     }
 }
 
@@ -489,6 +554,34 @@ impl Scripted<'_> {
     /// [`Self::recording`], with the device's state read as `reading`.
     pub fn recording_read_as(&self, reading: DeviceReading) -> Recording {
         recording_read_as(&self.opened, self.accounting.spec().roles(), reading)
+    }
+
+    /// Before every turn of the script left that offers the recorder an item,
+    /// a block or a gap the stream reports, insert a wait until `pace` counts
+    /// enough items written that the items offered and not yet written
+    /// number fewer than the recorder's queue holds: no offer then finds the
+    /// queue full, whatever the writer thread's speed. The count starts at
+    /// zero, so call it before the stream's first turn, with `pace` counting
+    /// the writes of the record's [`CountedDir`].
+    pub fn pace_writer(&mut self, pace: &Pace) {
+        let capacity = capture_recorder::queue_capacity(&self.recording().granted) as u64;
+        let mut offered = 0_u64;
+        let mut paced = VecDeque::with_capacity(self.script.len());
+        for turn in self.script.drain(..) {
+            let offers = match turn {
+                Turn::Period { frames, .. } => frames > 0,
+                Turn::Recovered { .. } => true,
+                Turn::TimedOut | Turn::Fail(_) | Turn::Act(_) => false,
+            };
+            if offers {
+                if offered >= capacity {
+                    paced.push_back(pace.written(offered + 1 - capacity));
+                }
+                offered += 1;
+            }
+            paced.push_back(turn);
+        }
+        self.script = paced;
     }
 
     /// The bytes a block of `frames` frames at `first_frame` carries.
@@ -1014,16 +1107,136 @@ pub fn mem_record(dest: &MemDest, recording: Recording, stop_bound: Duration) ->
     Record { series, stop_bound }
 }
 
+/// A directory on a file system whose files count in a [`Pace`] the items the
+/// recorder's writer has written to them, the files created and open, and
+/// the bytes written to the newest. A frame writer writes a file's header
+/// and prelude and flushes once, then writes each item, block or event,
+/// whole and flushes once (held by `frame_log`'s
+/// `the_header_and_prelude_are_one_write_and_each_item_another`), so every
+/// flush of a file after its first is one item written.
+pub struct CountedDir {
+    dir: RecordDir,
+    pace: Pace,
+}
+
+impl CountedDir {
+    /// The directory at `dir`, counting in `pace`.
+    pub fn open(dir: &Path, pace: &Pace) -> CountedDir {
+        CountedDir {
+            dir: RecordDir::open(dir).expect("a directory that takes a recording"),
+            pace: pace.clone(),
+        }
+    }
+}
+
+impl fmt::Display for CountedDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.dir, f)
+    }
+}
+
+impl SeriesDir for CountedDir {
+    type File = CountedFile;
+
+    fn list(&self) -> io::Result<Vec<(String, Option<u64>)>> {
+        self.dir.list()
+    }
+
+    fn create(&mut self, name: &str) -> io::Result<CountedFile> {
+        let file = self.dir.create(name)?;
+        self.pace.change(|s| {
+            s.creates += 1;
+            s.files_open += 1;
+            s.newest_bytes = 0;
+        });
+        Ok(CountedFile {
+            file,
+            pace: self.pace.clone(),
+            headed: false,
+        })
+    }
+
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        self.dir.remove(name)
+    }
+}
+
+/// A file of a [`CountedDir`].
+pub struct CountedFile {
+    file: LogFile,
+    pace: Pace,
+    /// The first flush, the header and prelude's, has been made.
+    headed: bool,
+}
+
+impl Write for CountedFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.pace.change(|s| s.newest_bytes += n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        if self.headed {
+            self.pace.change(|s| s.written += 1);
+        }
+        self.headed = true;
+        Ok(())
+    }
+}
+
+impl Drop for CountedFile {
+    fn drop(&mut self) {
+        self.pace.change(|s| {
+            s.files_open -= 1;
+            s.writer_ended |= s.files_open == 0;
+        });
+    }
+}
+
+impl Truncate for CountedFile {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.file.truncate(len)
+    }
+}
+
+impl Destination for CountedFile {
+    fn free_bytes(&self) -> io::Result<u64> {
+        self.file.free_bytes()
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync()
+    }
+}
+
+/// [`dir_record`], in a [`CountedDir`] whose writes `pace` counts.
+pub fn counted_dir_record(
+    dir: &Path,
+    recording: Recording,
+    pace: &Pace,
+) -> (Record<CountedDir>, PathBuf) {
+    record_in(CountedDir::open(dir, pace), dir, recording)
+}
+
 /// A record of `recording` in a series opened in the directory `dir`, and
 /// the path of its first file.
 pub fn dir_record(dir: &Path, recording: Recording) -> (Record<RecordDir>, PathBuf) {
-    let series = open_series(
-        RecordDir::open(dir).expect("a directory that takes a recording"),
-        unreached(),
-        recording,
-        clock_pair,
-        &mut |e| panic!("an empty directory has nothing to delete: {e:?}"),
-    )
+    let opened = RecordDir::open(dir).expect("a directory that takes a recording");
+    record_in(opened, dir, recording)
+}
+
+/// A record of `recording` in a series opened in `series_dir`, the directory
+/// at `dir`, and the path of its first file.
+fn record_in<S: SeriesDir>(
+    series_dir: S,
+    dir: &Path,
+    recording: Recording,
+) -> (Record<S>, PathBuf) {
+    let series = open_series(series_dir, unreached(), recording, clock_pair, &mut |e| {
+        panic!("an empty directory has nothing to delete: {e:?}")
+    })
     .expect("an empty directory takes a series");
     let first = dir.join(series.first_file());
     let record = Record {

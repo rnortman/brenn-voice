@@ -1,5 +1,6 @@
 //! The command line: the front end's ten flags, all required; the four wake
-//! flags, all or none; `--run` optional; each at most once and in any order;
+//! flags, all or none; the four deciding flags, all or none and only with
+//! the wake flags; `--run` optional; each at most once and in any order;
 //! and the recording's paths, one directory or one or more files. A word
 //! that starts with `--` is a flag; every other word not taken as a flag's
 //! value is a path.
@@ -9,19 +10,22 @@ use std::path::PathBuf;
 
 use aec_beams_front_end::{FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse_decimal};
 use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
-use wake_scoring_front_end::WakeArgs;
+use wake_scoring_front_end::{DECIDE_FLAGS, WakeConfig};
 
-/// The usage text: the front end's flags, the wake flags, then the
-/// recording's.
+/// The usage text: the front end's flags, the wake flags, the deciding
+/// flags, then the recording's.
 pub fn usage() -> String {
     format!(
-        "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{RUN_FLAG} <N>] <dir | log...>\n\
+        "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{}] [{RUN_FLAG} <N>] <dir | log...>\n\
          Every front-end flag is required. The wake flags are given all or none: \
-         with them the beams and one microphone are scored for the wake word. A \
+         with them the beams and one microphone are scored for the wake word. The \
+         deciding flags are given all or none, and only with the wake flags. A \
          directory is replayed as its only run, or as run N with {RUN_FLAG}; files \
-         are one recording, given in any order. {USAGE_NOTES} {}",
+         are one recording, given in any order. {USAGE_NOTES} {} {}",
         wake_scoring_front_end::USAGE_FLAGS,
+        wake_scoring_front_end::DECIDE_USAGE_FLAGS,
         wake_scoring_front_end::USAGE_NOTES,
+        wake_scoring_front_end::DECIDE_USAGE_NOTES,
     )
 }
 
@@ -32,8 +36,9 @@ const RUN_FLAG: &str = "--run";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub front: FrontArgs,
-    /// The wake scoring's configuration; `None` when no wake flag is given.
-    pub wake: Option<WakeArgs>,
+    /// The wake scoring's configuration, and the deciding of its claims when
+    /// the deciding flags are given; `None` when no wake flag is given.
+    pub wake: Option<WakeConfig>,
     /// The run to replay of a directory holding several; `None` names none.
     pub run: Option<u32>,
     /// One directory, or the files of one recording, as given.
@@ -48,6 +53,7 @@ pub struct Args {
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut front: [Option<OsString>; FLAGS.len()] = Default::default();
     let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
+    let mut deciding: [Option<OsString>; DECIDE_FLAGS.len()] = Default::default();
     let mut run = None;
     let mut paths = Vec::new();
     let mut words = args.iter();
@@ -66,10 +72,14 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             other => match (
                 FLAGS.iter().position(|f| *f == other),
                 WAKE_FLAGS.iter().position(|f| *f == other),
+                DECIDE_FLAGS.iter().position(|f| *f == other),
             ) {
-                (Some(at), _) => &mut front[at],
-                (None, Some(at)) => &mut wake[at],
-                (None, None) => return Err(format!("{other:?} is not a flag this understands")),
+                (Some(at), _, _) => &mut front[at],
+                (None, Some(at), _) => &mut wake[at],
+                (None, None, Some(at)) => &mut deciding[at],
+                (None, None, None) => {
+                    return Err(format!("{other:?} is not a flag this understands"));
+                }
             },
         };
         if slot.is_some() {
@@ -85,7 +95,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         return Err(format!("{} is required", FLAGS[missing]));
     }
     let front = aec_beams_front_end::parse(front.map(|v| v.expect("every flag is given")))?;
-    let wake = if wake.iter().all(Option::is_none) {
+    let scoring = if wake.iter().all(Option::is_none) {
         None
     } else if let Some(missing) = wake.iter().position(Option::is_none) {
         return Err(format!(
@@ -97,6 +107,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             wake.map(|v| v.expect("every wake flag is given")),
         )?)
     };
+    let deciding = wake_scoring_front_end::parse_deciding_group(deciding, scoring.is_some())?;
+    let wake = scoring.map(|scoring| WakeConfig { scoring, deciding });
     let run = match run {
         None => None,
         Some(n) => {
@@ -120,6 +132,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wake_scoring_front_end::{DecideArgs, WakeArgs};
 
     /// The ten flags and their values, in [`FLAGS`]' order.
     fn front() -> Vec<OsString> {
@@ -226,11 +239,14 @@ mod tests {
         let args = parse(&w).unwrap();
         assert_eq!(
             args.wake,
-            Some(WakeArgs {
-                word: "hey_jarvis".to_owned(),
-                threshold: 0.5,
-                gain_db: 20.0,
-                mic: 1,
+            Some(WakeConfig {
+                scoring: WakeArgs {
+                    word: "hey_jarvis".to_owned(),
+                    threshold: 0.5,
+                    gain_db: 20.0,
+                    mic: 1,
+                },
+                deciding: None,
             })
         );
         assert_eq!(args.front.cancelled_stream_key, 8);
@@ -286,16 +302,87 @@ mod tests {
         let usage = usage();
         assert!(
             usage.starts_with(&format!(
-                "usage: aec_beams_replay {USAGE_FLAGS} [{}] [--run <N>] <dir | log...>\n",
-                wake_scoring_front_end::USAGE_FLAGS
+                "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{}] [--run <N>] <dir | log...>\n",
+                wake_scoring_front_end::USAGE_FLAGS,
+                wake_scoring_front_end::DECIDE_USAGE_FLAGS
             )),
             "{usage}"
         );
         assert!(usage.contains(USAGE_NOTES), "{usage}");
         assert!(
-            usage.ends_with(wake_scoring_front_end::USAGE_NOTES),
+            usage.ends_with(&format!(
+                "{} {}",
+                wake_scoring_front_end::USAGE_NOTES,
+                wake_scoring_front_end::DECIDE_USAGE_NOTES
+            )),
             "{usage}"
         );
         assert!(usage.contains("given all or none"), "{usage}");
+        assert!(usage.contains("only with the wake flags"), "{usage}");
+    }
+
+    /// The four deciding flags and their values, in [`DECIDE_FLAGS`]' order.
+    fn deciding() -> Vec<OsString> {
+        DECIDE_FLAGS
+            .iter()
+            .zip(["address:assistant", "9600", "-55", "7"])
+            .flat_map(|(f, v)| [OsString::from(f), OsString::from(v)])
+            .collect()
+    }
+
+    #[test]
+    fn the_deciding_flags_are_read_in_any_place_with_the_wake_flags() {
+        let mut w = deciding();
+        w.extend(words(&["/rec"]));
+        w.extend(wake());
+        let args = parse(&w).unwrap();
+        assert_eq!(
+            args.wake.unwrap().deciding,
+            Some(DecideArgs {
+                meaning: wake_scoring_front_end::MeaningArg::Address("assistant".to_owned()),
+                saying_frames: 9_600,
+                level_floor_db: Some(-55.0),
+                source: 7,
+            })
+        );
+        let mut plain = words(&["/rec"]);
+        plain.extend(wake());
+        assert_eq!(parse(&plain).unwrap().wake.unwrap().deciding, None);
+    }
+
+    #[test]
+    fn the_deciding_flags_are_all_or_none_and_only_with_the_wake_flags() {
+        for (i, flag) in DECIDE_FLAGS.iter().enumerate() {
+            let mut w = words(&["/rec"]);
+            w.extend(wake());
+            let mut given = deciding();
+            given.drain(2 * i..2 * i + 2);
+            w.extend(given);
+            assert_eq!(
+                parse(&w),
+                Err(format!(
+                    "{flag} is required with {}",
+                    DECIDE_FLAGS[usize::from(i == 0)]
+                ))
+            );
+        }
+        let mut without = words(&["/rec"]);
+        without.extend(deciding());
+        assert_eq!(
+            parse(&without),
+            Err("--wake-meaning is given without the wake flags".to_owned())
+        );
+        let mut refused = words(&["/rec"]);
+        refused.extend(wake());
+        refused.extend(deciding());
+        let floor = refused.len() - 3;
+        refused[floor] = OsString::from("quiet");
+        assert_eq!(
+            parse(&refused),
+            Err(
+                "--wake-level-floor-db \"quiet\" is not none or a finite number of decibels"
+                    .to_owned()
+            )
+        );
     }
 }

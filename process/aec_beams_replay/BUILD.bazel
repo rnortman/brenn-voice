@@ -5,7 +5,9 @@ replays, where it stops being the live run's, how it ended) on stdout.
 
 With the wake flags it also scores the beams and one microphone for the wake
 word through //process/wake_scoring_front_end, its lines among the front
-end's.
+end's. With the deciding flags as well, it decides the beams' claims into
+wake requests and rules on each with the arbiter for its one source, their
+lines among the rest.
 
 A process: it wires //io/frame_log_file's selection and walk of a recording
 to //process/aec_beams_front_end's replay, and to

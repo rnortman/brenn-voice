@@ -46,7 +46,9 @@ it is a step towards.
   - The constrained tier is the libraries that meet the working test, listed
     as the `members` of `//tools/tier:constrained`; today
     `//sansio/audio_input`, `//sansio/audio_output`,
-    `//sansio/frame_retention`, `//sansio/wake_claim` and `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
+    `//sansio/frame_retention`, `//sansio/wake_arbiter`,
+    `//sansio/wake_claim`, `//sansio/wake_policy` and
+    `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
     `proc_macro_deps` and `link_deps`, nothing but members and the stage
     protocol crate, `@brenn_acoustics//brenn_stage`, and the gate fails at
     analysis otherwise. The check does not follow `data` or `compile_data`,

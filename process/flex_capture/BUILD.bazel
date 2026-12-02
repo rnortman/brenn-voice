@@ -13,7 +13,9 @@ canceller and the beams behind the capture on a thread the capture never
 waits for, its per-frame lines going to a file of their own. Given the wake
 flags too, it scores the beams and one microphone for the wake word on the
 same thread, through //process/wake_scoring_front_end, its lines among the
-front end's.
+front end's. Given the deciding flags as well, it decides the beams' claims
+into wake requests and rules on each with the arbiter for its one source,
+their lines among the rest.
 
 A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines,
 //io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //io/xvf_device_state,

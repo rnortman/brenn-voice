@@ -1,0 +1,55 @@
+"""The wake arbiter: which source answers a wake. It takes wake requests,
+each from one source and under its full address, and says one ruling per
+request, a grant or a refusal, carrying the request whole. `OneSource` grants
+its one source's requests at once.
+
+A sans-I/O library and a member of the constrained tier, and not a
+brenn_stage stage: it reads no frame, starts no thread, reads no clock and
+allocates nothing.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "wake_arbiter",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/wake_policy",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "wake_arbiter_test",
+    size = "small",
+    crate = ":wake_arbiter",
+    deps = ["//sansio/wake_claim"],
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":wake_arbiter",
+        "//sansio/wake_claim",
+        "//sansio/wake_policy",
+        "//tools/counting_alloc",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_arbiter",
+        ":wake_arbiter_test",
+        ":no_alloc_test",
+    ],
+)

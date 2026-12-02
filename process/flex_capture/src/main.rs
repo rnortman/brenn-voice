@@ -17,6 +17,8 @@
 //!      --front-end-queue-blocks <N>]
 //!     [--wake-word <NAME> --wake-threshold <T> --wake-gain-db <DB>
 //!      --wake-mic <N>]
+//!     [--wake-meaning <command|address:ROUTE> --wake-saying-frames <N>
+//!      --wake-level-floor-db <none|DB> --wake-source <N>]
 //! ```
 //!
 //! With the front-end flags, all eleven or none, the echo canceller and the
@@ -63,11 +65,28 @@
 //! `WAKE_HEARD_SAMPLES` (31 840) plus one 20 ms period, the longest block a
 //! capture hands; a configuration it refuses is a command-line error, and a
 //! block too long for the retention, or a scoring failure, fails the front
-//! end. A live run and `aec_beams_replay` over its recording with the same
-//! flags write the same `wake_score`, `wake_claim`, `wake_crossing`,
-//! `wake_clipped`, `wake_reset`, `front_end_observation`, `front_end_depth`
-//! and `front_end_discontinuity` lines, in order, without `ts_ms`, but where
-//! the replay states its limits. The binary embeds openWakeWord's three
+//! end.
+//!
+//! With the four deciding flags too, all or none and only with the wake
+//! flags, the beams' claims are decided by a wake policy for the one word
+//! scored, and each request is ruled on by the arbiter for source
+//! `--wake-source`, which grants it: claims whose spans end within
+//! `--wake-saying-frames` frames of the first are one saying, and of a
+//! saying one claim, the highest score, is kept as a `wake_request` and the
+//! rest are each a `wake_dropped`, as is a claim below the
+//! `--wake-level-floor-db` floor. `wake_deciding_started` follows
+//! `wake_scoring_started` on stdout; `wake_request`, `wake_dropped`,
+//! `wake_grant` and `wake_refusal` go to the lines file among the rest. A
+//! policy the deciding flags describe that the policy refuses is a
+//! command-line error, as is a `--wake-saying-frames` under which the beams
+//! and `--retain-frames` could leave more claims pending than the policy
+//! holds, and a claim the policy refuses fails the front end as
+//! a scoring failure does. A live run and `aec_beams_replay` over its
+//! recording with the same flags write the same `wake_score`, `wake_claim`,
+//! `wake_crossing`, `wake_clipped`, `wake_reset`, `wake_request`,
+//! `wake_dropped`, `wake_grant`, `wake_refusal`, `front_end_observation`,
+//! `front_end_depth` and `front_end_discontinuity` lines, in order, without
+//! `ts_ms`, but where the replay states its limits. The binary embeds openWakeWord's three
 //! graphs, which are under CC BY-NC-SA 4.0 (see `//sansio/openwakeword`'s
 //! `README.md`), and loads them only with the wake flags, before the
 //! directory is checked; it links ONNX Runtime either way, so it starts only

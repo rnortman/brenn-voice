@@ -9,14 +9,21 @@
 //!     --retain-frames <N> --front-end-lines <summary|messages>
 //!     --front-end-lines-out <PATH>
 //!     [--wake-word <NAME> --wake-threshold <T> --wake-gain-db <DB>
-//!      --wake-mic <N>] [--run <N>] <dir | log...>
+//!      --wake-mic <N>]
+//!     [--wake-meaning <command|address:ROUTE> --wake-saying-frames <N>
+//!      --wake-level-floor-db <none|DB> --wake-source <N>]
+//!     [--run <N>] <dir | log...>
 //! ```
 //!
 //! The ten front-end flags are `aec_beams_front_end`'s, all required. The
 //! four wake flags are `wake_scoring_front_end`'s, given all or none: with
 //! them every beam is scored for the wake word and claims it, and microphone
-//! `--wake-mic` of the captured microphones is scored and never claims;
-//! without them the replay scores nothing and loads no graph, but the
+//! `--wake-mic` of the captured microphones is scored and never claims. The
+//! four deciding flags are `wake_scoring_front_end`'s too, given all or none
+//! and only with the wake flags: with them the beams' claims are decided by
+//! a wake policy into requests, and each request is ruled on by the arbiter
+//! for source `--wake-source`. Without the wake flags the replay scores
+//! nothing and loads no graph, but the
 //! binary links ONNX Runtime either way, so it starts only where
 //! `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
 //! installed. The recording
@@ -33,7 +40,10 @@
 //! `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped` and
 //! `wake_reset` among the front end's lines, in the order they were said:
 //! each `front_end_discontinuity` is followed by one `wake_reset` per
-//! scored stream over its span. `--front-end-lines` governs observation
+//! scored stream over its span. With the deciding flags,
+//! `wake_deciding_started` follows `wake_scoring_started`, and the lines
+//! file carries `wake_request`, `wake_dropped`, `wake_grant` and
+//! `wake_refusal` among the rest. `--front-end-lines` governs observation
 //! lines only; wake lines are always written. A claim's level is read from
 //! the beams' ring, so `--retain-frames` must be at least the stages' lags
 //! plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest block
@@ -47,7 +57,8 @@
 //! functions, and nothing else but the wake lines below. Stdout carries the
 //! replay's own lines: `replay_started` (the run, its files, its timebase, a
 //! missing prefix), `front_end_started` (the live line without
-//! `queue_blocks`), `wake_scoring_started` with the wake flags, a
+//! `queue_blocks`), `wake_scoring_started` with the wake flags,
+//! `wake_deciding_started` with the deciding flags, a
 //! `replay_limit` at each place the replay stops being the live run's, and
 //! `replay_ended` (what was handed, why it stopped, how the recording's last
 //! file ends). No `front_end_time` line is written: the live host's time is
@@ -108,7 +119,7 @@
 //! lines stop there. 2 for a command line or a
 //! selection of files this does not understand, for a front end the
 //! pipeline refuses over the recorded stream, and for a wake configuration
-//! the scoring refuses over it.
+//! the scoring or the policy refuses over it.
 //!
 //! **Clocks.** One invocation replays one recording: one stream on one clock
 //! in one epoch, under the key, clock and epoch its first header's

@@ -1,14 +1,15 @@
 //! The command line: eleven flags required, four of the stream and seven of
 //! its recording, one optional, two that play a file, the second only with
-//! the first, eleven that run the front end, all or none, and four that score
-//! the wake word behind it, all or none and only with the front end's; each
-//! at most once, in any order.
+//! the first, eleven that run the front end, all or none, four that score
+//! the wake word behind it, all or none and only with the front end's, and
+//! four that decide its claims, all or none and only with the wake flags;
+//! each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 //!
 //! The front end's ten flags, their values and their usage text are
 //! `aec_beams_front_end`'s; `--front-end-queue-blocks`, the relay's, is this
-//! process's own. The four wake flags, their values and their usage text are
-//! `wake_scoring_front_end`'s.
+//! process's own. The four wake flags and the four deciding flags, their
+//! values and their usage texts are `wake_scoring_front_end`'s.
 
 use std::ffi::OsString;
 
@@ -18,12 +19,13 @@ use aec_beams_front_end::{
 use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
 use block_relay::MIN_QUEUE_BLOCKS;
 use frame_log::capture_stream::Limits;
-use wake_scoring_front_end::{FLAGS as WAKE_FLAGS, WakeArgs};
+use wake_scoring_front_end::{DECIDE_FLAGS, FLAGS as WAKE_FLAGS, WakeConfig};
 use wire_frames::wire::POD_ID_MAX_BYTES;
 use xvf_routing::OpAll;
 
 /// The usage text: this process's flags, then the front end's, the queue's
-/// after the library's ten, then the wake scoring's, and what holds of them.
+/// after the library's ten, then the wake scoring's, then the deciding's,
+/// and what holds of them.
 pub fn usage() -> String {
     format!(
         "usage: flex_capture --card <NAME> --rate <HZ> \
@@ -33,14 +35,18 @@ pub fn usage() -> String {
          [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
          [--play <WAV> [--play-at <S[,S...]>]] \
          [{USAGE_FLAGS} {QUEUE_FLAG} <N>] \
-         [{wake_usage}]\n\
+         [{wake_usage}] [{decide_usage}]\n\
          The front-end flags are given all or none. {QUEUE_FLAG} is at least \
          {MIN_QUEUE_BLOCKS}: with one place, a front end that fell behind once \
          would take no block again. {USAGE_NOTES} \
          The wake flags are given all or none, and only with the front-end flags. \
-         {wake_notes}",
+         {wake_notes} \
+         The deciding flags are given all or none, and only with the wake flags. \
+         {decide_notes}",
         wake_usage = wake_scoring_front_end::USAGE_FLAGS,
         wake_notes = wake_scoring_front_end::USAGE_NOTES,
+        decide_usage = wake_scoring_front_end::DECIDE_USAGE_FLAGS,
+        decide_notes = wake_scoring_front_end::DECIDE_USAGE_NOTES,
     )
 }
 
@@ -67,8 +73,9 @@ pub struct FrontFlags {
     /// The queue between the capture and the front end, in blocks; at least
     /// [`MIN_QUEUE_BLOCKS`].
     pub queue_blocks: usize,
-    /// The wake scoring over the front end's rings; `None` scores nothing.
-    pub wake: Option<WakeArgs>,
+    /// The wake scoring over the front end's rings, and the deciding of its
+    /// claims when the deciding flags are given; `None` scores nothing.
+    pub wake: Option<WakeConfig>,
 }
 
 /// Where and as what a capture is recorded.
@@ -156,6 +163,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut play_at = None;
     let mut front: [Option<OsString>; FRONT_FLAGS.len()] = Default::default();
     let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
+    let mut deciding: [Option<OsString>; DECIDE_FLAGS.len()] = Default::default();
     let mut words = args.iter();
     // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): aec_beams_replay
     // repeats this loop's scan of the front end's flags and its refusal texts.
@@ -181,10 +189,14 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             other => match (
                 FRONT_FLAGS.iter().position(|f| *f == other),
                 WAKE_FLAGS.iter().position(|f| *f == other),
+                DECIDE_FLAGS.iter().position(|f| *f == other),
             ) {
-                (Some(at), _) => &mut front[at],
-                (None, Some(at)) => &mut wake[at],
-                (None, None) => return Err(format!("{other:?} is not a flag this understands")),
+                (Some(at), _, _) => &mut front[at],
+                (None, Some(at), _) => &mut wake[at],
+                (None, None, Some(at)) => &mut deciding[at],
+                (None, None, None) => {
+                    return Err(format!("{other:?} is not a flag this understands"));
+                }
             },
         };
         if slot.is_some() {
@@ -203,6 +215,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             WAKE_FLAGS[0]
         ));
     }
+    let deciding = wake_scoring_front_end::parse_deciding_group(deciding, wake.is_some())?;
     let required =
         |slot: Option<OsString>, flag: &str| slot.ok_or_else(|| format!("{flag} is required"));
     let text = |value: OsString, flag: &str| {
@@ -274,7 +287,10 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     };
     let front = match (parse_front(front)?, wake) {
         (Some(front), Some(wake)) => Some(FrontFlags {
-            wake: Some(wake_scoring_front_end::parse(wake)?),
+            wake: Some(WakeConfig {
+                scoring: wake_scoring_front_end::parse(wake)?,
+                deciding,
+            }),
             ..front
         }),
         (front, _) => front,
@@ -409,6 +425,7 @@ fn parse_roles(value: &str) -> Result<Vec<ChannelRole>, String> {
 #[cfg(test)]
 mod tests {
     use front_end_lines::Detail;
+    use wake_scoring_front_end::{DecideArgs, WakeArgs};
 
     use super::*;
 
@@ -871,16 +888,19 @@ mod tests {
         let usage = usage();
         assert!(
             usage.contains(&format!(
-                "[{USAGE_FLAGS} --front-end-queue-blocks <N>] [{}]\n",
-                wake_scoring_front_end::USAGE_FLAGS
+                "[{USAGE_FLAGS} --front-end-queue-blocks <N>] [{}] [{}]\n",
+                wake_scoring_front_end::USAGE_FLAGS,
+                wake_scoring_front_end::DECIDE_USAGE_FLAGS
             )),
             "{usage}"
         );
         assert!(usage.contains(USAGE_NOTES), "{usage}");
         assert!(
             usage.ends_with(&format!(
-                "The wake flags are given all or none, and only with the front-end flags. {}",
-                wake_scoring_front_end::USAGE_NOTES
+                "The wake flags are given all or none, and only with the front-end flags. {} \
+                 The deciding flags are given all or none, and only with the wake flags. {}",
+                wake_scoring_front_end::USAGE_NOTES,
+                wake_scoring_front_end::DECIDE_USAGE_NOTES
             )),
             "{usage}"
         );
@@ -973,11 +993,14 @@ mod tests {
         let front = args.front.clone().unwrap();
         assert_eq!(
             front.wake,
-            Some(WakeArgs {
-                word: "hey_jarvis".to_owned(),
-                threshold: 0.5,
-                gain_db: 6.0,
-                mic: 1,
+            Some(WakeConfig {
+                scoring: WakeArgs {
+                    word: "hey_jarvis".to_owned(),
+                    threshold: 0.5,
+                    gain_db: 6.0,
+                    mic: 1,
+                },
+                deciding: None,
             })
         );
         let plain = parse(&words(&format!("{FULL} {FRONT}"))).unwrap();
@@ -1026,6 +1049,74 @@ mod tests {
         assert_eq!(
             parse(&words(&format!("{FULL} {FRONT} {wake}"))).unwrap_err(),
             "--wake-threshold \"1\" is not a number inside (0, 1)"
+        );
+    }
+
+    const DECIDE: &str = "--wake-meaning command --wake-saying-frames 9600 \
+                          --wake-level-floor-db none --wake-source 2";
+
+    #[test]
+    fn the_deciding_flags_in_any_place_with_the_wake_flags() {
+        let args = parse(&words(&format!("{FULL} {FRONT} {WAKE} {DECIDE}"))).unwrap();
+        let wake = args.front.clone().unwrap().wake.unwrap();
+        assert_eq!(
+            wake.deciding,
+            Some(DecideArgs {
+                meaning: wake_scoring_front_end::MeaningArg::Command,
+                saying_frames: 9_600,
+                level_floor_db: None,
+                source: 2,
+            })
+        );
+        let plain = parse(&words(&format!("{FULL} {FRONT} {WAKE}"))).unwrap();
+        assert_eq!(
+            WakeConfig {
+                deciding: None,
+                ..wake
+            },
+            plain.front.unwrap().wake.unwrap()
+        );
+        assert_eq!(
+            parse(&words(&format!("{DECIDE} {FULL} {WAKE} {FRONT}"))).unwrap(),
+            args
+        );
+    }
+
+    #[test]
+    fn the_deciding_flags_are_all_or_none_and_only_with_the_wake_flags() {
+        for (i, flag) in DECIDE_FLAGS.iter().enumerate() {
+            let mut w = words(&format!("{FULL} {FRONT} {WAKE} {DECIDE}"));
+            let at = w.iter().position(|x| x == flag).unwrap();
+            w.drain(at..at + 2);
+            let given = if i == 0 {
+                DECIDE_FLAGS[1]
+            } else {
+                DECIDE_FLAGS[0]
+            };
+            assert_eq!(
+                parse(&w).unwrap_err(),
+                format!("{flag} is required with {given}")
+            );
+        }
+        assert_eq!(
+            parse(&words(&format!("{FULL} {FRONT} {DECIDE}"))).unwrap_err(),
+            "--wake-meaning is given without the wake flags"
+        );
+        assert_eq!(
+            parse(&words(&format!("{FULL} {FRONT} --wake-source 1"))).unwrap_err(),
+            "--wake-meaning is required with --wake-source"
+        );
+        assert_eq!(
+            parse(&words(&format!(
+                "{FULL} {FRONT} {WAKE} {DECIDE} --wake-source 1"
+            )))
+            .unwrap_err(),
+            "--wake-source is given more than once"
+        );
+        let refused = DECIDE.replace("command", "address:");
+        assert_eq!(
+            parse(&words(&format!("{FULL} {FRONT} {WAKE} {refused}"))).unwrap_err(),
+            "--wake-meaning \"address:\" has an empty route"
         );
     }
 }

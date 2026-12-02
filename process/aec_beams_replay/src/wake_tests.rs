@@ -1,8 +1,8 @@
-//! The process's tests with the wake flags, through [`main_with`], on one
-//! recording: silence, the test phrase arriving as a plane wave from the
-//! first beam's angle, silence, then a front-end loss, a capture's loss of
-//! known length, a break, and a loss and a break with no audio between,
-//! signal between the rest.
+//! The process's tests with the wake flags and the deciding flags, through
+//! [`main_with`], on one recording: silence, the test phrase arriving as a
+//! plane wave from the first beam's angle, silence, then a front-end loss, a
+//! capture's loss of known length, a break, and a loss and a break with no
+//! audio between, signal between the rest.
 
 use std::ffi::OsString;
 use std::sync::OnceLock;
@@ -11,6 +11,7 @@ use aec_beams_front_end::FLAGS;
 use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
 use serde_json::Value;
 use wake_lines::WAKE_EVENTS;
+use wake_scoring_front_end::DECIDE_FLAGS;
 use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
 use wire_frames::wide::LossCause;
 
@@ -30,6 +31,18 @@ const BEAMS: u64 = 9;
 const CAPTURED: u64 = STREAM_KEY as u64;
 /// The wake values, in the wake flags' order: the scored microphone is 0.
 const WAKE: [&str; WAKE_FLAGS.len()] = ["hey_jarvis", "0.5", "0", "0"];
+/// The deciding flags and their values: an address, a saying of 6 400
+/// frames, no floor, source 1.
+const DECIDE: [&str; 2 * DECIDE_FLAGS.len()] = [
+    "--wake-meaning",
+    "address:assistant",
+    "--wake-saying-frames",
+    "6400",
+    "--wake-level-floor-db",
+    "none",
+    "--wake-source",
+    "1",
+];
 
 /// Silence before the phrase, and after it, in frames.
 const BEFORE: u64 = 40_000;
@@ -38,11 +51,17 @@ const AFTER: u64 = 16_000;
 /// microphone 0 this many frames later: the spacing times cos 60 degrees.
 const ACROSS: u64 = 2;
 
-/// Replay `files` at [`FRONT`], with the wake flags or without, the lines in
-/// a fresh file.
+/// Replay `files` at [`FRONT`], with the wake flags and the deciding flags
+/// or without either, the lines in a fresh file.
 fn replay(files: &[(String, Vec<u8>)], wake: bool) -> Ran {
     let dir = written(files);
-    replay_given(&FRONT, wake.then_some(&WAKE), &[&dir.path()])
+    let path = dir.path();
+    let mut rest: Vec<&dyn AsRef<std::ffi::OsStr>> = Vec::new();
+    if wake {
+        rest.extend(DECIDE.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
+    }
+    rest.push(&path);
+    replay_given(&FRONT, wake.then_some(&WAKE), &rest)
 }
 
 /// Where the phrase starts on microphone 1, the first it reaches.
@@ -232,15 +251,25 @@ fn every_discontinuity_resets_each_scored_stream_and_no_score_spans_one() {
     }
 }
 
+/// Every kind of wake event but three is written: `wake_clipped`, which the
+/// phrase does not saturate; `wake_refusal`, which the wired glue cannot
+/// write; and `wake_dropped`, written only where the phrase is claimed on
+/// both beams. In its place, the beams' claims are as many as the requests
+/// and the drops together, whatever is claimed, since the phrase is followed
+/// by a discontinuity that decides its saying.
 #[test]
 fn the_wake_lines_of_a_recording_in_one_file_or_rolled_are_alike() {
     let wake_lines = |r: &Ran| recorded_series::reproducible(r.front(), &WAKE_EVENTS);
     let expected = wake_lines(scored());
     for event in WAKE_EVENTS {
-        if event != "wake_clipped" {
+        if !["wake_clipped", "wake_refusal", "wake_dropped"].contains(&event) {
             assert!(!of(&expected, event).is_empty(), "no {event}");
         }
     }
+    assert_eq!(
+        of_stream(&expected, "wake_claim", BEAMS).len(),
+        of(&expected, "wake_request").len() + of(&expected, "wake_dropped").len()
+    );
     for rolls in [&[1, 4][..], &[3, 8, 9][..]] {
         let files = script(rolls);
         assert!(files.len() > 1);
@@ -274,11 +303,12 @@ fn the_opening_lines_state_the_front_end_then_the_scoring() {
         .map(|l| l["event"].as_str().unwrap())
         .collect();
     assert_eq!(
-        events[..3],
+        events[..4],
         [
             "replay_started",
             "front_end_started",
-            "wake_scoring_started"
+            "wake_scoring_started",
+            "wake_deciding_started"
         ]
     );
     assert_eq!(events.last(), Some(&"replay_ended"));

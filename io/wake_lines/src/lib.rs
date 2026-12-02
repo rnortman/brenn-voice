@@ -3,7 +3,8 @@
 //! Functions over the caller's [`Lines`], in the envelope of [`event_lines`].
 //! Which writer each line goes to is the caller's: each function takes the
 //! `Lines` it is given. Each takes a body of this library's own plain types,
-//! or a [`WakeClaim`], under its address.
+//! a [`WakeClaim`], or what `wake_policy` and `wake_arbiter` say, under its
+//! address.
 //!
 //! - `wake_scoring_started`: the scoring's configuration, once.
 //! - `wake_score`: one chunk of one channel, its score or `null` for a
@@ -13,41 +14,61 @@
 //! - `wake_clipped`: samples of one channel saturated under the gain, in the
 //!   span one call of the scoring read.
 //! - `wake_reset`: a scored stream's scorers were told of a discontinuity.
+//! - `wake_deciding_started`: the wake policy's words and window and the
+//!   source its requests are from, once.
+//! - `wake_request`: a saying's request, the claim kept and what its word
+//!   means.
+//! - `wake_dropped`: a claim not acted on, and why: `level` (with the
+//!   floor), `same_saying` or `late`.
+//! - `wake_grant`, `wake_refusal`: an arbiter's ruling on a request, with
+//!   the source; a refusal with its reason.
 //!
-//! **What a comparison may use.** Of the five per-frame events
-//! ([`WAKE_EVENTS`]), two runs that cut the same frames into calls
+//! **What a comparison may use.** Of the nine per-frame and per-saying
+//! events ([`WAKE_EVENTS`]), two runs that cut the same frames into calls
 //! differently agree on `wake_score`, `wake_claim` and `wake_crossing` taken
 //! one channel of one stream at a time, and on `wake_reset` taken one stream
 //! at a time; they may differ in the order of lines across channels and
 //! across streams, and in `wake_clipped`'s spans and counts, of which only
-//! the `samples` summed per channel between two resets agree. Two runs with
-//! the same cuts agree on every line in order.
+//! the `samples` summed per channel between two resets agree. They agree on
+//! `wake_request`, `wake_dropped`, `wake_grant` and `wake_refusal` in order
+//! among themselves; where those fall among the score lines depends on the
+//! cuts. Two runs with the same cuts agree on every line in order.
 //!
 //! **Clocks.** Every line about frames carries the full address: the stream
 //! key, the epoch (`epoch_id`, 16 hex digits) and the span, as `start_frame`
 //! and `end_frame`, in frames of that stream's clock in that epoch. The
-//! line's address is the envelope's; nothing is re-stamped.
+//! line's address is the envelope's; nothing is re-stamped: a request, a
+//! drop and a ruling carry the address of the claim they are about.
 //! `wake_end_frame` is an index of the same stream's clock in the same
 //! epoch. `wake_scoring_started` states each stream's clock and epoch, and
 //! the scorer's lag, context and heard span in frames of a scored stream's
-//! clock. A threshold, a gain, a score and a level are on no clock. An `f32`
-//! is printed in its shortest form that reads back to the same value.
+//! clock; `wake_deciding_started`'s `saying_frames` is frames of the claims'
+//! streams' clock. A threshold, a gain, a score, a level, a level floor and
+//! a source are on no clock. An `f32` is printed in its shortest form that
+//! reads back to the same value.
 
 use std::io::Write;
 
 use brenn_stage::{Addressed, ClockId, EpochId, StreamKey, Timing};
 use event_lines::{AddressLine, Lines};
 use serde::Serialize;
+use wake_arbiter::{Refusal, Ruling, SourceId};
 use wake_claim::{Direction, WakeClaim};
+use wake_policy::{Dropped, Meaning, Policy, Reason, WakeRequest};
 
-/// The per-frame events the scoring writes: a comparison of two runs' wake
-/// lines reads these, each without its `ts_ms`.
-pub const WAKE_EVENTS: [&str; 5] = [
+/// The per-frame and per-saying events a wake scoring and its deciding
+/// write: a comparison of two runs' wake lines reads these, each without its
+/// `ts_ms`.
+pub const WAKE_EVENTS: [&str; 9] = [
     "wake_score",
     "wake_claim",
     "wake_crossing",
     "wake_clipped",
     "wake_reset",
+    "wake_request",
+    "wake_dropped",
+    "wake_grant",
+    "wake_refusal",
 ];
 
 /// A word scored and its threshold, as `wake_scoring_started` states it.
@@ -182,16 +203,149 @@ enum DirectionLine {
     FixedBeam { angle_rad: f32 },
 }
 
+/// A claim's fields, as every line about a claim states them.
 #[derive(Serialize)]
-struct ClaimLine<'w> {
-    #[serde(flatten)]
-    at: AddressLine,
+struct ClaimFields<'w> {
     channel: usize,
     word: &'w str,
     score: f32,
     level: f32,
     direction: DirectionLine,
     wake_end_frame: u64,
+}
+
+impl<'w> ClaimFields<'w> {
+    fn of(claim: &WakeClaim<'w>) -> Self {
+        let direction = match claim.direction {
+            Direction::FixedBeam { angle } => DirectionLine::FixedBeam { angle_rad: angle },
+        };
+        Self {
+            channel: claim.channel,
+            word: claim.word,
+            score: claim.score,
+            level: claim.level,
+            direction,
+            wake_end_frame: claim.wake_end,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ClaimLine<'w> {
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(flatten)]
+    claim: ClaimFields<'w>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MeaningName {
+    Command,
+    Address,
+}
+
+/// A meaning's fields: its name, and an address's route.
+#[derive(Serialize)]
+struct MeaningFields<'p> {
+    meaning: MeaningName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'p str>,
+}
+
+impl<'p> MeaningFields<'p> {
+    fn of(meaning: Meaning<'p>) -> Self {
+        match meaning {
+            Meaning::Command => Self {
+                meaning: MeaningName::Command,
+                route: None,
+            },
+            Meaning::Address { route } => Self {
+                meaning: MeaningName::Address,
+                route: Some(route),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PolicyWordLine<'p> {
+    word: &'p str,
+    #[serde(flatten)]
+    meaning: MeaningFields<'p>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_floor: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct DecidingStartedLine<'p> {
+    source: u32,
+    saying_frames: u64,
+    words: Vec<PolicyWordLine<'p>>,
+}
+
+/// A request's fields after its address.
+#[derive(Serialize)]
+struct RequestFields<'p> {
+    #[serde(flatten)]
+    claim: ClaimFields<'p>,
+    #[serde(flatten)]
+    meaning: MeaningFields<'p>,
+    claims: u32,
+}
+
+impl<'p> RequestFields<'p> {
+    fn of(request: &WakeRequest<'p>) -> Self {
+        Self {
+            claim: ClaimFields::of(&request.claim),
+            meaning: MeaningFields::of(request.meaning),
+            claims: request.claims,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RequestLine<'p> {
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(flatten)]
+    request: RequestFields<'p>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReasonName {
+    Level,
+    SameSaying,
+    Late,
+}
+
+#[derive(Serialize)]
+struct DroppedLine<'p> {
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(flatten)]
+    claim: ClaimFields<'p>,
+    reason: ReasonName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_floor: Option<f32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusalName {
+    UnknownSource,
+}
+
+#[derive(Serialize)]
+struct RulingLine<'p> {
+    source: u32,
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(flatten)]
+    request: RequestFields<'p>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<RefusalName>,
 }
 
 #[derive(Serialize)]
@@ -286,20 +440,83 @@ pub fn score<W: Write>(lines: &mut Lines<W>, score: &Addressed<Score<'_>>) {
 /// `wake_claim`: a claim, under its address, the audio that made the scorer
 /// fire.
 pub fn claim<W: Write>(lines: &mut Lines<W>, claim: &Addressed<WakeClaim<'_>>) {
-    let body = &claim.body;
-    let direction = match body.direction {
-        Direction::FixedBeam { angle } => DirectionLine::FixedBeam { angle_rad: angle },
-    };
     lines.emit(
         "wake_claim",
         &ClaimLine {
             at: AddressLine::of(&claim.address),
-            channel: body.channel,
-            word: body.word,
-            score: body.score,
-            level: body.level,
-            direction,
-            wake_end_frame: body.wake_end,
+            claim: ClaimFields::of(&claim.body),
+        },
+    );
+}
+
+/// `wake_deciding_started`: the source the requests are from, the window of
+/// a saying in frames of the claims' streams' clock, and every word's
+/// policy.
+pub fn deciding_started<W: Write>(lines: &mut Lines<W>, source: SourceId, policy: &Policy<'_>) {
+    lines.emit(
+        "wake_deciding_started",
+        &DecidingStartedLine {
+            source: source.0,
+            saying_frames: policy.saying_frames(),
+            words: policy
+                .words()
+                .iter()
+                .map(|w| PolicyWordLine {
+                    word: w.word,
+                    meaning: MeaningFields::of(w.meaning),
+                    level_floor: w.level_floor,
+                })
+                .collect(),
+        },
+    );
+}
+
+/// `wake_request`: a saying's request, under the kept claim's address.
+pub fn request<W: Write>(lines: &mut Lines<W>, request: &Addressed<WakeRequest<'_>>) {
+    lines.emit(
+        "wake_request",
+        &RequestLine {
+            at: AddressLine::of(&request.address),
+            request: RequestFields::of(&request.body),
+        },
+    );
+}
+
+/// `wake_dropped`: a claim not acted on and why, under its address.
+pub fn dropped<W: Write>(lines: &mut Lines<W>, dropped: &Addressed<Dropped<'_>>) {
+    let (reason, level_floor) = match dropped.body.reason {
+        Reason::Level { floor } => (ReasonName::Level, Some(floor)),
+        Reason::SameSaying => (ReasonName::SameSaying, None),
+        Reason::Late => (ReasonName::Late, None),
+    };
+    lines.emit(
+        "wake_dropped",
+        &DroppedLine {
+            at: AddressLine::of(&dropped.address),
+            claim: ClaimFields::of(&dropped.body.claim),
+            reason,
+            level_floor,
+        },
+    );
+}
+
+/// `wake_grant` or `wake_refusal`: an arbiter's ruling, under the address of
+/// the request it rules on.
+pub fn ruling<W: Write>(lines: &mut Lines<W>, ruling: &Ruling<'_>) {
+    let (event, sourced, reason) = match ruling {
+        Ruling::Granted(sourced) => ("wake_grant", sourced, None),
+        Ruling::Refused {
+            request,
+            reason: Refusal::UnknownSource,
+        } => ("wake_refusal", request, Some(RefusalName::UnknownSource)),
+    };
+    lines.emit(
+        event,
+        &RulingLine {
+            source: sourced.source.0,
+            at: AddressLine::of(&sourced.request.address),
+            request: RequestFields::of(&sourced.request.body),
+            reason,
         },
     );
 }
@@ -344,6 +561,8 @@ mod tests {
     use super::*;
     use brenn_stage::{Address, Span};
     use serde_json::{Value, json};
+    use wake_arbiter::Sourced;
+    use wake_policy::WordPolicy;
 
     const EPOCH: EpochId = EpochId(0x00ab_cdef_0123_4567);
 
@@ -617,6 +836,31 @@ mod tests {
             ),
         );
         reset(&mut lines, &at(1_280, 1_280, Reset));
+        let kept = a_request(Meaning::Command);
+        request(&mut lines, &at(0, 1_280, kept));
+        dropped(
+            &mut lines,
+            &at(
+                0,
+                1_280,
+                Dropped {
+                    claim: kept.claim,
+                    reason: Reason::Late,
+                },
+            ),
+        );
+        let sourced = Sourced {
+            source: SourceId(1),
+            request: at(0, 1_280, kept),
+        };
+        ruling(&mut lines, &Ruling::Granted(sourced));
+        ruling(
+            &mut lines,
+            &Ruling::Refused {
+                request: sourced,
+                reason: Refusal::UnknownSource,
+            },
+        );
         let out = String::from_utf8(lines.into_inner()).unwrap();
         let events: Vec<String> = out
             .lines()
@@ -626,6 +870,136 @@ mod tests {
             })
             .collect();
         assert_eq!(events, WAKE_EVENTS);
+    }
+
+    /// A request of `meaning`, the claim kept on channel 2 of five.
+    fn a_request(meaning: Meaning<'static>) -> WakeRequest<'static> {
+        WakeRequest {
+            claim: WakeClaim {
+                word: "hey_jarvis",
+                channel: 2,
+                score: 0.875,
+                level: 0.0625,
+                direction: Direction::FixedBeam { angle: 1.5 },
+                wake_end: 40_000,
+            },
+            meaning,
+            claims: 5,
+        }
+    }
+
+    /// The address and the claim's fields of [`a_request`]'s claim at
+    /// 14 400..46 240, as every line about it states them, with `more`.
+    fn claim_fields(event: &str, more: Value) -> Value {
+        let mut line = json!({
+            "event": event,
+            "stream_key": 9,
+            "epoch_id": "00abcdef01234567",
+            "start_frame": 14_400,
+            "end_frame": 46_240,
+            "channel": 2,
+            "word": "hey_jarvis",
+            "score": 0.875,
+            "level": 0.0625,
+            "direction": { "kind": "fixed_beam", "angle_rad": 1.5 },
+            "wake_end_frame": 40_000,
+        });
+        let fields = line.as_object_mut().unwrap();
+        for (key, value) in more.as_object().unwrap() {
+            fields.insert(key.clone(), value.clone());
+        }
+        line
+    }
+
+    #[test]
+    fn deciding_started_states_the_source_the_window_and_each_word_s_policy() {
+        let words = [
+            WordPolicy {
+                word: "stop",
+                meaning: Meaning::Command,
+                level_floor: Some(0.000_976_562_5),
+            },
+            WordPolicy {
+                word: "hey_jarvis",
+                meaning: Meaning::Address { route: "assistant" },
+                level_floor: None,
+            },
+        ];
+        let policy = Policy::new(&words, 9_600).unwrap();
+        assert_eq!(
+            one(|l| deciding_started(l, SourceId(4), &policy)),
+            json!({
+                "event": "wake_deciding_started",
+                "source": 4,
+                "saying_frames": 9_600,
+                "words": [
+                    { "word": "stop", "meaning": "command", "level_floor": 0.000_976_562_5 },
+                    { "word": "hey_jarvis", "meaning": "address", "route": "assistant" },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_request_states_the_claim_kept_its_meaning_and_its_claims() {
+        for (meaning, more) in [
+            (
+                Meaning::Command,
+                json!({ "meaning": "command", "claims": 5 }),
+            ),
+            (
+                Meaning::Address { route: "assistant" },
+                json!({ "meaning": "address", "route": "assistant", "claims": 5 }),
+            ),
+        ] {
+            assert_eq!(
+                one(|l| request(l, &at(14_400, 46_240, a_request(meaning)))),
+                claim_fields("wake_request", more)
+            );
+        }
+    }
+
+    #[test]
+    fn a_drop_states_the_claim_and_its_reason_a_level_with_the_floor() {
+        let claim = a_request(Meaning::Command).claim;
+        for (reason, more) in [
+            (
+                Reason::Level { floor: 0.125 },
+                json!({ "reason": "level", "level_floor": 0.125 }),
+            ),
+            (Reason::SameSaying, json!({ "reason": "same_saying" })),
+            (Reason::Late, json!({ "reason": "late" })),
+        ] {
+            assert_eq!(
+                one(|l| dropped(l, &at(14_400, 46_240, Dropped { claim, reason }))),
+                claim_fields("wake_dropped", more)
+            );
+        }
+    }
+
+    #[test]
+    fn a_ruling_states_the_source_and_the_request_a_refusal_its_reason() {
+        let sourced = Sourced {
+            source: SourceId(4),
+            request: at(14_400, 46_240, a_request(Meaning::Address { route: "a" })),
+        };
+        let request = json!({ "source": 4, "meaning": "address", "route": "a", "claims": 5 });
+        assert_eq!(
+            one(|l| ruling(l, &Ruling::Granted(sourced))),
+            claim_fields("wake_grant", request.clone())
+        );
+        let mut refused = request;
+        refused["reason"] = json!("unknown_source");
+        assert_eq!(
+            one(|l| ruling(
+                l,
+                &Ruling::Refused {
+                    request: sourced,
+                    reason: Refusal::UnknownSource,
+                }
+            )),
+            claim_fields("wake_refusal", refused)
+        );
     }
 
     #[test]

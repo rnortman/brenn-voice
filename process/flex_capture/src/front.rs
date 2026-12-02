@@ -16,7 +16,7 @@ use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, StreamKey};
 use event_lines::Lines;
 use openwakeword::OwwModels;
-use wake_scoring_front_end::{WakeArgs, WakeError, WakeFrontEnd};
+use wake_scoring_front_end::{WakeConfig, WakeError, WakeFrontEnd};
 
 use crate::cli::Args;
 
@@ -31,14 +31,15 @@ pub enum Built {
 /// The front end `front` configures over `args`' stream, of key
 /// `--stream-key` on the capture's clock, `--clock-id` at `--rate`, with the
 /// wake scoring the wake flags configure on their models behind it when
-/// `wake` is given. `Err` is a usage error's text: what
+/// `wake` is given, with the deciding of its claims the deciding flags
+/// configure when they are given. `Err` is a usage error's text: what
 /// [`aec_beams_front_end::build`] or [`wake_scoring_front_end::build`]
 /// refuses, or with the wake flags a retention that takes no block of one
 /// period of the capture at `--rate`.
 pub fn build(
     args: &Args,
     front: &FrontArgs,
-    wake: Option<(&WakeArgs, OwwModels)>,
+    wake: Option<(&WakeConfig, OwwModels)>,
 ) -> Result<Built, String> {
     let clock = ClockSpec {
         id: ClockId(args.record.clock_id),
@@ -168,7 +169,8 @@ impl<C> Front<C> {
     }
 
     /// The opening lines on `out`: `front_end_started`, stating the queue,
-    /// and with the wake scoring `wake_scoring_started` after it.
+    /// and with the wake scoring `wake_scoring_started` after it, and with
+    /// the deciding `wake_deciding_started` after that.
     pub fn started<W: Write>(&self, out: &mut Lines<W>) {
         let queue = Some(self.queue_blocks);
         match &self.announcement {

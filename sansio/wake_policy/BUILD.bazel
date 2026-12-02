@@ -1,0 +1,56 @@
+"""The wake policy: what one source's wake claims mean. A brenn_stage stage
+that takes wake claims and says at most one wake request per saying, carrying
+the word's meaning (a command, or an address with a route), and reports every
+claim it does not act on, with the reason.
+
+A sans-I/O library and a member of the constrained tier: its state is a fixed
+array its caller owns, and it starts no thread, reads no clock and allocates
+nothing.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "wake_policy",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/wake_claim",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "wake_policy_test",
+    size = "small",
+    crate = ":wake_policy",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":wake_policy",
+        "//sansio/wake_claim",
+        "//tools/counting_alloc",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_policy",
+        ":wake_policy_test",
+        ":no_alloc_test",
+    ],
+)

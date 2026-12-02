@@ -146,9 +146,11 @@ const _: () = assert!(MEL_LOOKBACK_SAMPLES < MEL_STFT_WINDOW);
 /// breaks per-step parity with the Python implementation.
 const MEL_COLD_FILL: f32 = 1.0;
 
-/// Samples after a detection during which further detections are suppressed
-/// (~2 s at 16 kHz), so one spoken phrase fires once, not repeatedly.
-const REFRACTORY_SAMPLES: u64 = 32_000;
+/// Frames after a detection's chunk end during which an [`OwwStream`]'s
+/// further detections are suppressed, so one spoken phrase fires once, not
+/// repeatedly: frames of the scored stream's clock, 2 s at a nominal 16 kHz.
+/// Two detections of one [`OwwStream`] end at least this far apart.
+pub const REFRACTORY_SAMPLES: u64 = 32_000;
 
 /// Samples subtracted from a scored chunk's end to place a detection's
 /// `wake_end_sample`.

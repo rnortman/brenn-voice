@@ -34,7 +34,7 @@ use frame_log::{
 };
 use frame_log_file::LogFile;
 use openwakeword::OwwModels;
-use wake_scoring_front_end::WakeArgs;
+use wake_scoring_front_end::WakeConfig;
 use wav_frames::WavFrames;
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
@@ -342,15 +342,15 @@ pub fn front_over(
     built_front(roles, RATE, format, front, None, queue_blocks, lines)
 }
 
-/// The front end `front` configures, with the wake scoring `wake`
-/// configures on `models` behind it, over a [`scripted_at`] stream of
-/// `roles` at `rate_hz` in [`SampleFormat::S16Le`], in the epoch
+/// The front end `front` configures, with the wake scoring and the deciding
+/// `wake` configures on `models` behind it, over a [`scripted_at`] stream
+/// of `roles` at `rate_hz` in [`SampleFormat::S16Le`], in the epoch
 /// [`EPOCH_ID`], behind a queue of `queue_blocks`, its lines on `lines`.
 pub fn wake_front_over(
     roles: &[ChannelRole],
     rate_hz: u32,
     front: FrontArgs,
-    wake: WakeArgs,
+    wake: WakeConfig,
     models: OwwModels,
     queue_blocks: usize,
     lines: SharedBuf,
@@ -366,15 +366,16 @@ pub fn wake_front_over(
     )
 }
 
-/// The front end `front` configures, with the wake scoring `wake`'s flags
-/// configure on its models behind it when given, built over a scripted
-/// stream as this process builds it and started in the epoch [`EPOCH_ID`].
+/// The front end `front` configures, with the wake scoring and the deciding
+/// `wake`'s flags configure on its models behind it when given, built over
+/// a scripted stream as this process builds it and started in the epoch
+/// [`EPOCH_ID`].
 fn built_front(
     roles: &[ChannelRole],
     rate_hz: u32,
     format: SampleFormat,
     front: FrontArgs,
-    wake: Option<(WakeArgs, OwwModels)>,
+    wake: Option<(WakeConfig, OwwModels)>,
     queue_blocks: usize,
     lines: SharedBuf,
 ) -> Front<Behind<SharedBuf>> {

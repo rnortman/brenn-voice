@@ -68,6 +68,20 @@ Thirty-two libraries and four processes:
   the channel's level over the claim's span, where the channel listens and
   where the word ends; the body of an addressed message. Plain data, `no_std`
   and with no dependency.
+- `//sansio/wake_policy`, a sans-I/O library and a stage on brenn-acoustics'
+  stage protocol: what one source's wake claims mean. The per-word policy is
+  data: a word is a command complete in itself, or an address with a route,
+  and may have a level floor. It takes claims and the caller's statement of
+  how far they have been handed in, and says at most one wake request per
+  saying (the claims of one word whose spans end within a window of each
+  other), keeping the highest score, and reports every claim it does not act
+  on with the reason: below the floor, another claim of its saying kept, or
+  late. Its state is a fixed array; it allocates nothing.
+- `//sansio/wake_arbiter`, a sans-I/O library: which source answers a wake.
+  It takes wake requests, each from one source and under its full address,
+  and says a grant or a refusal carrying the request whole. The arbiter for
+  one source grants its requests at once; none among several sources is
+  built. It is not a stage: it reads no frame.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
   XVF3800, the chip on the reSpeaker Flex, over any transport, and the read
   of its state: firmware identity, routing and gains, seventeen registers in
@@ -137,10 +151,13 @@ Thirty-two libraries and four processes:
   lines: its configuration (`wake_scoring_started`), each chunk's score
   (`wake_score`), each claim (`wake_claim`) and each crossing of the single
   microphone (`wake_crossing`), samples saturated under the gain
-  (`wake_clipped`) and each reset (`wake_reset`). Every line about frames
-  carries stream, epoch and span, taken from the message's envelope. It
-  states which of its lines two runs that cut the same frames differently
-  agree on.
+  (`wake_clipped`) and each reset (`wake_reset`); and what a wake policy
+  and an arbiter said: their configuration (`wake_deciding_started`), each
+  request (`wake_request`), each claim not acted on with its reason
+  (`wake_dropped`), each grant (`wake_grant`) and each refusal
+  (`wake_refusal`). Every line about frames carries stream, epoch and span,
+  taken from the message's envelope. It states which of its lines two runs
+  that cut the same frames differently agree on.
 - `//io/pcm_lines`, an I/O library: the grant of a stream of either
   direction, as `capture_started` and `playback_started` both carry it.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
@@ -204,10 +221,17 @@ Thirty-two libraries and four processes:
   each was said; `front_end_time` then includes the scorers. A wake
   configuration that cannot run, a retention that cannot take one 20 ms
   period among them, is a command-line error, exit 2. A scoring failure
-  fails the front end as any failure does. A live run and
+  fails the front end as any failure does. Given the four deciding flags of
+  `//process/wake_scoring_front_end` too, all or none and only with the
+  wake flags, it decides the beams' claims into wake requests and has each
+  ruled on by the arbiter for its one source: `wake_deciding_started`
+  follows `wake_scoring_started` on stdout, and `wake_request`,
+  `wake_dropped`, `wake_grant` and `wake_refusal` go to the lines file. A
+  grant ends in its line: nothing yet acts on it. A live run and
   `//process/aec_beams_replay` over its recording with the same flags write
   the same `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped`,
-  `wake_reset`, `front_end_observation`, `front_end_depth` and
+  `wake_reset`, `wake_request`, `wake_dropped`, `wake_grant`,
+  `wake_refusal`, `front_end_observation`, `front_end_depth` and
   `front_end_discontinuity` lines, in order, without `ts_ms`, but where the
   replay's limits stand: a recording whose first files were pruned, blocks
   the recorder dropped, and a front end that failed or did not stop
@@ -263,8 +287,12 @@ Thirty-two libraries and four processes:
   follows `front_end_started` on stdout, and the wake lines go among the
   front end's, each `front_end_discontinuity` followed by one `wake_reset`
   per scored stream. A beam's fire is a `wake_claim`, the microphone's a
-  `wake_crossing`. The front end's lines are the same with the wake flags
-  and without. A scoring replay needs `--retain-frames` at least the stages'
+  `wake_crossing`. With the four deciding flags too, all or none and only
+  with the wake flags, the claims are decided and ruled on as
+  `flex_capture` decides them, `wake_deciding_started` follows
+  `wake_scoring_started`, and `wake_request`, `wake_dropped`, `wake_grant`
+  and `wake_refusal` go among the wake lines. The front end's lines are the
+  same with the wake flags and without. A scoring replay needs `--retain-frames` at least the stages'
   lags plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest
   block handed, since a claim's level is read from the beams' ring over the
   claim's span. It embeds the three openWakeWord graphs and links ONNX
@@ -319,13 +347,31 @@ Thirty-two libraries and four processes:
   nothing), `--wake-threshold`, `--wake-gain-db` and `--wake-mic` (the
   microphone the single-microphone detector scores), their parse, the
   threshold and decibel parses and the decibel factor `wake_score` shares,
-  and their usage text; and the consumer, built before anything is opened
+  and their usage text; the four deciding flags, given all or none and only
+  with the wake flags, which describe the one word scored:
+  `--wake-meaning` (`command`, or `address:` and a route that is not
+  empty), `--wake-saying-frames` (above zero, frames of the captured
+  stream's clock: claims whose spans end within that many frames of the
+  first are one saying; refused where, with the beams and
+  `--retain-frames`, more claims could be pending than the policy holds),
+  `--wake-level-floor-db` (`none`, or the decibels
+  against full scale of the mean square below which a claim is dropped) and
+  `--wake-source` (this process's source, a decimal `u32`), none with a
+  default, their parse and their usage text; and the consumer, built before
+  anything is opened
   and started in an epoch, a `//io/block_relay` consumer and a replay's,
   that runs the front end with `//process/wake_scoring_pipeline` behind it:
   the beams and the captured microphones are read inside each of the
   pipeline's calls, wherever frames were written, and every discontinuity
   is followed by a `wake_reset` per scored stream over its span, on the
-  front end's lines. With the wake flags, `--retain-frames` must be at least
+  front end's lines. With the deciding flags it hands each beam's claim to
+  `//sansio/wake_policy`, states after each scoring of the beams that every
+  claim ending at or before the beams' end less the scorer's lag has been
+  handed in, tells the policy of each discontinuity, and hands each request,
+  under the epoch it was told and the source the flags name, to
+  `//sansio/wake_arbiter`'s arbiter for that one source, writing each thing
+  either says as its line; a claim the policy refuses fails the consumer as
+  a scoring failure does. With the wake flags, `--retain-frames` must be at least
   the stages' lags plus WAKE_HEARD_SAMPLES (31840) plus the frames of the
   longest block handed; a retention that takes no block is refused when it
   is built, and a block too long for the retention when it is handed.
@@ -335,7 +381,8 @@ it, when given their flags, and `//process/aec_beams_replay` runs them over
 what `flex_capture` recorded.
 
 `//sansio/audio_input`, `//sansio/audio_output`, `//sansio/frame_retention`,
-`//sansio/wake_claim` and `//sansio/xvf3800_ctrl` form the constrained tier, libraries fit to run on a microcontroller, and the
+`//sansio/wake_arbiter`, `//sansio/wake_claim`, `//sansio/wake_policy` and
+`//sansio/xvf3800_ctrl` form the constrained tier, libraries fit to run on a microcontroller, and the
 build fails if one of them depends on anything but another member or
 brenn-acoustics' stage protocol crate.
 

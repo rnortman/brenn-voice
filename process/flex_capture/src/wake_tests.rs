@@ -1,8 +1,9 @@
 //! The wake scoring behind a scripted live capture at 16 kHz: a phrase from
-//! a beam's angle is claimed on that beam live; a live run and its replay
-//! write the same wake and front-end lines, across a front-end loss and a
-//! capture break; and a scoring failure on the relay's thread fails the
-//! front end and leaves the capture and its record running.
+//! a beam's angle is claimed on that beam live, and its claims decided into
+//! one request and one grant; a live run and its replay write the same wake
+//! and front-end lines, the deciding's among them, across a front-end loss
+//! and a capture break; and a scoring failure on the relay's thread fails
+//! the front end and leaves the capture and its record running.
 //!
 //! The capture never waits for the consumer or for the recorder's writer,
 //! and a script runs faster than real time, so each run is paced by its
@@ -37,7 +38,7 @@ use openwakeword::{OwwModels, WAKE_READINESS_SAMPLES};
 use recorded_series::{of, parsed};
 use serde_json::Value;
 use wake_lines::WAKE_EVENTS;
-use wake_scoring_front_end::WakeArgs;
+use wake_scoring_front_end::{DecideArgs, MeaningArg, WakeArgs, WakeConfig};
 use wire_frames::wide::StreamEndReason;
 
 use crate::front::{Behind, Front};
@@ -85,6 +86,16 @@ fn wake_args() -> WakeArgs {
     }
 }
 
+/// An address to `assistant`, a saying of 6 400 frames, no floor, source 1.
+fn deciding_args() -> DecideArgs {
+    DecideArgs {
+        meaning: MeaningArg::Address("assistant".to_owned()),
+        saying_frames: 6_400,
+        level_floor_db: None,
+        source: 1,
+    }
+}
+
 /// The phrase from 60 degrees with the silence around it, in whole periods:
 /// interleaved frames of [`FRONT_ROLES`], the reference silent.
 fn phrase_wave() -> Vec<i16> {
@@ -108,13 +119,14 @@ struct Live {
 }
 
 /// `script` captured from `samples` at 16 kHz and recorded in `dir`, with
-/// the wake front end on `models` behind a queue of `queue_blocks`, paced
-/// by `pace`.
+/// the wake front end on `models`, deciding as `deciding` says when given,
+/// behind a queue of `queue_blocks`, paced by `pace`.
 fn live(
     dir: &Path,
     samples: &[i16],
     script: Vec<Turn>,
     models: OwwModels,
+    deciding: Option<DecideArgs>,
     queue_blocks: usize,
     pace: &Pace,
 ) -> Live {
@@ -127,7 +139,10 @@ fn live(
         &FRONT_ROLES,
         RATE,
         front_args(),
-        wake_args(),
+        WakeConfig {
+            scoring: wake_args(),
+            deciding,
+        },
         models,
         queue_blocks,
         lines_out.clone(),
@@ -146,8 +161,8 @@ fn live(
 }
 
 /// The recording at `path` replayed through the wake glue's `build` and
-/// `start` with the live run's flags: the front end's lines. The replay
-/// must reach the recording's end.
+/// `start` with the live run's flags, the deciding flags among them: the
+/// front end's lines. The replay must reach the recording's end.
 fn replayed(path: &Path) -> Vec<Value> {
     let selected = frame_log_file::select(&[path.to_owned()], None).unwrap();
     let walk = frame_log_file::walk_recording(&selected).unwrap();
@@ -157,7 +172,10 @@ fn replayed(path: &Path) -> Vec<Value> {
     let end = replay_with(walk, &mut own, |recorded| {
         wake_scoring_front_end::build(
             &front_args(),
-            &wake_args(),
+            &WakeConfig {
+                scoring: wake_args(),
+                deciding: Some(deciding_args()),
+            },
             oww_test_data::models(),
             recorded.captured,
             recorded.clock,
@@ -189,7 +207,8 @@ fn u(line: &Value, key: &str) -> u64 {
         .unwrap_or_else(|| panic!("{key} of {line}"))
 }
 
-/// The phrase captured whole, behind a queue longer than the script.
+/// The phrase captured whole, behind a queue longer than the script, its
+/// claims decided.
 fn phrase_run(dir: &Path) -> Live {
     let wave = phrase_wave();
     let n = periods_in(&wave);
@@ -197,7 +216,15 @@ fn phrase_run(dir: &Path) -> Live {
     let script: Vec<Turn> = periods_of(PERIOD, n)
         .chain([pace.handed(n as u64)])
         .collect();
-    let live = live(dir, &wave, script, oww_test_data::models(), n + 1, &pace);
+    let live = live(
+        dir,
+        &wave,
+        script,
+        oww_test_data::models(),
+        Some(deciding_args()),
+        n + 1,
+        &pace,
+    );
     assert_eq!(live.status, STOPPED, "{:?}", live.out);
     live
 }
@@ -217,8 +244,14 @@ fn a_phrase_from_a_beam_s_angle_is_claimed_live_on_that_beam() {
         .position(|e| *e == "front_end_started")
         .unwrap();
     assert_eq!(events[started + 1], "wake_scoring_started", "{events:?}");
+    assert_eq!(events[started + 2], "wake_deciding_started", "{events:?}");
     let periods = periods_in(&phrase_wave());
     assert_eq!(live.out[started]["queue_blocks"], periods + 1);
+
+    let claims = of(&live.front, "wake_claim").len();
+    assert_eq!(of(&live.front, "wake_request").len(), 1);
+    assert_eq!(of(&live.front, "wake_grant").len(), 1);
+    assert_eq!(of(&live.front, "wake_dropped").len(), claims - 1);
 
     let claims = of(&live.front, "wake_claim");
     let claim = claims
@@ -281,6 +314,7 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
     let dir = tempfile::tempdir().unwrap();
     let whole = phrase_run(dir.path());
     assert!(!of(&whole.front, "wake_claim").is_empty());
+    assert!(!of(&whole.front, "wake_grant").is_empty());
     assert_eq!(compared(&replayed(&whole.path)), compared(&whole.front));
 
     // The phrase, each block handed before the next is captured; then the
@@ -332,10 +366,12 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
         &samples,
         script,
         oww_test_data::models(),
+        Some(deciding_args()),
         QUEUED as usize,
         &pace,
     );
     assert_eq!(held_up.status, STOPPED, "{:?}", held_up.out);
+    assert!(!of(&held_up.front, "wake_grant").is_empty());
     let stopped = of(&held_up.out, "front_end_stopped");
     assert_eq!(stopped.len(), 1, "{:?}", held_up.out);
     assert_eq!(stopped[0]["end"], "stopped");
@@ -413,6 +449,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
         &wave,
         script,
         oww_test_data::models_with_a_broken_wake_head(),
+        None,
         BROKEN_PERIODS + 1,
         &pace,
     );

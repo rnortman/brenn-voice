@@ -1568,7 +1568,10 @@ mod tests {
             |recorded| {
                 wake_scoring_front_end::build(
                     &front,
-                    &wake,
+                    &wake_scoring_front_end::WakeConfig {
+                        scoring: wake.clone(),
+                        deciding: None,
+                    },
                     models,
                     recorded.captured,
                     recorded.clock,

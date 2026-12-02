@@ -228,6 +228,7 @@ fn replayed(live: &Live) -> Vec<Value> {
             recorded.captured,
             recorded.clock,
             recorded.spec,
+            None,
         )
         .map(|built| built.start(recorded.epoch, lines))
     });

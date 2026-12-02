@@ -1,5 +1,5 @@
 {
-  "checksum": "e5e7300ff1828e779b0bfe8a2ab7c6980d5299683b34bbf770f93e9e7283b407",
+  "checksum": "dfef10176a1c635bd4577485365c3b0961b4853ba0c96030f41612be5e3c21af",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -214,6 +214,39 @@
       ],
       "version": "1.5.1"
     },
+    "base64 0.23.1": {
+      "common_attrs": {
+        "crate_features": [
+          "alloc",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "base64",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "base64",
+      "package_url": "https://github.com/marshallpierce/rust-base64",
+      "repository": {
+        "Http": {
+          "sha256": "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5",
+          "url": "https://static.crates.io/crates/base64/0.23.1/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "base64",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.23.1"
+    },
     "bitflags 2.13.2": {
       "common_attrs": {
         "crate_features": {
@@ -326,6 +359,38 @@
         }
       ],
       "version": "1.5.0"
+    },
+    "bytes 1.12.2": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "bytes",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_ids": [
+        "MIT"
+      ],
+      "name": "bytes",
+      "package_url": "https://github.com/tokio-rs/bytes",
+      "repository": {
+        "Http": {
+          "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+          "url": "https://static.crates.io/crates/bytes/1.12.2/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "bytes",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "1.12.2"
     },
     "cc 1.12.0": {
       "common_attrs": {
@@ -630,6 +695,10 @@
           {
             "id": "thiserror 2.0.21",
             "target": "thiserror"
+          },
+          {
+            "id": "ureq 3.5.2",
+            "target": "ureq"
           }
         ],
         "edition": "2018"
@@ -1052,6 +1121,87 @@
         }
       ],
       "version": "3.5.1"
+    },
+    "http 1.6.0": {
+      "common_attrs": {
+        "crate_features": [
+          "std"
+        ],
+        "deps": [
+          {
+            "id": "bytes 1.12.2",
+            "target": "bytes"
+          },
+          {
+            "id": "itoa 1.0.19",
+            "target": "itoa"
+          }
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "http",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "http",
+      "package_url": "https://github.com/hyperium/http",
+      "repository": {
+        "Http": {
+          "sha256": "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05",
+          "url": "https://static.crates.io/crates/http/1.6.0/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "http",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "1.6.0"
+    },
+    "httparse 1.10.1": {
+      "build_script_attrs": {},
+      "common_attrs": {
+        "edition": "2018",
+        "extra_deps": [
+          ":build_script_build"
+        ]
+      },
+      "library_target_name": "httparse",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "httparse",
+      "package_url": "https://github.com/seanmonstar/httparse",
+      "repository": {
+        "Http": {
+          "sha256": "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87",
+          "url": "https://static.crates.io/crates/httparse/1.10.1/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "httparse",
+            "crate_root": "src/lib.rs"
+          }
+        },
+        {
+          "BuildScript": {
+            "crate_name": "build_script_build",
+            "crate_root": "build.rs"
+          }
+        }
+      ],
+      "version": "1.10.1"
     },
     "itoa 1.0.19": {
       "common_attrs": {
@@ -1602,6 +1752,40 @@
         }
       ],
       "version": "2.0.0-rc.12"
+    },
+    "percent-encoding 2.3.2": {
+      "common_attrs": {
+        "crate_features": [
+          "alloc",
+          "default",
+          "std"
+        ],
+        "edition": "2018"
+      },
+      "library_target_name": "percent_encoding",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "percent-encoding",
+      "package_url": "https://github.com/servo/rust-url/",
+      "repository": {
+        "Http": {
+          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+          "url": "https://static.crates.io/crates/percent-encoding/2.3.2/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "percent_encoding",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "2.3.2"
     },
     "pin-project-lite 0.2.18": {
       "common_attrs": {
@@ -2802,6 +2986,140 @@
       ],
       "version": "1.0.27"
     },
+    "ureq 3.5.2": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "base64 0.23.1",
+            "target": "base64"
+          },
+          {
+            "id": "log 0.4.35",
+            "target": "log"
+          },
+          {
+            "id": "percent-encoding 2.3.2",
+            "target": "percent_encoding"
+          },
+          {
+            "id": "ureq-proto 0.7.1",
+            "target": "ureq_proto"
+          },
+          {
+            "id": "utf8-zero 0.8.1",
+            "target": "utf8_zero"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "ureq",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "ureq",
+      "package_url": "https://github.com/algesten/ureq",
+      "repository": {
+        "Http": {
+          "sha256": "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d",
+          "url": "https://static.crates.io/crates/ureq/3.5.2/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "ureq",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "3.5.2"
+    },
+    "ureq-proto 0.7.1": {
+      "common_attrs": {
+        "crate_features": [
+          "client"
+        ],
+        "deps": [
+          {
+            "id": "base64 0.23.1",
+            "target": "base64"
+          },
+          {
+            "id": "http 1.6.0",
+            "target": "http"
+          },
+          {
+            "id": "httparse 1.10.1",
+            "target": "httparse"
+          },
+          {
+            "id": "log 0.4.35",
+            "target": "log"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "ureq_proto",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE.txt",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "ureq-proto",
+      "package_url": "https://github.com/algesten/ureq-proto",
+      "repository": {
+        "Http": {
+          "sha256": "622dce33c252115466d83f63e9744a18f12b4406aae51a01c15ad8fcf1185eb3",
+          "url": "https://static.crates.io/crates/ureq-proto/0.7.1/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "ureq_proto",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.7.1"
+    },
+    "utf8-zero 0.8.1": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "utf8_zero",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "utf8-zero",
+      "package_url": "https://github.com/algesten/utf8-zero",
+      "repository": {
+        "Http": {
+          "sha256": "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e",
+          "url": "https://static.crates.io/crates/utf8-zero/0.8.1/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "utf8_zero",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.8.1"
+    },
     "version_check 0.9.5": {
       "common_attrs": {
         "edition": "2015"
@@ -2954,7 +3272,8 @@
     "serde_json 1.0.154",
     "sha2 0.10.9",
     "tempfile 3.27.0",
-    "thiserror 2.0.21"
+    "thiserror 2.0.21",
+    "ureq 3.5.2"
   ],
   "direct_dev_deps": [],
   "workspace_members": {

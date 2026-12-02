@@ -1,0 +1,41 @@
+"""The request and the reply of an OpenAI-compatible
+`/v1/audio/transcriptions`, as speaches serves it, as bytes: the multipart
+body round an utterance's audio, the `verbose_json` reply read into a
+transcript with its confidence, and the failure for a refusal.
+
+A sans-I/O library: it builds and reads bytes its caller moves. It allocates,
+and is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "openai_transcription",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/transcript",
+        "@brenn_voice_crates//:hound",
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "openai_transcription_test",
+    size = "small",
+    crate = ":openai_transcription",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":openai_transcription",
+        ":openai_transcription_test",
+    ],
+)

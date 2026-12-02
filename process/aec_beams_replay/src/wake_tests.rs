@@ -3,12 +3,15 @@
 //! [`main_with`], on one recording: silence, the test phrase arriving as a
 //! plane wave from the first beam's angle, silence, then a front-end loss, a
 //! capture's loss of known length, a break, and a loss and a break with no
-//! audio between, signal between the rest.
+//! audio between, signal between the rest. With the transcribing flags too,
+//! on a recording of the test phrase and the test command, against a server
+//! the test binds on the loopback address.
 
 use std::ffi::OsString;
 use std::sync::OnceLock;
 
 use aec_beams_front_end::FLAGS;
+use loopback_http::{Behavior, Server};
 use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
 use serde_json::Value;
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
@@ -348,6 +351,125 @@ fn the_wake_and_listening_lines_of_a_recording_in_one_file_or_rolled_are_alike()
         assert_eq!(r.code, 0, "{}", r.err);
         assert_eq!(compared(&r), expected, "rolled before {rolls:?}");
     }
+}
+
+/// What the service answered for the committed command clip, as the
+/// transcription formats' tests quote it.
+const COMMAND_REPLY: &str = r#"{"task":"transcribe","language":"en","duration":1.088,"text":"What time is it?","words":null,"segments":[{"id":1,"seek":0,"start":0.0,"end":1.0,"text":" What time is it?","tokens":[50364,708,565,307,309,30,50414],"temperature":0.0,"avg_logprob":-0.3205566368997097,"compression_ratio":0.6666666666666666,"no_speech_prob":0.0150909423828125,"words":null}]}"#;
+
+/// Silence between the wake phrase's end and the command, and after the
+/// command: long enough for its utterance to be settled.
+const PAUSE: usize = 8_000;
+const AFTER_COMMAND: usize = 48_000;
+
+/// The wake phrase from [`BEFORE`], the command [`PAUSE`] frames after it,
+/// and [`AFTER_COMMAND`] of silence, as a plane wave from the first beam's
+/// angle, in one file.
+fn phrase_then_command() -> Files {
+    let phrase = oww_test_data::phrase_s16();
+    let command = oww_test_data::command_s16();
+    let before = BEFORE as usize;
+    let at = before + phrase.len() + PAUSE;
+    let frames = (at + command.len() + ACROSS as usize + AFTER_COMMAND).div_ceil(BLOCK as usize)
+        * BLOCK as usize;
+    let wave =
+        oww_test_data::across_two_mics(&[(before, phrase), (at, command)], ACROSS as usize, frames);
+    let mut c = Capture::new(&ROLES);
+    for block in wave.chunks(BLOCK as usize * ROLES.len()) {
+        c.given(block);
+    }
+    c.end()
+}
+
+/// The front end's values with a retention that holds the utterance of the
+/// phrase and the command until it is settled.
+fn front_for_transcribing() -> [&'static str; FLAGS.len() - 1] {
+    let mut front = FRONT;
+    let retain = FLAGS
+        .iter()
+        .position(|f| *f == "--retain-frames")
+        .expect("the front end takes --retain-frames");
+    front[retain] = "160000";
+    front
+}
+
+/// Replay `files` with the wake, deciding and listening flags and the
+/// transcribing flags naming `url`, the lines in a fresh file.
+fn replay_transcribing(files: &[(String, Vec<u8>)], url: &str) -> Ran {
+    let dir = written(files);
+    let path = dir.path();
+    let transcribing = ["--transcribe-url", url, "--transcribe-model", "small"];
+    let mut rest: Vec<&dyn AsRef<std::ffi::OsStr>> = Vec::new();
+    rest.extend(DECIDE.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
+    rest.extend(LISTEN.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
+    rest.extend(
+        transcribing
+            .iter()
+            .map(|w| w as &dyn AsRef<std::ffi::OsStr>),
+    );
+    rest.push(&path);
+    replay_given(&front_for_transcribing(), Some(&WAKE), &rest)
+}
+
+#[test]
+fn a_replay_with_the_transcribing_flags_transcribes_the_command_and_dispatches_it() {
+    let service = Server::start(Behavior::Ok(COMMAND_REPLY));
+    let url = service.url().to_owned();
+    let r = replay_transcribing(&phrase_then_command(), &url);
+    let requests = service.requests();
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.is_empty(), "{}", r.err);
+
+    let opening: Vec<&str> = r.out.iter().map(|l| l["event"].as_str().unwrap()).collect();
+    let listening = opening
+        .iter()
+        .position(|e| *e == "listening_started")
+        .expect("listening_started");
+    assert_eq!(opening[listening + 1], "transcribing_started");
+    let started = r.out_of("transcribing_started")[0];
+    assert_eq!(started["url"], url.as_str());
+    assert_eq!(started["model"], "small");
+    assert_eq!(started["rate_hz"], 16_000);
+
+    let lines = r.front();
+    let settled = of(lines, "utterance_settled");
+    assert_eq!(settled.len(), 1, "{lines:?}");
+    assert!(of(lines, "utterance_unread").is_empty(), "{lines:?}");
+    assert!(of(lines, "transcript_failed").is_empty(), "{lines:?}");
+    let transcripts = of(lines, "transcript");
+    assert_eq!(transcripts.len(), 1, "{lines:?}");
+    let transcript = transcripts[0];
+    assert_eq!(transcript["text"], "What time is it?");
+    assert_eq!(transcript["start_frame"], settled[0]["start_frame"]);
+    assert_eq!(transcript["end_frame"], settled[0]["end_frame"]);
+    assert_eq!(transcript["confidence"]["segments"], 1);
+    let gates = of(lines, "transcript_gate");
+    assert_eq!(gates.len(), 1, "{lines:?}");
+    assert_eq!(gates[0]["verdict"], "dispatch");
+    assert_eq!(gates[0]["provenance"], "wake");
+    let at = |event: &str| lines.iter().position(|l| l["event"] == event).unwrap();
+    assert!(at("utterance_settled") < at("transcript"));
+    assert!(at("transcript") < at("transcript_gate"));
+
+    assert_eq!(requests.len(), 1, "one request for the one utterance");
+    let request = &requests[0];
+    assert!(request.starts_with(b"POST /v1/audio/transcriptions "));
+    assert!(request.windows(4).any(|w| w == b"RIFF"));
+}
+
+#[test]
+fn an_https_transcribing_url_is_refused_before_anything_is_replayed() {
+    let r = replay_transcribing(&phrase_then_command(), "https://127.0.0.1:9");
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.out.is_empty());
+    assert!(r.front.is_none());
+    assert!(
+        r.err
+            .starts_with("aec_beams_replay: URL \"https://127.0.0.1:9\": https needs a TLS stack"),
+        "{}",
+        r.err
+    );
+    assert!(r.err.ends_with(&format!("{}\n", cli::usage())), "{}", r.err);
 }
 
 #[test]

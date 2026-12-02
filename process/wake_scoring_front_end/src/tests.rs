@@ -1,7 +1,9 @@
-//! The consumer's build, its refusals, the block bound, and its lines around
-//! a discontinuity.
+//! The consumer's build, its refusals, the block bound, its lines around a
+//! discontinuity, the listening, and the transcribing with a scripted
+//! transcriber.
 
 use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
 
 use aec_beams_front_end::FrontArgs;
 use aec_beams_front_end::replay::Replayed;
@@ -14,14 +16,15 @@ use openwakeword::{OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES
 use oww_test_data::{models, models_with_a_broken_wake_head};
 use recorded_series::Shared;
 use serde_json::Value;
+use transcript::{Audio, Confidence, Failure, FailureKind, Transcriber, Transcript};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
 use wake_scoring_pipeline::ScoringError;
 
-use crate::listen::Listening;
+use crate::listen::{Listening, Transcribe};
 use crate::{
-    Built, DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig, WakeError, WakeFrontEnd,
-    build, gain_factor,
+    Built, DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, Transcribing, WakeArgs, WakeConfig,
+    WakeError, WakeFrontEnd, build, gain_factor,
 };
 
 const ROLES: [ChannelRole; 3] = [
@@ -55,7 +58,7 @@ fn build_at(
         deciding: None,
         listening: None,
     };
-    build(front, &wake, models, CAPTURED, clock(hz), spec(hz))
+    build(front, &wake, models, CAPTURED, clock(hz), spec(hz), None)
 }
 
 /// [`build`] at 16 kHz with `deciding`.
@@ -75,6 +78,7 @@ fn build_deciding(
         CAPTURED,
         clock(16_000),
         spec(16_000),
+        None,
     )
 }
 
@@ -781,17 +785,29 @@ fn build_listening(
     deciding: Option<&DecideArgs>,
     listening: &ListenArgs,
 ) -> Result<Built, String> {
+    build_transcribing(front, deciding, Some(listening), None)
+}
+
+/// [`build`] at 16 kHz with `deciding`, `listening` and `transcribing`, any
+/// absent.
+fn build_transcribing(
+    front: &FrontArgs,
+    deciding: Option<&DecideArgs>,
+    listening: Option<&ListenArgs>,
+    transcribing: Option<Transcribing>,
+) -> Result<Built, String> {
     build(
         front,
         &WakeConfig {
             scoring: wake(),
             deciding: deciding.cloned(),
-            listening: Some(listening.clone()),
+            listening: listening.cloned(),
         },
         models(),
         CAPTURED,
         clock(16_000),
         spec(16_000),
+        transcribing,
     )
 }
 
@@ -1204,28 +1220,17 @@ const READ_FROM: u64 = LISTEN_WAKE_END
 fn granted_listening(gain_db: f64, retain_frames: usize, lines: &mut Lines<Shared>) -> Listening {
     let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
     let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
-    let mut listen = Listening::new(model, rule, gain_factor(gain_db), retain_frames, EPOCH);
+    let mut listen = Listening::new(
+        model,
+        rule,
+        gain_factor(gain_db),
+        retain_frames,
+        EPOCH,
+        None,
+    );
     let first: [&[f32]; 1] = [&[0.0]];
     listen.shown(&Planar::new(BEAMS, 0, &first).unwrap());
-    listen.granted(
-        lines,
-        Message {
-            stream: BEAMS,
-            span: Span::new(LISTEN_WAKE_END - 1_280, LISTEN_WAKE_END).unwrap(),
-            body: WakeRequest {
-                claim: WakeClaim {
-                    word: "hey_jarvis",
-                    channel: 1,
-                    score: 0.9,
-                    level: 1e-3,
-                    direction: Direction::FixedBeam { angle: 0.0 },
-                    wake_end: LISTEN_WAKE_END,
-                },
-                meaning: Meaning::Address { route: "assistant" },
-                claims: 1,
-            },
-        },
-    );
+    listen.granted(lines, request_ending(LISTEN_WAKE_END));
     listen
 }
 
@@ -1373,4 +1378,675 @@ fn without_the_listening_nothing_is_listened_to() {
             .iter()
             .any(|l| wake_lines::LISTEN_EVENTS.contains(&l["event"].as_str().unwrap()))
     );
+}
+
+/// What a [`Scripted`] transcriber was handed: per call, the frames and the
+/// rate.
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<Vec<(usize, u32)>>>);
+
+impl Calls {
+    fn taken(&self) -> Vec<(usize, u32)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A transcriber that records each call and gives the one answer it holds.
+struct Scripted {
+    calls: Calls,
+    answer: Result<Transcript, Failure>,
+}
+
+impl Transcriber for Scripted {
+    fn transcribe(&mut self, audio: Audio<'_>) -> Result<Transcript, Failure> {
+        self.calls
+            .0
+            .lock()
+            .unwrap()
+            .push((audio.frames().len(), audio.rate_hz()));
+        self.answer.clone()
+    }
+}
+
+/// The command's text with a confidence inside the ported bound.
+fn heard_well() -> Result<Transcript, Failure> {
+    Ok(Transcript {
+        text: " What time is it?".to_owned(),
+        confidence: Confidence::new(-0.3, 0.05, 1.1, 1),
+    })
+}
+
+/// The transcribing of `answer`, recording its calls on `calls`.
+fn transcribing(answer: Result<Transcript, Failure>, calls: &Calls) -> Transcribing {
+    Transcribing {
+        args: TranscribeArgs {
+            url: "http://127.0.0.1:9".to_owned(),
+            model: "scripted".to_owned(),
+        },
+        transcriber: Box::new(Scripted {
+            calls: calls.clone(),
+            answer,
+        }),
+    }
+}
+
+/// A discontinuity handed before a block.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// A loss of known length, of this many frames.
+    Loss(u64),
+    /// A break of the capture's clock.
+    Break,
+}
+
+/// How a transcribing run is handed its wave.
+struct Run {
+    retain_frames: usize,
+    block: usize,
+    /// A discontinuity handed before the block at this frame of the wave.
+    cut: Option<(usize, Cut)>,
+    /// The frame of the wave at which handing stops, after any cut there.
+    end_at: Option<usize>,
+}
+
+impl Run {
+    fn whole(block: usize) -> Self {
+        Self {
+            retain_frames: LISTEN_RETAIN,
+            block,
+            cut: None,
+            end_at: None,
+        }
+    }
+}
+
+/// `wave` handed as `run` says to the consumer listening by
+/// `listening(128_000)` behind [`deciding`] and transcribing with `answer`,
+/// then finished: every line it wrote, and the transcriber's calls.
+fn transcribed_lines(
+    wave: &[i16],
+    run: &Run,
+    answer: Result<Transcript, Failure>,
+) -> (Vec<Value>, Vec<(usize, u32)>) {
+    let front = FrontArgs {
+        array_spacing_frames: 4.0,
+        ..front(run.retain_frames)
+    };
+    let calls = Calls::default();
+    let out = Shared::default();
+    let mut consumer = build_transcribing(
+        &front,
+        Some(&deciding(None)),
+        Some(&listening(128_000)),
+        Some(transcribing(answer, &calls)),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+    .start(EPOCH, Lines::new("test", out.clone()));
+    let mut skipped = 0;
+    for (k, samples) in wave.chunks(run.block * ROLES.len()).enumerate() {
+        let at = k * run.block;
+        if let Some((cut_at, cut)) = run.cut
+            && cut_at == at
+        {
+            let frames = match cut {
+                Cut::Loss(frames) => Some(frames),
+                Cut::Break => None,
+            };
+            consumer
+                .handed(Handed::Gap(Gap {
+                    at_frame: at as u64 + skipped,
+                    frames,
+                    cause: LossCause::Overrun,
+                }))
+                .unwrap_or_else(|e| panic!("{e}"));
+            skipped += frames.unwrap_or(0);
+        }
+        if run.end_at == Some(at) {
+            break;
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        consumer
+            .handed(block(at as u64 + skipped, &bytes))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    consumer.finish();
+    (out.lines(), calls.taken())
+}
+
+/// The events of `lines`, in order.
+fn events(lines: &[Value]) -> Vec<&str> {
+    lines.iter().map(|l| l["event"].as_str().unwrap()).collect()
+}
+
+/// The address of a line: stream, epoch and span.
+fn address_of(line: &Value) -> [Value; 4] {
+    ["stream_key", "epoch_id", "start_frame", "end_frame"].map(|k| line[k].clone())
+}
+
+/// The frames of a line's span.
+fn span_of(line: &Value) -> u64 {
+    line["end_frame"].as_u64().unwrap() - line["start_frame"].as_u64().unwrap()
+}
+
+#[test]
+fn one_settled_utterance_is_one_call_and_its_lines_follow_the_closing() {
+    let (wave, _) = phrase_then(true);
+    let (lines, calls) = transcribed_lines(&wave, &Run::whole(PHRASE_BLOCK), heard_well());
+    let of = |event| recorded_series::of(&lines, event);
+    let settled = of("utterance_settled");
+    assert_eq!(settled.len(), 1, "{lines:?}");
+    let settled = settled[0];
+    assert_eq!(calls, [(span_of(settled) as usize, 16_000)]);
+
+    let events = events(&lines);
+    let at = events
+        .iter()
+        .position(|e| *e == "utterance_settled")
+        .unwrap();
+    assert_eq!(
+        events[at..at + 4],
+        [
+            "utterance_settled",
+            "listen_closed",
+            "transcript",
+            "transcript_gate"
+        ]
+    );
+    let (transcript, gate) = (&lines[at + 2], &lines[at + 3]);
+    assert_eq!(address_of(transcript), address_of(settled));
+    assert_eq!(address_of(gate), address_of(settled));
+    assert_eq!(transcript["text"], " What time is it?");
+    assert_eq!(transcript["channel"], of("utterance")[0]["channel"]);
+    assert_eq!(transcript["clipped_samples"], 0);
+    assert_eq!(transcript["confidence"]["segments"], 1);
+    assert_eq!(gate["verdict"], "dispatch");
+    assert_eq!(gate["provenance"], "wake");
+    for event in ["transcript_failed", "utterance_unread"] {
+        assert!(of(event).is_empty(), "{event}");
+    }
+}
+
+#[test]
+fn each_answer_is_its_line_and_the_gate_s_verdict() {
+    let (wave, _) = phrase_then(true);
+    for (answer, line, reason) in [
+        (
+            Err(Failure {
+                kind: FailureKind::Unreachable,
+                detail: "connection refused".to_owned(),
+            }),
+            "transcript_failed",
+            "failed",
+        ),
+        (
+            Ok(Transcript {
+                text: "  ".to_owned(),
+                confidence: None,
+            }),
+            "transcript",
+            "empty",
+        ),
+        (
+            Ok(Transcript {
+                text: "Thank you.".to_owned(),
+                confidence: Confidence::new(-0.9, 0.6, 1.0, 1),
+            }),
+            "transcript",
+            "low_confidence",
+        ),
+    ] {
+        let (lines, calls) = transcribed_lines(&wave, &Run::whole(PHRASE_BLOCK), answer);
+        assert_eq!(calls.len(), 1, "{reason}");
+        let heard: Vec<&Value> = lines
+            .iter()
+            .filter(|l| ["transcript", "transcript_failed"].contains(&l["event"].as_str().unwrap()))
+            .collect();
+        assert_eq!(heard.len(), 1, "{reason}: {lines:?}");
+        assert_eq!(heard[0]["event"], line, "{reason}");
+        let gate = recorded_series::of(&lines, "transcript_gate");
+        assert_eq!(gate.len(), 1, "{reason}");
+        assert_eq!(gate[0]["verdict"], "decline", "{reason}");
+        assert_eq!(gate[0]["reason"], reason);
+        match reason {
+            "failed" => {
+                assert_eq!(heard[0]["kind"], "unreachable");
+                assert_eq!(heard[0]["detail"], "connection refused");
+                assert_eq!(gate[0]["failure"], "unreachable");
+            }
+            "low_confidence" => {
+                assert_eq!(gate[0]["no_speech_prob"], 0.6f32);
+                assert_eq!(gate[0]["avg_logprob"], -0.9f32);
+            }
+            _ => assert_eq!(heard[0]["confidence"], Value::Null),
+        }
+    }
+}
+
+/// The wake phrase, then the command, [`PAUSE`], the command again and
+/// [`AFTER_LAST`] of silence, from the first beam's angle.
+fn command_twice() -> Vec<i16> {
+    let phrase = oww_test_data::phrase_s16();
+    let clip = oww_test_data::command_s16();
+    let first = BEFORE + phrase.len() + PAUSE;
+    let second = first + clip.len() + PAUSE;
+    oww_test_data::across_two_mics(
+        &[(BEFORE, phrase), (first, clip), (second, clip)],
+        ACROSS,
+        second + clip.len() + AFTER_LAST,
+    )
+}
+
+#[test]
+fn a_pause_inside_the_command_is_one_call_for_the_longer_utterance() {
+    let (lines, calls) =
+        transcribed_lines(&command_twice(), &Run::whole(PHRASE_BLOCK), heard_well());
+    let of = |event| recorded_series::of(&lines, event);
+    assert!(!of("utterance_withdrawn").is_empty(), "{lines:?}");
+    let settled = of("utterance_settled");
+    assert_eq!(settled.len(), 1, "{lines:?}");
+    let longest = of("utterance").into_iter().map(span_of).max().unwrap();
+    assert_eq!(span_of(settled[0]), longest);
+    assert_eq!(calls, [(longest as usize, 16_000)]);
+    assert_eq!(address_of(of("transcript")[0]), address_of(settled[0]));
+}
+
+#[test]
+fn an_utterance_the_retention_does_not_hold_is_unread_and_the_run_goes_on() {
+    let front = FrontArgs {
+        array_spacing_frames: 4.0,
+        ..front(LISTEN_RETAIN)
+    };
+    let retain = build_listening(&front, Some(&deciding(None)), &listening(128_000))
+        .unwrap()
+        .least_retain_frames(PHRASE_BLOCK as u64) as usize;
+    let run = Run {
+        retain_frames: retain,
+        ..Run::whole(PHRASE_BLOCK)
+    };
+    let (lines, calls) = transcribed_lines(&command_twice(), &run, heard_well());
+    let of = |event| recorded_series::of(&lines, event);
+    let settled = of("utterance_settled");
+    assert_eq!(settled.len(), 1, "{lines:?}");
+    let unread = of("utterance_unread");
+    assert_eq!(unread.len(), 1, "{lines:?}");
+    assert_eq!(address_of(unread[0]), address_of(settled[0]));
+    assert!(calls.is_empty());
+    for event in ["transcript", "transcript_failed", "transcript_gate"] {
+        assert!(of(event).is_empty(), "{event}");
+    }
+    // Every block was taken, and the front end finished after them.
+    assert_eq!(events(&lines).last(), Some(&"front_end_depth"));
+}
+
+/// The first block at least 8 000 frames after the command's audible end on
+/// the later microphone: past the speech scorer's release, so its utterance
+/// is said, and well before capture's continuation runs out.
+fn after_the_utterance_is_said(command_at: usize) -> usize {
+    let quiet = command_at + ACROSS + oww_test_data::COMMAND_AUDIBLE_END;
+    (quiet + 8_000).div_ceil(PHRASE_BLOCK) * PHRASE_BLOCK
+}
+
+/// The lines of a run cut by `cut` after the command's utterance is said
+/// and before it settles, ending there when `last`, and the transcriber's
+/// calls.
+fn cut_after_the_utterance(cut: Cut, last: bool) -> (Vec<Value>, Vec<(usize, u32)>) {
+    let (wave, command_at) = phrase_then(true);
+    let at = after_the_utterance_is_said(command_at);
+    let run = Run {
+        cut: Some((at, cut)),
+        end_at: last.then_some(at),
+        ..Run::whole(PHRASE_BLOCK)
+    };
+    let (lines, calls) = transcribed_lines(&wave, &run, heard_well());
+    let events = events(&lines);
+    let discontinuity = events
+        .iter()
+        .position(|e| *e == "front_end_discontinuity")
+        .unwrap();
+    assert!(events[..discontinuity].contains(&"utterance"), "{lines:?}");
+    assert!(
+        !events[..discontinuity].contains(&"utterance_settled"),
+        "{lines:?}"
+    );
+    (lines, calls)
+}
+
+/// From the first `utterance_settled` on, the listening's and the
+/// transcribing's events of `lines`.
+fn from_the_settling(lines: &[Value]) -> Vec<&str> {
+    events(lines)
+        .into_iter()
+        .skip_while(|e| *e != "utterance_settled")
+        .filter(|e| {
+            wake_lines::LISTEN_EVENTS.contains(e) || wake_lines::TRANSCRIPT_EVENTS.contains(e)
+        })
+        .collect()
+}
+
+#[test]
+fn a_loss_while_an_utterance_is_said_settles_it_unread() {
+    for last in [false, true] {
+        let (lines, calls) = cut_after_the_utterance(Cut::Loss(320), last);
+        assert_eq!(
+            from_the_settling(&lines),
+            ["utterance_settled", "listen_closed", "utterance_unread"],
+            "last {last}"
+        );
+        assert_eq!(
+            recorded_series::of(&lines, "listen_closed")[0]["reason"],
+            "discontinuity"
+        );
+        assert!(calls.is_empty(), "last {last}");
+    }
+}
+
+#[test]
+fn a_break_while_an_utterance_is_said_settles_it_and_it_is_transcribed() {
+    for last in [false, true] {
+        let (lines, calls) = cut_after_the_utterance(Cut::Break, last);
+        assert_eq!(
+            from_the_settling(&lines),
+            [
+                "utterance_settled",
+                "listen_closed",
+                "transcript",
+                "transcript_gate"
+            ],
+            "last {last}"
+        );
+        assert_eq!(
+            recorded_series::of(&lines, "listen_closed")[0]["reason"],
+            "discontinuity"
+        );
+        let settled = recorded_series::of(&lines, "utterance_settled")[0];
+        assert_eq!(calls, [(span_of(settled) as usize, 16_000)], "last {last}");
+        if last {
+            // At the finish, before the front end's closing lines.
+            let events = events(&lines);
+            let gate = events.iter().position(|e| *e == "transcript_gate").unwrap();
+            let closing = &events[gate + 1..];
+            assert!(
+                !closing.is_empty()
+                    && closing
+                        .iter()
+                        .all(|e| ["front_end_depth", "front_end_time"].contains(e)),
+                "{closing:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_run_that_ends_with_an_utterance_said_and_not_settled_transcribes_nothing() {
+    let (wave, command_at) = phrase_then(true);
+    let run = Run {
+        end_at: Some(after_the_utterance_is_said(command_at)),
+        ..Run::whole(PHRASE_BLOCK)
+    };
+    let (lines, calls) = transcribed_lines(&wave, &run, heard_well());
+    let of = |event| recorded_series::of(&lines, event);
+    assert!(!of("utterance").is_empty(), "{lines:?}");
+    assert!(of("utterance_settled").is_empty(), "{lines:?}");
+    assert!(calls.is_empty());
+    assert!(
+        !lines
+            .iter()
+            .any(|l| wake_lines::TRANSCRIPT_EVENTS.contains(&l["event"].as_str().unwrap()))
+    );
+}
+
+#[test]
+fn the_transcribing_lines_do_not_depend_on_the_block_length() {
+    let wave = command_twice();
+    let transcribed = |block| -> Vec<Value> {
+        transcribed_lines(&wave, &Run::whole(block), heard_well())
+            .0
+            .into_iter()
+            .filter(|l| wake_lines::TRANSCRIPT_EVENTS.contains(&l["event"].as_str().unwrap()))
+            .map(|mut l| {
+                l.as_object_mut().unwrap().remove("ts_ms");
+                l
+            })
+            .collect()
+    };
+    let short = transcribed(PHRASE_BLOCK);
+    assert_eq!(short.len(), 2, "{short:?}");
+    assert_eq!(short, transcribed(1_300));
+}
+
+#[test]
+fn with_the_transcribing_the_opening_lines_end_with_transcribing_started() {
+    let consumer = build_transcribing(
+        &front(160_000),
+        Some(&deciding(None)),
+        Some(&listening(16_000)),
+        Some(transcribing(heard_well(), &Calls::default())),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+    .start(EPOCH, Lines::new("test", Shared::default()));
+    let out = Shared::default();
+    consumer.started(&mut Lines::new("test", out.clone()));
+    let opening = out.lines();
+    assert_eq!(
+        events(&opening),
+        [
+            "front_end_started",
+            "wake_scoring_started",
+            "wake_deciding_started",
+            "listening_started",
+            "transcribing_started"
+        ]
+    );
+    let mut started = opening[4].clone();
+    started.as_object_mut().unwrap().remove("ts_ms");
+    assert_eq!(
+        started,
+        serde_json::json!({
+            "event": "transcribing_started",
+            "url": "http://127.0.0.1:9",
+            "model": "scripted",
+            "rate_hz": 16_000,
+            "no_speech_max": 0.2,
+            "avg_logprob_min": null,
+        })
+    );
+}
+
+#[test]
+fn the_transcribing_without_the_listening_is_refused() {
+    let refused = build_transcribing(
+        &front(160_000),
+        Some(&deciding(None)),
+        None,
+        Some(transcribing(heard_well(), &Calls::default())),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        refused,
+        "the transcribing flags are given without the listening flags"
+    );
+}
+
+#[test]
+fn without_the_transcribing_no_transcribing_line_is_written() {
+    let (wave, _) = phrase_then(true);
+    let lines = listen_lines(&listening(128_000), &wave, PHRASE_BLOCK, None);
+    assert!(!recorded_series::of(&lines, "utterance_settled").is_empty());
+    assert!(!lines.iter().any(|l| {
+        let event = l["event"].as_str().unwrap();
+        wake_lines::TRANSCRIPT_EVENTS.contains(&event) || event == "transcribing_started"
+    }));
+}
+
+/// A request granted on beam 1 whose wake ends at `wake_end`.
+fn request_ending(wake_end: u64) -> Message<WakeRequest<'static>> {
+    Message {
+        stream: BEAMS,
+        span: Span::new(wake_end - 1_280, wake_end).unwrap(),
+        body: WakeRequest {
+            claim: WakeClaim {
+                word: "hey_jarvis",
+                channel: 1,
+                score: 0.9,
+                level: 1e-3,
+                direction: Direction::FixedBeam { angle: 0.0 },
+                wake_end,
+            },
+            meaning: Meaning::Address { route: "assistant" },
+            claims: 1,
+        },
+    }
+}
+
+#[test]
+fn an_utterance_a_second_grant_settles_is_transcribed_at_the_next_read() {
+    let calls = Calls::default();
+    let out = Shared::default();
+    let mut lines = Lines::new("test", out.clone());
+    let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
+    let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
+    let mut listen = Listening::new(
+        model,
+        rule,
+        1.0,
+        200_000,
+        EPOCH,
+        Some(Transcribe::new(
+            Box::new(Scripted {
+                calls: calls.clone(),
+                answer: heard_well(),
+            }),
+            16_000,
+            transcript_gate::Rule::new(transcript_gate::Figures::PORTED).unwrap(),
+        )),
+    );
+    // The command on beam 1 from 2 000 frames after the wake's end, read
+    // first to 8 000 frames past its audible end, and then 4 000 more.
+    let command_at = LISTEN_WAKE_END as usize + 2_000;
+    let said_by = command_at + oww_test_data::COMMAND_AUDIBLE_END + 8_000;
+    let mut beam = vec![0.0f32; said_by + 4_000];
+    for (b, s) in beam[command_at..]
+        .iter_mut()
+        .zip(oww_test_data::command_s16())
+    {
+        *b = f32::from(*s) / 32_768.0;
+    }
+    let quiet = vec![0.0f32; beam.len()];
+    let first: [&[f32]; 1] = [&[0.0]];
+    listen.shown(&Planar::new(BEAMS, 0, &first).unwrap());
+    listen.granted(&mut lines, request_ending(LISTEN_WAKE_END));
+    let said: [&[f32]; 2] = [&quiet[..said_by], &beam[..said_by]];
+    listen
+        .read(&Planar::new(BEAMS, 0, &said).unwrap(), &mut lines)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        recorded_series::of(&out.lines(), "utterance").len(),
+        1,
+        "{:?}",
+        out.lines()
+    );
+    listen.granted(&mut lines, request_ending(said_by as u64));
+    assert!(calls.taken().is_empty());
+    let all: [&[f32]; 2] = [&quiet, &beam];
+    listen
+        .read(&Planar::new(BEAMS, 0, &all).unwrap(), &mut lines)
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let lines = out.lines();
+    let settled = recorded_series::of(&lines, "utterance_settled");
+    assert_eq!(settled.len(), 1, "{lines:?}");
+    assert_eq!(calls.taken(), [(span_of(settled[0]) as usize, 16_000)]);
+    assert_eq!(
+        from_the_settling(&lines)[..5],
+        [
+            "utterance_settled",
+            "listen_closed",
+            "listen_opened",
+            "transcript",
+            "transcript_gate"
+        ],
+        "{lines:?}"
+    );
+    assert_eq!(
+        recorded_series::of(&lines, "listen_closed")[0]["reason"],
+        "superseded"
+    );
+}
+
+#[test]
+fn an_utterance_whose_window_starts_before_a_break_is_unread() {
+    // The command on beam 1 from 12 000 frames after the wake's end, past
+    // the preroll, so the speech scorer hears no run at or before the wake's
+    // end and the utterance starts at the window's `from`; a break, where
+    // given, lies between `from` and the wake's end.
+    let from = LISTEN_WAKE_END - utterance_capture::Figures::PORTED.wake_back_frames;
+    let break_at = LISTEN_WAKE_END - 10_000;
+    assert!(from < break_at);
+    let command_at = LISTEN_WAKE_END as usize + 12_000;
+    let mut beam = vec![0.0f32; command_at + oww_test_data::command_s16().len() + AFTER_LAST];
+    for (b, s) in beam[command_at..]
+        .iter_mut()
+        .zip(oww_test_data::command_s16())
+    {
+        *b = f32::from(*s) / 32_768.0;
+    }
+    let quiet = vec![0.0f32; beam.len()];
+    for broken in [false, true] {
+        let calls = Calls::default();
+        let out = Shared::default();
+        let mut lines = Lines::new("test", out.clone());
+        let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
+        let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
+        let mut listen = Listening::new(
+            model,
+            rule,
+            1.0,
+            200_000,
+            EPOCH,
+            Some(Transcribe::new(
+                Box::new(Scripted {
+                    calls: calls.clone(),
+                    answer: heard_well(),
+                }),
+                16_000,
+                transcript_gate::Rule::new(transcript_gate::Figures::PORTED).unwrap(),
+            )),
+        );
+        let first: [&[f32]; 1] = [&[0.0]];
+        listen.shown(&Planar::new(BEAMS, 0, &first).unwrap());
+        if broken {
+            listen.discontinuity(&mut lines, break_at);
+        }
+        listen.granted(&mut lines, request_ending(LISTEN_WAKE_END));
+        let all: [&[f32]; 2] = [&quiet, &beam];
+        listen
+            .read(&Planar::new(BEAMS, 0, &all).unwrap(), &mut lines)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let lines = out.lines();
+        let settled = recorded_series::of(&lines, "utterance_settled");
+        assert_eq!(settled.len(), 1, "broken {broken}: {lines:?}");
+        assert_eq!(settled[0]["start_frame"], from, "broken {broken}");
+        if broken {
+            assert_eq!(
+                from_the_settling(&lines),
+                ["utterance_settled", "listen_closed", "utterance_unread"]
+            );
+            let unread = recorded_series::of(&lines, "utterance_unread");
+            assert_eq!(address_of(unread[0]), address_of(settled[0]));
+            assert!(calls.taken().is_empty());
+        } else {
+            assert_eq!(
+                from_the_settling(&lines),
+                [
+                    "utterance_settled",
+                    "listen_closed",
+                    "transcript",
+                    "transcript_gate"
+                ]
+            );
+            assert_eq!(calls.taken(), [(span_of(settled[0]) as usize, 16_000)]);
+        }
+    }
 }

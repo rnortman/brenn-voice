@@ -1,11 +1,12 @@
-//! What follows a wake, as event lines: the scoring, the deciding and the
-//! listening.
+//! What follows a wake, as event lines: the scoring, the deciding, the
+//! listening and the transcribing.
 //!
 //! Functions over the caller's [`Lines`], in the envelope of [`event_lines`].
 //! Which writer each line goes to is the caller's: each function takes the
 //! `Lines` it is given. Each takes a body of this library's own plain types,
 //! a [`WakeClaim`], what `wake_policy` and `wake_arbiter` say, a
-//! [`SpeechProbability`] or what `utterance_capture` says, under its address.
+//! [`SpeechProbability`], what `utterance_capture` says, a [`Transcript`] or
+//! a [`Failure`], or the transcript gate's [`Decision`], under its address.
 //!
 //! - `wake_scoring_started`: the scoring's configuration, once.
 //! - `wake_score`: one chunk of one channel, its score or `null` for a
@@ -41,6 +42,17 @@
 //! - `utterance_withdrawn`, `utterance_settled`: an utterance already said
 //!   is withdrawn, or will not be.
 //! - `listen_closed`: a window closed, and why.
+//! - `transcribing_started`: the transcribing's service, model and rate, and
+//!   the transcript gate's figures, once.
+//! - `utterance_unread`: a settled utterance whose audio was no longer held
+//!   whole where it was to be read, or would have been read across a break,
+//!   so it was not transcribed.
+//! - `transcript`: what a transcriber heard in a settled utterance: its
+//!   text, and its confidence or `null`.
+//! - `transcript_failed`: a transcriber gave no transcript of a settled
+//!   utterance: the kind of failure and its detail.
+//! - `transcript_gate`: the transcript gate's decision on an utterance: its
+//!   provenance, and dispatch or decline with the reason.
 //!
 //! **What a comparison may use.** Of the nine per-frame and per-saying
 //! events ([`WAKE_EVENTS`]), two runs that cut the same frames into calls
@@ -60,6 +72,26 @@
 //! superseded window had heard by then depends on the cut. Two runs with
 //! the same cuts agree on every line in order.
 //!
+//! Of the four events of the transcribing ([`TRANSCRIPT_EVENTS`]): a
+//! transcript is an outside input, so two runs agree on them only as far as
+//! the source answered alike. With a source that answers alike, two runs
+//! that cut the same frames into calls differently agree on the lines in
+//! order among themselves, except for an utterance whose span starts within
+//! one call's frames of the start of what the ring holds when it is read:
+//! where the ring's start lies then depends on the cut, so such an
+//! utterance may be read under one cut and `utterance_unread` under
+//! another. Each of these lines follows the `utterance_settled` line of its
+//! utterance and the `listen_closed` line of that utterance's window; after
+//! a superseding grant it follows the new window's `listen_opened` too.
+//!
+//! **At the end of a run.** When the consumer that writes these lines
+//! finished, every `utterance_settled` is followed by exactly one of
+//! `transcript`, `transcript_failed` and `utterance_unread`, and each of the
+//! first two by one `transcript_gate`. When the consumer failed, the record
+//! ends where it failed and a settled utterance may be left without one. An
+//! `utterance` line that no `utterance_settled` follows is an utterance the
+//! run ended before settling, of which nothing more is said.
+//!
 //! **Clocks.** Every line about frames carries the full address: the stream
 //! key, the epoch (`epoch_id`, 16 hex digits) and the span, as `start_frame`
 //! and `end_frame`, in frames of that stream's clock in that epoch. The
@@ -77,8 +109,11 @@
 //! the same epoch, which the listening's caller holds.
 //! `listening_started`'s timing and every length of its rule are frames of
 //! the stream listened on's clock. A probability and a route are on no
-//! clock. An `f32` is printed in its shortest form that reads back to the
-//! same value.
+//! clock. A transcribing line's address is its utterance's, as `utterance`
+//! states it; `transcribing_started`'s `rate_hz` is the rate of the frames a
+//! transcriber is handed. A text, a confidence, a failure, a provenance, a
+//! verdict and the gate's figures are on no clock. An `f32` is printed in
+//! its shortest form that reads back to the same value.
 
 use std::io::Write;
 
@@ -86,6 +121,8 @@ use brenn_stage::{Address, Addressed, ClockId, EpochId, Message, StreamKey, Timi
 use event_lines::{AddressLine, Lines};
 use serde::Serialize;
 use speech_probability::SpeechProbability;
+use transcript::{Failure, Transcript};
+use transcript_gate::{Decision, Provenance, Verdict};
 use utterance_capture::{Closing, End, Figures, Opening, Said};
 use wake_arbiter::{Refusal, Ruling, SourceId};
 use wake_claim::{Direction, WakeClaim};
@@ -118,6 +155,16 @@ pub const LISTEN_EVENTS: [&str; 9] = [
     "utterance_withdrawn",
     "utterance_settled",
     "listen_closed",
+];
+
+/// The events the transcribing writes for each settled utterance: a
+/// comparison of two runs' transcribing lines reads these, each without its
+/// `ts_ms`.
+pub const TRANSCRIPT_EVENTS: [&str; 4] = [
+    "utterance_unread",
+    "transcript",
+    "transcript_failed",
+    "transcript_gate",
 ];
 
 /// A word scored and its threshold, as `wake_scoring_started` states it.
@@ -916,11 +963,226 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
     }
 }
 
+/// The transcribing's configuration, as `transcribing_started` states it.
+///
+/// `rate_hz` is the rate of the frames each transcriber call is handed, the
+/// nominal rate of the stream listened on's clock. The gate's figures are on
+/// no clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transcribing<'a> {
+    pub url: &'a str,
+    pub model: &'a str,
+    pub rate_hz: u32,
+    pub gate: transcript_gate::Figures,
+}
+
+/// What a transcriber made of a settled utterance's channel, as `transcript`
+/// or `transcript_failed` states it: the channel read, the samples the gain
+/// saturated in converting it, and the transcript or the failure.
+#[derive(Clone, Copy, Debug)]
+pub struct Heard<'a> {
+    pub channel: usize,
+    pub clipped_samples: u64,
+    pub heard: Result<&'a Transcript, &'a Failure>,
+}
+
+/// A settled utterance not transcribed because its audio was no longer held
+/// whole, or would have been read across a break, as `utterance_unread`
+/// states it: the envelope's span is the utterance's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unread;
+
+#[derive(Serialize)]
+struct GateFiguresLine {
+    no_speech_max: f32,
+    avg_logprob_min: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct TranscribingLine<'a> {
+    url: &'a str,
+    model: &'a str,
+    rate_hz: u32,
+    #[serde(flatten)]
+    gate: GateFiguresLine,
+}
+
+#[derive(Serialize)]
+struct ConfidenceLine {
+    avg_logprob: f32,
+    no_speech_prob: f32,
+    compression_ratio: f32,
+    segments: u32,
+}
+
+#[derive(Serialize)]
+struct TranscriptLine<'a> {
+    #[serde(flatten)]
+    at: AddressLine,
+    channel: usize,
+    clipped_samples: u64,
+    text: &'a str,
+    confidence: Option<ConfidenceLine>,
+}
+
+#[derive(Serialize)]
+struct FailedLine<'a> {
+    #[serde(flatten)]
+    at: AddressLine,
+    channel: usize,
+    clipped_samples: u64,
+    kind: &'static str,
+    detail: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProvenanceName {
+    Wake,
+    Listen,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum VerdictName {
+    Dispatch,
+    Decline,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeclineName {
+    Failed,
+    Empty,
+    LowConfidence,
+}
+
+#[derive(Serialize)]
+struct GateLine {
+    #[serde(flatten)]
+    at: AddressLine,
+    provenance: ProvenanceName,
+    verdict: VerdictName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<DeclineName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_speech_prob: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avg_logprob: Option<f32>,
+}
+
+/// `transcribing_started`: the service and model transcribed with, the rate
+/// of the frames handed to it, and the transcript gate's figures,
+/// `avg_logprob_min` `null` when there is none.
+pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>) {
+    lines.emit(
+        "transcribing_started",
+        &TranscribingLine {
+            url: t.url,
+            model: t.model,
+            rate_hz: t.rate_hz,
+            gate: GateFiguresLine {
+                no_speech_max: t.gate.no_speech_max,
+                avg_logprob_min: t.gate.avg_logprob_min,
+            },
+        },
+    );
+}
+
+/// `utterance_unread`: a settled utterance not transcribed, under its
+/// address.
+pub fn utterance_unread<W: Write>(lines: &mut Lines<W>, unread: &Addressed<Unread>) {
+    lines.emit("utterance_unread", &AddressLine::of(&unread.address));
+}
+
+/// `transcript` or `transcript_failed`: what a transcriber made of a settled
+/// utterance, under the utterance's address. The text and the detail are as
+/// given, untrimmed.
+pub fn transcribed<W: Write>(lines: &mut Lines<W>, heard: &Addressed<Heard<'_>>) {
+    let at = AddressLine::of(&heard.address);
+    let Heard {
+        channel,
+        clipped_samples,
+        heard,
+    } = heard.body;
+    match heard {
+        Ok(transcript) => lines.emit(
+            "transcript",
+            &TranscriptLine {
+                at,
+                channel,
+                clipped_samples,
+                text: &transcript.text,
+                confidence: transcript.confidence.map(|c| ConfidenceLine {
+                    avg_logprob: c.avg_logprob(),
+                    no_speech_prob: c.no_speech_prob(),
+                    compression_ratio: c.compression_ratio(),
+                    segments: c.segments(),
+                }),
+            },
+        ),
+        Err(failure) => lines.emit(
+            "transcript_failed",
+            &FailedLine {
+                at,
+                channel,
+                clipped_samples,
+                kind: failure.kind.name(),
+                detail: &failure.detail,
+            },
+        ),
+    }
+}
+
+/// `transcript_gate`: the transcript gate's decision, under the address of
+/// the utterance it decided on. A decline states its reason: `failed` with
+/// the failure's kind, `empty`, or `low_confidence` with both figures.
+pub fn transcript_gate<W: Write>(lines: &mut Lines<W>, decision: &Addressed<Decision>) {
+    let Decision {
+        provenance,
+        verdict,
+    } = decision.body;
+    let mut line = GateLine {
+        at: AddressLine::of(&decision.address),
+        provenance: match provenance {
+            Provenance::Wake => ProvenanceName::Wake,
+            Provenance::Listen => ProvenanceName::Listen,
+        },
+        verdict: VerdictName::Dispatch,
+        reason: None,
+        failure: None,
+        no_speech_prob: None,
+        avg_logprob: None,
+    };
+    if let Verdict::Decline(reason) = verdict {
+        line.verdict = VerdictName::Decline;
+        line.reason = Some(match reason {
+            transcript_gate::Reason::Failed(kind) => {
+                line.failure = Some(kind.name());
+                DeclineName::Failed
+            }
+            transcript_gate::Reason::Empty => DeclineName::Empty,
+            transcript_gate::Reason::LowConfidence {
+                no_speech_prob,
+                avg_logprob,
+            } => {
+                line.no_speech_prob = Some(no_speech_prob);
+                line.avg_logprob = Some(avg_logprob);
+                DeclineName::LowConfidence
+            }
+        });
+    }
+    lines.emit("transcript_gate", &line);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use brenn_stage::{Address, Span};
     use serde_json::{Value, json};
+    use transcript::{Confidence, FailureKind};
     use wake_arbiter::Sourced;
     use wake_policy::WordPolicy;
 
@@ -1632,6 +1894,217 @@ mod tests {
             })
             .collect();
         assert_eq!(events, LISTEN_EVENTS);
+    }
+
+    #[test]
+    fn transcribing_started_states_the_service_the_rate_and_the_gate_s_figures() {
+        for (figures, max, floor) in [
+            (transcript_gate::Figures::PORTED, json!(0.2), json!(null)),
+            (
+                transcript_gate::Figures {
+                    no_speech_max: 0.5,
+                    avg_logprob_min: Some(-1.25),
+                },
+                json!(0.5),
+                json!(-1.25),
+            ),
+        ] {
+            let t = Transcribing {
+                url: "http://127.0.0.1:8000",
+                model: "some-model",
+                rate_hz: 16_000,
+                gate: figures,
+            };
+            assert_eq!(
+                one(|l| transcribing_started(l, &t)),
+                json!({
+                    "event": "transcribing_started",
+                    "url": "http://127.0.0.1:8000",
+                    "model": "some-model",
+                    "rate_hz": 16_000,
+                    "no_speech_max": max,
+                    "avg_logprob_min": floor,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_unread_utterance_is_its_address_alone() {
+        assert_eq!(
+            one(|l| utterance_unread(l, &at(30_000, 60_000, Unread))),
+            address("utterance_unread", 30_000, 60_000, json!({}))
+        );
+    }
+
+    #[test]
+    fn a_transcript_states_its_text_and_its_confidence_or_null() {
+        let confidence = Confidence::new(-0.9375, 0.125, 1.5, 3).unwrap();
+        for (confidence, printed) in [
+            (
+                Some(confidence),
+                json!({
+                    "avg_logprob": -0.9375,
+                    "no_speech_prob": 0.125,
+                    "compression_ratio": 1.5,
+                    "segments": 3,
+                }),
+            ),
+            (None, json!(null)),
+        ] {
+            let transcript = Transcript {
+                text: " Turn on the \"lights\".\n".to_owned(),
+                confidence,
+            };
+            let heard = Heard {
+                channel: 2,
+                clipped_samples: 7,
+                heard: Ok(&transcript),
+            };
+            assert_eq!(
+                one(|l| transcribed(l, &at(30_000, 60_000, heard))),
+                address(
+                    "transcript",
+                    30_000,
+                    60_000,
+                    json!({
+                        "channel": 2,
+                        "clipped_samples": 7,
+                        "text": " Turn on the \"lights\".\n",
+                        "confidence": printed,
+                    })
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_transcription_states_its_kind_and_detail() {
+        for (kind, name) in [
+            (FailureKind::Unreachable, "unreachable"),
+            (FailureKind::TimedOut, "timed_out"),
+            (FailureKind::Refused, "refused"),
+            (FailureKind::Unreadable, "unreadable"),
+        ] {
+            let failure = Failure {
+                kind,
+                detail: "status 404: {\"detail\":\"no\nmodel\"}".to_owned(),
+            };
+            let heard = Heard {
+                channel: 0,
+                clipped_samples: 0,
+                heard: Err(&failure),
+            };
+            assert_eq!(
+                one(|l| transcribed(l, &at(30_000, 60_000, heard))),
+                address(
+                    "transcript_failed",
+                    30_000,
+                    60_000,
+                    json!({
+                        "channel": 0,
+                        "clipped_samples": 0,
+                        "kind": name,
+                        "detail": "status 404: {\"detail\":\"no\nmodel\"}",
+                    })
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_gate_decision_states_its_provenance_verdict_and_reason() {
+        let low = transcript_gate::Reason::LowConfidence {
+            no_speech_prob: 0.375,
+            avg_logprob: -1.5,
+        };
+        let mut cases = vec![
+            (Verdict::Dispatch, json!({ "verdict": "dispatch" })),
+            (
+                Verdict::Decline(transcript_gate::Reason::Empty),
+                json!({ "verdict": "decline", "reason": "empty" }),
+            ),
+            (
+                Verdict::Decline(low),
+                json!({
+                    "verdict": "decline",
+                    "reason": "low_confidence",
+                    "no_speech_prob": 0.375,
+                    "avg_logprob": -1.5,
+                }),
+            ),
+        ];
+        for (kind, name) in [
+            (FailureKind::Unreachable, "unreachable"),
+            (FailureKind::TimedOut, "timed_out"),
+            (FailureKind::Refused, "refused"),
+            (FailureKind::Unreadable, "unreadable"),
+        ] {
+            cases.push((
+                Verdict::Decline(transcript_gate::Reason::Failed(kind)),
+                json!({ "verdict": "decline", "reason": "failed", "failure": name }),
+            ));
+        }
+        for (provenance, name) in [(Provenance::Wake, "wake"), (Provenance::Listen, "listen")] {
+            for (verdict, fields) in &cases {
+                let decision = Decision {
+                    provenance,
+                    verdict: *verdict,
+                };
+                let mut more = fields.clone();
+                more["provenance"] = json!(name);
+                assert_eq!(
+                    one(|l| transcript_gate(l, &at(30_000, 60_000, decision))),
+                    address("transcript_gate", 30_000, 60_000, more)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_transcript_events_are_the_per_utterance_lines_written() {
+        let mut lines = Lines::new("test", Vec::new());
+        transcribing_started(
+            &mut lines,
+            &Transcribing {
+                url: "http://127.0.0.1:1",
+                model: "m",
+                rate_hz: 16_000,
+                gate: transcript_gate::Figures::PORTED,
+            },
+        );
+        utterance_unread(&mut lines, &at(0, 1, Unread));
+        let transcript = Transcript {
+            text: "hi".to_owned(),
+            confidence: None,
+        };
+        let failure = Failure {
+            kind: FailureKind::Refused,
+            detail: "no".to_owned(),
+        };
+        for heard in [Ok(&transcript), Err(&failure)] {
+            let body = Heard {
+                channel: 0,
+                clipped_samples: 0,
+                heard,
+            };
+            transcribed(&mut lines, &at(0, 1, body));
+        }
+        let decision = Decision {
+            provenance: Provenance::Wake,
+            verdict: Verdict::Dispatch,
+        };
+        transcript_gate(&mut lines, &at(0, 1, decision));
+        let out = String::from_utf8(lines.into_inner()).unwrap();
+        let events: Vec<String> = out
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                v["event"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(events[0], "transcribing_started");
+        assert_eq!(events[1..], TRANSCRIPT_EVENTS);
     }
 
     #[test]

@@ -710,7 +710,11 @@ impl Pipeline {
         Ok(())
     }
 
-    fn rings(&self) -> Rings<'_> {
+    /// The four rings together, as a [`Tap`] is shown them: each as its own
+    /// accessor states it, frames of its stream's clock in the stated epoch.
+    /// What they hold is what was held after the last thing handed; after a
+    /// loss of known length they hold nothing before the index after it.
+    pub fn rings(&self) -> Rings<'_> {
         Rings {
             captured_mics: &self.captured_mics,
             captured_reference: &self.captured_reference,

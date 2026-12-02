@@ -49,7 +49,8 @@ pub fn build(
     let Some((wake, models)) = wake else {
         return aec_beams_front_end::build(front, captured, clock, args.spec()).map(Built::Front);
     };
-    let built = wake_scoring_front_end::build(front, wake, models, captured, clock, args.spec())?;
+    let built =
+        wake_scoring_front_end::build(front, wake, models, captured, clock, args.spec(), None)?;
     let longest = built.longest_block();
     let period = u64::from(
         alsa_pcm::period_frames(args.rate_hz)

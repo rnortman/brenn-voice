@@ -5,8 +5,10 @@ and the consumer that runs the front end with
 //process/wake_scoring_pipeline's scoring over its rings, decides the
 beams' claims with //sansio/wake_policy, rules on its requests with
 //sansio/wake_arbiter, listens after each granted address with
-//sansio/utterance_capture and //sansio/silero_vad, and writes their lines
-among the front end's.
+//sansio/utterance_capture and //sansio/silero_vad, with a transcriber
+of //sansio/transcript's seam reads each settled utterance back and has
+//sansio/transcript_gate decide on it, and writes their lines among the
+front end's. The two transcribing flags and their usage text are here too.
 
 Glue, as a library: it names libraries under io/ for the lines and the
 relay's consumer seam, and none that opens a device or a file; the lines'
@@ -40,6 +42,8 @@ rust_library(
         "//sansio/openwakeword",
         "//sansio/silero_vad",
         "//sansio/speech_probability",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
         "//sansio/utterance_capture",
         "//sansio/wake_arbiter",
         "//sansio/wake_claim",

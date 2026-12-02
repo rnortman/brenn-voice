@@ -1577,6 +1577,7 @@ mod tests {
                     recorded.captured,
                     recorded.clock,
                     recorded.spec,
+                    None,
                 )
                 .map(|built| built.start(recorded.epoch, front_lines))
             },

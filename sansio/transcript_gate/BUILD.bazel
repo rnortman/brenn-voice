@@ -1,0 +1,42 @@
+"""The transcript gate: whether a transcribed utterance becomes a turn. It
+owns the rule (empty text, the source's confidence) and classifies what
+opened the utterance's window, and says dispatch or decline with the reason,
+stamped with the utterance's address.
+
+A sans-I/O library with no state that allocates nothing. It is not in the
+constrained tier: it names the transcript type, whose text is an owned
+string.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "transcript_gate",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/transcript",
+        "//sansio/utterance_capture",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "transcript_gate_test",
+    size = "small",
+    crate = ":transcript_gate",
+    deps = ["//sansio/wake_claim"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":transcript_gate",
+        ":transcript_gate_test",
+    ],
+)

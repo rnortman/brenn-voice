@@ -93,6 +93,22 @@ Thirty-two libraries and four processes:
   a wake word said alone and waits for the command after it, and says when a
   window closed with nothing heard. The rule is data; its state is plain data
   and it allocates nothing. Nothing in a process calls it yet.
+- `//sansio/transcript`, a sans-I/O library: the transcriber's seam. It
+  takes the audio of one request, frames of one channel at a stated rate,
+  and a source answers with a transcript and the confidence the source
+  gives, or with one of four failures (unreachable, timed out, refused,
+  unreadable). It names no transport, no stream key and no turn.
+- `//sansio/openai_transcription`, a sans-I/O library: the request and
+  the reply of an OpenAI-compatible `/v1/audio/transcriptions`, as speaches
+  serves it, as bytes. It builds the multipart body round the audio as a
+  WAV, reads a `verbose_json` reply into a transcript with a confidence
+  summed up over the reply's segments, and turns a refusal into a failure.
+- `//sansio/transcript_gate`, a sans-I/O library: whether a transcribed
+  utterance becomes a turn. A failure, text that trims to nothing and a
+  confidence past the rule's bounds are declined, with the reason; anything
+  else is dispatched. The decision carries what opened the utterance's
+  window, a wake or a listen request, and the utterance's address. It holds
+  no state and allocates nothing. Nothing in a process calls it yet.
 - `//sansio/wake_arbiter`, a sans-I/O library: which source answers a wake.
   It takes wake requests, each from one source and under its full address,
   and says a grant or a refusal carrying the request whole. The arbiter for
@@ -171,9 +187,13 @@ Thirty-two libraries and four processes:
   and an arbiter said: their configuration (`wake_deciding_started`), each
   request (`wake_request`), each claim not acted on with its reason
   (`wake_dropped`), each grant (`wake_grant`) and each refusal
-  (`wake_refusal`). Every line about frames carries stream, epoch and span,
-  taken from the message's envelope. It states which of its lines two runs
-  that cut the same frames differently agree on.
+  (`wake_refusal`); and what the transcribing said: its configuration
+  (`transcribing_started`), a settled utterance the ring no longer held
+  (`utterance_unread`), each transcript with its confidence (`transcript`)
+  or failure with its kind (`transcript_failed`), and the transcript gate's
+  decision (`transcript_gate`). Every line about frames carries stream,
+  epoch and span, taken from the message's envelope. It states which of its
+  lines two runs that cut the same frames differently agree on.
 - `//io/pcm_lines`, an I/O library: the grant of a stream of either
   direction, as `capture_started` and `playback_started` both carry it.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
@@ -197,6 +217,11 @@ Thirty-two libraries and four processes:
   taken, and the consumer is handed a loss of exactly its frames in its place;
   a consumer that fails or never returns ends the relay and is reported, and
   the capture goes on.
+- `//io/http_transcriber`, an I/O library: a transcriber over plain HTTP. It
+  posts an utterance's audio to an OpenAI-compatible
+  `/v1/audio/transcriptions`, as speaches serves it, and reads the reply,
+  within a budget to connect and a budget in all. It links no TLS stack, so
+  it takes `http` URLs only, and uses no proxy.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
@@ -316,8 +341,19 @@ Thirty-two libraries and four processes:
   and `wake_refusal` go among the wake lines. With the three listening
   flags too, all or none and only with the deciding flags, it listens after
   each granted address as `flex_capture` does, `listening_started` follows
-  `wake_deciding_started`, and the listening's lines go among the rest. The
-  front end's lines are the
+  `wake_deciding_started`, and the listening's lines go among the rest. With
+  the two transcribing flags too, `--transcribe-url` (an `http` URL) and
+  `--transcribe-model`, all or none and only with the listening flags, each
+  settled utterance is read back from the beams' ring and sent to the
+  speech-to-text service they name through `//io/http_transcriber`, and
+  ends in a transcript and the transcript gate's verdict:
+  `transcribing_started` follows `listening_started`, and `utterance_unread`,
+  `transcript`, `transcript_failed` and `transcript_gate` go among the rest.
+  Such a replay waits on the service and is as repeatable as it is; it
+  needs a `--retain-frames` of the longest utterance to be read plus about
+  21 000 frames, and an utterance the ring does not hold is
+  `utterance_unread`. `flex_capture` does not take the transcribing flags.
+  The front end's lines are the
   same with the wake flags and without. A scoring replay needs `--retain-frames` at least the stages'
   lags plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest
   block handed, since a claim's level is read from the beams' ring over the
@@ -400,7 +436,15 @@ Thirty-two libraries and four processes:
   a scoring failure does. With the wake flags, `--retain-frames` must be at least
   the stages' lags plus WAKE_HEARD_SAMPLES (31840) plus the frames of the
   longest block handed; a retention that takes no block is refused when it
-  is built, and a block too long for the retention when it is handed.
+  is built, and a block too long for the retention when it is handed. The
+  two transcribing flags, `--transcribe-url` and `--transcribe-model`, given
+  all or none and only with the listening flags, have their parse and usage
+  text here; given a `//sansio/transcript` transcriber its caller built,
+  the consumer transcribes each settled utterance's beam, at the listening's
+  gain, once, passes the transcript or the failure through
+  `//sansio/transcript_gate`, and writes both, a settled utterance still
+  waiting at the consumer's finish included. A call of the consumer then
+  blocks for as long as the transcriber takes.
 
 `//process/flex_capture` runs the front end, and the wake scoring behind
 it, when given their flags, and `//process/aec_beams_replay` runs them over

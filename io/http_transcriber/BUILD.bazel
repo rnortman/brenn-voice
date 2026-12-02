@@ -1,0 +1,49 @@
+"""A transcriber over plain HTTP: an utterance's audio posted to an
+OpenAI-compatible `/v1/audio/transcriptions`, as speaches serves it, and the
+reply read back, within a budget to connect and a budget in all.
+
+An I/O library: it opens a socket to the address it is given, when a
+transcription is asked for. It links no TLS stack and uses no proxy.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "http_transcriber",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/openai_transcription",
+        "//sansio/transcript",
+        "@brenn_voice_crates//:getrandom",
+        "@brenn_voice_crates//:ureq",
+    ],
+)
+
+# Each test speaks to a server it binds on the loopback address. The proxy
+# named here is a closed port: a client that took its proxy from the
+# environment would fail the tests that reach a server.
+rust_test(
+    name = "http_transcriber_test",
+    size = "small",
+    crate = ":http_transcriber",
+    env = {
+        "ALL_PROXY": "http://127.0.0.1:9",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "http_proxy": "http://127.0.0.1:9",
+    },
+    deps = ["//tools/loopback_http"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":http_transcriber",
+        ":http_transcriber_test",
+    ],
+)

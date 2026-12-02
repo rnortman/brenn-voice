@@ -1,0 +1,31 @@
+"""A server on the loopback address for tests of an HTTP client: it reads
+each request, answers it as told, and gives back what it read.
+
+Test-only: a test of a client speaks to a server it binds on the loopback
+address, and takes this one in place of a server of its own.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "loopback_http",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "loopback_http_test",
+    size = "small",
+    crate = ":loopback_http",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":loopback_http",
+        ":loopback_http_test",
+    ],
+)

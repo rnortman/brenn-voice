@@ -9,7 +9,8 @@ use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, Planar, Spa
 use event_lines::Lines;
 use silero_vad::{SILERO_TIMING, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
-use utterance_capture::{Capture, Heard, Rule, Said};
+use transcript::{Audio, Transcriber};
+use utterance_capture::{Capture, Heard, Rule, Said, Utterance};
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::channel_to_s16;
 
@@ -30,7 +31,8 @@ struct Reading {
     fresh: bool,
 }
 
-/// What follows from what the capture says: its lines, and where to read.
+/// What follows from what the capture says: its lines, where to read, and
+/// with a transcriber, the utterances it is to read.
 ///
 /// **Clocks.** `floor` is a frame index of the beams' stream's clock in
 /// `epoch`, the consumer's one epoch: the first frame the beams' ring held,
@@ -39,14 +41,41 @@ struct Follow {
     epoch: EpochId,
     floor: Option<u64>,
     reading: Option<Reading>,
+    /// The transcribing; `None` transcribes nothing.
+    transcribe: Option<Transcribe>,
 }
 
 impl Follow {
     /// One thing the capture said, as its line. An opening sets where to
     /// read: its span's start less the speech scorer's context, saturating,
-    /// raised to the floor. A closing stops the reading.
+    /// raised to the floor. A closing stops the reading. With a transcriber,
+    /// an utterance is kept with the floor, its window's, a withdrawal drops
+    /// it, and a settling queues it.
     fn said<F: Write>(&mut self, lines: &mut Lines<F>, said: Said) {
         wake_lines::listened(lines, self.epoch, &said);
+        if let Some(transcribe) = &mut self.transcribe {
+            match said {
+                Said::Utterance(utterance) => {
+                    let floor = self
+                        .floor
+                        .expect("an utterance is heard in a window, which opens after a showing");
+                    transcribe.said = Some(Kept { utterance, floor });
+                }
+                Said::Withdrawn(_) => transcribe.said = None,
+                Said::Settled(settled) => {
+                    let kept = transcribe
+                        .said
+                        .take()
+                        .expect("capture settles only an utterance it said");
+                    assert_eq!(
+                        (kept.utterance.stream, kept.utterance.span),
+                        (settled.stream, settled.span)
+                    );
+                    transcribe.settled.push(kept);
+                }
+                _ => {}
+            }
+        }
         match said {
             Said::Opened(opened) => {
                 let floor = self
@@ -68,14 +97,69 @@ impl Follow {
     }
 }
 
+/// An utterance capture said, with the floor when it was said.
+///
+/// **Clocks.** The envelope is the beams' stream and a span of its clock in
+/// the consumer's one epoch, as capture said it. `floor` is an index of that
+/// clock in that epoch: the end of the last discontinuity before the
+/// utterance's window opened, or the first frame the ring held. A
+/// discontinuity closes a window, so no frame from `floor` to the window's
+/// end is missing, and the window's speech was scored from `floor` at the
+/// earliest; a frame before it may lie on the far side of a break.
+struct Kept {
+    utterance: Message<Utterance>,
+    floor: u64,
+}
+
+/// The transcribing behind the listening: the transcriber, the rate of the
+/// frames it is handed, the transcript gate's rule, the buffer its frames
+/// are converted into, and the utterances capture said: the one said last
+/// and neither withdrawn nor settled, and those settled and not yet read.
+///
+/// **Clocks.** `rate_hz` is the nominal rate of the beams' stream's clock.
+/// Each utterance is as [`Kept`] has it.
+pub(crate) struct Transcribe {
+    transcriber: Box<dyn Transcriber + Send>,
+    rate_hz: u32,
+    rule: transcript_gate::Rule,
+    samples: Vec<i16>,
+    said: Option<Kept>,
+    settled: Vec<Kept>,
+}
+
+impl Transcribe {
+    /// Transcribing with `transcriber`, handed frames at `rate_hz`, the
+    /// nominal rate of the beams' stream's clock, and deciding by `rule`;
+    /// nothing said yet.
+    pub(crate) fn new(
+        transcriber: Box<dyn Transcriber + Send>,
+        rate_hz: u32,
+        rule: transcript_gate::Rule,
+    ) -> Self {
+        Self {
+            transcriber,
+            rate_hz,
+            rule,
+            samples: Vec::new(),
+            said: None,
+            settled: Vec::new(),
+        }
+    }
+}
+
 /// The listening: the speech model and scorer, utterance capture and its
-/// rule, and where to read.
+/// rule, where to read, and with a transcriber, the transcribing of each
+/// settled utterance.
 ///
 /// It reads the beams' ring alone, and the window's stream is the granted
 /// claim's own: on the captured stream's clock, in the consumer's one epoch,
 /// which is the one assumption of capture's about clocks that it holds. A
 /// read is of frames none of which was lost: a discontinuity closes the
-/// window and raises the floor past it.
+/// window and raises the floor past it. A settled utterance is read from the
+/// beams' ring only when the ring holds its whole span and the span starts
+/// at or after its window's floor, which is then of frames none of which
+/// was lost and none across a break: a loss restarts the ring past it, and
+/// a window opened after a break may start before it.
 pub(crate) struct Listening {
     model: SileroModel,
     vad: SileroVad,
@@ -89,13 +173,15 @@ pub(crate) struct Listening {
 
 impl Listening {
     /// Listening by `rule` at `gain` with `model`, in `epoch`, over a beams'
-    /// ring of `retain_frames`.
+    /// ring of `retain_frames`, transcribing each settled utterance with
+    /// `transcribe` when it is given.
     pub(crate) fn new(
         model: SileroModel,
         rule: Rule,
         gain: f64,
         retain_frames: usize,
         epoch: EpochId,
+        transcribe: Option<Transcribe>,
     ) -> Self {
         Self {
             model,
@@ -109,8 +195,90 @@ impl Listening {
                 epoch,
                 floor: None,
                 reading: None,
+                transcribe,
             },
         }
+    }
+
+    /// With a transcriber, each utterance settled and not yet read, in the
+    /// order settled, against `beams` as it stands: one the ring no longer
+    /// holds whole, or that starts before its window's floor, is written
+    /// `utterance_unread`; else its channel over its span is converted at
+    /// the gain and handed to the transcriber, what it made of it is
+    /// written, and the transcript gate's decision after it.
+    /// A sample that is not finite fails before the transcriber is called,
+    /// and the utterances after it are dropped unread with the consumer.
+    ///
+    /// **Clocks.** Each utterance's span is of the beams' stream's clock in
+    /// the consumer's one epoch, the ring's, and is compared with what the
+    /// ring holds and with its window's floor: from the floor on, no frame
+    /// is missing and none lies across a break, so the frames handed are
+    /// consecutive, with none missing, at the clock's nominal rate.
+    pub(crate) fn transcribe_settled<F: Write>(
+        &mut self,
+        beams: &(impl FrameSource<f32> + ?Sized),
+        lines: &mut Lines<F>,
+    ) -> Result<(), WakeError> {
+        let epoch = self.follow.epoch;
+        let Some(transcribe) = &mut self.follow.transcribe else {
+            return Ok(());
+        };
+        let held = beams.held();
+        for Kept { utterance, floor } in std::mem::take(&mut transcribe.settled) {
+            assert_eq!(
+                utterance.stream,
+                beams.stream(),
+                "an utterance is heard on the beams' stream"
+            );
+            let span = utterance.span;
+            let address = Address {
+                stream: utterance.stream,
+                epoch,
+                span,
+            };
+            if span.start() < held.start().max(floor) || span.end() > held.end() {
+                wake_lines::utterance_unread(
+                    lines,
+                    &Addressed {
+                        address,
+                        body: wake_lines::Unread,
+                    },
+                );
+                continue;
+            }
+            let channel = utterance.body.channel;
+            let converted =
+                channel_to_s16(beams, channel, span, self.gain, &mut transcribe.samples);
+            let clipped_samples = match converted {
+                Ok(saturated) => saturated,
+                Err(ConvertError::NonFinite { at }) => {
+                    return Err(WakeError::ListenNonFinite {
+                        channel,
+                        frame: span.start() + at as u64,
+                    });
+                }
+                Err(e) => unreachable!("a gain taken when built: {e}"),
+            };
+            let audio = Audio::new(&transcribe.samples, transcribe.rate_hz)
+                .expect("an utterance's span is not empty and the rate is not zero");
+            // TODO(transcriber-request-in-flight): nothing is written when a
+            // request starts, only when it has ended.
+            let heard = transcribe.transcriber.transcribe(audio);
+            wake_lines::transcribed(
+                lines,
+                &Addressed {
+                    address,
+                    body: wake_lines::Heard {
+                        channel,
+                        clipped_samples,
+                        heard: heard.as_ref(),
+                    },
+                },
+            );
+            let decision = transcript_gate::decide(&transcribe.rule, &utterance, heard.as_ref());
+            wake_lines::transcript_gate(lines, &decision.addressed(epoch));
+        }
+        Ok(())
     }
 
     /// The beams' ring shown: the first showing sets the floor to the first
@@ -144,11 +312,26 @@ impl Listening {
     }
 
     /// The beams' ring shown, after the deciding has been told its bound:
-    /// while a window is open, its channel from the next frame to read to
-    /// the ring's end is converted at the gain, scored, and each probability
-    /// written and handed to capture in order. After capture says the
-    /// window closed, the probabilities of the call are dropped unwritten.
+    /// with a transcriber, the utterances settled since the last showing are
+    /// transcribed ([`Listening::transcribe_settled`]); then, while a window
+    /// is open, its channel from the next frame to read to the ring's end is
+    /// converted at the gain, scored, and each probability written and
+    /// handed to capture in order, after capture says the window closed the
+    /// probabilities of the call dropped unwritten; then the utterances that
+    /// settled are transcribed.
     pub(crate) fn read<F: Write>(
+        &mut self,
+        beams: &(impl FrameSource<f32> + ?Sized),
+        lines: &mut Lines<F>,
+    ) -> Result<(), WakeError> {
+        self.transcribe_settled(beams, lines)?;
+        self.listen(beams, lines)?;
+        self.transcribe_settled(beams, lines)
+    }
+
+    /// An open window's beam read from the next frame to read to the ring's
+    /// end, as [`Listening::read`] has it.
+    fn listen<F: Write>(
         &mut self,
         beams: &(impl FrameSource<f32> + ?Sized),
         lines: &mut Lines<F>,

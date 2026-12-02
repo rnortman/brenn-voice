@@ -9,7 +9,10 @@ end's. With the deciding flags as well, it decides the beams' claims into
 wake requests and rules on each with the arbiter for its one source, their
 lines among the rest. With the listening flags too, it listens on the
 granted beam after each granted address and writes what utterance capture
-says, its lines among the rest.
+says, its lines among the rest. With the transcribing flags too, it sends
+each settled utterance to the speech-to-text service they name through
+//io/http_transcriber and writes the transcript, or the failure, and the
+transcript gate's decision, its lines among the rest.
 
 A process: it wires //io/frame_log_file's selection and walk of a recording
 to //process/aec_beams_front_end's replay, and to
@@ -47,8 +50,10 @@ rust_binary(
         "//io/event_lines",
         "//io/frame_log_file",
         "//io/front_end_lines",
+        "//io/http_transcriber",
         "//process/aec_beams_front_end",
         "//process/wake_scoring_front_end",
+        "//sansio/openai_transcription",
         "//sansio/openwakeword",
     ],
 )
@@ -61,6 +66,7 @@ onnxruntime_rust_test(
         "//io/wake_lines",
         "//sansio/frame_log",
         "//sansio/wire_frames",
+        "//tools/loopback_http",
         "//tools/oww_test_data",
         "//tools/recorded_series",
         "@brenn_voice_crates//:serde_json",

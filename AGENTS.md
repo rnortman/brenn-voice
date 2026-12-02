@@ -153,6 +153,9 @@ runs `cargo`.
   declared `alsa_rust_test(..., rule = onnxruntime_rust_test)`: the ALSA macro
   adds its library and configuration and hands the call to the ONNX Runtime
   macro, which adds the C++ runtime.
+- Services: a test that needs a service is not a test this gate runs. A test
+  of a client speaks to a server the test binds on the loopback address, and
+  names no other host.
 - ONNX Runtime: the shared library of the pinned Maven Central jar,
   `com.microsoft.onnxruntime:onnxruntime`, fetched by checksum by
   `//third_party/onnxruntime:jar.bzl`. Every library that depends on

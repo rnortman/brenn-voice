@@ -1,0 +1,31 @@
+"""The transcriber's seam: the audio of one request, the transcript a
+speech-to-text source answers with and the confidence it gives, the four ways
+a source fails, and the `Transcriber` trait a source implements.
+
+A sans-I/O library with no dependency. It names no transport, no stream key
+and no turn; a source over a network is a library of its own under `io/`.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "transcript",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "transcript_test",
+    size = "small",
+    crate = ":transcript",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":transcript",
+        ":transcript_test",
+    ],
+)

@@ -1,7 +1,8 @@
 //! The command line: the front end's ten flags, all required; the four wake
 //! flags, all or none; the four deciding flags, all or none and only with
 //! the wake flags; the three listening flags, all or none and only with the
-//! deciding flags; `--run` optional; each at most once and in any order;
+//! deciding flags; the two transcribing flags, all or none and only with the
+//! listening flags; `--run` optional; each at most once and in any order;
 //! and the recording's paths, one directory or one or more files. A word
 //! that starts with `--` is a flag; every other word not taken as a flag's
 //! value is a path.
@@ -11,25 +12,33 @@ use std::path::PathBuf;
 
 use aec_beams_front_end::{FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse_decimal};
 use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
-use wake_scoring_front_end::{DECIDE_FLAGS, LISTEN_FLAGS, WakeConfig};
+use wake_scoring_front_end::{
+    DECIDE_FLAGS, LISTEN_FLAGS, TRANSCRIBE_FLAGS, TranscribeArgs, WakeConfig,
+};
 
 /// The usage text: the front end's flags, the wake flags, the deciding
-/// flags, the listening flags, then the recording's.
+/// flags, the listening flags, the transcribing flags, then the recording's.
 pub fn usage() -> String {
     format!(
-        "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{}] [{}] [{RUN_FLAG} <N>] <dir | log...>\n\
+        "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{}] [{}] [{}] [{RUN_FLAG} <N>] \
+         <dir | log...>\n\
          Every front-end flag is required. The wake flags are given all or none: \
          with them the beams and one microphone are scored for the wake word. The \
          deciding flags are given all or none, and only with the wake flags. The \
-         listening flags are given all or none, and only with the deciding flags. A \
-         directory is replayed as its only run, or as run N with {RUN_FLAG}; files \
-         are one recording, given in any order. {USAGE_NOTES} {} {} {}",
+         listening flags are given all or none, and only with the deciding flags. The \
+         transcribing flags are given all or none, and only with the listening flags: \
+         with them the replay makes requests of the service they name, and is as \
+         repeatable as that service. A directory is replayed as its only run, or as \
+         run N with {RUN_FLAG}; files are one recording, given in any order. \
+         {USAGE_NOTES} {} {} {} {}",
         wake_scoring_front_end::USAGE_FLAGS,
         wake_scoring_front_end::DECIDE_USAGE_FLAGS,
         wake_scoring_front_end::LISTEN_USAGE_FLAGS,
+        wake_scoring_front_end::TRANSCRIBE_USAGE_FLAGS,
         wake_scoring_front_end::USAGE_NOTES,
         wake_scoring_front_end::DECIDE_USAGE_NOTES,
         wake_scoring_front_end::LISTEN_USAGE_NOTES,
+        wake_scoring_front_end::TRANSCRIBE_USAGE_NOTES,
     )
 }
 
@@ -44,6 +53,9 @@ pub struct Args {
     /// deciding flags are given, and the listening behind it when the
     /// listening flags are; `None` when no wake flag is given.
     pub wake: Option<WakeConfig>,
+    /// The service each settled utterance is transcribed by, when the
+    /// transcribing flags are given; `None` transcribes nothing.
+    pub transcribe: Option<TranscribeArgs>,
     /// The run to replay of a directory holding several; `None` names none.
     pub run: Option<u32>,
     /// One directory, or the files of one recording, as given.
@@ -60,6 +72,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
     let mut deciding: [Option<OsString>; DECIDE_FLAGS.len()] = Default::default();
     let mut listening: [Option<OsString>; LISTEN_FLAGS.len()] = Default::default();
+    let mut transcribing: [Option<OsString>; TRANSCRIBE_FLAGS.len()] = Default::default();
     let mut run = None;
     let mut paths = Vec::new();
     let mut words = args.iter();
@@ -75,20 +88,24 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             .ok_or_else(|| format!("{word:?} is not a flag this understands"))?;
         let slot: &mut Option<OsString> = match flag {
             RUN_FLAG => &mut run,
-            other => match (
-                FLAGS.iter().position(|f| *f == other),
-                WAKE_FLAGS.iter().position(|f| *f == other),
-                DECIDE_FLAGS.iter().position(|f| *f == other),
-                LISTEN_FLAGS.iter().position(|f| *f == other),
-            ) {
-                (Some(at), _, _, _) => &mut front[at],
-                (None, Some(at), _, _) => &mut wake[at],
-                (None, None, Some(at), _) => &mut deciding[at],
-                (None, None, None, Some(at)) => &mut listening[at],
-                (None, None, None, None) => {
-                    return Err(format!("{other:?} is not a flag this understands"));
-                }
-            },
+            other => {
+                let groups: [(&[&str], &mut [Option<OsString>]); 5] = [
+                    (&FLAGS, &mut front),
+                    (&WAKE_FLAGS, &mut wake),
+                    (&DECIDE_FLAGS, &mut deciding),
+                    (&LISTEN_FLAGS, &mut listening),
+                    (&TRANSCRIBE_FLAGS, &mut transcribing),
+                ];
+                groups
+                    .into_iter()
+                    .find_map(|(flags, slots)| {
+                        flags
+                            .iter()
+                            .position(|f| *f == other)
+                            .map(|at| &mut slots[at])
+                    })
+                    .ok_or_else(|| format!("{other:?} is not a flag this understands"))?
+            }
         };
         if slot.is_some() {
             return Err(format!("{flag} is given more than once"));
@@ -117,6 +134,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     };
     let deciding = wake_scoring_front_end::parse_deciding_group(deciding, scoring.is_some())?;
     let listening = wake_scoring_front_end::parse_listening_group(listening, deciding.is_some())?;
+    let transcribe =
+        wake_scoring_front_end::parse_transcribing_group(transcribing, listening.is_some())?;
     let wake = scoring.map(|scoring| WakeConfig {
         scoring,
         deciding,
@@ -137,6 +156,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     Ok(Args {
         front,
         wake,
+        transcribe,
         run,
         paths,
     })
@@ -316,27 +336,30 @@ mod tests {
         let usage = usage();
         assert!(
             usage.starts_with(&format!(
-                "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{}] [{}] [--run <N>] \
+                "usage: aec_beams_replay {USAGE_FLAGS} [{}] [{}] [{}] [{}] [--run <N>] \
                  <dir | log...>\n",
                 wake_scoring_front_end::USAGE_FLAGS,
                 wake_scoring_front_end::DECIDE_USAGE_FLAGS,
-                wake_scoring_front_end::LISTEN_USAGE_FLAGS
+                wake_scoring_front_end::LISTEN_USAGE_FLAGS,
+                wake_scoring_front_end::TRANSCRIBE_USAGE_FLAGS
             )),
             "{usage}"
         );
         assert!(usage.contains(USAGE_NOTES), "{usage}");
         assert!(
             usage.ends_with(&format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 wake_scoring_front_end::USAGE_NOTES,
                 wake_scoring_front_end::DECIDE_USAGE_NOTES,
-                wake_scoring_front_end::LISTEN_USAGE_NOTES
+                wake_scoring_front_end::LISTEN_USAGE_NOTES,
+                wake_scoring_front_end::TRANSCRIBE_USAGE_NOTES
             )),
             "{usage}"
         );
         assert!(usage.contains("given all or none"), "{usage}");
         assert!(usage.contains("only with the wake flags"), "{usage}");
         assert!(usage.contains("only with the deciding flags"), "{usage}");
+        assert!(usage.contains("only with the listening flags"), "{usage}");
     }
 
     /// The four deciding flags and their values, in [`DECIDE_FLAGS`]' order.
@@ -475,5 +498,75 @@ mod tests {
         let mut w = wake();
         w.extend(deciding());
         w
+    }
+
+    /// The two transcribing flags and their values, in [`TRANSCRIBE_FLAGS`]'
+    /// order.
+    fn transcribing() -> Vec<OsString> {
+        TRANSCRIBE_FLAGS
+            .iter()
+            .zip(["http://127.0.0.1:9", "small"])
+            .flat_map(|(f, v)| [OsString::from(f), OsString::from(v)])
+            .collect()
+    }
+
+    /// The wake, deciding and listening flags.
+    fn through_listening() -> Vec<OsString> {
+        let mut w = wake_and_deciding();
+        w.extend(listening());
+        w
+    }
+
+    #[test]
+    fn the_transcribing_flags_are_read_in_any_place_with_the_listening_flags() {
+        let mut w = transcribing();
+        w.extend(words(&["/rec"]));
+        w.extend(through_listening());
+        let args = parse(&w).unwrap();
+        assert!(args.wake.unwrap().listening.is_some());
+        assert_eq!(
+            args.transcribe,
+            Some(TranscribeArgs {
+                url: "http://127.0.0.1:9".to_owned(),
+                model: "small".to_owned(),
+            })
+        );
+        let mut plain = words(&["/rec"]);
+        plain.extend(through_listening());
+        assert_eq!(parse(&plain).unwrap().transcribe, None);
+    }
+
+    #[test]
+    fn the_transcribing_flags_are_all_or_none_and_only_with_the_listening_flags() {
+        for (i, flag) in TRANSCRIBE_FLAGS.iter().enumerate() {
+            let mut w = words(&["/rec"]);
+            w.extend(through_listening());
+            let mut given = transcribing();
+            given.drain(2 * i..2 * i + 2);
+            w.extend(given);
+            assert_eq!(
+                parse(&w),
+                Err(format!(
+                    "{flag} is required with {}",
+                    TRANSCRIBE_FLAGS[usize::from(i == 0)]
+                ))
+            );
+        }
+        for before in [wake_and_deciding(), wake(), Vec::new()] {
+            let mut without = words(&["/rec"]);
+            without.extend(before);
+            without.extend(transcribing());
+            assert_eq!(
+                parse(&without),
+                Err("--transcribe-url is given without the listening flags".to_owned())
+            );
+        }
+        let mut twice = words(&["/rec", "--transcribe-model", "large"]);
+        twice.extend(through_listening());
+        twice.extend(transcribing());
+        assert_eq!(
+            parse(&twice),
+            Err("--transcribe-model is given more than once".to_owned())
+        );
     }
 }

@@ -136,6 +136,15 @@ crate.spec(
     version = "1",
 )
 
+# Blocking, plain HTTP: no TLS crate, no multipart, no compression. A request
+# body is built by the library that owns its format.
+crate.spec(
+    default_features = False,
+    package = "ureq",
+    repositories = ["brenn_voice_crates"],
+    version = "3",
+)
+
 # The build script would ask the host's pkg-config for libasound. Off, and the
 # link names libasound directly, resolved against the C toolchain's sysroot.
 crate.annotation(

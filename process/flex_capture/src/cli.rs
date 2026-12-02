@@ -560,6 +560,14 @@ mod tests {
             parse(&words(&format!("{FULL} --bogus"))).unwrap_err(),
             "\"--bogus\" is not a flag this understands"
         );
+        // The transcribing is the replay's alone.
+        assert_eq!(
+            parse(&words(&format!(
+                "{FULL} --transcribe-url http://127.0.0.1:9"
+            )))
+            .unwrap_err(),
+            "\"--transcribe-url\" is not a flag this understands"
+        );
         assert!(parse(&words(&FULL.replace(" beam0,mic0,reference", ""))).is_err());
     }
 

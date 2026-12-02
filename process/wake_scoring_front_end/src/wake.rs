@@ -15,6 +15,7 @@ use openwakeword::{
     ChunkScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
 };
 use silero_vad::{GRAPH, SILERO_SAMPLE_RATE, SILERO_TIMING, SileroError, SileroModel};
+use transcript::Transcriber;
 use utterance_capture::{CaptureError, Route, Rule};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
@@ -23,12 +24,38 @@ use wake_scoring_pipeline::{
     Clipped, Config, Crossing, Reset, Said, Scored, Scoring, ScoringError, Word,
 };
 
-use crate::flags::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig, checked_gain_db};
-use crate::listen::Listening;
+use crate::flags::{
+    DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, checked_gain_db,
+};
+use crate::listen::{Listening, Transcribe};
 
 /// Claims the wake policy holds pending at most. [`build`] refuses a deciding
 /// under which more could pend ([`most_pending`]).
 const PENDING_CLAIMS: usize = 64;
+
+/// The transcribing behind the listening: what the flags read, which
+/// `transcribing_started` states, and the transcriber its caller built from
+/// them.
+///
+/// **Clocks.** The transcriber is handed frames of the beams' stream at its
+/// clock's nominal rate and reads no frame clock; a budget it keeps is its
+/// own.
+pub struct Transcribing {
+    pub args: TranscribeArgs,
+    pub transcriber: Box<dyn Transcriber + Send>,
+}
+
+/// What `transcribing_started` states: the service, the model, the rate the
+/// transcriber is handed frames at and the transcript gate's figures.
+///
+/// **Clocks.** `rate_hz` is the nominal rate of the captured stream's clock.
+#[derive(Clone, Debug)]
+struct TranscribingStarted {
+    url: String,
+    model: String,
+    rate_hz: u32,
+    gate: transcript_gate::Figures,
+}
 
 /// Why a [`WakeFrontEnd`] refused what it was handed.
 #[derive(Debug)]
@@ -122,9 +149,13 @@ impl std::error::Error for WakeError {}
 /// every request it says to the arbiter for its source; without it, claims
 /// are written and nothing is decided. With `wake.listening` as well, every
 /// granted address opens a window of utterance capture on the granted beam,
-/// and the speech scorer, loaded from [`GRAPH`], reads it.
+/// and the speech scorer, loaded from [`GRAPH`], reads it. With
+/// `transcribing` as well, each settled utterance is read back from the
+/// beams' ring, handed to its transcriber and decided on by the transcript
+/// gate's ported rule.
 ///
 /// `Err` is a usage error's text, and nothing has been written: a
+/// transcribing without the listening; a
 /// `--wake-mic` not below `--array-mics`; a captured rate other than the
 /// scorer's; whatever the front end refuses to build; a `--retain-frames`
 /// not above the stages' lags plus the reach back of [`reach`], under which
@@ -141,12 +172,16 @@ pub fn build(
     captured: StreamKey,
     clock: ClockSpec,
     spec: StreamSpec<'_>,
+    transcribing: Option<Transcribing>,
 ) -> Result<Built, String> {
     let WakeConfig {
         scoring: wake,
         deciding,
         listening,
     } = wake;
+    if transcribing.is_some() && listening.is_none() {
+        return Err("the transcribing flags are given without the listening flags".to_owned());
+    }
     if wake.mic >= front.array_mics {
         return Err(format!(
             "--wake-mic {} is not below --array-mics {}",
@@ -160,6 +195,22 @@ pub fn build(
              stream is at {rate_hz} Hz"
         ));
     }
+    let transcribing = transcribing.map(|Transcribing { args, transcriber }| {
+        // TODO(transcript-gate-figures-fixed-in-glue): the gate's figures are the
+        // legacy host's, whatever model the transcriber is given; a run cannot set
+        // them.
+        let rule = transcript_gate::Rule::new(transcript_gate::Figures::PORTED)
+            .expect("the ported figures are a rule");
+        (
+            Transcribe::new(transcriber, rate_hz, rule),
+            TranscribingStarted {
+                url: args.url,
+                model: args.model,
+                rate_hz,
+                gate: rule.figures(),
+            },
+        )
+    });
     let listen = listening
         .as_ref()
         .map(|l| Listen::of(l, deciding.as_ref()))
@@ -229,6 +280,7 @@ pub fn build(
         scoring,
         decide,
         listen,
+        transcribing,
         wake: wake.clone(),
         angles_rad,
         beams,
@@ -398,6 +450,7 @@ pub struct Built {
     scoring: Scoring,
     decide: Option<Decide>,
     listen: Option<Listen>,
+    transcribing: Option<(Transcribe, TranscribingStarted)>,
     wake: WakeArgs,
     angles_rad: Vec<f32>,
     beams: StreamKey,
@@ -437,6 +490,7 @@ impl Built {
             mut scoring,
             decide,
             listen,
+            transcribing,
             wake,
             angles_rad,
             beams,
@@ -448,6 +502,7 @@ impl Built {
             reach,
         } = self;
         let listening_started = listen.as_ref().map(Listen::started);
+        let (transcribe, transcribing_started) = transcribing.unzip();
         let (front, announcement) = front.start(epoch, lines);
         scoring
             .epoch_began(clock.id, epoch, &mut |_: Said<'_>| {})
@@ -467,6 +522,7 @@ impl Built {
                     listen.args.gain(),
                     retain_frames,
                     epoch,
+                    transcribe,
                 )
             }),
         });
@@ -476,6 +532,7 @@ impl Built {
                 front: announcement,
                 decide,
                 listening: listening_started,
+                transcribing: transcribing_started,
                 wake,
                 angles_rad,
                 beams,
@@ -496,17 +553,18 @@ impl Built {
 }
 
 /// What `front_end_started`, `wake_scoring_started`, with the deciding
-/// `wake_deciding_started`, and with the listening `listening_started`
-/// state of a [`WakeFrontEnd`].
+/// `wake_deciding_started`, with the listening `listening_started`, and with
+/// the transcribing `transcribing_started` state of a [`WakeFrontEnd`].
 ///
 /// **Clocks.** Both scored streams are stated on the captured stream's clock
 /// in the one epoch the consumer was told; the lengths stated are frames of
-/// that clock.
+/// that clock, and the transcribing's rate its nominal rate.
 #[derive(Clone)]
 pub struct Announcement {
     front: aec_beams_front_end::Announcement,
     decide: Option<Decide>,
     listening: Option<wake_lines::Listening>,
+    transcribing: Option<TranscribingStarted>,
     wake: WakeArgs,
     angles_rad: Vec<f32>,
     beams: StreamKey,
@@ -521,7 +579,8 @@ impl Announcement {
     /// `wake_scoring_started`, the scoring's configuration; then, with the
     /// deciding, `wake_deciding_started`, the policy and the source; then,
     /// with the listening, `listening_started`, the speech scorer and the
-    /// rule.
+    /// rule; then, with the transcribing, `transcribing_started`, the
+    /// service, the model, the rate and the transcript gate's figures.
     pub fn started<W: Write>(&self, out: &mut Lines<W>, queue_blocks: Option<usize>) {
         front_end_lines::started(out, &self.front.started(queue_blocks));
         let words = [wake_lines::Word {
@@ -563,6 +622,17 @@ impl Announcement {
         }
         if let Some(listening) = &self.listening {
             wake_lines::listening_started(out, listening);
+        }
+        if let Some(transcribing) = &self.transcribing {
+            wake_lines::transcribing_started(
+                out,
+                &wake_lines::Transcribing {
+                    url: &transcribing.url,
+                    model: &transcribing.model,
+                    rate_hz: transcribing.rate_hz,
+                    gate: transcribing.gate,
+                },
+            );
         }
     }
 }
@@ -631,6 +701,26 @@ impl Deciding {
 /// longer holds fails the consumer, naming the least `--retain-frames`. A
 /// run that ends says nothing of a window still open.
 ///
+/// With the transcribing, each utterance capture settles is queued, and the
+/// queue is emptied at every showing of the rings, before the listening
+/// reads and again after the probabilities of the call are handed on, and
+/// once more at [`Consumer::finish`], before the front end's closing lines.
+/// Each utterance, in the order settled, is written `utterance_unread` when
+/// the beams' ring no longer holds its whole span, or its span starts before
+/// a break its window opened after; else its beam over its
+/// span is converted at the listening's gain and handed to the transcriber,
+/// `transcript` or `transcript_failed` written, and the transcript gate's
+/// `transcript_gate` after it. So the transcribing lines of an utterance that
+/// ended its window follow its `utterance_settled` and `listen_closed`
+/// directly; of one a grant or a discontinuity settled, they come at the next
+/// showing or the finish. A call of the consumer, its finish included, may
+/// block for as long as the transcriber's budget, so a caller behind a
+/// capture gives it none. When the consumer has finished, every
+/// `utterance_settled` is answered by exactly one of `transcript`,
+/// `transcript_failed` and `utterance_unread`; a consumer that failed is not
+/// finished, and a settled utterance may be left unanswered; an utterance
+/// said and not settled when the run ends is not answered.
+///
 /// **Clocks.** Both scored streams are on the captured stream's clock in the
 /// one epoch it is told at [`Built::start`], and it is told no other. The
 /// beams keep the capture's clock, epoch and indices, so the span of a
@@ -640,8 +730,10 @@ impl Deciding {
 /// that epoch, and each request is given that epoch for the arbiter. The
 /// listening listens on the granted claim's own stream, the beams', so a
 /// window's indices and the claim's are of that one clock in that one epoch.
-/// Every line carries its stream, that epoch and its span; `ts_ms` is the
-/// host's wall clock.
+/// An utterance read back is addressed by its own envelope, of that clock in
+/// that epoch, and its frames are handed at the clock's nominal rate; a
+/// text, a confidence and a failure are on no clock. Every line carries its
+/// stream, that epoch and its span; `ts_ms` is the host's wall clock.
 pub struct WakeFrontEnd<F: Write> {
     front: FrontEnd<F>,
     announcement: Announcement,
@@ -698,17 +790,32 @@ impl<F: Write + Send + 'static> Consumer for WakeFrontEnd<F> {
         self.front.spent(frames, spent_us);
     }
 
-    /// The front end's finish. The scoring has nothing to finish: a trailing
-    /// partial chunk is not scored.
+    /// The front end's finish, after, with the transcribing, every utterance
+    /// settled and not yet read is read against the beams' ring as it stands.
+    /// The scoring has nothing to finish: a trailing partial chunk is not
+    /// scored. An utterance said and not settled is not settled here, and a
+    /// window still open is not closed.
     fn finish(&mut self) {
-        self.front.finish();
+        let listening = self
+            .deciding
+            .as_mut()
+            .and_then(|deciding| deciding.listening.as_mut());
+        self.front.finish_with(|rings, lines| {
+            if let Some(listening) = listening {
+                listening.transcribe_settled(rings.beams, lines).expect(
+                    "an utterance's frames were converted on its channel at its gain when it \
+                     was scored, so none is not finite",
+                );
+            }
+        });
     }
 }
 
 impl<F: Write + Send + 'static> Replayed for WakeFrontEnd<F> {
     /// `front_end_started` without `queue_blocks`, then
     /// `wake_scoring_started`, then with the deciding
-    /// `wake_deciding_started`, then with the listening `listening_started`.
+    /// `wake_deciding_started`, then with the listening `listening_started`,
+    /// then with the transcribing `transcribing_started`.
     fn started<W: Write>(&self, out: &mut Lines<W>) {
         self.announcement().started(out, None);
     }

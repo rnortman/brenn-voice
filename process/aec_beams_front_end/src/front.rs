@@ -244,6 +244,26 @@ impl<F: Write> FrontEnd<F> {
             Handed::NotTaken(span) => pipeline.not_taken(span, &mut tap),
         }
     }
+
+    /// As [`Consumer::finish`], with `follow` first: `follow` is called once
+    /// with the four rings as they stand and the front end's lines, and then
+    /// the front end writes its last depth and time lines, after whatever
+    /// `follow` wrote.
+    ///
+    /// **Clocks.** As [`Follow::wrote`]: each ring is frames of its stream's
+    /// clock in the front end's one epoch. Nothing was written to them since
+    /// the last showing: they hold what was held after the last thing
+    /// handed, and after a loss of known length nothing before the index
+    /// after it.
+    pub fn finish_with(&mut self, follow: impl FnOnce(Rings<'_>, &mut Lines<F>)) {
+        follow(self.pipeline.rings(), &mut self.lines);
+        let lines = &mut self.lines;
+        self.depth
+            .finish(&mut |d: Addressed<IntervalDepth>| front_end_lines::depth(lines, &d));
+        if let Some(spend) = self.spend.finish() {
+            front_end_lines::time(&mut self.lines, self.captured, self.epoch, &spend);
+        }
+    }
 }
 
 /// What runs behind the front end's pipeline inside one
@@ -303,12 +323,7 @@ impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
     }
 
     fn finish(&mut self) {
-        let lines = &mut self.lines;
-        self.depth
-            .finish(&mut |d: Addressed<IntervalDepth>| front_end_lines::depth(lines, &d));
-        if let Some(spend) = self.spend.finish() {
-            front_end_lines::time(&mut self.lines, self.captured, self.epoch, &spend);
-        }
+        self.finish_with(|_, _| {});
     }
 }
 
@@ -349,8 +364,8 @@ fn say<F: Write>(lines: &mut Lines<F>, depth: &mut DepthMeter, detail: Detail, s
 mod tests {
     use std::num::NonZeroU32;
 
-    use audio_input::{ChannelRole, SampleFormat};
-    use brenn_stage::ClockId;
+    use audio_input::{ChannelRole, InputBlock, SampleFormat};
+    use brenn_stage::{ClockId, FrameSource, Span};
 
     use super::*;
 
@@ -420,6 +435,77 @@ mod tests {
             lags,
             started.canceller_timing.lag + started.beams_timing.lag
         );
+    }
+
+    /// What a follower was shown: the beams' held span at each showing.
+    #[derive(Default)]
+    struct Shown(Vec<Span>);
+
+    impl<F: Write> Follow<F> for Shown {
+        fn wrote(&mut self, rings: Rings<'_>, _: &mut Lines<F>) {
+            self.0.push(rings.beams.held());
+        }
+        fn said(&mut self, _: &Said, _: &mut Lines<F>) {}
+    }
+
+    /// A front end of [`args`] handed two blocks of 800 frames of a tone on
+    /// every channel, its time spent stated, and what it was shown.
+    fn handed_two_blocks() -> (FrontEnd<Vec<u8>>, Shown) {
+        let built = build(&args(), StreamKey(7), clock(), spec()).unwrap();
+        let (mut front, _) = built.start(EpochId(0x42), Lines::new("test", Vec::new()));
+        let mut shown = Shown::default();
+        let bytes: Vec<u8> = (0..800 * ROLES.len())
+            .map(|i| (((i / ROLES.len()) as f32 * 0.3).sin() * 8_000.0) as i16)
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        for first in [0, 800] {
+            let block = InputBlock::new(spec(), first, &bytes).unwrap();
+            front.handed_with(Handed::Block(block), &mut shown).unwrap();
+            front.spent(800, 100);
+        }
+        (front, shown)
+    }
+
+    /// The events written on `front`'s lines so far.
+    fn events(front: &mut FrontEnd<Vec<u8>>) -> Vec<String> {
+        let out = std::mem::replace(&mut front.lines, Lines::new("test", Vec::new()));
+        String::from_utf8(out.into_inner())
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                v["event"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finish_with_shows_the_last_rings_once_before_the_closing_lines() {
+        let (mut front, shown) = handed_two_blocks();
+        let last = *shown.0.last().expect("a block was shown");
+        assert!(!last.is_empty());
+        let before = events(&mut front);
+        let mut calls = 0;
+        front.finish_with(|rings, lines| {
+            calls += 1;
+            assert_eq!(rings.beams.held(), last);
+            lines.emit("followed", &());
+        });
+        assert_eq!(calls, 1);
+        let after = events(&mut front);
+        assert_eq!(after[0], "followed");
+        assert!(after.len() > 1, "{after:?}");
+        assert!(
+            after[1..]
+                .iter()
+                .all(|e| e == "front_end_depth" || e == "front_end_time"),
+            "{before:?} then {after:?}"
+        );
+
+        let (mut plain, _) = handed_two_blocks();
+        events(&mut plain);
+        plain.finish();
+        assert_eq!(events(&mut plain), after[1..]);
     }
 
     #[test]

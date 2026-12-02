@@ -11,6 +11,10 @@
 //! holds the group's rule: all or none, and only with the wake flags.
 //! [`parse_listening_group`] is handed the listening's three as found, in
 //! [`LISTEN_FLAGS`]' order: all or none, and only with the deciding flags.
+//! [`parse_transcribing_group`] is handed the transcribing's two as found,
+//! in [`TRANSCRIBE_FLAGS`]' order: all or none, and only with the listening
+//! flags. The transcribing's values are not part of [`WakeConfig`]: the
+//! transcriber is its caller's, built from [`TranscribeArgs`].
 
 use std::ffi::OsString;
 
@@ -277,6 +281,64 @@ pub fn parse_listening(values: [OsString; LISTEN_FLAGS.len()]) -> Result<ListenA
         wake_tail_frames: above_zero(&wake_tail_frames, "--listen-wake-tail-frames")?,
         command_wait_frames: above_zero(&command_wait_frames, "--listen-command-wait-frames")?,
     })
+}
+
+/// The transcribing's flags, in the order [`TRANSCRIBE_USAGE_FLAGS`] states
+/// them and [`parse_transcribing`] takes their values.
+pub const TRANSCRIBE_FLAGS: [&str; 2] = ["--transcribe-url", "--transcribe-model"];
+
+/// The transcribing's two flags with the shapes of their values, in
+/// [`TRANSCRIBE_FLAGS`]' order, as a usage text states them.
+pub const TRANSCRIBE_USAGE_FLAGS: &str = "--transcribe-url <URL> --transcribe-model <MODEL>";
+
+/// What a usage text says of the transcribing's two flags for any process
+/// that takes them.
+pub const TRANSCRIBE_USAGE_NOTES: &str = "The transcribing flags send each \
+    settled utterance's beam, converted at --listen-gain-db, to a \
+    speech-to-text service and pass its transcript or failure through the \
+    transcript gate; they need the listening flags. --transcribe-url is the \
+    service's base URL, http only. --transcribe-model is the model as the \
+    service names it. Neither has a default. An utterance is read back from \
+    the beams' ring when it is settled, about 21000 frames after its speech \
+    ended, so a run that transcribes needs a --retain-frames of the longest \
+    utterance to be read plus about 21000 frames; an utterance the ring no \
+    longer holds whole is reported utterance_unread and not transcribed, and \
+    the run goes on. The deciding flags bound --retain-frames from above: a \
+    retention under which the wake policy could hold more claims pending \
+    than it takes is refused, and the refusal names the figures.";
+
+/// How the transcribing is configured: what the command line could read.
+/// The transcriber its caller builds from it refuses what it cannot take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscribeArgs {
+    /// The service's base URL, as given.
+    pub url: String,
+    /// The model, as the service names it.
+    pub model: String,
+}
+
+/// The transcribing's two values as a command line found them, in
+/// [`TRANSCRIBE_FLAGS`]' order, `listening_given` whether it found the
+/// listening flags: `None` when none is given, else both read by
+/// [`parse_transcribing`]. `Err` names the first flag missing and the first
+/// given, or the first given when the listening flags are not, or says which
+/// value was not understood and why.
+pub fn parse_transcribing_group(
+    values: [Option<OsString>; TRANSCRIBE_FLAGS.len()],
+    listening_given: bool,
+) -> Result<Option<TranscribeArgs>, String> {
+    group(TRANSCRIBE_FLAGS, values, listening_given, "listening")?
+        .map(parse_transcribing)
+        .transpose()
+}
+
+/// The transcribing's two values, in [`TRANSCRIBE_FLAGS`]' order, read.
+/// `Err` names a value that is not UTF-8.
+pub fn parse_transcribing(
+    values: [OsString; TRANSCRIBE_FLAGS.len()],
+) -> Result<TranscribeArgs, String> {
+    let [url, model] = texts(TRANSCRIBE_FLAGS, values)?;
+    Ok(TranscribeArgs { url, model })
 }
 
 /// The deciding's four values as a command line found them, in
@@ -792,6 +854,62 @@ mod tests {
             from += at + flag.len();
         }
         assert_eq!(LISTEN_USAGE_FLAGS.matches("--").count(), LISTEN_FLAGS.len());
+    }
+
+    const TRANSCRIBE: [&str; 2] = ["http://127.0.0.1:8000", "Systran/faster-whisper-small"];
+
+    #[test]
+    fn the_transcribing_group_is_all_or_none_and_only_with_the_listening_flags() {
+        let found = || TRANSCRIBE.map(|v| Some(OsString::from(v)));
+        assert_eq!(parse_transcribing_group(Default::default(), true), Ok(None));
+        assert_eq!(
+            parse_transcribing_group(Default::default(), false),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_transcribing_group(found(), true),
+            Ok(Some(TranscribeArgs {
+                url: "http://127.0.0.1:8000".to_owned(),
+                model: "Systran/faster-whisper-small".to_owned(),
+            }))
+        );
+        for (i, flag) in TRANSCRIBE_FLAGS.iter().enumerate() {
+            let mut values = found();
+            values[i] = None;
+            let given = TRANSCRIBE_FLAGS[usize::from(i == 0)];
+            assert_eq!(
+                parse_transcribing_group(values, true).unwrap_err(),
+                format!("{flag} is required with {given}")
+            );
+        }
+        assert_eq!(
+            parse_transcribing_group(found(), false).unwrap_err(),
+            "--transcribe-url is given without the listening flags"
+        );
+        use std::os::unix::ffi::OsStringExt;
+        let mut odd = found();
+        odd[1] = Some(OsString::from_vec(b"small\xff".to_vec()));
+        assert_eq!(
+            parse_transcribing_group(odd, true).unwrap_err(),
+            "--transcribe-model \"small\\xFF\" is not UTF-8"
+        );
+    }
+
+    #[test]
+    fn the_transcribing_usage_states_the_flags_in_their_order() {
+        let mut from = 0;
+        for flag in TRANSCRIBE_FLAGS {
+            let at = TRANSCRIBE_USAGE_FLAGS[from..]
+                .find(&format!("{flag} <"))
+                .unwrap_or_else(|| {
+                    panic!("{flag} after byte {from} of {TRANSCRIBE_USAGE_FLAGS:?}")
+                });
+            from += at + flag.len();
+        }
+        assert_eq!(
+            TRANSCRIBE_USAGE_FLAGS.matches("--").count(),
+            TRANSCRIBE_FLAGS.len()
+        );
     }
 
     #[test]

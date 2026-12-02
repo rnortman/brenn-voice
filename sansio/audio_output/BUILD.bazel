@@ -1,6 +1,6 @@
 """The output seam: what a sans-I/O library writes frames through. The seam
 itself, its faults, the expansion of one channel to two, and one play of
-frames the caller holds, turned one call to the seam at a time.
+frames it borrows or owns, turned one call to the seam at a time.
 
 A sans-I/O library and front-end code: every buffer is the caller's, and it
 starts no thread, reads no clock and allocates nothing.

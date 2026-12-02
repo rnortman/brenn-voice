@@ -1,7 +1,8 @@
 //! The output seam: [`FramesOut`], what interleaved 16-bit frames are written
 //! through, and [`PlaybackFault`], what a write that placed nothing reports.
-//! [`expand_mono_to_stereo`] puts one channel on both of a frame, and [`Play`]
-//! plays frames the caller holds through the seam, one call per turn, its
+//! [`expand_mono_to_stereo`] puts one channel on both of a frame,
+//! [`channels_fit`] says which channel counts a stream can play, and [`Play`]
+//! plays frames it borrows or owns through the seam, one call per turn, its
 //! caller owning the pacing.
 //!
 //! Nothing here waits, starts a thread, reads a clock or allocates.
@@ -105,6 +106,15 @@ pub fn expand_mono_to_stereo(mono: &[i16], out: &mut [i16]) -> usize {
     frames
 }
 
+/// Whether frames of `channels` channels can be played on a stream of
+/// `stream` channels: as they are when the counts are equal, or one channel
+/// put on both of a two-channel stream by [`expand_mono_to_stereo`].
+///
+/// It compares two channel counts and reads no clock and no rate.
+pub fn channels_fit(channels: u16, stream: u16) -> bool {
+    channels == stream || (channels == 1 && stream == 2)
+}
+
 /// Why a play could not be made of the frames given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayError {
@@ -153,7 +163,9 @@ enum Phase {
     Ended,
 }
 
-/// One play of interleaved frames the caller holds, through a [`FramesOut`].
+/// One play of interleaved frames, through a [`FramesOut`]. `S` holds the
+/// frames: a borrowed slice, or an owner such as `Arc<[i16]>` that keeps them
+/// alive for as long as the play.
 ///
 /// Each [`turn`](Self::turn) is one call to the seam: a write of everything
 /// not yet taken while frames remain, then one drain per turn until the seam
@@ -167,28 +179,29 @@ enum Phase {
 /// capture-clock position and the host readings its caller records beside
 /// it. It reads no clock and no rate.
 #[derive(Debug)]
-pub struct Play<'f> {
-    samples: &'f [i16],
+pub struct Play<S> {
+    samples: S,
     channels: usize,
     taken: usize,
     underruns: u64,
     phase: Phase,
 }
 
-impl<'f> Play<'f> {
+impl<S: AsRef<[i16]>> Play<S> {
     /// A play of `samples`, interleaved frames of `channels`. Refuses no
     /// channels, no frames, and a length that is not whole frames.
-    pub fn new(samples: &'f [i16], channels: usize) -> Result<Self, PlayError> {
+    pub fn new(samples: S, channels: usize) -> Result<Self, PlayError> {
+        let len = samples.as_ref().len();
         if channels == 0 {
             return Err(PlayError::NoChannels);
         }
-        if !samples.len().is_multiple_of(channels) {
+        if !len.is_multiple_of(channels) {
             return Err(PlayError::PartialFrame {
-                samples: samples.len(),
+                samples: len,
                 channels,
             });
         }
-        if samples.is_empty() {
+        if len == 0 {
             return Err(PlayError::NoFrames);
         }
         Ok(Self {
@@ -207,7 +220,7 @@ impl<'f> Play<'f> {
             Phase::Ended => Ok(PlayTurn::Ended),
             Phase::Writing => {
                 let offered = self.frames() - self.taken;
-                match out.write_frames(&self.samples[self.taken * self.channels..]) {
+                match out.write_frames(&self.samples.as_ref()[self.taken * self.channels..]) {
                     Ok(n) if n > offered => {
                         self.phase = Phase::Ended;
                         Err(format!(
@@ -260,7 +273,7 @@ impl<'f> Play<'f> {
 
     /// Frames in the play.
     pub fn frames(&self) -> usize {
-        self.samples.len() / self.channels
+        self.samples.as_ref().len() / self.channels
     }
 
     /// Frames the device has taken of this play: a count and not an index,
@@ -362,7 +375,10 @@ mod tests {
     }
 
     /// Turn until the play ends or fails; every turn's result.
-    fn run(play: &mut Play<'_>, out: &mut FakeOut) -> Vec<Result<PlayTurn, String>> {
+    fn run<S: AsRef<[i16]>>(
+        play: &mut Play<S>,
+        out: &mut FakeOut,
+    ) -> Vec<Result<PlayTurn, String>> {
         let mut turns = Vec::new();
         loop {
             let turn = play.turn(out);
@@ -397,6 +413,16 @@ mod tests {
     fn an_out_too_small_is_a_panic() {
         let mut out = [0i16; 5];
         expand_mono_to_stereo(&[1, 2, 3], &mut out);
+    }
+
+    #[test]
+    fn a_stream_plays_its_own_channel_count_and_one_channel_on_two() {
+        for (channels, stream) in [(1, 1), (2, 2), (6, 6), (1, 2)] {
+            assert!(channels_fit(channels, stream), "{channels} on {stream}");
+        }
+        for (channels, stream) in [(2, 1), (1, 6), (3, 2), (0, 2), (2, 6)] {
+            assert!(!channels_fit(channels, stream), "{channels} on {stream}");
+        }
     }
 
     #[test]
@@ -571,6 +597,32 @@ mod tests {
         }
         assert_eq!(out.calls, 2, "the idle seam took the second play's write");
         assert_eq!(out.written_while_draining, 0);
+    }
+
+    #[test]
+    fn a_play_that_owns_its_frames_plays_as_one_over_a_slice_does() {
+        let samples = frames(100);
+        let script = || FakeOut {
+            accept: [30, 0, 45].into(),
+            underrun_at: vec![4],
+            drains: [Ok(Drained::Playing), Ok(Drained::Idle)].into(),
+            ..FakeOut::default()
+        };
+        let mut borrowed_out = script();
+        let mut borrowed = Play::new(samples.as_slice(), CHANNELS).expect("play");
+        let borrowed_turns = run(&mut borrowed, &mut borrowed_out);
+
+        let owned_samples: std::sync::Arc<[i16]> = samples.clone().into();
+        let mut owned_out = script();
+        let mut owned = Play::new(owned_samples, CHANNELS).expect("play");
+        let owned_turns = run(&mut owned, &mut owned_out);
+
+        assert_eq!(owned_turns, borrowed_turns);
+        assert_eq!(owned_turns.last(), Some(&Ok(PlayTurn::Ended)));
+        assert_eq!(owned_out.written, samples, "every frame, in order, once");
+        assert_eq!(owned.frames(), 100);
+        assert_eq!(owned.frames_taken(), 100);
+        assert_eq!(owned.underruns(), 1);
     }
 
     #[test]

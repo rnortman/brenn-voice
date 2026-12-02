@@ -28,8 +28,8 @@ use crate::play::Plays;
 use crate::run::{Record, run};
 use crate::scripted::{
     COMMIT, FakeOut, MemDest, OutWrite, PERIOD, POD_ID, RATE, RECORD_ID, SIX, Scripted, TWO, Turn,
-    act, cut_short_state, die, dir_record, fake_out_opened, flex_location, late, loaded,
-    mem_record, no_front, overrun, periods, read_state, scripted,
+    act, cut_short_state, die, dir_record, flex_location, late, loaded, mem_record, no_front,
+    overrun, periods, plays_of, read_state, scripted,
 };
 
 /// Runs `stream` to its end, recorded in a series whose one file is `dest`.
@@ -55,7 +55,7 @@ fn record_playing(
     stop: &AtomicBool,
     dest: &MemDest,
     stop_bound: Duration,
-    plays: Option<&mut Plays<'_, FakeOut>>,
+    plays: Option<&mut Plays<FakeOut>>,
 ) -> (u8, Vec<Value>) {
     let record = mem_record(dest, stream.recording(), stop_bound);
     run_recorded(stream, stop, record, plays)
@@ -66,7 +66,7 @@ fn run_recorded<S: SeriesDir>(
     stream: &mut Scripted<'_>,
     stop: &AtomicBool,
     record: Record<S>,
-    plays: Option<&mut Plays<'_, FakeOut>>,
+    plays: Option<&mut Plays<FakeOut>>,
 ) -> (u8, Vec<Value>) {
     let channels = record.series.recording().granted.channels as usize;
     let mut levels = vec![ChannelLevel::default(); channels];
@@ -637,10 +637,9 @@ fn a_play_beside_a_recording_leaves_its_blocks_as_they_are_without_one() {
     let stop = AtomicBool::new(false);
     let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, script());
     let with = MemDest::new();
-    let file = loaded(100, vec![0, 160]);
     let mut out = FakeOut::default();
     out.writes.extend([OutWrite::Take(20), OutWrite::Underrun]);
-    let mut plays = Plays::new(&file, out, fake_out_opened());
+    let mut plays = plays_of(Some(loaded(100, vec![0, 160])), None, out);
     let (status, lines) = record_playing(&mut stream, &stop, &with, STOP_BOUND, Some(&mut plays));
     assert_eq!(status, 0);
     let played: Vec<&str> = events(&lines)
@@ -675,11 +674,10 @@ fn after_a_playback_failure_the_log_ends_stopped_with_its_detail_and_is_whole() 
     let stop = AtomicBool::new(false);
     let mut stream = scripted(&stop, &SIX, SampleFormat::S16Le, periods(10));
     let dest = MemDest::new();
-    let file = loaded(100, vec![0]);
     let mut out = FakeOut::default();
     out.writes
         .extend([OutWrite::Take(20), OutWrite::Fatal("the device went away")]);
-    let mut plays = Plays::new(&file, out, fake_out_opened());
+    let mut plays = plays_of(Some(loaded(100, vec![0])), None, out);
     let (status, lines) = record_playing(&mut stream, &stop, &dest, STOP_BOUND, Some(&mut plays));
     assert_eq!(status, 1);
     assert_eq!(

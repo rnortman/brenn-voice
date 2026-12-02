@@ -211,7 +211,7 @@ pub(crate) fn record_behind<K: Consumer>(
     ) {
         Ok(record) => {
             let mut levels = vec![ChannelLevel::default(); stream.spec().roles().len()];
-            let no_play: Option<&mut crate::play::Plays<'_, crate::scripted::FakeOut>> = None;
+            let no_play: Option<&mut crate::play::Plays<crate::scripted::FakeOut>> = None;
             run::run(
                 stream,
                 &mut levels,

@@ -1,0 +1,1 @@
+A reply's gain multiplies each sample and saturates what leaves 16 bits, counting the samples it saturated. A gain large enough to saturate distorts the reply. Done when the peak is limited without hard clipping, or the behaviour is stated as kept with its reason, and tests hold it.

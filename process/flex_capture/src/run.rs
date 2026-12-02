@@ -109,7 +109,8 @@ pub fn open_record<S: SeriesDir, W: Write>(
 /// whose rolls and deletions are written to `lines` once per turn and after
 /// the finish, and the log is ended after the stream is stopped. Given `plays`, one
 /// playback step runs after each turn has gone to the recorder, the lines and
-/// the meter, and a running play is stopped before the capture is.
+/// the meter, and what is playing and waiting is stopped before the capture
+/// is.
 ///
 /// Given `front`, a block relay runs its consumer on a thread of its own,
 /// started after `capture_started` and announced as `front_end_started`,
@@ -133,7 +134,7 @@ pub fn run<'s, C: Stream<'s>, W: Write, S: SeriesDir, O: FramesOut, K: Consumer>
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
     record: Record<S>,
-    mut plays: Option<&mut Plays<'_, O>>,
+    mut plays: Option<&mut Plays<O>>,
     front: Option<Front<K>>,
 ) -> u8 {
     let spec = capture.spec();
@@ -455,8 +456,9 @@ mod tests {
     use crate::scripted::{BEAMS_KEY, CANCELLED_KEY, FRONT_ROLES, SharedBuf};
     use crate::scripted::{
         BOOT_ID, CLOCK_ID, EPOCH_ID, FakeOut, MemDest, MemDir, OutWrite, Pace, Paced, RECORD_ID,
-        STREAM_KEY, Scripted, TWO, Turn, cut_short_state, die, dir_record, fake_out_opened,
-        flex_location, loaded, mem_record, no_front, overrun, recording_for, recording_read_as,
+        STREAM_KEY, Scripted, TWO, Turn, cut_short_state, die, dir_record, file_samples,
+        flex_location, loaded, loaded_at, mem_record, no_front, overrun, plays_of, recording_for,
+        recording_read_as, spoken,
     };
     use crate::scripted::{COMMIT, MEM_DIR, POD_ID, unreached};
     use aec_beams_front_end::FrontArgs;
@@ -549,7 +551,7 @@ mod tests {
     }
 
     /// A capture that plays nothing.
-    fn no_play() -> Option<&'static mut Plays<'static, FakeOut>> {
+    fn no_play() -> Option<&'static mut Plays<FakeOut>> {
         None
     }
 
@@ -885,7 +887,7 @@ mod tests {
     fn run_playing(
         mut stream: Scripted<'_>,
         stop: &AtomicBool,
-        plays: &mut Plays<'_, FakeOut>,
+        plays: &mut Plays<FakeOut>,
     ) -> (u8, Vec<Value>) {
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
@@ -909,8 +911,7 @@ mod tests {
     #[test]
     fn a_play_s_lines_come_between_the_capture_s_in_order() {
         let stop = AtomicBool::new(false);
-        let file = loaded(30, vec![0]);
-        let mut plays = Plays::new(&file, FakeOut::default(), fake_out_opened());
+        let mut plays = plays_of(Some(loaded(30, vec![0])), None, FakeOut::default());
         let (status, lines) = run_playing(scripted(&stop, blocks(4)), &stop, &mut plays);
         assert_eq!(status, STOPPED);
         assert_eq!(
@@ -930,17 +931,41 @@ mod tests {
         assert_eq!(lines[2]["reason"], "played");
         assert_eq!(lines[2]["frames"], 30);
         assert_eq!(lines[2]["at_frame"], 40);
-        assert_eq!(plays.out().written, file.wav.samples);
+        assert_eq!(plays.out().written, file_samples(30));
         assert_eq!(plays.out().stops, 0);
+    }
+
+    #[test]
+    fn a_text_s_lines_come_between_the_capture_s_in_order() {
+        let stop = AtomicBool::new(false);
+        let mut plays = plays_of(None, Some(spoken(30, vec![0])), FakeOut::default());
+        let (status, lines) = run_playing(scripted(&stop, blocks(4)), &stop, &mut plays);
+        assert_eq!(status, STOPPED);
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "playback_started",
+                "playback_ended",
+                "capture_stopped"
+            ]
+        );
+        assert_eq!(lines[1]["source"], "speech");
+        assert_eq!(lines[1]["text"], "Hello there.");
+        assert_eq!(lines[1]["at_frame"], 20);
+        assert_eq!(lines[1]["frames"], 30);
+        assert_eq!(lines[2]["reason"], "played");
+        assert_eq!(lines[2]["frames"], 30);
+        assert_eq!(lines[2]["at_frame"], 40);
+        assert_eq!(plays.out().written.len(), 60);
     }
 
     #[test]
     fn a_play_starts_at_its_position_and_not_before() {
         let stop = AtomicBool::new(false);
-        let file = loaded(10, vec![60]);
         let mut out = FakeOut::default();
         out.drains.extend([Ok(audio_output::Drained::Playing)]);
-        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let mut plays = plays_of(Some(loaded(10, vec![60])), None, out);
         let (status, lines) = run_playing(scripted(&stop, blocks(6)), &stop, &mut plays);
         assert_eq!(status, STOPPED);
         let started = lines
@@ -953,8 +978,7 @@ mod tests {
     #[test]
     fn two_plays_are_numbered_and_each_ends_played() {
         let stop = AtomicBool::new(false);
-        let file = loaded(10, vec![0, 60]);
-        let mut plays = Plays::new(&file, FakeOut::default(), fake_out_opened());
+        let mut plays = plays_of(Some(loaded(10, vec![0, 60])), None, FakeOut::default());
         let (status, lines) = run_playing(scripted(&stop, blocks(6)), &stop, &mut plays);
         assert_eq!(status, STOPPED);
         let plays_lines: Vec<(&str, u64, u64)> = lines
@@ -983,10 +1007,9 @@ mod tests {
     #[test]
     fn an_underrun_is_a_line_and_counted_on_the_play_s_end() {
         let stop = AtomicBool::new(false);
-        let file = loaded(30, vec![0]);
         let mut out = FakeOut::default();
         out.writes.extend([OutWrite::Take(10), OutWrite::Underrun]);
-        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let mut plays = plays_of(Some(loaded(30, vec![0])), None, out);
         let (status, lines) = run_playing(scripted(&stop, blocks(5)), &stop, &mut plays);
         assert_eq!(status, STOPPED);
         assert_eq!(
@@ -1003,16 +1026,15 @@ mod tests {
         assert_eq!(lines[2]["underruns"], 1);
         assert_eq!(lines[3]["underruns"], 1);
         assert_eq!(lines[3]["reason"], "played");
-        assert_eq!(plays.out().written, file.wav.samples);
+        assert_eq!(plays.out().written, file_samples(30));
     }
 
     #[test]
     fn a_stop_mid_play_ends_the_play_stopped_before_the_capture_and_exits_0() {
         let stop = AtomicBool::new(false);
-        let file = loaded(1000, vec![0]);
         let mut out = FakeOut::default();
         out.writes.extend([OutWrite::Take(20); 10]);
-        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let mut plays = plays_of(Some(loaded(1000, vec![0])), None, out);
         let (status, lines) = run_playing(scripted(&stop, blocks(3)), &stop, &mut plays);
         assert_eq!(status, STOPPED);
         assert_eq!(
@@ -1034,11 +1056,10 @@ mod tests {
     #[test]
     fn a_dead_playback_stream_stops_the_capture_and_exits_1() {
         let stop = AtomicBool::new(false);
-        let file = loaded(100, vec![0]);
         let mut out = FakeOut::default();
         out.writes
             .extend([OutWrite::Take(20), OutWrite::Fatal("the device went away")]);
-        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let mut plays = plays_of(Some(loaded(100, vec![0])), None, out);
         let mut stream = scripted(&stop, blocks(10));
         let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
         let mut levels = [ChannelLevel::default(); 2];
@@ -1075,10 +1096,9 @@ mod tests {
     #[test]
     fn a_capture_that_dies_mid_play_stops_the_play_then_fails() {
         let stop = AtomicBool::new(false);
-        let file = loaded(1000, vec![0]);
         let mut out = FakeOut::default();
         out.writes.extend([OutWrite::Take(20); 10]);
-        let mut plays = Plays::new(&file, out, fake_out_opened());
+        let mut plays = plays_of(Some(loaded(1000, vec![0])), None, out);
         let (status, lines) = run_playing(
             scripted(&stop, vec![block(20), block(20), die()]),
             &stop,
@@ -1118,8 +1138,9 @@ mod tests {
         let playback = alsa_pcm::Playback::open_device("null", crate::play::spec(16_000))
             .expect("null opens for playback");
         let opened = playback.opened().clone();
-        let file = loaded(1600, vec![0]);
-        let mut plays = Plays::new(&file, playback, opened);
+        let schedule =
+            crate::play::Schedule::of(Some(loaded_at(16_000, 1600, vec![0])), None).unwrap();
+        let mut plays = Plays::new(schedule, playback, opened);
         let dir = tempfile::tempdir().unwrap();
         let (record, path) = dir_record(dir.path(), recording_for(capture.opened(), &ROLES));
         let status = run(
@@ -1206,6 +1227,7 @@ mod tests {
                 clock_id: CLOCK_ID,
             },
             play: None,
+            say: None,
             front: Some(FrontFlags {
                 args: front_args.clone(),
                 queue_blocks,

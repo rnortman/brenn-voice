@@ -1,7 +1,7 @@
 """The request and the reply of an OpenAI-compatible
 `/v1/audio/transcriptions`, as speaches serves it, as bytes: the multipart
-body round an utterance's audio, the `verbose_json` reply read into a
-transcript with its confidence, and the failure for a refusal.
+body round an utterance's audio, and the `verbose_json` reply read into a
+transcript with its confidence.
 
 A sans-I/O library: it builds and reads bytes its caller moves. It allocates,
 and is not in the constrained tier.

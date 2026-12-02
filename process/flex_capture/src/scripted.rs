@@ -34,14 +34,15 @@ use frame_log::{
 };
 use frame_log_file::LogFile;
 use openwakeword::OwwModels;
+use playback_lines::Source;
+use reply_playback::{Clip, Gain};
 use wake_scoring_front_end::WakeConfig;
-use wav_frames::WavFrames;
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
 use crate::cli::{Args, FrontFlags, RecordArgs};
 use crate::front::{Behind, Front};
-use crate::play::{Loaded, Plays};
+use crate::play::{Item, Plays, Schedule, stream};
 use crate::recording;
 use crate::run::{Record, Stream, run};
 
@@ -283,7 +284,7 @@ pub fn run_with<S: SeriesDir, K: Consumer>(
 ) -> (u8, Vec<serde_json::Value>) {
     let mut lines = CaptureLines::new(event_lines::Lines::new("flex_capture", Vec::new()));
     let mut levels = [ChannelLevel::default(); FRONT_ROLES.len()];
-    let plays: Option<&mut Plays<'_, FakeOut>> = None;
+    let plays: Option<&mut Plays<FakeOut>> = None;
     let status = run(stream, &mut levels, stop, &mut lines, record, plays, front);
     (status, recorded_series::parsed(&lines.into_inner()))
 }
@@ -399,6 +400,7 @@ fn built_front(
             clock_id: CLOCK_ID,
         },
         play: None,
+        say: None,
         front: Some(flags),
     };
     let built = match wake {
@@ -715,6 +717,7 @@ pub fn recording_read_as(
             clock_id: CLOCK_ID,
         },
         play: None,
+        say: None,
         front: None,
     };
     let card = CardInfo {
@@ -857,6 +860,8 @@ pub enum OutWrite {
 /// A playback device that records what it was given and follows a script: a
 /// write takes what its script says, and everything offered once the script
 /// is spent; a drain answers its script, and `Idle` once it is spent.
+// TODO(reuse-third-scripted-frames-out-fake): one scripted seam for this
+// suite, `reply_playback`'s and the turn pipeline's.
 #[derive(Default)]
 pub struct FakeOut {
     pub written: Vec<i16>,
@@ -930,19 +935,56 @@ pub fn fake_out_opened() -> Opened {
     }
 }
 
-/// A file of `frames` frames to play at `starts`, in frames: each frame's
-/// two samples are its index, so a reordering or a lost run is visible.
-pub fn loaded(frames: usize, starts: Vec<u64>) -> Loaded {
-    let samples = (0..frames).flat_map(|i| [i as i16; OUT_CHANNELS]).collect();
-    Loaded {
-        path: "scripted.wav".to_owned(),
-        wav: WavFrames {
-            samples,
-            frames: frames as u64,
+/// The samples of a [`loaded`] file of `frames` frames: each frame's two
+/// samples are its index, so a reordering or a lost run is visible.
+pub fn file_samples(frames: usize) -> Vec<i16> {
+    (0..frames).flat_map(|i| [i as i16; OUT_CHANNELS]).collect()
+}
+
+/// A file of `frames` frames, [`file_samples`], for a stream at [`RATE`], to
+/// play at `starts`, in frames.
+pub fn loaded(frames: usize, starts: Vec<u64>) -> Item {
+    loaded_at(RATE, frames, starts)
+}
+
+/// [`loaded`], for a stream at `rate_hz`.
+pub fn loaded_at(rate_hz: u32, frames: usize, starts: Vec<u64>) -> Item {
+    Item {
+        source: Source::File {
+            path: "scripted.wav".to_owned(),
             file_channels: 1,
         },
+        clip: Clip::for_stream(
+            file_samples(frames).into(),
+            stream(rate_hz),
+            stream(rate_hz),
+            Gain::UNITY,
+        )
+        .expect("at least one whole frame"),
         starts,
     }
+}
+
+/// A text said as `frames` frames of `-1 - i` for frame `i`, so its frames
+/// are told from a [`loaded`] file's, to play at `starts`, in frames.
+pub fn spoken(frames: usize, starts: Vec<u64>) -> Item {
+    let samples: Vec<i16> = (0..frames)
+        .flat_map(|i| [-1 - i as i16; OUT_CHANNELS])
+        .collect();
+    Item {
+        source: Source::Speech {
+            text: "Hello there.".to_owned(),
+        },
+        clip: Clip::for_stream(samples.into(), stream(RATE), stream(RATE), Gain::UNITY)
+            .expect("at least one whole frame"),
+        starts,
+    }
+}
+
+/// The plays of `file` and `text`, each when given, through `out`.
+pub fn plays_of(file: Option<Item>, text: Option<Item>, out: FakeOut) -> Plays<FakeOut> {
+    let schedule = Schedule::of(file, text).expect("something to play");
+    Plays::new(schedule, out, fake_out_opened())
 }
 
 #[derive(Default)]

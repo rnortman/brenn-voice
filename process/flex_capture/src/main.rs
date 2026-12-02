@@ -1,7 +1,8 @@
 //! `flex_capture`: capture every channel of a reSpeaker Flex until told to
 //! stop, reporting the chip's routing and the stream's gaps, late runs and
 //! levels as event lines, recording it as a series of frame logs under a byte
-//! budget, and, when asked, playing a WAV file through the same card.
+//! budget, and, when asked, playing a WAV file and a synthesised text through
+//! the same card.
 //!
 //! ```text
 //! flex_capture --card <NAME> --rate <HZ> --format <s16_le|s32_le> --roles <r0,r1,...>
@@ -9,6 +10,8 @@
 //!     --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N>
 //!     [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]
 //!     [--play <WAV> [--play-at <S[,S...]>]]
+//!     [--say <TEXT> --say-url <URL> --say-model <MODEL> --say-voice <VOICE>
+//!      [--say-at <S[,S...]>]]
 //!     [--cancelled-stream-key <N> --beams-stream-key <N>
 //!      --canceller-partitions <N> --canceller-drift <F>
 //!      --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]>
@@ -115,20 +118,32 @@
 //! or once at each of `--play-at`'s starts, whole seconds of captured frames
 //! since the capture started (frame indices of the capture clock at its
 //! nominal rate, in the epoch the process minted, so a break of that clock
-//! moves a start later in time), strictly increasing and each at least the
-//! file's length plus one second after the one before. The file is read and
-//! checked first, before the directory is checked or the card opened; the
-//! playback device, the card's `hw:` device, is opened after the capture's
-//! PCM and before the chip is read, and stays idle until the first play. Each
-//! play runs on the capture's thread, one step that does not wait after each
-//! capture turn, and is reported as `playback_started` (when the device took
-//! its first frames), `playback_underrun` and `playback_ended` (`played`, or
-//! `stopped` when the capture stops first); each line carries the capture's
-//! position as `at_frame`. A file or a device refused is one
-//! `playback_failed` and nothing is captured; a stream that dies mid-play is
-//! `playback_failed`, and the capture is then stopped, its recording ended
-//! as stopped after playback failed, and the routing put back. A play cut
-//! short by a stop is stopped before the capture is.
+//! moves a start later in time), strictly increasing. With `--say` and its
+//! service, `--say-url` (plain `http`), `--say-model` and `--say-voice`, all
+//! four or none, the text is synthesised once, by one request to that
+//! OpenAI-compatible text-to-speech service asking for one channel at
+//! `--rate`, and played the same way at `--say-at`'s starts; a run with it is
+//! as repeatable as the service. The file is read and checked first, then
+//! the text synthesised (`speech_synthesised`), before the directory is
+//! checked or the card opened. With `--play` or `--say` the playback device,
+//! the card's `hw:` device, is opened after the capture's PCM and before the
+//! chip is read, and stays idle until the first play. Plays go through one
+//! queue, in the order of their starts, the file's first where two are
+//! equal: a start reached while a play runs waits its turn, and begins once
+//! the device has played the one before and its stream is idle; two may
+//! wait, and a start reached with two waiting is `playback_rejected`. The
+//! queue runs on the capture's thread, one step that does not wait after
+//! each capture turn, and each play is reported as `playback_started` (when
+//! the device took its first frames, naming its `source`, `file` or
+//! `speech`), `playback_underrun` and `playback_ended` (`played`, or
+//! `stopped` when the capture stops first), or `playback_evicted` when it
+//! never started; each line carries the capture's position as `at_frame`. A
+//! file, a text or a device refused is one `playback_failed` (`file`,
+//! `synthesis`, `open` or `params`) and nothing is captured; a stream that
+//! dies mid-play is `playback_failed`, each waiting play `playback_evicted`,
+//! and the capture is then stopped, its recording ended as stopped after
+//! playback failed, and the routing put back. What plays and waits when a
+//! stop comes is stopped before the capture is.
 //!
 //! The capture is always recorded, as a series of frame logs in the existing
 //! directory `--record-dir`, which must be UTF-8, each file's header stating
@@ -243,8 +258,9 @@ use cli::{Args, RecordArgs};
 use event_lines::{Lines, note};
 use frame_log::{DeviceState, Epoch, Timebase};
 use front::{Behind, Front};
+use http_synthesiser::{Budgets, HttpSynthesiser, Params as SynthParams};
 use openwakeword::{OwwGraphs, OwwModels};
-use play::Plays;
+use play::{Plays, Schedule};
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
 use xvf_routing::NotRestored;
@@ -310,13 +326,40 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
         }
     };
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
-    let loaded = match args.play.as_ref().map(|p| play::load(p, args.rate_hz)) {
+    let file = match args.play.as_ref().map(|p| play::load(p, args.rate_hz)) {
         None => None,
-        Some(Ok(loaded)) => Some(loaded),
+        Some(Ok(file)) => Some(file),
         Some(Err(detail)) => {
             return playback_failed(&mut lines, PlaybackFail::File, &detail);
         }
     };
+    let text = match &args.say {
+        None => None,
+        Some(say) => {
+            let mut synthesiser = match HttpSynthesiser::new(SynthParams {
+                url: say.url.clone(),
+                model: say.model.clone(),
+                voice: say.voice.clone(),
+                rate_hz: args.rate_hz,
+                budgets: Budgets::PORTED,
+            }) {
+                Ok(synthesiser) => synthesiser,
+                Err(why) => {
+                    note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
+                    return USAGE_ERROR;
+                }
+            };
+            // TODO(synthesiser-request-in-flight): the request blocks until it
+            // has ended, and only its end is written.
+            match play::synthesise(say, args.rate_hz, &mut synthesiser, lines.lines()) {
+                Ok(text) => Some(text),
+                Err(detail) => {
+                    return playback_failed(&mut lines, PlaybackFail::Synthesis, &detail);
+                }
+            }
+        }
+    };
+    let schedule = Schedule::of(file, text);
     let record_dir = match RecordDir::open(Path::new(&args.record.dir)) {
         Ok(dir) => dir,
         Err(e) => return destination_failed(&mut lines, &e),
@@ -365,15 +408,17 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
         .card
         .clone()
         .expect("a capture opened by card name records its card");
-    let mut plays = match &loaded {
+    let mut plays = match schedule {
         None => None,
-        Some(loaded) => match Playback::open_device(&card.hw_device(), play::spec(args.rate_hz)) {
-            Ok(playback) => {
-                let opened = playback.opened().clone();
-                Some(Plays::new(loaded, playback, opened))
+        Some(schedule) => {
+            match Playback::open_device(&card.hw_device(), play::spec(args.rate_hz)) {
+                Ok(playback) => {
+                    let opened = playback.opened().clone();
+                    Some(Plays::new(schedule, playback, opened))
+                }
+                Err(e) => return playback_failed(&mut lines, PlaybackFail::of(&e), &e),
             }
-            Err(e) => return playback_failed(&mut lines, PlaybackFail::of(&e), &e),
-        },
+        }
     };
     let device = match xvf_route::flex_device(&card, Path::new(SYS)) {
         Ok(device) => device,
@@ -470,7 +515,7 @@ fn captured<'s, W: Write>(
     levels: &mut [ChannelLevel],
     stop: &AtomicBool,
     lines: &mut CaptureLines<W>,
-    plays: Option<&mut Plays<'_, Playback>>,
+    plays: Option<&mut Plays<Playback>>,
     timebase: Timebase,
     front: Option<Front<Behind<File>>>,
 ) -> u8 {
@@ -537,8 +582,8 @@ fn reading_note(state: &DeviceState) -> Option<String> {
     }
 }
 
-/// `playback_failed` for a file or a stream refused before the capture
-/// started; the exit status [`run::FAILED`].
+/// `playback_failed` for a file, a text or a stream refused before the
+/// capture started; the exit status [`run::FAILED`].
 fn playback_failed<W: Write>(
     lines: &mut CaptureLines<W>,
     reason: PlaybackFail,
@@ -581,6 +626,7 @@ fn unrestored(not: &NotRestored) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loopback_http::{Behavior, Server};
 
     /// The seven recording flags, recording into `dir`.
     fn record_flags(dir: &Path) -> Vec<OsString> {
@@ -960,25 +1006,116 @@ mod tests {
     }
 
     #[test]
-    fn starts_closer_than_the_file_plus_one_second_are_refused_before_the_card() {
+    fn starts_closer_than_the_file_is_long_reach_the_card() {
         let dir = tempfile::tempdir().unwrap();
         let two_seconds = dir.path().join("2s.wav");
         wav(&two_seconds, 16_000, 1, 32_000);
-        let (status, lines) = played(&two_seconds, Some("10,12"));
-        assert_refused_as_file(status, &lines, &two_seconds);
-        assert!(
-            lines[0]["detail"]
-                .as_str()
-                .unwrap()
-                .starts_with("--play-at starts at 10 s and 12 s"),
-            "{}",
-            lines[0]
+        for at in ["10,12", "10,13"] {
+            let (status, lines) = played(&two_seconds, Some(at));
+            assert_eq!(status, run::FAILED, "{at}");
+            assert_eq!(lines.len(), 1, "{at}: {lines:?}");
+            assert_eq!(lines[0]["event"], "capture_failed", "{at}");
+        }
+    }
+
+    /// A one-channel 16-bit WAV of `frames` frames at `rate`, as bytes.
+    fn wav_bytes(rate: u32, frames: usize) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut bytes, spec).unwrap();
+        for i in 0..frames {
+            w.write_sample(i as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        bytes.into_inner()
+    }
+
+    /// A `200 OK` answering with `wav`, sent chunked with no length, as the
+    /// speech service sends one.
+    fn wav_reply(wav: Vec<u8>) -> Behavior {
+        Behavior::Chunked("audio/wav", wav)
+    }
+
+    /// The process on a card no name matches, recording into `dir`, saying
+    /// "Hello there." through the service at `url`.
+    fn said(dir: &Path, url: &str) -> (u8, Vec<serde_json::Value>) {
+        let mut args = record_flags_on_a_card(dir);
+        args.extend(
+            [
+                "--say",
+                "Hello there.",
+                "--say-url",
+                url,
+                "--say-model",
+                "kokoro",
+                "--say-voice",
+                "af_heart",
+            ]
+            .map(OsString::from),
         );
-        // Three seconds apart is far enough: the card is looked for.
-        let (status, lines) = played(&two_seconds, Some("10,13"));
+        let mut written = Vec::new();
+        let status = main_with(&args, &mut written, Path::new(PROC), &GRAPHS);
+        let lines = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (status, lines)
+    }
+
+    #[test]
+    fn a_text_is_synthesised_once_before_the_card_is_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(wav_reply(wav_bytes(16_000, 1600)));
+        let (status, lines) = said(dir.path(), server.url());
+        assert_eq!(status, run::FAILED);
+        let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
+        assert_eq!(events, ["speech_synthesised", "capture_failed"]);
+        assert_eq!(lines[0]["text"], "Hello there.");
+        assert_eq!(lines[0]["model"], "kokoro");
+        assert_eq!(lines[0]["voice"], "af_heart");
+        assert_eq!(lines[0]["rate_hz"], 16_000);
+        assert_eq!(lines[0]["channels"], 1);
+        assert_eq!(lines[0]["frames"], 1600);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    /// One `playback_failed` with `synthesis`, its detail starting `kind`:
+    /// the card was never looked for.
+    fn assert_refused_as_synthesis(status: u8, lines: &[serde_json::Value], kind: &str) {
         assert_eq!(status, run::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0]["event"], "capture_failed");
+        assert_eq!(lines[0]["event"], "playback_failed");
+        assert_eq!(lines[0]["reason"], "synthesis");
+        let detail = lines[0]["detail"].as_str().unwrap();
+        assert!(detail.starts_with(&format!("{kind}: ")), "{detail}");
+    }
+
+    #[test]
+    fn a_service_that_refuses_or_answers_at_another_rate_fails_before_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusing = Server::start(Behavior::Status(500, "boom"));
+        let (status, lines) = said(dir.path(), refusing.url());
+        assert_refused_as_synthesis(status, &lines, "refused");
+        assert_eq!(lines[0]["detail"], "refused: status 500: boom");
+
+        let other_rate = Server::start(wav_reply(wav_bytes(24_000, 2400)));
+        let (status, lines) = said(dir.path(), other_rate.url());
+        assert_refused_as_synthesis(status, &lines, "unreadable");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_https_service_is_a_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, lines) = said(dir.path(), "https://127.0.0.1:8000");
+        assert_eq!(status, USAGE_ERROR);
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]

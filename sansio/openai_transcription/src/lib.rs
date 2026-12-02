@@ -6,7 +6,6 @@
 //!   `multipart/form-data` body round an [`Audio`].
 //! - [`reply`] reads a `verbose_json` reply into a [`Transcript`], or into a
 //!   [`Failure`] of kind [`FailureKind::Unreadable`].
-//! - [`refusal`] is the failure for a reply whose status was not a success.
 //!
 //! Nothing here moves a byte: the caller sends the request and reads the
 //! reply, under [`MAX_BODY_BYTES`].
@@ -49,9 +48,6 @@ pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 
 /// The largest `prompt` or `hotwords` hint, in bytes.
 pub const MAX_HINT_BYTES: usize = 1024;
-
-/// The most of a refusal's body [`refusal`] keeps, in bytes.
-const MAX_REFUSAL_BYTES: usize = 256;
 
 /// The optional text fields of a request, each sent only when given.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -319,22 +315,6 @@ fn summarize(segments: &[Segment]) -> Option<Confidence> {
         .fold(first.compression_ratio, |m, s| m.max(s.compression_ratio));
     let segments = u32::try_from(usable.len()).unwrap_or(u32::MAX);
     Confidence::new(avg_logprob, no_speech_prob, compression_ratio, segments)
-}
-
-/// The failure for a reply of status `status` and body `body`:
-/// [`FailureKind::Refused`], with the detail `status <code>: <body>`, the
-/// body read as UTF-8 with replacement and cut to 256 bytes on a character
-/// boundary.
-pub fn refusal(status: u16, body: &[u8]) -> Failure {
-    let text = String::from_utf8_lossy(body);
-    let mut end = text.len().min(MAX_REFUSAL_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    Failure {
-        kind: FailureKind::Refused,
-        detail: format!("status {status}: {}", &text[..end]),
-    }
 }
 
 #[cfg(test)]

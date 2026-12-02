@@ -1,0 +1,30 @@
+"""The failure of a source: the four ways any source fails, with a detail for
+a record, and the failure for an answer whose status was not a success.
+
+A sans-I/O library with no dependency. It names no transport type and no
+seam; a seam whose sources fail so re-exports `Failure` and `FailureKind`.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "source_failure",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "source_failure_test",
+    size = "small",
+    crate = ":source_failure",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":source_failure",
+        ":source_failure_test",
+    ],
+)

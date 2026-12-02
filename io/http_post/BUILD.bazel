@@ -1,0 +1,47 @@
+"""One endpoint of a service over plain HTTP: bytes posted under a budget to
+connect and a budget in all, the reply read under a cap, and every way it can
+fail mapped onto a source's failure.
+
+An I/O library: it opens a socket to the address it is given, when a post is
+made. It links no TLS stack and uses no proxy.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "http_post",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/source_failure",
+        "@brenn_voice_crates//:ureq",
+    ],
+)
+
+# Each test speaks to a server it binds on the loopback address. The proxy
+# named here is a closed port: a client that took its proxy from the
+# environment would fail the tests that reach a server.
+rust_test(
+    name = "http_post_test",
+    size = "small",
+    crate = ":http_post",
+    env = {
+        "ALL_PROXY": "http://127.0.0.1:9",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "http_proxy": "http://127.0.0.1:9",
+    },
+    deps = ["//tools/loopback_http"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":http_post",
+        ":http_post_test",
+    ],
+)

@@ -1,4 +1,4 @@
-"""Playback lines: the plays of a file through a playback stream, as event
+"""Playback lines: the plays of a queue through a playback stream, as event
 lines.
 
 An I/O library: it writes the lines on the caller's writer. Its own library,

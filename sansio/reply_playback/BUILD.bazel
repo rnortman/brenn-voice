@@ -1,0 +1,52 @@
+"""What is waiting to play through one playback stream, in what sequence, and
+each play's start, end and cut: clips made for a stream with a gain applied
+once, held first in, first out, played one after another through the output
+seam, cut by owner and stopped, with what happened said as events.
+
+A sans-I/O library. Its turns, queueing, cuts and stops allocate nothing;
+making a clip allocates the clip, and it is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "reply_playback",
+    srcs = [
+        "src/gain.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//sansio/audio_output"],
+)
+
+rust_test(
+    name = "reply_playback_test",
+    size = "small",
+    crate = ":reply_playback",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":reply_playback",
+        "//sansio/audio_output",
+        "//tools/counting_alloc",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":reply_playback",
+        ":reply_playback_test",
+        ":no_alloc_test",
+    ],
+)

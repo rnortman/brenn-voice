@@ -1,0 +1,33 @@
+"""The synthesiser's seam: the text a text-to-speech source is asked to say,
+the frames it answers with at the rate and channel count it states, the four
+ways a source fails, and the `Synthesiser` trait a source implements.
+
+A sans-I/O library. Its failure is `//sansio/source_failure`'s, re-exported.
+It names no transport, no stream key and no turn; a source over a network is
+a library of its own under `io/`.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "synthesis",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//sansio/source_failure"],
+)
+
+rust_test(
+    name = "synthesis_test",
+    size = "small",
+    crate = ":synthesis",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":synthesis",
+        ":synthesis_test",
+    ],
+)

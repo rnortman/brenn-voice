@@ -17,6 +17,12 @@ pub enum Behavior {
     Ok(&'static str),
     /// This status, with a plain-text body.
     Status(u16, &'static str),
+    /// `200 OK` with this content type and body, framed by its
+    /// `Content-Length`.
+    Sized(&'static str, Vec<u8>),
+    /// `200 OK` with this content type and body, sent as one chunk with no
+    /// `Content-Length`.
+    Chunked(&'static str, Vec<u8>),
     /// These bytes, verbatim, whatever the client makes of them.
     Raw(Vec<u8>),
     /// No answer: the connection is held until the client drops it.
@@ -112,6 +118,27 @@ fn answer(stream: &mut TcpStream, behavior: &Behavior) {
             );
             stream.write_all(reply.as_bytes()).expect("write the reply");
         }
+        Behavior::Sized(content_type, body) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).expect("write the head");
+            stream.write_all(body).expect("write the body");
+        }
+        Behavior::Chunked(content_type, body) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).expect("write the head");
+            stream.write_all(body).expect("write the chunk");
+            stream
+                .write_all(b"\r\n0\r\n\r\n")
+                .expect("write the last chunk");
+        }
         Behavior::Raw(bytes) => {
             // A client that stops at its cap closes the connection part-way,
             // so the write may fail; that is the client's doing.
@@ -204,6 +231,26 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&reply),
             "HTTP/1.1 404 Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+        );
+    }
+
+    #[test]
+    fn a_body_is_framed_by_its_length_or_as_one_chunk() {
+        let server = Server::start(Behavior::Sized("audio/wav", b"RIFF".to_vec()));
+        assert_eq!(
+            String::from_utf8_lossy(&post(server.url(), "")),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\
+             Content-Length: 4\r\nConnection: close\r\n\r\nRIFF"
+        );
+        let server = Server::start(Behavior::Chunked("audio/wav", vec![b'x'; 26]));
+        assert_eq!(
+            String::from_utf8_lossy(&post(server.url(), "")),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                 1a\r\n{}\r\n0\r\n\r\n",
+                "x".repeat(26)
+            )
         );
     }
 

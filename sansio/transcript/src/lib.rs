@@ -10,7 +10,8 @@
 //!   [`Confidence`] the source gives, if it gives one. Empty text is a
 //!   transcript, not a failure: the source heard no words.
 //! - A [`Failure`] is one of four [`FailureKind`]s any source has, with a
-//!   detail for a record.
+//!   detail for a record. Both are `source_failure`'s, named here so that a
+//!   source and its reader name one crate.
 //!
 //! The seam names no transport, no stream key and no turn.
 //!
@@ -29,8 +30,7 @@
 //! [`Transcriber`] reads no frame clock; a budget it keeps is its own, on
 //! whatever clock its documentation names.
 
-use std::error::Error;
-use std::fmt;
+pub use source_failure::{Failure, FailureKind};
 
 /// The audio of one request: frames of one channel, and their rate. Holds at
 /// least one frame and a rate above zero.
@@ -127,51 +127,6 @@ impl Confidence {
     }
 }
 
-/// Why a source gave no transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
-    /// Which of the four ways it failed.
-    pub kind: FailureKind,
-    /// What the source's library said of it, for a record.
-    pub detail: String,
-}
-
-/// The ways any source fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FailureKind {
-    /// No answer could be asked for, or the asking was cut off: a refused
-    /// connection, a name that does not resolve, a connection lost part-way.
-    Unreachable,
-    /// A budget of the source's ran out.
-    TimedOut,
-    /// The source answered that it would not transcribe.
-    Refused,
-    /// The source answered and the answer could not be understood, or was
-    /// larger than its reader allows.
-    Unreadable,
-}
-
-impl FailureKind {
-    /// The kind's name in a record: `unreachable`, `timed_out`, `refused` or
-    /// `unreadable`.
-    pub fn name(self) -> &'static str {
-        match self {
-            FailureKind::Unreachable => "unreachable",
-            FailureKind::TimedOut => "timed_out",
-            FailureKind::Refused => "refused",
-            FailureKind::Unreadable => "unreadable",
-        }
-    }
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.kind.name(), self.detail)
-    }
-}
-
-impl Error for Failure {}
-
 /// A speech-to-text source.
 pub trait Transcriber {
     /// The transcript of `audio`, or why there is none. Blocks until the
@@ -206,22 +161,5 @@ mod tests {
         assert_eq!(c.no_speech_prob(), 0.1);
         assert_eq!(c.compression_ratio(), 1.2);
         assert_eq!(c.segments(), 2);
-    }
-
-    #[test]
-    fn failure_text_is_its_kind_and_detail() {
-        let cases = [
-            (FailureKind::Unreachable, "unreachable: no route"),
-            (FailureKind::TimedOut, "timed_out: no route"),
-            (FailureKind::Refused, "refused: no route"),
-            (FailureKind::Unreadable, "unreadable: no route"),
-        ];
-        for (kind, text) in cases {
-            let failure = Failure {
-                kind,
-                detail: "no route".into(),
-            };
-            assert_eq!(failure.to_string(), text);
-        }
     }
 }

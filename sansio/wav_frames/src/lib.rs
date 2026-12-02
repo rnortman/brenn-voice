@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use audio_output::expand_mono_to_stereo;
+use audio_output::{channels_fit, expand_mono_to_stereo};
 use hound::{SampleFormat, WavReader};
 
 /// A file's frames, ready for the stream they were loaded for.
@@ -156,8 +156,7 @@ pub fn frames_for(wav: &[u8], rate_hz: u32, channels: u16) -> Result<WavFrames, 
             wanted_hz: rate_hz,
         });
     }
-    let mono_to_two = spec.channels == 1 && channels == 2;
-    if spec.channels != channels && !mono_to_two {
+    if !channels_fit(spec.channels, channels) {
         return Err(WavError::Channels {
             file: spec.channels,
             wanted: channels,
@@ -186,7 +185,7 @@ pub fn frames_for(wav: &[u8], rate_hz: u32, channels: u16) -> Result<WavFrames, 
     // The decoder has refused a stated length that is not whole frames, and
     // every stated sample was read.
     let frames = decoded.len() / usize::from(spec.channels);
-    let samples = if mono_to_two {
+    let samples = if spec.channels != channels {
         let mut out = vec![0; frames * 2];
         expand_mono_to_stereo(&decoded, &mut out);
         out

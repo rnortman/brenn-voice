@@ -3,7 +3,8 @@ OpenAI-compatible `/v1/audio/transcriptions`, as speaches serves it, and the
 reply read back, within a budget to connect and a budget in all.
 
 An I/O library: it opens a socket to the address it is given, when a
-transcription is asked for. It links no TLS stack and uses no proxy.
+transcription is asked for, through `//io/http_post`. It links no TLS stack
+and uses no proxy.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
@@ -17,10 +18,10 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//io/http_post",
         "//sansio/openai_transcription",
         "//sansio/transcript",
         "@brenn_voice_crates//:getrandom",
-        "@brenn_voice_crates//:ureq",
     ],
 )
 

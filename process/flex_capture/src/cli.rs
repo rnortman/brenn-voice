@@ -1,7 +1,9 @@
 //! The command line: eleven flags required, four of the stream and seven of
 //! its recording, one optional, two that play a file, the second only with
-//! the first, eleven that run the front end, all or none, four that score
-//! the wake word behind it, all or none and only with the front end's, and
+//! the first, four that say a text, all or none, and one that places its
+//! plays, only with them, eleven that run the front end, all or none, four
+//! that score the wake word behind it, all or none and only with the front
+//! end's, and
 //! four that decide its claims, all or none and only with the wake flags,
 //! and three that listen after each granted address, all or none and only
 //! with the deciding flags; each at most once, in any order.
@@ -36,8 +38,17 @@ pub fn usage() -> String {
          --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N> \
          [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
          [--play <WAV> [--play-at <S[,S...]>]] \
+         [--say <TEXT> --say-url <URL> --say-model <MODEL> --say-voice <VOICE> \
+         [--say-at <S[,S...]>]] \
          [{USAGE_FLAGS} {QUEUE_FLAG} <N>] \
          [{wake_usage}] [{decide_usage}] [{listen_usage}]\n\
+         --say's text is synthesised once, before the capture opens, by a request \
+         to the OpenAI-compatible service at --say-url (plain http), at --rate; a \
+         run with it is as repeatable as the service. --play-at and --say-at are \
+         whole seconds of captured frames, strictly increasing, 0 when absent. \
+         With --play or --say the playback device is opened, and starts closer \
+         together than a play is long wait their turn, two at most; one more is \
+         rejected. \
          The front-end flags are given all or none. {QUEUE_FLAG} is at least \
          {MIN_QUEUE_BLOCKS}: with one place, a front end that fell behind once \
          would take no block again. {USAGE_NOTES} \
@@ -117,6 +128,25 @@ pub struct PlayArgs {
     pub at_s: Vec<u32>,
 }
 
+/// What to say, when, and the service that says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SayArgs {
+    /// The text, as given: at least one character that is not white space.
+    pub text: String,
+    /// When each play starts, as [`PlayArgs::at_s`]; `[0]` without
+    /// `--say-at`.
+    pub at_s: Vec<u32>,
+    /// The service's base URL.
+    pub url: String,
+    /// The model, as the service names it.
+    pub model: String,
+    /// The voice, as the service names it.
+    pub voice: String,
+}
+
+/// The say group's flags: `--say` first, then the three it needs.
+const SAY_FLAGS: [&str; 4] = ["--say", "--say-url", "--say-model", "--say-voice"];
+
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -133,8 +163,10 @@ pub struct Args {
     pub op_all: Option<OpAll>,
     /// The series to record the capture in.
     pub record: RecordArgs,
-    /// The file to play through the card; `None` plays nothing.
+    /// The file to play through the card; `None` plays no file.
     pub play: Option<PlayArgs>,
+    /// The text to say through the card; `None` says nothing.
+    pub say: Option<SayArgs>,
     /// The front end to run behind the capture; `None` runs none.
     pub front: Option<FrontFlags>,
 }
@@ -168,6 +200,8 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut clock_id = None;
     let mut play = None;
     let mut play_at = None;
+    let mut say: [Option<OsString>; SAY_FLAGS.len()] = Default::default();
+    let mut say_at = None;
     let mut front: [Option<OsString>; FRONT_FLAGS.len()] = Default::default();
     let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
     let mut deciding: [Option<OsString>; DECIDE_FLAGS.len()] = Default::default();
@@ -194,6 +228,11 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             "--clock-id" => &mut clock_id,
             "--play" => &mut play,
             "--play-at" => &mut play_at,
+            "--say" => &mut say[0],
+            "--say-url" => &mut say[1],
+            "--say-model" => &mut say[2],
+            "--say-voice" => &mut say[3],
+            "--say-at" => &mut say_at,
             other => match (
                 FRONT_FLAGS.iter().position(|f| *f == other),
                 WAKE_FLAGS.iter().position(|f| *f == other),
@@ -292,9 +331,29 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             path: text(path, "--play")?,
             at_s: match at {
                 None => vec![0],
-                Some(at) => parse_play_at(&text(at, "--play-at")?)?,
+                Some(at) => parse_starts("--play-at", &text(at, "--play-at")?)?,
             },
         }),
+    };
+    let say = match (all_or_none(say, &SAY_FLAGS)?, say_at) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--say-at is given only with --say".to_owned()),
+        (Some([said, url, model, voice]), at) => {
+            let said = text(said, "--say")?;
+            if synthesis::Text::new(&said).is_none() {
+                return Err("--say has nothing but white space to say".to_owned());
+            }
+            Some(SayArgs {
+                text: said,
+                at_s: match at {
+                    None => vec![0],
+                    Some(at) => parse_starts("--say-at", &text(at, "--say-at")?)?,
+                },
+                url: text(url, "--say-url")?,
+                model: text(model, "--say-model")?,
+                voice: text(voice, "--say-voice")?,
+            })
+        }
     };
     let front = match (parse_front(front)?, wake) {
         (Some(front), Some(wake)) => Some(FrontFlags {
@@ -315,6 +374,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         op_all,
         record,
         play,
+        say,
         front,
     };
     StreamSpec::new(args.rate_hz, args.format, &args.roles).map_err(|e| match e {
@@ -401,21 +461,21 @@ fn parse_op_all(value: &str) -> Result<OpAll, String> {
     Ok(op_all)
 }
 
-/// Comma-separated whole seconds, strictly increasing.
-fn parse_play_at(value: &str) -> Result<Vec<u32>, String> {
+/// `flag`'s value: comma-separated whole seconds, strictly increasing.
+fn parse_starts(flag: &str, value: &str) -> Result<Vec<u32>, String> {
     if value.is_empty() {
-        return Err("--play-at is empty".to_owned());
+        return Err(format!("{flag} is empty"));
     }
     let at_s = value
         .split(',')
         .map(|s| {
             s.parse::<u32>()
-                .map_err(|_| format!("--play-at {value:?}: {s:?} is not a whole number of seconds"))
+                .map_err(|_| format!("{flag} {value:?}: {s:?} is not a whole number of seconds"))
         })
         .collect::<Result<Vec<u32>, String>>()?;
     if let Some(pair) = at_s.windows(2).find(|pair| pair[1] <= pair[0]) {
         return Err(format!(
-            "--play-at {value:?}: {} does not come after {}",
+            "{flag} {value:?}: {} does not come after {}",
             pair[1], pair[0]
         ));
     }
@@ -476,6 +536,7 @@ mod tests {
                 clock_id: 3,
             },
             play: None,
+            say: None,
             front: None,
         };
         assert_eq!(parse(&words(FULL)), Ok(want.clone()));
@@ -858,6 +919,114 @@ mod tests {
             .unwrap_err(),
             "--play-at is given more than once"
         );
+    }
+
+    const SAY_SERVICE: &str =
+        "--say-url http://127.0.0.1:8000 --say-model kokoro --say-voice af_heart";
+
+    /// `line`'s words, then `--say` with `text` as one word.
+    fn saying(line: &str, text: &str) -> Vec<OsString> {
+        let mut w = words(line);
+        w.push("--say".into());
+        w.push(text.into());
+        w
+    }
+
+    #[test]
+    fn say_with_its_service_is_one_play_at_the_start() {
+        let args = parse(&saying(&format!("{FULL} {SAY_SERVICE}"), " Hello there. ")).unwrap();
+        assert_eq!(
+            args.say,
+            Some(SayArgs {
+                text: " Hello there. ".to_owned(),
+                at_s: vec![0],
+                url: "http://127.0.0.1:8000".to_owned(),
+                model: "kokoro".to_owned(),
+                voice: "af_heart".to_owned(),
+            })
+        );
+        assert_eq!(args.play, None);
+    }
+
+    #[test]
+    fn say_at_lists_the_starts_and_say_goes_with_play() {
+        let args = parse(&saying(
+            &format!("--say-at 10,11 {FULL} --play a.wav --play-at 5 {SAY_SERVICE}"),
+            "hi",
+        ))
+        .unwrap();
+        assert_eq!(args.say.unwrap().at_s, vec![10, 11]);
+        assert_eq!(args.play.unwrap().at_s, vec![5]);
+    }
+
+    #[test]
+    fn say_and_its_service_are_given_together() {
+        assert_eq!(
+            parse(&saying(
+                &format!("{FULL} --say-url http://127.0.0.1:8000 --say-model kokoro"),
+                "hi"
+            ))
+            .unwrap_err(),
+            "--say-voice is required with --say"
+        );
+        assert_eq!(
+            parse(&words(&format!("{FULL} --say-model kokoro"))).unwrap_err(),
+            "--say is required with --say-model"
+        );
+        assert_eq!(
+            parse(&words(&format!("{FULL} {SAY_SERVICE}"))).unwrap_err(),
+            "--say is required with --say-url"
+        );
+    }
+
+    #[test]
+    fn say_at_alone_is_refused() {
+        assert_eq!(
+            parse(&words(&format!("{FULL} --say-at 10"))).unwrap_err(),
+            "--say-at is given only with --say"
+        );
+    }
+
+    #[test]
+    fn a_say_of_white_space_is_refused() {
+        for blank in ["", " ", " \t "] {
+            let mut w = words(&format!("{FULL} {SAY_SERVICE}"));
+            w.push("--say".into());
+            w.push(blank.into());
+            let err = parse(&w).unwrap_err();
+            assert_eq!(err, "--say has nothing but white space to say", "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn say_at_is_read_as_play_at_is() {
+        for (list, why) in [
+            ("10,10", "10 does not come after 10"),
+            ("1,x", "\"x\" is not a whole number of seconds"),
+        ] {
+            let err = parse(&saying(
+                &format!("{FULL} {SAY_SERVICE} --say-at {list}"),
+                "hi",
+            ))
+            .unwrap_err();
+            assert_eq!(err, format!("--say-at {list:?}: {why}"), "{list}");
+        }
+    }
+
+    #[test]
+    fn the_say_flags_are_not_repeated() {
+        for (extra, flag) in [
+            ("--say-at 1 --say-at 2", "--say-at"),
+            ("--say-url http://127.0.0.1:9", "--say-url"),
+            ("--say-model m", "--say-model"),
+            ("--say-voice v", "--say-voice"),
+        ] {
+            let err = parse(&saying(&format!("{FULL} {SAY_SERVICE} {extra}"), "hi")).unwrap_err();
+            assert_eq!(err, format!("{flag} is given more than once"), "{extra}");
+        }
+        let mut twice = saying(&format!("{FULL} {SAY_SERVICE}"), "hi");
+        twice.extend(["--say".into(), "again".into()]);
+        assert_eq!(parse(&twice).unwrap_err(), "--say is given more than once");
     }
 
     const FRONT: &str = "--cancelled-stream-key 8 --beams-stream-key 9 \

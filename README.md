@@ -46,8 +46,21 @@ Thirty-two libraries and four processes:
   one stream in one epoch.
 - `//sansio/audio_output`, a sans-I/O library: the seam frames are written
   through to a device, which never waits; one channel put on both of a
-  frame; and one play of frames the caller holds, turned one call to the seam
-  at a time with its caller owning the pacing.
+  frame, and which channel counts a stream can play; and one play of frames it borrows or owns, turned one call to the
+  seam at a time with its caller owning the pacing.
+- `//sansio/reply_playback`, a sans-I/O library: what is waiting to play
+  through one playback stream, in what sequence, and each play's start, end
+  and cut. A clip is frames made for the stream's rate and channel count, one
+  channel put on both of two, with a gain in decibels applied once and the
+  samples it saturated counted. The queue takes a clip at any moment, at most
+  a bound waiting beyond the one playing, and plays them first in, first out
+  through `//sansio/audio_output`'s seam, each ending when the device has
+  played it and the stream is idle. A cut names an owner and is carried out
+  only on that owner's playing, interruptible play, evicting the owner's
+  waiting plays and keeping the rest; a stop ends everything. It says each
+  start, underrun, end, eviction and death as an event naming the play and
+  its owner. Its turns, queueing, cuts and stops allocate nothing; it is not
+  in the constrained tier. `//process/flex_capture` plays through it.
 - `//sansio/wav_frames`, a sans-I/O library: the bytes of a WAV file as
   frames for a stream of a stated rate and channel count, a one-channel file
   put on both channels of a two-channel stream; nothing is resampled or
@@ -93,16 +106,30 @@ Thirty-two libraries and four processes:
   a wake word said alone and waits for the command after it, and says when a
   window closed with nothing heard. The rule is data; its state is plain data
   and it allocates nothing. Nothing in a process calls it yet.
+- `//sansio/source_failure`, a sans-I/O library: the failure of a source,
+  one of four kinds (unreachable, timed out, refused, unreadable) with a
+  detail, and the failure for an answer whose status was not a success. The
+  transcriber's and the synthesiser's seams name it.
 - `//sansio/transcript`, a sans-I/O library: the transcriber's seam. It
   takes the audio of one request, frames of one channel at a stated rate,
   and a source answers with a transcript and the confidence the source
-  gives, or with one of four failures (unreachable, timed out, refused,
-  unreadable). It names no transport, no stream key and no turn.
+  gives, or with a failure of `//sansio/source_failure`. It names no
+  transport, no stream key and no turn.
 - `//sansio/openai_transcription`, a sans-I/O library: the request and
   the reply of an OpenAI-compatible `/v1/audio/transcriptions`, as speaches
   serves it, as bytes. It builds the multipart body round the audio as a
-  WAV, reads a `verbose_json` reply into a transcript with a confidence
-  summed up over the reply's segments, and turns a refusal into a failure.
+  WAV, and reads a `verbose_json` reply into a transcript with a confidence
+  summed up over the reply's segments.
+- `//sansio/synthesis`, a sans-I/O library: the synthesiser's seam. It
+  takes text with at least one character that is not white space, and a
+  source answers with one whole clip of frames at the rate and channel count
+  it states, or with a failure of `//sansio/source_failure`. It names no
+  transport, no stream key and no turn.
+- `//sansio/openai_speech`, a sans-I/O library: the request and the reply
+  of an OpenAI-compatible `/v1/audio/speech`, as speaches serves it, as
+  bytes. It builds the JSON body round the text, and reads a WAV reply into
+  one channel of frames at the rate asked for, refusing any other shape
+  without resampling.
 - `//sansio/transcript_gate`, a sans-I/O library: whether a transcribed
   utterance becomes a turn. A failure, text that trims to nothing and a
   confidence past the rule's bounds are declined, with the reason; anything
@@ -172,8 +199,10 @@ Thirty-two libraries and four processes:
   state its headers state, each file it rolls to and each it deletes.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
-- `//io/playback_lines`, an I/O library: the plays of a file through a
-  playback stream as event lines, each placed by the capture's position.
+- `//io/playback_lines`, an I/O library: the plays of a queue through a
+  playback stream as event lines, each naming its source, a file or speech,
+  and placed by the capture's position: each start, underrun and end, each
+  play evicted or rejected, a failure, and each text synthesised.
 - `//io/front_end_lines`, an I/O library: what a front end did as event
   lines: its configuration, the canceller's observations, depth and time
   over intervals, each discontinuity the stages were told of with what they
@@ -217,11 +246,19 @@ Thirty-two libraries and four processes:
   taken, and the consumer is handed a loss of exactly its frames in its place;
   a consumer that fails or never returns ends the relay and is reported, and
   the capture goes on.
+- `//io/http_post`, an I/O library: one endpoint of a service over plain
+  HTTP. It posts bytes and reads the reply under a cap, within a budget to
+  connect and a budget in all, and maps every way that fails onto a
+  source's failure. It links no TLS stack, so it takes `http` URLs only, and
+  uses no proxy.
 - `//io/http_transcriber`, an I/O library: a transcriber over plain HTTP. It
   posts an utterance's audio to an OpenAI-compatible
-  `/v1/audio/transcriptions`, as speaches serves it, and reads the reply,
-  within a budget to connect and a budget in all. It links no TLS stack, so
-  it takes `http` URLs only, and uses no proxy.
+  `/v1/audio/transcriptions`, as speaches serves it, through
+  `//io/http_post`, and reads the reply.
+- `//io/http_synthesiser`, an I/O library: a synthesiser over plain HTTP. It
+  posts text to an OpenAI-compatible `/v1/audio/speech`, as speaches serves
+  it, through `//io/http_post`, and reads the WAV reply as frames at the rate
+  asked for.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
@@ -237,7 +274,13 @@ Thirty-two libraries and four processes:
   it mints a new epoch identity at each start and reads the host's boot
   identity, and every header states all four. Given a WAV file, it plays it through the card it
   captures from, once or at stated times, and reports each play as event
-  lines. Given the front-end flags, all eleven or none, it runs
+  lines. Given a text and a text-to-speech service, `--say`, `--say-url`,
+  `--say-model` and `--say-voice`, all or none, it synthesises the text
+  once through `//io/http_synthesiser` before the capture opens and plays
+  it the same way at `--say-at`'s times. The file's plays and the text's go
+  through one `//sansio/reply_playback` queue, in the order of their
+  starts: a start reached while a play runs waits its turn, two at most.
+  Given the front-end flags, all eleven or none, it runs
   `//process/aec_beams_pipeline` behind the capture through
   `//io/block_relay`, on a thread of its own that the capture never waits
   for. Ten of the flags, and their parse and usage text, are

@@ -1,0 +1,40 @@
+"""The request and the reply of an OpenAI-compatible `/v1/audio/speech`, as
+speaches serves it, as bytes: the JSON body round a text, and the WAV reply
+read into one channel of frames at the rate asked for.
+
+A sans-I/O library: it builds and reads bytes its caller moves. It allocates,
+and is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "openai_speech",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/synthesis",
+        "//sansio/wav_frames",
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "openai_speech_test",
+    size = "small",
+    crate = ":openai_speech",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":openai_speech",
+        ":openai_speech_test",
+    ],
+)

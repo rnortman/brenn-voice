@@ -1,4 +1,4 @@
-//! The plays of a file through a playback stream, as event lines.
+//! The plays of a queue through a playback stream, as event lines.
 //!
 //! Functions over the caller's [`Lines`], in the envelope of [`event_lines`],
 //! so that these lines and a capture's go out through one writer, in order.
@@ -7,20 +7,36 @@
 //! delivered, when the event was seen, so a reader places a play against a
 //! recording by frame as well as by clock.
 //!
-//! - `playback_started`: the device took the play's first frames. `play`
-//!   counts the plays from 1; `path` is the file, `device` the PCM, `granted`
-//!   what the device granted (`rate_hz`, `format`, `channels`,
-//!   `period_frames`, `buffer_frames`), `file_channels` the file's channel
-//!   count and `frames` the frames to be played.
+//! A play's source ([`Source`]) is written as `source`: `file`, with `path`
+//! the file and `file_channels` its channel count, or `speech`, with `text`
+//! what was said.
+//!
+//! - `playback_started`: the device took the play's first frames. `play` is
+//!   the queue's number for the play, counted from 1; the source; `device`
+//!   the PCM, `granted` what the device granted (`rate_hz`, `format`,
+//!   `channels`, `period_frames`, `buffer_frames`), and `frames` the frames to
+//!   be played.
 //! - `playback_underrun`: the device underran and was recovered; the frames it
 //!   had not taken are offered again. `frames_taken` is the play's position,
 //!   `underruns` the play's underruns, this one included.
 //! - `playback_ended`: the play is over. `reason` is `played` (the device
-//!   played every frame and the stream is idle) or `stopped` (the play was cut
-//!   short); `frames` the frames the device took, `underruns` the play's.
-//! - `playback_failed`: no play, or no more plays. `reason` is `file`, `open`,
-//!   `params` or `stream_died`; `detail` the error's text; and, once a play
-//!   has started, that play's `play`, `frames` and `at_frame`.
+//!   played every frame and the stream is idle), `cut` (a cut for its owner
+//!   ended it) or `stopped` (everything held was stopped); `frames` the frames
+//!   the device took, `underruns` the play's.
+//! - `playback_evicted`: a play accepted and never started was dropped.
+//!   `play`, the source, `reason` (`stopped`, `cut` or `stream_died`) and
+//!   `frames`, the play's length.
+//! - `playback_rejected`: the queue did not accept a play. The source and
+//!   `reason` (`queue_full`, `stream_dead` or `shape`); no `play`, since a
+//!   rejected play was never numbered.
+//! - `playback_failed`: no play, or no more plays. `reason` is `file`,
+//!   `synthesis`, `open`, `params` or `stream_died`; `detail` the error's
+//!   text; and, once a play has started, that play's `play`, `frames` and
+//!   `at_frame`.
+//! - `speech_synthesised`: a text was made into frames for the stream:
+//!   `text`, the service's `url`, `model` and `voice`, the frames' nominal
+//!   `rate_hz`, their `channels` and `frames`, and `elapsed_us`, how long the
+//!   request took.
 //!
 //! **Clocks.** Every `at_frame` is a frame index of the capture clock: the
 //! capture's position when the event was seen, not an index of the playback
@@ -29,7 +45,10 @@
 //! the playback clock, running over every epoch of that clock the play went
 //! through (one at its start and one more after each underrun). The two
 //! clocks are related only by these pairs of readings, to within one capture
-//! turn.
+//! turn. An evicted or a rejected play was never on the playback clock; its
+//! `frames` is its length. A `speech_synthesised` line is about frames on no
+//! clock: `rate_hz` is their nominal rate, and `elapsed_us` is the difference
+//! of two of this host's monotonic readings taken around the request.
 
 use std::fmt;
 use std::io::Write;
@@ -39,12 +58,25 @@ use event_lines::Lines;
 use pcm_lines::GrantedLine;
 use serde::Serialize;
 
+/// What a play plays, as its lines name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum Source {
+    /// A file: its path as given, and its channel count.
+    File { path: String, file_channels: u16 },
+    /// Speech made from `text`.
+    Speech { text: String },
+}
+
 /// Why playback failed, as `playback_failed`'s `reason` states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailReason {
     /// The file could not be read, or is not frames for the stream.
     File,
+    /// The text could not be made into frames for the stream: the service
+    /// failed, or what it said is not frames for the stream.
+    Synthesis,
     /// The card list could not be read, no single card answered, or the
     /// playback PCM would not open; a busy device says so in `detail`.
     Open,
@@ -72,8 +104,36 @@ impl FailReason {
 pub enum EndReason {
     /// Every frame was played and the stream is idle.
     Played,
-    /// The play was cut short.
+    /// A cut for the play's owner ended it.
+    Cut,
+    /// Everything held was stopped.
     Stopped,
+}
+
+/// Why a play that never started was dropped, as `playback_evicted`'s
+/// `reason` states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictReason {
+    /// Everything held was stopped.
+    Stopped,
+    /// A cut for the play's owner.
+    Cut,
+    /// The stream died.
+    StreamDied,
+}
+
+/// Why the queue did not accept a play, as `playback_rejected`'s `reason`
+/// states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    /// The most plays allowed already wait beyond the one running.
+    QueueFull,
+    /// The stream has died.
+    StreamDead,
+    /// The frames were made for another stream's shape.
+    Shape,
 }
 
 /// Where an event was seen: the capture's position and the clocks.
@@ -89,8 +149,8 @@ pub struct At {
 /// The play a failure ended, as `playback_failed` states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InPlay {
-    /// The play, counted from 1.
-    pub play: u32,
+    /// The queue's number for the play, counted from 1.
+    pub play: u64,
     /// The frames the device took: a count, not an index of the playback
     /// clock.
     pub frames: u64,
@@ -101,11 +161,11 @@ pub struct InPlay {
 
 #[derive(Serialize)]
 struct PlaybackStarted<'a> {
-    play: u32,
-    path: &'a str,
+    play: u64,
+    #[serde(flatten)]
+    source: &'a Source,
     device: &'a str,
     granted: GrantedLine,
-    file_channels: u16,
     frames: u64,
     at_frame: u64,
     mono_us: u64,
@@ -114,7 +174,7 @@ struct PlaybackStarted<'a> {
 
 #[derive(Serialize)]
 struct PlaybackUnderrun {
-    play: u32,
+    play: u64,
     frames_taken: u64,
     underruns: u64,
     at_frame: u64,
@@ -124,7 +184,7 @@ struct PlaybackUnderrun {
 
 #[derive(Serialize)]
 struct PlaybackEnded {
-    play: u32,
+    play: u64,
     reason: EndReason,
     frames: u64,
     underruns: u64,
@@ -134,11 +194,47 @@ struct PlaybackEnded {
 }
 
 #[derive(Serialize)]
+struct PlaybackEvicted<'a> {
+    play: u64,
+    #[serde(flatten)]
+    source: &'a Source,
+    reason: EvictReason,
+    frames: u64,
+    at_frame: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct PlaybackRejected<'a> {
+    #[serde(flatten)]
+    source: &'a Source,
+    reason: RejectReason,
+    at_frame: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
+struct SpeechSynthesised<'a> {
+    text: &'a str,
+    url: &'a str,
+    model: &'a str,
+    voice: &'a str,
+    rate_hz: u32,
+    channels: u16,
+    frames: u64,
+    elapsed_us: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+#[derive(Serialize)]
 struct PlaybackFailed {
     reason: FailReason,
     detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    play: Option<u32>,
+    play: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frames: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,16 +243,14 @@ struct PlaybackFailed {
     wall_us: u64,
 }
 
-/// `playback_started`: play `play` of the file at `path`, `frames` frames of
-/// a file of `file_channels` channels, on the stream `opened`. Written when
-/// the device took the play's first frames, with the clocks read directly
-/// after that write.
+/// `playback_started`: play `play` of `source`, `frames` frames, on the stream
+/// `opened`. Written when the device took the play's first frames, with the
+/// clocks read directly after that write.
 pub fn started<W: Write>(
     lines: &mut Lines<W>,
-    play: u32,
-    path: &str,
+    play: u64,
+    source: &Source,
     opened: &Opened,
-    file_channels: u16,
     frames: u64,
     at: At,
 ) {
@@ -164,10 +258,9 @@ pub fn started<W: Write>(
         "playback_started",
         &PlaybackStarted {
             play,
-            path,
+            source,
             device: &opened.device,
             granted: GrantedLine::from(&opened.granted),
-            file_channels,
             frames,
             at_frame: at.frame,
             mono_us: at.clocks.mono_us,
@@ -180,7 +273,7 @@ pub fn started<W: Write>(
 /// was recovered; `underruns` is the play's count, this one included.
 pub fn underrun<W: Write>(
     lines: &mut Lines<W>,
-    play: u32,
+    play: u64,
     frames_taken: u64,
     underruns: u64,
     at: At,
@@ -202,7 +295,7 @@ pub fn underrun<W: Write>(
 /// `frames` frames with `underruns` underruns.
 pub fn ended<W: Write>(
     lines: &mut Lines<W>,
-    play: u32,
+    play: u64,
     reason: EndReason,
     frames: u64,
     underruns: u64,
@@ -218,6 +311,87 @@ pub fn ended<W: Write>(
             at_frame: at.frame,
             mono_us: at.clocks.mono_us,
             wall_us: at.clocks.wall_us,
+        },
+    );
+}
+
+/// `playback_evicted`: play `play` of `source`, `frames` frames long, was
+/// accepted and dropped for `reason` before the device took a frame of it.
+pub fn evicted<W: Write>(
+    lines: &mut Lines<W>,
+    play: u64,
+    source: &Source,
+    reason: EvictReason,
+    frames: u64,
+    at: At,
+) {
+    lines.emit(
+        "playback_evicted",
+        &PlaybackEvicted {
+            play,
+            source,
+            reason,
+            frames,
+            at_frame: at.frame,
+            mono_us: at.clocks.mono_us,
+            wall_us: at.clocks.wall_us,
+        },
+    );
+}
+
+/// `playback_rejected`: a play of `source` was not accepted, for `reason`.
+pub fn rejected<W: Write>(lines: &mut Lines<W>, source: &Source, reason: RejectReason, at: At) {
+    lines.emit(
+        "playback_rejected",
+        &PlaybackRejected {
+            source,
+            reason,
+            at_frame: at.frame,
+            mono_us: at.clocks.mono_us,
+            wall_us: at.clocks.wall_us,
+        },
+    );
+}
+
+/// What a service was asked to say and what it said, as `speech_synthesised`
+/// states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Synthesised<'a> {
+    /// The text, as given.
+    pub text: &'a str,
+    /// The service's base URL.
+    pub url: &'a str,
+    /// The model, as the service names it.
+    pub model: &'a str,
+    /// The voice, as the service names it.
+    pub voice: &'a str,
+    /// The frames' nominal rate, on no clock.
+    pub rate_hz: u32,
+    /// Their channel count.
+    pub channels: u16,
+    /// Their number: a count, not an index.
+    pub frames: u64,
+    /// How long the request took: the difference of two of this host's
+    /// monotonic readings taken around it.
+    pub elapsed_us: u64,
+}
+
+/// `speech_synthesised`: `what` was made into frames for the stream, written
+/// with the clocks `at`.
+pub fn synthesised<W: Write>(lines: &mut Lines<W>, what: Synthesised<'_>, at: ClockPair) {
+    lines.emit(
+        "speech_synthesised",
+        &SpeechSynthesised {
+            text: what.text,
+            url: what.url,
+            model: what.model,
+            voice: what.voice,
+            rate_hz: what.rate_hz,
+            channels: what.channels,
+            frames: what.frames,
+            elapsed_us: what.elapsed_us,
+            mono_us: at.mono_us,
+            wall_us: at.wall_us,
         },
     );
 }
@@ -297,14 +471,28 @@ mod tests {
         line
     }
 
+    fn file() -> Source {
+        Source::File {
+            path: "/tmp/wake.wav".to_owned(),
+            file_channels: 1,
+        }
+    }
+
+    fn speech() -> Source {
+        Source::Speech {
+            text: "Hello there.".to_owned(),
+        }
+    }
+
     #[test]
     fn started_names_the_play_the_file_the_device_and_the_grant() {
-        let line = one(|l| started(l, 1, "/tmp/wake.wav", &opened(), 1, 25_600, AT));
+        let line = one(|l| started(l, 1, &file(), &opened(), 25_600, AT));
         assert_eq!(
             fields(line),
             json!({
                 "event": "playback_started",
                 "play": 1,
+                "source": "file",
                 "path": "/tmp/wake.wav",
                 "device": "hw:2",
                 "granted": {
@@ -317,6 +505,164 @@ mod tests {
                 "file_channels": 1,
                 "frames": 25_600,
                 "at_frame": 32_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn started_for_speech_names_its_text_where_a_file_names_its_path() {
+        let line = one(|l| started(l, 3, &speech(), &opened(), 96_000, AT));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_started",
+                "play": 3,
+                "source": "speech",
+                "text": "Hello there.",
+                "device": "hw:2",
+                "granted": {
+                    "rate_hz": 16_000,
+                    "channels": 2,
+                    "format": "s16_le",
+                    "period_frames": 320,
+                    "buffer_frames": 1_280,
+                },
+                "frames": 96_000,
+                "at_frame": 32_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn evicted_names_the_play_its_source_the_reason_and_its_length() {
+        for (reason, name) in [
+            (EvictReason::Stopped, "stopped"),
+            (EvictReason::Cut, "cut"),
+            (EvictReason::StreamDied, "stream_died"),
+        ] {
+            let line = one(|l| evicted(l, 2, &speech(), reason, 96_000, AT));
+            assert_eq!(
+                fields(line),
+                json!({
+                    "event": "playback_evicted",
+                    "play": 2,
+                    "source": "speech",
+                    "text": "Hello there.",
+                    "reason": name,
+                    "frames": 96_000,
+                    "at_frame": 32_000,
+                    "mono_us": 1_000,
+                    "wall_us": 2_000,
+                })
+            );
+        }
+        let line = one(|l| evicted(l, 4, &file(), EvictReason::Stopped, 25_600, AT));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_evicted",
+                "play": 4,
+                "source": "file",
+                "path": "/tmp/wake.wav",
+                "file_channels": 1,
+                "reason": "stopped",
+                "frames": 25_600,
+                "at_frame": 32_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn rejected_names_its_source_and_the_reason_and_no_play() {
+        for (reason, name) in [
+            (RejectReason::QueueFull, "queue_full"),
+            (RejectReason::StreamDead, "stream_dead"),
+            (RejectReason::Shape, "shape"),
+        ] {
+            let line = one(|l| rejected(l, &file(), reason, AT));
+            assert_eq!(
+                fields(line),
+                json!({
+                    "event": "playback_rejected",
+                    "source": "file",
+                    "path": "/tmp/wake.wav",
+                    "file_channels": 1,
+                    "reason": name,
+                    "at_frame": 32_000,
+                    "mono_us": 1_000,
+                    "wall_us": 2_000,
+                })
+            );
+        }
+        let line = one(|l| rejected(l, &speech(), RejectReason::QueueFull, AT));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_rejected",
+                "source": "speech",
+                "text": "Hello there.",
+                "reason": "queue_full",
+                "at_frame": 32_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn synthesised_names_the_text_the_service_and_the_frames() {
+        let what = Synthesised {
+            text: "Hello there.",
+            url: "http://127.0.0.1:8000",
+            model: "speaches-ai/Kokoro-82M-v1.0-ONNX",
+            voice: "af_heart",
+            rate_hz: 16_000,
+            channels: 1,
+            frames: 21_845,
+            elapsed_us: 60_000,
+        };
+        let line = one(|l| synthesised(l, what, CLOCKS));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "speech_synthesised",
+                "text": "Hello there.",
+                "url": "http://127.0.0.1:8000",
+                "model": "speaches-ai/Kokoro-82M-v1.0-ONNX",
+                "voice": "af_heart",
+                "rate_hz": 16_000,
+                "channels": 1,
+                "frames": 21_845,
+                "elapsed_us": 60_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_synthesis_failure_carries_the_failures_text() {
+        let line = one(|l| {
+            failed(
+                l,
+                FailReason::Synthesis,
+                &"refused: status 404: model not found",
+                None,
+                CLOCKS,
+            )
+        });
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_failed",
+                "reason": "synthesis",
+                "detail": "refused: status 404: model not found",
                 "mono_us": 1_000,
                 "wall_us": 2_000,
             })
@@ -344,6 +690,7 @@ mod tests {
     fn ended_names_the_reason_the_frames_and_the_underruns() {
         for (reason, name) in [
             (EndReason::Played, "played"),
+            (EndReason::Cut, "cut"),
             (EndReason::Stopped, "stopped"),
         ] {
             let line = one(|l| ended(l, 1, reason, 25_600, 0, AT));
@@ -457,6 +804,7 @@ mod tests {
     fn each_reason_has_its_name() {
         for (reason, name) in [
             (FailReason::File, "file"),
+            (FailReason::Synthesis, "synthesis"),
             (FailReason::Open, "open"),
             (FailReason::Params, "params"),
             (FailReason::StreamDied, "stream_died"),

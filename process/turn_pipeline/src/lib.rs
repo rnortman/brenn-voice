@@ -1,0 +1,670 @@
+//! The turn pipeline: the front end, the wake scoring, the wake policy, the
+//! arbiter, utterance capture with the speech scorer, the transcript gate,
+//! the turn ledger and the brain link, called in one fixed order.
+//!
+//! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
+//! holds the stages' states, calls them in a fixed order, routes what each
+//! says to the next, and holds no decision: no threshold, timer or choice of
+//! its own. It owns the frames it retains, in the front end's rings, and
+//! answers for an utterance's audio until its reader is done: the retention
+//! is checked at construction against the endpointing rule, a settled
+//! utterance is lent to its reader inside the call that shows the rings, and
+//! one that cannot be read whole is said [`Said::Unread`].
+//!
+//! It is fed what a capture produces, as the front end is ([`Pipeline::block`],
+//! [`Pipeline::gap`], [`Pipeline::not_taken`], [`Pipeline::epoch_began`]),
+//! and the inputs from outside the stages, each answering a request it made
+//! or a reading of the host's clock: a transcript, a bus event or end, a
+//! subscribe's answer, a publish's outcome, what became of a thing said, and
+//! the time. Every outside input is said back as [`Said::Outside`] with its
+//! [`Stamp`] before anything that follows from it. What it says goes through
+//! the sink of the call in which it happened; requests leave as messages and
+//! name no transport. It holds no thread, reads no clock and mints nothing.
+//!
+//! **Allocation.** It allocates: the two scorers on ONNX Runtime do on every
+//! chunk, and the routing between stages, the ledger and the link do on
+//! their messages. It is in no tier and has no no-allocation test.
+//!
+//! # Clocks
+//!
+//! - Every frame index it takes or says is a frame of the capture's clock in
+//!   the epoch it was last told, counted by the capture; the cancelled
+//!   microphones and the beams keep the capture's clock, epoch and indices,
+//!   as the front end states. `longest_block`, `saying_frames`, every length
+//!   in `capture` and the ledger's `quiet_frames` are frames of that clock.
+//! - `now` is a reading of one monotonic clock of the host that runs the
+//!   pipeline, a [`Duration`] from an origin its caller keeps, the same on
+//!   every operation that takes one: the ledger's and the link's clock. No
+//!   reading is compared with a frame index; a [`Stamp`] sets one beside the
+//!   other. No frame operation is handed a reading: a wait that ran out is
+//!   noticed at the next operation that is.
+//! - It holds its own table of which clock each stream is on, with the
+//!   capture's stream, which is also the reference's, and the beams', and
+//!   each clock's epoch beside it. It asks the table before it hands a grant
+//!   to capture, before it places a listen window, and before it lends an
+//!   utterance.
+//! - A discontinuity is told to every stage that holds frames' state, in the
+//!   fixed order: a window, a pending saying and the ledger's count of quiet
+//!   frames do not outlive one. A new epoch is a discontinuity under the old
+//!   epoch, then the new epoch: the scoring is told it as an epoch and every
+//!   other stage as a discontinuity, and the floor, the beams' position and
+//!   the index a [`Stamp`] names start again in the new epoch.
+//! - A transcript, a bus event, a route and a turn's token are on no clock.
+
+use std::time::Duration;
+
+use aec_beams_pipeline::PipelineError as FrontError;
+use audio_input::{Gap, InputBlock, StreamSpec};
+use brain_codec::{ContractTerms, TurnRef};
+use brain_link::{Link, Purpose, Routes};
+use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
+use bus::{CallFailure, End, Event, Subscribed};
+use openwakeword::{
+    OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
+};
+use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
+use transcript::{Failure, Transcript};
+use turn_ledger::{Ledger, Voice};
+use wake_arbiter::{OneSource, SourceId};
+use wake_claim::Direction;
+use wake_policy::{Meaning, Pending, Policy};
+use wake_scoring_pipeline::Scoring;
+
+mod listening;
+mod said;
+mod showing;
+
+pub use said::{BuildError, Input, PipelineError, Said, Sink, Stamp, Unreadable};
+
+use crate::listening::{Lending, Listening};
+use crate::showing::{Deciding, OwnedWord, PENDING_CLAIMS, Showing, Turn, policies};
+
+/// A word scored on every beam and decided on.
+///
+/// **Clocks.** A threshold and a level floor are on no clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Word<'a> {
+    /// The word's name, as its scorer claims it.
+    pub name: &'a str,
+    /// The threshold its scores are armed at.
+    pub threshold: f32,
+    /// What it means. An address's route is one of `routes`.
+    pub meaning: Meaning<'a>,
+    /// The lowest level a claim of it is acted on at; `None` for none.
+    pub level_floor: Option<f32>,
+}
+
+/// How a [`Pipeline`] is built. No field has a default.
+///
+/// **Clocks.** `front.clock` is the capture's clock, and every stream is put
+/// on it. `longest_block` and `saying_frames` are frames of it, and so is
+/// every length in `capture` and the ledger's `quiet_frames`. The ledger's
+/// waits are on the host's clock of `now`. Gains, levels and thresholds are
+/// on no clock.
+#[derive(Clone, Debug)]
+pub struct Config<'a> {
+    /// The front end: keys, the capture's clock, the array, the angles,
+    /// `retain_frames`, the reference's block and floor.
+    pub front: aec_beams_pipeline::Config<'a>,
+    /// The longest block taken.
+    pub longest_block: u64,
+    /// The words scored and decided on.
+    pub words: &'a [Word<'a>],
+    /// The factor every channel is converted at for the wake scorer.
+    pub wake_gain: f64,
+    /// The single-microphone detector's channel of the captured
+    /// microphones: scored, never claiming.
+    pub mic: usize,
+    /// The wake policy's window of a saying.
+    pub saying_frames: u64,
+    /// The source the policy's requests are from.
+    pub source: SourceId,
+    /// The factor a window's channel is converted at for the speech scorer,
+    /// and a lent utterance for its reader.
+    pub listen_gain: f64,
+    /// Utterance capture's figures.
+    pub capture: utterance_capture::Figures,
+    /// The transcript gate's figures.
+    pub gate: transcript_gate::Figures,
+    /// The turn ledger's configuration; `continuation_wait` in whole
+    /// seconds.
+    pub ledger: turn_ledger::Config,
+    /// The brain link's routes.
+    pub routes: Routes,
+}
+
+/// The models the two scorers run: resources handed in at construction.
+pub struct Models {
+    pub wake: OwwModels,
+    pub speech: SileroModel,
+}
+
+/// The turn pipeline. The [crate documentation](crate) says what it is and
+/// its clocks.
+///
+/// One value driven by one caller at a time. A refusal leaves it as it was
+/// and usable ([`PipelineError`] names which); any other error leaves it
+/// unusable, and every later call answers [`PipelineError::Unusable`].
+pub struct Pipeline {
+    front: aec_beams_pipeline::Pipeline,
+    scoring: Scoring,
+    deciding: Deciding,
+    turn: Turn,
+    longest_block: u64,
+    least_retain_frames: u64,
+    usable: bool,
+}
+
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Pipeline>();
+};
+
+/// The most claims the policy can hold pending when `beams` beams claim,
+/// with a saying of `saying_frames`, the scorer's `lag`, and a beams' ring
+/// whose end advances by at most `advance` between two showings, all frames
+/// of the capture's clock.
+///
+/// After a bound `b`, a claim is pending only if its saying's first claim
+/// ends after `b - saying_frames`; the next bound is stated once the claims
+/// ending at or before the ring's next end are handed in, at most
+/// `b + lag + advance`. So every claim pending at once ends in a stretch of
+/// `saying_frames + lag + advance` frames, and one beam's claims end at
+/// least [`REFRACTORY_SAMPLES`] apart. A discontinuity decides every claim
+/// pending, so none is held across one.
+// TODO(bench-consumer-repeats-the-turn-pipeline): the bench consumer holds
+// the same bound, the same capacity and the same reach back.
+fn most_pending(beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
+    let stretch = saying_frames.saturating_add(lag).saturating_add(advance);
+    beams.saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
+}
+
+impl Pipeline {
+    /// A pipeline over the capture stream `spec`, nothing held, no epoch
+    /// stated.
+    ///
+    /// Refuses, before anything is held: whatever the front end, the wake
+    /// scoring, the policy, capture, the gate or the ledger refuses of its
+    /// own part, the scoring's including a `mic` not below the array's
+    /// microphones and a `wake_gain` whose factor is not finite and above
+    /// zero; a capture clock not at the scorers' 16 kHz; a `listen_gain`
+    /// whose factor is not finite and above zero; a word whose route `routes` does not hold or capture does
+    /// not take; a `ledger.continuation_wait` that is not whole seconds; a
+    /// configuration under which more claims could pend than the policy
+    /// holds; and a `front.retain_frames` below
+    /// [`Pipeline::least_retain_frames`], naming the least that would do.
+    pub fn new(
+        config: Config<'_>,
+        spec: StreamSpec<'_>,
+        models: Models,
+    ) -> Result<Pipeline, BuildError> {
+        let clock = config.front.clock;
+        let hz = clock.nominal_hz.get();
+        if hz != OWW_SAMPLE_RATE_HZ {
+            return Err(BuildError::Rate {
+                hz,
+                scorers_hz: OWW_SAMPLE_RATE_HZ,
+            });
+        }
+        let gain = config.listen_gain;
+        if !(gain.is_finite() && gain > 0.0) {
+            return Err(BuildError::ListenGain { gain });
+        }
+        let front =
+            aec_beams_pipeline::Pipeline::new(config.front, spec).map_err(BuildError::Front)?;
+        let rule = utterance_capture::Rule::new(config.capture).map_err(BuildError::Capture)?;
+        let gate = transcript_gate::Rule::new(config.gate).map_err(BuildError::Gate)?;
+        let ledger = Ledger::new(config.ledger.clone()).map_err(BuildError::Ledger)?;
+        let words: Vec<OwnedWord> = config
+            .words
+            .iter()
+            .map(|w| OwnedWord {
+                word: w.name.to_owned(),
+                route: match w.meaning {
+                    Meaning::Command => None,
+                    Meaning::Address { route } => Some(route.to_owned()),
+                },
+                level_floor: w.level_floor,
+            })
+            .collect();
+        Policy::new(&policies(&words), config.saying_frames).map_err(BuildError::Policy)?;
+        let directions: Vec<Direction> = config
+            .front
+            .beam_angles
+            .iter()
+            .map(|&angle| Direction::FixedBeam { angle })
+            .collect();
+        let scored: Vec<wake_scoring_pipeline::Word<'_>> = config
+            .words
+            .iter()
+            .map(|w| wake_scoring_pipeline::Word {
+                name: w.name,
+                threshold: w.threshold,
+            })
+            .collect();
+        let scoring = Scoring::new(
+            wake_scoring_pipeline::Config {
+                words: &scored,
+                gain: config.wake_gain,
+                beams: config.front.beams,
+                beams_clock: clock,
+                beam_directions: &directions,
+                mics: config.front.captured,
+                mics_clock: clock,
+                mics_channels: config.front.array.mics(),
+                mic: config.mic,
+            },
+            models.wake,
+        )
+        .map_err(BuildError::Scoring)?;
+
+        for word in config.words {
+            if let Meaning::Address { route } = word.meaning {
+                utterance_capture::Route::new(route).map_err(|error| BuildError::RouteName {
+                    word: word.name.to_owned(),
+                    error,
+                })?;
+                if !config.routes.iter().any(|(name, _)| name == route) {
+                    return Err(BuildError::UnknownRoute {
+                        word: word.name.to_owned(),
+                        route: route.to_owned(),
+                    });
+                }
+            }
+        }
+        let continuation_wait = config.ledger.continuation_wait;
+        if continuation_wait.subsec_nanos() != 0 {
+            return Err(BuildError::ContinuationWait {
+                wait: continuation_wait,
+            });
+        }
+        let lags = front.canceller_timing().lag + front.beams_timing().lag;
+        let advance = config.longest_block.saturating_add(lags);
+        let most = most_pending(
+            directions.len() as u64,
+            config.saying_frames,
+            scoring.timing().lag,
+            advance,
+        );
+        if most > PENDING_CLAIMS as u64 {
+            return Err(BuildError::Pending {
+                most,
+                capacity: PENDING_CLAIMS,
+            });
+        }
+        let reach = config
+            .saying_frames
+            .saturating_add(OWW_TIMING.lag)
+            .saturating_add(WAKE_HEARD_SAMPLES)
+            .saturating_add(rule.figures().wake_back_frames)
+            .saturating_add(SILERO_TIMING.context);
+        let least_retain_frames = lags
+            .saturating_add(config.longest_block)
+            .saturating_add(reach)
+            .saturating_add(rule.hold_frames(SILERO_CHUNK as u64));
+        let retain_frames = config.front.retain_frames;
+        if (retain_frames as u64) < least_retain_frames {
+            return Err(BuildError::Retention {
+                retain_frames,
+                least: least_retain_frames,
+            });
+        }
+
+        let mut clocks = StreamClocks::new();
+        clocks
+            .register(config.front.captured, clock)
+            .and_then(|()| clocks.register(config.front.beams, clock))
+            .expect("the front end refused equal keys, and both are on one clock");
+        let link = Link::new(
+            config.routes,
+            &ContractTerms {
+                poses: Vec::new(),
+                motions: Vec::new(),
+                continued_wait_s: continuation_wait.as_secs(),
+                volume: None,
+            },
+        );
+        Ok(Pipeline {
+            front,
+            scoring,
+            deciding: Deciding {
+                words,
+                saying_frames: config.saying_frames,
+                pending: Pending::new(),
+                arbiter: OneSource::new(config.source),
+                source: config.source,
+            },
+            turn: Turn {
+                listening: Listening::new(models.speech, rule, config.listen_gain),
+                lending: Lending::default(),
+                gate,
+                pod: config.ledger.pod.clone(),
+                ledger,
+                link,
+                clocks,
+                epochs: ClockEpochs::new(),
+                captured: config.front.captured,
+                beams: config.front.beams,
+                shown: None,
+                advance,
+                rate_hz: hz,
+            },
+            longest_block: config.longest_block,
+            least_retain_frames,
+            usable: true,
+        })
+    }
+
+    /// The front end's pipeline: its rings and the stages' timings, between
+    /// calls.
+    pub fn front(&self) -> &aec_beams_pipeline::Pipeline {
+        &self.front
+    }
+
+    /// The least `front.retain_frames` it was built to take, frames of the
+    /// capture's clock: the front end's lags, plus `longest_block`, plus the
+    /// reach back of the scoring and an opening window (`saying_frames`, the
+    /// wake scorer's lag, `WAKE_HEARD_SAMPLES`, `wake_back_frames` and the
+    /// speech scorer's context), plus `Rule::hold_frames(SILERO_CHUNK)`.
+    /// Under it the beams' ring still holds every frame of an utterance at
+    /// the showing after it settles.
+    pub fn least_retain_frames(&self) -> u64 {
+        self.least_retain_frames
+    }
+
+    /// States the epoch of the capture's clock: the front end's
+    /// [`aec_beams_pipeline::Pipeline::epoch_began`], whose last showing and
+    /// discontinuity of an epoch that ended are handled in the fixed order
+    /// under that epoch; then the pipeline's own table; then the scoring,
+    /// once for the clock its two streams are on, whose resets of an epoch
+    /// that ended are passed on; and where an epoch ended, the floor, the
+    /// beams' position and the capture's are forgotten. The first epoch and
+    /// an identity already stated end nothing and say nothing. A refusal of
+    /// the front end's leaves everything else as it was.
+    pub fn epoch_began(
+        &mut self,
+        epoch: EpochId,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        self.front_call(said, |front, tap| front.epoch_began(epoch, tap))?;
+        let turn = &mut self.turn;
+        let clock = turn
+            .clocks
+            .shared(&[turn.captured])
+            .expect("the capture's stream is registered");
+        let ended = turn.epochs.began(clock.id, epoch);
+        let ended = self.fault(ended.map_err(PipelineError::Clock))?;
+        let told =
+            self.scoring
+                .epoch_began(clock.id, epoch, &mut |s: wake_scoring_pipeline::Said<
+                    '_,
+                >| {
+                    said.emit(Said::Wake(s))
+                });
+        self.fault(told.map_err(PipelineError::Scoring))?;
+        if ended.is_some() {
+            self.turn.forget();
+        }
+        Ok(())
+    }
+
+    /// One block of the capture stream, as the front end's
+    /// [`aec_beams_pipeline::Pipeline::block`], each showing of the rings and
+    /// each thing the front end says handled in the fixed order. Refuses,
+    /// before anything changes, a block longer than `longest_block`, and
+    /// whatever the front end refuses before anything changes.
+    pub fn block(
+        &mut self,
+        block: &InputBlock<'_>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let frames = block.frames() as u64;
+        if frames > self.longest_block {
+            return Err(PipelineError::BlockTooLong {
+                frames,
+                longest_block: self.longest_block,
+            });
+        }
+        self.front_call(said, |front, tap| front.block(block, tap))
+    }
+
+    /// A gap the capture reported, as the front end's
+    /// [`aec_beams_pipeline::Pipeline::gap`]: the capture goes on from the
+    /// end of a loss, or from a break's index.
+    pub fn gap(&mut self, gap: &Gap, said: &mut impl Sink) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        self.front_call(said, |front, tap| front.gap(gap, tap))
+    }
+
+    /// Frames not taken, as the front end's
+    /// [`aec_beams_pipeline::Pipeline::not_taken`]: `span` of the capture's
+    /// clock in the epoch it is in.
+    pub fn not_taken(&mut self, span: Span, said: &mut impl Sink) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        self.front_call(said, |front, tap| front.not_taken(span, tap))
+    }
+
+    /// What was heard of `utterance`, the address of the oldest
+    /// [`Said::Transcribe`] not yet answered: the gate decides, and its
+    /// decision goes to the ledger with the transcript's text. Refuses,
+    /// saying nothing, a transcript for another address.
+    pub fn transcript(
+        &mut self,
+        utterance: &Address,
+        heard: Result<&Transcript, &Failure>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        if self.turn.lending.oldest().map(|u| &u.address) != Some(utterance) {
+            return Err(PipelineError::NotOldest {
+                utterance: *utterance,
+            });
+        }
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::Transcript { utterance, heard },
+        });
+        let asked = self
+            .turn
+            .lending
+            .answered()
+            .expect("the oldest asked was just found");
+        let done = self.turn.transcribed(asked, heard, now, said);
+        self.fault(done)
+    }
+
+    /// One event read from the bus, to the link.
+    pub fn bus_event(
+        &mut self,
+        event: &Event,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::BusEvent(event),
+        });
+        let ((), out) = self
+            .turn
+            .ask_link(|link, mut act, mut says| link.event(event, now, &mut act, &mut says));
+        let done = self.turn.route_link(out, now, said);
+        self.fault(done)
+    }
+
+    /// The bus attachment is over for good, to the link.
+    pub fn bus_ended(
+        &mut self,
+        end: &End,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::BusEnded(end),
+        });
+        let ((), out) = self
+            .turn
+            .ask_link(|link, _, mut says| link.ended(end, &mut says));
+        let done = self.turn.route_link(out, now, said);
+        self.fault(done)
+    }
+
+    /// The answer to a [`Said::Subscribe`] on `channel`, to the link.
+    pub fn subscribed(
+        &mut self,
+        channel: &str,
+        answer: Result<Subscribed, CallFailure>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::Subscribed {
+                channel,
+                answer: &answer,
+            },
+        });
+        let ((), out) = self.turn.ask_link(|link, mut act, mut says| {
+            link.subscribed(channel, answer, now, &mut act, &mut says)
+        });
+        let done = self.turn.route_link(out, now, said);
+        self.fault(done)
+    }
+
+    /// The outcome of a [`Said::Publish`] asked with `purpose`, to the link.
+    /// Refuses, saying nothing and changing nothing, a purpose the link could
+    /// not have asked with.
+    pub fn published(
+        &mut self,
+        purpose: Purpose,
+        outcome: Result<(), CallFailure>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let (taken, out) = self.turn.ask_link(|link, mut act, mut says| {
+            link.published(purpose.clone(), outcome.clone(), &mut act, &mut says)
+        });
+        taken.map_err(PipelineError::Purpose)?;
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::Published {
+                purpose: &purpose,
+                outcome: &outcome,
+            },
+        });
+        let done = self.turn.route_link(out, now, said);
+        self.fault(done)
+    }
+
+    /// What became of something a turn asked to be said, to the ledger.
+    /// Refuses, saying nothing, a play's fate the ledger refuses.
+    pub fn voice(
+        &mut self,
+        turn: &TurnRef,
+        voice: Voice,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let mut out = Vec::new();
+        self.turn
+            .ledger
+            .voice(turn, voice, now, &mut |s| out.push(s))
+            .map_err(PipelineError::Voice)?;
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::Voice { turn, voice },
+        });
+        let done = self.turn.told(out, said);
+        self.fault(done)
+    }
+
+    /// The host's clock read `now`, to the link and the ledger. Says nothing
+    /// when neither says anything.
+    pub fn time(&mut self, now: Duration, said: &mut impl Sink) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let ((), asked) = self
+            .turn
+            .ask_link(|link, mut act, _| link.time(now, &mut act));
+        let mut out = Vec::new();
+        self.turn.ledger.time(now, &mut |s| out.push(s));
+        if asked.is_empty() && out.is_empty() {
+            return Ok(());
+        }
+        said.emit(Said::Outside {
+            stamp: self.stamp(now),
+            input: Input::Time,
+        });
+        let done = self
+            .turn
+            .route_link(asked, now, said)
+            .and_then(|()| self.turn.told(out, said));
+        self.fault(done)
+    }
+
+    /// Where the capture stream stands, beside `now`.
+    fn stamp(&self, now: Duration) -> Stamp {
+        let at = self
+            .front
+            .expected()
+            .zip(self.turn.epoch_of(self.turn.captured))
+            .map(|(at, epoch)| Address {
+                stream: self.turn.captured,
+                epoch,
+                span: Span::new(at, at).expect("an empty span"),
+            });
+        Stamp { at, now }
+    }
+
+    /// One call of the front end's, `call`, with the stages behind it as its
+    /// tap. A failure behind the front end, and a front end's error that left
+    /// the front end unusable, leave the pipeline unusable.
+    fn front_call<S: Sink>(
+        &mut self,
+        said: &mut S,
+        call: impl FnOnce(
+            &mut aec_beams_pipeline::Pipeline,
+            &mut Showing<'_, S>,
+        ) -> Result<(), FrontError>,
+    ) -> Result<(), PipelineError> {
+        let mut showing = Showing {
+            scoring: &mut self.scoring,
+            deciding: &mut self.deciding,
+            turn: &mut self.turn,
+            said,
+            failed: None,
+        };
+        let called = call(&mut self.front, &mut showing);
+        if let Some(error) = showing.failed {
+            self.usable = false;
+            return Err(error);
+        }
+        if !self.front.usable() {
+            self.usable = false;
+        }
+        called.map_err(PipelineError::Front)
+    }
+
+    /// `result`, leaving the pipeline unusable when it is an error.
+    fn fault<T>(&mut self, result: Result<T, PipelineError>) -> Result<T, PipelineError> {
+        if result.is_err() {
+            self.usable = false;
+        }
+        result
+    }
+
+    fn check_usable(&self) -> Result<(), PipelineError> {
+        if self.usable {
+            Ok(())
+        } else {
+            Err(PipelineError::Unusable)
+        }
+    }
+}

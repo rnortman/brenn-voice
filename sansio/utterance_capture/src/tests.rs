@@ -929,3 +929,229 @@ fn one_call_never_says_more_than_three() {
     }
     assert_eq!(most, 3);
 }
+
+/// The longest probability of the hold scripts.
+const P: u64 = 4;
+const HI: f32 = 0.9;
+const LO: f32 = 0.1;
+
+/// Small figures for the hold scripts, whose probabilities are 1 to [`P`]
+/// frames long: onset 6, release 5, continuation 7, preroll 3, cap 40; a
+/// window from 10 before the wake's end, a tail of 8, waits of 20. Their
+/// `hold_frames(P)` is 47 + 6 + 33 = 86.
+fn hold_figures() -> Figures {
+    Figures {
+        onset: 0.5,
+        release: 0.35,
+        onset_frames: 6,
+        release_frames: 5,
+        continuation_frames: 7,
+        preroll_frames: 3,
+        max_utterance_frames: 40,
+        wake_back_frames: 10,
+        wake_tail_frames: 8,
+        command_wait_frames: 20,
+        listen_wait_frames: 20,
+    }
+}
+
+/// Consecutive probabilities from `at`, each at most [`P`] frames long.
+struct Script {
+    at: u64,
+    probs: Vec<(Span, f32)>,
+}
+
+impl Script {
+    fn from(at: u64) -> Script {
+        Script {
+            at,
+            probs: Vec::new(),
+        }
+    }
+
+    /// Probabilities of `p` up to `end`, [`P`] frames each but the last,
+    /// which is what remains.
+    fn to(mut self, end: u64, p: f32) -> Script {
+        while self.at < end {
+            let next = (self.at + P).min(end);
+            self.probs.push((span(self.at, next), p));
+            self.at = next;
+        }
+        self
+    }
+}
+
+/// Drives `script` into `capture` under `rule` until it settles an
+/// utterance; returns the frames from the utterance's start to the end of
+/// the probability it settled at.
+fn hold_of(rule: &Rule, capture: &mut Capture, script: Script) -> u64 {
+    for (span, p) in script.probs {
+        let mut settled = None;
+        capture
+            .probability(rule, probability(span, p), &mut |m| {
+                if let Said::Settled(m) = m {
+                    settled = Some(m.span.start());
+                }
+            })
+            .unwrap();
+        if let Some(start) = settled {
+            return span.end() - start;
+        }
+    }
+    panic!("the script settled no utterance");
+}
+
+/// A window granted at `W` under `rule`: from `W - 10` to `W + 20`.
+fn granted_under(rule: &Rule) -> Capture {
+    let mut capture = Capture::new();
+    capture
+        .granted(rule, address(W), on(), &mut |_| {})
+        .unwrap();
+    capture
+}
+
+/// A listen window from `at` under `rule`.
+fn listening_under(rule: &Rule, at: u64) -> Capture {
+    let mut capture = Capture::new();
+    capture
+        .listen(rule, listen_request(at, "assistant"), &mut |_| {})
+        .unwrap();
+    capture
+}
+
+/// A granted window up to a release noticed one frame inside the cap: a
+/// held wake from `from` to `W + 7`, its deadline re-dated to `W + 27`; an
+/// onset run from `W + 26`, so a run from `W + 23`; speech to `W + 57`,
+/// released at `W + 62`, 39 after the run's start; the continuation's low
+/// probabilities to `W + 68`, one short of its end.
+fn to_the_continuation() -> Script {
+    Script::from(W - 10)
+        .to(W + 7, HI)
+        .to(W + 15, LO)
+        .to(W + 26, LO)
+        .to(W + 27, HI)
+        .to(W + 57, HI)
+        .to(W + 62, LO)
+        .to(W + 68, LO)
+}
+
+#[test]
+fn the_hold_is_met_by_a_held_wake_a_late_onset_a_late_resume_and_the_cap() {
+    let rule = Rule::new(hold_figures()).unwrap();
+    assert_eq!(rule.hold_frames(P), 86);
+    let mut capture = granted_under(&rule);
+    // The resume, `P` long, ends at `W + 72`; the next, `P` long, is capped.
+    let script = to_the_continuation().to(W + 72, HI).to(W + 76, LO);
+    assert_eq!(hold_of(&rule, &mut capture, script), rule.hold_frames(P));
+}
+
+#[test]
+fn without_the_resume_the_hold_falls_short_by_one_probability() {
+    let rule = Rule::new(hold_figures()).unwrap();
+    let mut capture = granted_under(&rule);
+    let script = to_the_continuation().to(W + 72, LO);
+    assert_eq!(
+        hold_of(&rule, &mut capture, script),
+        rule.hold_frames(P) - P
+    );
+}
+
+#[test]
+fn a_run_capped_without_a_release_is_held_less() {
+    let rule = Rule::new(hold_figures()).unwrap();
+    let mut capture = granted_under(&rule);
+    let script = Script::from(W - 10)
+        .to(W + 7, HI)
+        .to(W + 26, LO)
+        .to(W + 100, HI);
+    let hold = hold_of(&rule, &mut capture, script);
+    assert_eq!(hold, 76);
+    assert!(hold <= rule.hold_frames(P));
+}
+
+#[test]
+fn a_granted_window_with_no_held_wake_is_held_less() {
+    let rule = Rule::new(hold_figures()).unwrap();
+    let mut capture = granted_under(&rule);
+    // An onset run from `W + 19`, one before the deadline; a run from
+    // `W + 16`, released, resumed and capped as late as it can be.
+    let script = Script::from(W - 10)
+        .to(W + 19, LO)
+        .to(W + 50, HI)
+        .to(W + 55, LO)
+        .to(W + 61, LO)
+        .to(W + 65, HI)
+        .to(W + 69, LO);
+    let hold = hold_of(&rule, &mut capture, script);
+    assert_eq!(hold, 79);
+    assert!(hold <= rule.hold_frames(P));
+}
+
+#[test]
+fn a_listen_window_is_held_by_the_run_alone() {
+    let rule = Rule::new(hold_figures()).unwrap();
+    let at = W;
+    let mut capture = listening_under(&rule, at);
+    // An onset run from `at + 3`, so a run from `at`; released at 39 after
+    // its start, resumed by the last probability allowed, then capped.
+    let script = Script::from(at)
+        .to(at + 3, LO)
+        .to(at + 34, HI)
+        .to(at + 39, LO)
+        .to(at + 45, LO)
+        .to(at + 49, HI)
+        .to(at + 53, LO);
+    let hold = hold_of(&rule, &mut capture, script);
+    let figures = hold_figures();
+    assert_eq!(
+        hold,
+        figures.max_utterance_frames + figures.continuation_frames + 2 * (P - 1)
+    );
+    assert!(hold <= rule.hold_frames(P));
+}
+
+#[test]
+fn a_cap_shorter_than_the_onset_is_held_by_the_onset() {
+    let figures = Figures {
+        max_utterance_frames: 2,
+        continuation_frames: 1,
+        ..hold_figures()
+    };
+    let rule = Rule::new(figures).unwrap();
+    let at = W;
+    let mut capture = listening_under(&rule, at);
+    // An onset run from `at + 3` becomes speech at the probability ending
+    // `onset_frames + P - 1` after it, and is capped at the next.
+    let script = Script::from(at)
+        .to(at + 3, LO)
+        .to(at + 8, HI)
+        .to(at + 12, HI)
+        .to(at + 16, LO);
+    let hold = hold_of(&rule, &mut capture, script);
+    assert_eq!(
+        hold,
+        figures.preroll_frames + figures.onset_frames + 1 + 2 * (P - 1)
+    );
+    assert_eq!(rule.hold_frames(P), hold + 33);
+}
+
+#[test]
+fn the_hold_saturates_and_the_ported_figures_hold_1_128_892() {
+    let ported = Rule::new(Figures::PORTED).unwrap();
+    assert_eq!(ported.hold_frames(512), 1_128_892);
+    let long = Rule::new(Figures {
+        max_utterance_frames: u64::MAX,
+        ..hold_figures()
+    })
+    .unwrap();
+    assert_eq!(long.hold_frames(P), u64::MAX);
+    assert_eq!(long.hold_frames(u64::MAX), u64::MAX);
+    // A preroll past the window's reach back leaves nothing before the run.
+    let preroll = Rule::new(Figures {
+        preroll_frames: 1_000,
+        ..hold_figures()
+    })
+    .unwrap();
+    assert_eq!(preroll.hold_frames(P), 1_000 + 6 + 1 + 2 * (P - 1));
+    assert_eq!(preroll.hold_frames(1), 1_007);
+}

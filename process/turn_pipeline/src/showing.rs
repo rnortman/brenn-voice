@@ -1,0 +1,666 @@
+//! What happens at a showing of the rings and at what the front end says,
+//! and the routing of what each stage says to the next.
+
+use std::cell::RefCell;
+use std::time::Duration;
+
+use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
+use brain_codec::{TurnRef, Wake};
+use brain_link::{Action, Link, Outbound};
+use brenn_acoustics::activity::Block;
+use brenn_stage::{
+    Address, Addressed, ClockEpochs, EpochId, FrameSource, Message, MessageSink, Span,
+    StreamClocks, StreamKey,
+};
+use silero_vad::SILERO_TIMING;
+use transcript::{Failure, Transcript};
+use turn_ledger::Ledger;
+use utterance_capture::{Heard, Listen, Utterance};
+use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
+use wake_claim::Direction;
+use wake_policy::{Meaning, Pending, Policy, WordPolicy};
+use wake_scoring_pipeline::Scoring;
+
+use crate::listening::{Lending, Listening};
+use crate::said::{PipelineError, Said, Sink};
+
+/// Claims the wake policy holds pending at most.
+pub(crate) const PENDING_CLAIMS: usize = 64;
+
+/// The streams the pipeline registers, and so the most clocks it holds an
+/// epoch for.
+pub(crate) const STREAMS: usize = 2;
+
+/// A word's policy, owned.
+///
+/// **Clocks.** A level floor is on no clock.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedWord {
+    pub(crate) word: String,
+    /// `None` for a command; the route for an address.
+    pub(crate) route: Option<String>,
+    pub(crate) level_floor: Option<f32>,
+}
+
+/// The policies of `words`, borrowed.
+pub(crate) fn policies(words: &[OwnedWord]) -> Vec<WordPolicy<'_>> {
+    words
+        .iter()
+        .map(|w| WordPolicy {
+            word: &w.word,
+            meaning: match &w.route {
+                None => Meaning::Command,
+                Some(route) => Meaning::Address { route },
+            },
+            level_floor: w.level_floor,
+        })
+        .collect()
+}
+
+/// The policy of `words`, made from [`policies`], with `saying_frames`, both
+/// as [`crate::Pipeline::new`] took them. Made again at each showing and
+/// each discontinuity: a [`Policy`] borrows its words, which [`Deciding`]
+/// owns, so none is held.
+pub(crate) fn policy<'p>(words: &'p [WordPolicy<'p>], saying_frames: u64) -> Policy<'p> {
+    Policy::new(words, saying_frames).expect("the policy was taken when built")
+}
+
+/// The deciding: the words, the saying's window, the claims pending, and the
+/// arbiter its requests go to with their source.
+///
+/// **Clocks.** `saying_frames` is frames of the beams' clock, the capture's;
+/// the claims pending are of that clock in the epoch it is in.
+pub(crate) struct Deciding {
+    pub(crate) words: Vec<OwnedWord>,
+    pub(crate) saying_frames: u64,
+    pub(crate) pending: Pending<PENDING_CLAIMS>,
+    pub(crate) arbiter: OneSource,
+    pub(crate) source: SourceId,
+}
+
+/// One thing the brain link asked for or said, in the order it did.
+enum LinkOut {
+    Act(Action),
+    Said(brain_link::Said),
+}
+
+/// What one call of the link's asked for and said, in order, not yet routed.
+pub(crate) struct LinkOuts(Vec<LinkOut>);
+
+impl LinkOuts {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Everything after the policy: the listening, the utterances waiting to be
+/// lent, the gate, the ledger, the link, and the table of clocks with each
+/// clock's epoch beside it.
+///
+/// **Clocks.** The table holds the capture's stream, which is also the
+/// reference's, and the beams'. `shown` is the span the beams' ring held at
+/// the last showing of the epoch its clock is in, `None` before the epoch's
+/// first; `advance` is the most frames the ring's end moves between two
+/// showings, the longest block and the front end's lags; `rate_hz` is the
+/// nominal rate of the beams' clock. `now` is a reading of the host's clock,
+/// never set beside a frame index here.
+pub(crate) struct Turn {
+    pub(crate) listening: Listening,
+    pub(crate) lending: Lending,
+    pub(crate) gate: transcript_gate::Rule,
+    pub(crate) ledger: Ledger,
+    pub(crate) link: Link,
+    pub(crate) pod: String,
+    pub(crate) clocks: StreamClocks<STREAMS>,
+    pub(crate) epochs: ClockEpochs<STREAMS>,
+    pub(crate) captured: StreamKey,
+    pub(crate) beams: StreamKey,
+    pub(crate) shown: Option<Span>,
+    pub(crate) advance: u64,
+    pub(crate) rate_hz: u32,
+}
+
+impl Turn {
+    /// The epoch `stream`'s clock is in, asked of the table; `None` before
+    /// one is stated or for a stream the table does not hold.
+    pub(crate) fn epoch_of(&self, stream: StreamKey) -> Option<EpochId> {
+        let clock = self.clocks.shared(&[stream]).ok()?;
+        self.epochs.of(clock.id)
+    }
+
+    /// A new epoch of the capture's clock: the floor and the beams' position
+    /// are forgotten.
+    pub(crate) fn forget(&mut self) {
+        self.listening.forget();
+        self.shown = None;
+    }
+
+    /// A request the arbiter granted: to the ledger, then to capture,
+    /// listening on the claim's own stream, channel and direction.
+    fn granted(&mut self, granted: Sourced<'_>, said: &mut impl Sink) -> Result<(), PipelineError> {
+        let mut out = Vec::new();
+        self.ledger.granted(&granted, &mut |s| out.push(s));
+        self.turn_said(out, said)?;
+        let Addressed { address, body } = granted.request;
+        let on = Heard {
+            stream: address.stream,
+            channel: body.claim.channel,
+            direction: body.claim.direction,
+        };
+        self.clocks
+            .shared(&[address.stream, on.stream])
+            .map_err(PipelineError::Clock)?;
+        let request = Message {
+            stream: address.stream,
+            span: address.span,
+            body,
+        };
+        let out = self
+            .listening
+            .granted(request, on)
+            .map_err(PipelineError::Capture)?;
+        self.capture_said(out, said)
+    }
+
+    /// What capture said: passed on, then an utterance, a withdrawal and a
+    /// settling to the ledger.
+    fn capture_said(
+        &mut self,
+        out: Vec<utterance_capture::Said>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        for s in out {
+            let stream = match s {
+                utterance_capture::Said::Opened(m) => m.stream,
+                utterance_capture::Said::Onset(m) => m.stream,
+                utterance_capture::Said::Held(m) => m.stream,
+                utterance_capture::Said::Utterance(m) => m.stream,
+                utterance_capture::Said::Withdrawn(m) => m.stream,
+                utterance_capture::Said::Settled(m) => m.stream,
+                utterance_capture::Said::Closed(m) => m.stream,
+            };
+            let epoch = self
+                .epoch_of(stream)
+                .expect("capture speaks of a stream in an epoch");
+            said.emit(Said::Capture { epoch, said: s });
+            match s {
+                utterance_capture::Said::Utterance(m) => self.ledger.utterance(&m.addressed(epoch)),
+                utterance_capture::Said::Withdrawn(m) => self
+                    .ledger
+                    .withdrawn(&m.addressed(epoch))
+                    .map_err(PipelineError::Ledger)?,
+                utterance_capture::Said::Settled(m) => {
+                    let mut out = Vec::new();
+                    self.ledger
+                        .settled(&m.addressed(epoch), &mut |s| out.push(s))
+                        .map_err(PipelineError::Ledger)?;
+                    self.turn_said(out, said)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// What the ledger said: passed on, then routed. A nudge and a dispatch
+    /// go to the link, a transcript asked makes the utterance one waiting to
+    /// be lent with the floor as it stands, and a listen request is placed.
+    fn turn_said(
+        &mut self,
+        out: Vec<turn_ledger::Said>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        for s in out {
+            said.emit(Said::Turn(s.clone()));
+            match s {
+                turn_ledger::Said::Nudge { route } => {
+                    let wake = Wake {
+                        pod: self.pod.clone(),
+                    };
+                    self.send(&route, Outbound::Wake(&wake), said);
+                }
+                turn_ledger::Said::Dispatch { route, body } => {
+                    self.send(&route, Outbound::Utterance(&body), said);
+                }
+                turn_ledger::Said::Transcribe(utterance) => {
+                    let floor = self
+                        .listening
+                        .floor()
+                        .expect("an utterance settles in a window, which opens after a showing");
+                    self.lending.wait(utterance, floor);
+                }
+                turn_ledger::Said::Listen {
+                    turn,
+                    stream,
+                    channel,
+                    direction,
+                    route,
+                    after,
+                } => self.place(turn, stream, channel, direction, &route, after, said)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One body sent on `route`: its publish leaves as a request.
+    fn send(&mut self, route: &str, body: Outbound<'_>, said: &mut impl Sink) {
+        let mut out = Vec::new();
+        self.link
+            .send(route, body, &mut |a| out.push(LinkOut::Act(a)))
+            .expect("every route a word or an utterance names was taken when built");
+        self.link_out(out, None, said)
+            .expect("a send asks and says nothing the ledger is told");
+    }
+
+    /// What the link asked for and said, in order: each request leaves, each
+    /// message is passed on, a reply goes to the ledger with its route and a
+    /// failed send to the ledger, at `now`.
+    fn link_out(
+        &mut self,
+        out: Vec<LinkOut>,
+        now: Option<Duration>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        for out in out {
+            match out {
+                LinkOut::Act(Action::Subscribe(hold)) => said.emit(Said::Subscribe(hold)),
+                LinkOut::Act(Action::Publish { publish, purpose }) => {
+                    said.emit(Said::Publish { publish, purpose })
+                }
+                LinkOut::Said(s) => {
+                    said.emit(Said::Link(s.clone()));
+                    let mut told = Vec::new();
+                    match s {
+                        brain_link::Said::Reply { route, reply, .. } => {
+                            let now = now.expect("a reply is read at a reading");
+                            self.ledger.reply(&route, reply, now, &mut |s| told.push(s));
+                        }
+                        brain_link::Said::SendFailed { turn, .. } => {
+                            let now = now.expect("a failed send is told at a reading");
+                            self.ledger.send_failed(&turn, now, &mut |s| told.push(s));
+                        }
+                        _ => {}
+                    }
+                    self.turn_said(told, said)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A call of the link's, `call`, handed where it asks and where it says:
+    /// what it returned, and what it asked and said, not yet routed.
+    pub(crate) fn ask_link<R>(
+        &mut self,
+        call: impl FnOnce(&mut Link, &mut dyn FnMut(Action), &mut dyn FnMut(brain_link::Said)) -> R,
+    ) -> (R, LinkOuts) {
+        let out = RefCell::new(Vec::new());
+        let returned = call(
+            &mut self.link,
+            &mut |a| out.borrow_mut().push(LinkOut::Act(a)),
+            &mut |s| out.borrow_mut().push(LinkOut::Said(s)),
+        );
+        (returned, LinkOuts(out.into_inner()))
+    }
+
+    /// What a call of the link's asked and said, routed at `now`.
+    pub(crate) fn route_link(
+        &mut self,
+        out: LinkOuts,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.link_out(out.0, Some(now), said)
+    }
+
+    /// What the ledger said in a call made outside this module, routed.
+    pub(crate) fn told(
+        &mut self,
+        out: Vec<turn_ledger::Said>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        self.turn_said(out, said)
+    }
+
+    /// The transcript of `utterance`, the oldest lent: the gate's decision,
+    /// then the decision with the transcript's text to the ledger.
+    pub(crate) fn transcribed(
+        &mut self,
+        utterance: Addressed<Utterance>,
+        heard: Result<&Transcript, &Failure>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        let Address {
+            stream,
+            epoch,
+            span,
+        } = utterance.address;
+        let message = Message {
+            stream,
+            span,
+            body: utterance.body,
+        };
+        let decision = transcript_gate::decide(&self.gate, &message, heard);
+        said.emit(Said::Gate(decision.addressed(epoch)));
+        let mut out = Vec::new();
+        self.ledger
+            .decided(
+                &utterance,
+                decision.body,
+                heard.ok().map(|t| t.text.as_str()),
+                now,
+                &mut |s| out.push(s),
+            )
+            .map_err(PipelineError::Ledger)?;
+        self.turn_said(out, said)
+    }
+
+    /// A listen request of `turn`'s, placed as the ledger states for glue:
+    /// from `after`'s end where the table says `after`'s stream and `stream`
+    /// share a clock, `after`'s epoch is the one that clock is in, and the
+    /// beams' ring can still be read from there at the next showing;
+    /// otherwise at `stream`'s position, the end of the ring at the last
+    /// showing, an empty span there. With no showing in the epoch,
+    /// [`Said::Unplaced`].
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &mut self,
+        turn: TurnRef,
+        stream: StreamKey,
+        channel: usize,
+        direction: Direction,
+        route: &str,
+        after: Option<Address>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        let Some(shown) = self.shown else {
+            said.emit(Said::Unplaced { turn });
+            return Ok(());
+        };
+        let current = self.epoch_of(stream);
+        let floor = self
+            .listening
+            .floor()
+            .expect("a showing of the epoch sets the floor");
+        // The ring's start moves by at most `advance` before the next
+        // showing, where an opening is first read from, less the speech
+        // scorer's context and raised to the floor.
+        let readable = |at: u64| {
+            at.saturating_sub(SILERO_TIMING.context).max(floor)
+                >= shown.start().saturating_add(self.advance)
+        };
+        let at = after
+            .filter(|after| {
+                self.clocks.shared(&[after.stream, stream]).is_ok()
+                    && Some(after.epoch) == current
+                    && readable(after.span.end())
+            })
+            .map_or(shown.end(), |after| after.span.end());
+        let request = Message {
+            stream,
+            span: Span::new(at, at).expect("an empty span"),
+            body: Listen {
+                channel,
+                direction,
+                route,
+            },
+        };
+        let out = self
+            .listening
+            .listen(request)
+            .map_err(PipelineError::Capture)?;
+        self.capture_said(out, said)
+    }
+}
+
+/// The policy's messages, in `epoch`, passed on: each request ruled on by
+/// the arbiter for `source`, the ruling passed on, and each grant handed to
+/// `turn`.
+fn decided<'p>(
+    turn: &mut Turn,
+    arbiter: OneSource,
+    source: SourceId,
+    epoch: EpochId,
+    out: Vec<wake_policy::Said<'p>>,
+    said: &mut impl Sink,
+) -> Result<(), PipelineError> {
+    for s in out {
+        said.emit(Said::Policy { epoch, said: s });
+        if let wake_policy::Said::Request(request) = s {
+            let mut rulings: Vec<Ruling<'p>> = Vec::new();
+            arbiter.request(
+                Sourced {
+                    source,
+                    request: request.addressed(epoch),
+                },
+                &mut |r| rulings.push(r),
+            );
+            for ruling in rulings {
+                said.emit(Said::Ruling(ruling));
+                if let Ruling::Granted(granted) = ruling {
+                    turn.granted(granted, said)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pipeline's stages behind the front end inside one call of the front
+/// end's: shown the rings wherever frames were written, and told what the
+/// front end says, in the fixed order. The first failure is kept and nothing
+/// is done after it.
+pub(crate) struct Showing<'s, S: Sink> {
+    pub(crate) scoring: &'s mut Scoring,
+    pub(crate) deciding: &'s mut Deciding,
+    pub(crate) turn: &'s mut Turn,
+    pub(crate) said: &'s mut S,
+    pub(crate) failed: Option<PipelineError>,
+}
+
+impl<S: Sink> Showing<'_, S> {
+    /// One showing of the rings, in order: the floor set when there is none;
+    /// the beams scored, each claim to the policy; the policy's bound; the
+    /// utterances waiting lent; an open window read; the utterances waiting
+    /// lent again; the one microphone scored.
+    fn show(&mut self, rings: Rings<'_>) -> Result<(), PipelineError> {
+        let beams: &dyn FrameSource<f32> = rings.beams;
+        self.turn.listening.shown(beams.held());
+        self.turn.shown = Some(beams.held());
+        self.score_beams(beams)?;
+        self.lend(beams);
+        self.read(beams)?;
+        self.lend(beams);
+        let said = &mut *self.said;
+        self.scoring
+            .score(
+                rings.captured_mics,
+                &mut |s: wake_scoring_pipeline::Said<'_>| said.emit(Said::Wake(s)),
+            )
+            .map_err(PipelineError::Scoring)
+    }
+
+    /// The beams scored, each claim handed to the policy as it is said, then
+    /// the policy told its bound: the ring's end less the wake scorer's lag.
+    fn score_beams(&mut self, beams: &dyn FrameSource<f32>) -> Result<(), PipelineError> {
+        let Self {
+            scoring,
+            deciding,
+            turn,
+            said,
+            ..
+        } = self;
+        let words = policies(&deciding.words);
+        let policy = policy(&words, deciding.saying_frames);
+        let epoch = turn
+            .epoch_of(turn.beams)
+            .expect("a showing is of an epoch stated");
+        let (arbiter, source) = (deciding.arbiter, deciding.source);
+        let pending = &mut deciding.pending;
+        let mut failed = None;
+        scoring
+            .score(beams, &mut |s: wake_scoring_pipeline::Said<'_>| {
+                if failed.is_some() {
+                    return;
+                }
+                let claim = match &s {
+                    wake_scoring_pipeline::Said::Claim(c) => Some(Message {
+                        stream: c.address.stream,
+                        span: c.address.span,
+                        body: c.body,
+                    }),
+                    _ => None,
+                };
+                said.emit(Said::Wake(s));
+                if let Some(claim) = claim {
+                    let mut out = Vec::new();
+                    let decided = pending
+                        .claim(policy, claim, &mut |p| out.push(p))
+                        .map_err(PipelineError::Policy)
+                        .and_then(|()| decided(turn, arbiter, source, epoch, out, &mut **said));
+                    if let Err(error) = decided {
+                        failed = Some(error);
+                    }
+                }
+            })
+            .map_err(PipelineError::Scoring)?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        let bound = beams.held().end().saturating_sub(scoring.timing().lag);
+        let mut out = Vec::new();
+        pending
+            .heard_through(policy, bound, &mut |p| out.push(p))
+            .map_err(PipelineError::Policy)?;
+        decided(turn, arbiter, source, epoch, out, &mut **said)
+    }
+
+    /// Each utterance waiting lent from the beams' ring, or said unread.
+    fn lend(&mut self, beams: &dyn FrameSource<f32>) {
+        let current = self.turn.epoch_of(beams.stream());
+        let gain = self.turn.listening.gain();
+        let rate_hz = self.turn.rate_hz;
+        self.turn
+            .lending
+            .lend(beams, current, gain, rate_hz, &mut *self.said);
+    }
+
+    /// While a window is open, its channel read and scored, each probability
+    /// passed on and handed to capture; those after the window closes in the
+    /// call dropped unsaid.
+    fn read(&mut self, beams: &dyn FrameSource<f32>) -> Result<(), PipelineError> {
+        let turn = &mut *self.turn;
+        let said = &mut *self.said;
+        let Some(scored) = turn.listening.score(beams)? else {
+            return Ok(());
+        };
+        let epoch = turn
+            .epoch_of(beams.stream())
+            .expect("a showing is of an epoch stated");
+        if let Some(clipped) = scored.clipped {
+            said.emit(Said::SpeechClipped(clipped.addressed(epoch)));
+        }
+        for probability in scored.probabilities {
+            if !turn.listening.reading() {
+                break;
+            }
+            said.emit(Said::Speech {
+                channel: scored.channel,
+                probability: probability.addressed(epoch),
+            });
+            let out = turn
+                .listening
+                .probability(probability)
+                .map_err(PipelineError::Capture)?;
+            turn.capture_said(out, said)?;
+        }
+        scored
+            .failed
+            .map_or(Ok(()), |e| Err(PipelineError::Speech(e)))
+    }
+
+    /// What the front end said: passed on; a reference block to the ledger;
+    /// a discontinuity, unless the end of an epoch, to the scoring for both
+    /// scored streams, then any to the policy, to capture, the floor, and
+    /// the ledger.
+    fn front_said(&mut self, s: FrontSaid) -> Result<(), PipelineError> {
+        self.said.emit(Said::Front(s));
+        match s {
+            FrontSaid::Observation(_) => Ok(()),
+            FrontSaid::Reference(block) => self.reference(&block),
+            FrontSaid::Discontinuity(discontinuity) => {
+                let span = discontinuity.address.span;
+                if discontinuity.body.cause != Cause::EpochEnded {
+                    let said = &mut *self.said;
+                    for stream in [self.turn.beams, self.turn.captured] {
+                        self.scoring
+                            .discontinuity(stream, span, &mut |w: wake_scoring_pipeline::Said<
+                                '_,
+                            >| {
+                                said.emit(Said::Wake(w))
+                            })
+                            .map_err(PipelineError::Scoring)?;
+                    }
+                }
+                let Self {
+                    deciding,
+                    turn,
+                    said,
+                    ..
+                } = self;
+                let words = policies(&deciding.words);
+                let mut out = Vec::new();
+                deciding
+                    .pending
+                    .discontinuity(policy(&words, deciding.saying_frames), &mut |p| out.push(p))
+                    .map_err(PipelineError::Policy)?;
+                decided(
+                    turn,
+                    deciding.arbiter,
+                    deciding.source,
+                    discontinuity.address.epoch,
+                    out,
+                    &mut **said,
+                )?;
+                // An utterance this settles is kept with its window's floor,
+                // so the floor moves only once capture's messages are routed.
+                let out = turn.listening.discontinuity();
+                turn.capture_said(out, &mut **said)?;
+                turn.listening.moved_floor(span.end());
+                turn.ledger.reference_lost();
+                Ok(())
+            }
+        }
+    }
+
+    /// One block of the reference to the ledger.
+    fn reference(&mut self, block: &Addressed<Block>) -> Result<(), PipelineError> {
+        let mut out = Vec::new();
+        self.turn.ledger.reference(block, &mut |s| out.push(s));
+        self.turn.turn_said(out, &mut *self.said)
+    }
+}
+
+impl<S: Sink> MessageSink<FrontSaid> for Showing<'_, S> {
+    fn emit(&mut self, s: FrontSaid) {
+        if self.failed.is_some() {
+            return;
+        }
+        if let Err(error) = self.front_said(s) {
+            self.failed = Some(error);
+        }
+    }
+}
+
+impl<S: Sink> Tap for Showing<'_, S> {
+    fn wrote(&mut self, rings: Rings<'_>) {
+        if self.failed.is_some() {
+            return;
+        }
+        if let Err(error) = self.show(rings) {
+            self.failed = Some(error);
+        }
+    }
+}

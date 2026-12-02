@@ -833,6 +833,9 @@ impl<F: Write + Send + 'static> Replayed for WakeFrontEnd<F> {
 /// beam read after the bound and before the microphones, and capture told
 /// each discontinuity after the policy. The first failure is kept and
 /// nothing is done after it.
+// TODO(bench-consumer-repeats-the-turn-pipeline): //process/turn_pipeline
+// calls the policy, the arbiter, capture and the speech scorer over the same
+// rings in this order, with the same reach-back and pending-claims arithmetic.
 struct Scorer<'a> {
     scoring: &'a mut Scoring,
     deciding: Option<&'a mut Deciding>,

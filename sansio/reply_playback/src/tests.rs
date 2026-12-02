@@ -29,7 +29,7 @@ enum Call {
 /// A seam that records every call and every sample it took, and can be told
 /// to take short writes, underrun, die, keep draining or fail a stop.
 // TODO(reuse-third-scripted-frames-out-fake): one scripted seam for this
-// suite, `flex_capture`'s and the turn pipeline's.
+// suite and `flex_capture`'s.
 #[derive(Default)]
 struct FakeOut {
     channels: usize,

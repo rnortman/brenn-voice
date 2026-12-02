@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifty-three libraries and five processes:
+Fifty-four libraries and five processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -105,7 +105,10 @@ Fifty-three libraries and five processes:
   direction and route that opened the window, withdraws and settles it, holds
   a wake word said alone and waits for the command after it, and says when a
   window closed with nothing heard. The rule is data; its state is plain data
-  and it allocates nothing. Nothing in a process calls it yet.
+  and it allocates nothing. The rule states how long an utterance's audio must
+  stay readable, from its start to its settling, as `Rule::hold_frames`: 1 128
+  892 frames, 70.6 s at 16 kHz, for the ported figures and the speech
+  scorer's 512-frame probabilities. Nothing in a process calls it yet.
 - `//sansio/source_failure`, a sans-I/O library: the failure of a source,
   one of four kinds (unreachable, timed out, refused, unreadable) with a
   detail, and the failure for an answer whose status was not a success. The
@@ -548,6 +551,22 @@ Fifty-three libraries and five processes:
   `//sansio/transcript_gate`, and writes both, a settled utterance still
   waiting at the consumer's finish included. A call of the consumer then
   blocks for as long as the transcriber takes.
+- `//process/turn_pipeline`, glue as a library: the turn. It runs
+  `//process/aec_beams_pipeline` and `//process/wake_scoring_pipeline`
+  behind it, and calls the wake policy, the arbiter, utterance capture with
+  the speech scorer, the transcript gate, `//sansio/turn_ledger` and
+  `//sansio/brain_link` in one fixed order, routing what each says to the
+  next. It takes the capture's blocks, gaps and epochs, and from outside a
+  transcript, the bus's events, a subscribe's answer, a publish's outcome,
+  what became of a thing said and the time, each said back with its stamp
+  (the capture's position and the reading) before what follows from it, so
+  that the blocks and the stamped inputs handed again say the same. Its
+  requests (transcribe, subscribe, publish, say) leave as messages and name
+  no transport; a transcript's request lends the utterance's frames for the
+  call. Its retention is checked when it is built against the endpointing
+  rule's `hold_frames`, and an utterance whose frames cannot be read whole
+  is said unread. It names nothing under `io/`, reads no clock, and
+  allocates. No process runs it yet.
 
 `//process/flex_capture` runs the front end, and the wake scoring behind
 it, when given their flags, and `//process/aec_beams_replay` runs them over

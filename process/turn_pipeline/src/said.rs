@@ -1,0 +1,403 @@
+//! What the pipeline says, the outside inputs it takes in, and why it refuses.
+
+use std::fmt;
+use std::time::Duration;
+
+use aec_beams_pipeline::{PipelineError as FrontError, Said as FrontSaid};
+use brain_codec::TurnRef;
+use brain_link::{Purpose, UnaskedPurpose};
+use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink};
+use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
+use silero_vad::SileroError;
+use speech_probability::SpeechProbability;
+use transcript::{Failure, Transcript};
+use transcript_gate::Decision;
+use turn_ledger::{Misuse, Voice};
+use utterance_capture::{CaptureError, Utterance};
+use wake_arbiter::Ruling;
+use wake_policy::PolicyError;
+use wake_scoring_pipeline::{Clipped, ScoringError};
+
+/// Where a call of the pipeline's says what it says.
+pub trait Sink: for<'a> MessageSink<Said<'a>> {}
+
+impl<S: for<'a> MessageSink<Said<'a>>> Sink for S {}
+
+/// One thing the pipeline says, through the sink of the call in which it
+/// happened.
+///
+/// **Clocks.** Every message about frames carries its full address: the
+/// stream, the epoch of its clock it was said in, and a span of that clock in
+/// that epoch, all the capture's clock here. A message of a stage that
+/// carries a stream and span and no epoch is said beside the epoch it was
+/// said in ([`Said::Policy`], [`Said::Capture`]). The ledger's and the
+/// link's messages carry what those stages state of clocks; a token, a route,
+/// a text and a bus message are on no clock. [`Said::Outside`] sets a frame
+/// index beside a reading of the host's clock, as [`Stamp`] states.
+pub enum Said<'a> {
+    /// What the front end said.
+    Front(FrontSaid),
+    /// What the wake scoring said.
+    Wake(wake_scoring_pipeline::Said<'a>),
+    /// What the wake policy said, of claims in `epoch`.
+    Policy {
+        epoch: EpochId,
+        said: wake_policy::Said<'a>,
+    },
+    /// The arbiter's ruling on a request.
+    Ruling(Ruling<'a>),
+    /// One speech probability of `channel` of the stream listened on.
+    Speech {
+        channel: usize,
+        probability: Addressed<SpeechProbability>,
+    },
+    /// Samples that saturated when a window's channel was converted for the
+    /// speech scorer, over the span read in one call.
+    SpeechClipped(Addressed<Clipped>),
+    /// What utterance capture said, of frames in `epoch`.
+    Capture {
+        epoch: EpochId,
+        said: utterance_capture::Said,
+    },
+    /// The transcript gate's decision on an utterance.
+    Gate(Addressed<Decision>),
+    /// What the turn ledger said, every one; [`turn_ledger::Said::Say`] is
+    /// a request, answered through [`crate::Pipeline::voice`].
+    Turn(turn_ledger::Said),
+    /// What the brain link said, every one.
+    Link(brain_link::Said),
+    /// A request: transcribe `utterance`. Answered by exactly one
+    /// [`crate::Pipeline::transcript`], in the order asked.
+    ///
+    /// `frames` holds the utterance's whole span on `utterance.body.channel`,
+    /// consecutive, none missing, and is read before the sink returns.
+    /// `gain` is the factor every frame of the span was converted at for the
+    /// speech scorer, so its clipping is already said as
+    /// [`Said::SpeechClipped`] and none of its samples is not finite.
+    /// `rate_hz` is the nominal rate of the listened stream's clock: a reader
+    /// that makes a `transcript::Audio` converts the span at `gain`, as
+    /// `wake_scoring_pipeline::channel_to_s16` does, and states `rate_hz`.
+    Transcribe {
+        utterance: Addressed<Utterance>,
+        frames: &'a dyn FrameSource<f32>,
+        gain: f64,
+        rate_hz: u32,
+    },
+    /// A request: subscribe. Answered by one [`crate::Pipeline::subscribed`]
+    /// with the hold's channel.
+    Subscribe(Hold),
+    /// A request: publish. Answered by one [`crate::Pipeline::published`]
+    /// with `purpose`.
+    Publish { publish: Publish, purpose: Purpose },
+    /// A settled utterance whose frames cannot be lent whole. Nothing is
+    /// asked for it.
+    Unread {
+        utterance: Addressed<Utterance>,
+        why: Unreadable,
+    },
+    /// The ledger's [`turn_ledger::Said::Listen`] of `turn`, said just
+    /// before, opened no window: the stream to listen on has had no frame
+    /// shown in the epoch its clock is in.
+    Unplaced { turn: TurnRef },
+    /// An outside input, as it was taken in, said before anything that
+    /// follows from it.
+    Outside { stamp: Stamp, input: Input<'a> },
+}
+
+/// A lent source is shown by its stream, channels and the frames it holds.
+impl fmt::Debug for Said<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Front(s) => f.debug_tuple("Front").field(s).finish(),
+            Self::Wake(s) => f.debug_tuple("Wake").field(s).finish(),
+            Self::Policy { epoch, said } => f
+                .debug_struct("Policy")
+                .field("epoch", epoch)
+                .field("said", said)
+                .finish(),
+            Self::Ruling(s) => f.debug_tuple("Ruling").field(s).finish(),
+            Self::Speech {
+                channel,
+                probability,
+            } => f
+                .debug_struct("Speech")
+                .field("channel", channel)
+                .field("probability", probability)
+                .finish(),
+            Self::SpeechClipped(s) => f.debug_tuple("SpeechClipped").field(s).finish(),
+            Self::Capture { epoch, said } => f
+                .debug_struct("Capture")
+                .field("epoch", epoch)
+                .field("said", said)
+                .finish(),
+            Self::Gate(s) => f.debug_tuple("Gate").field(s).finish(),
+            Self::Turn(s) => f.debug_tuple("Turn").field(s).finish(),
+            Self::Link(s) => f.debug_tuple("Link").field(s).finish(),
+            Self::Transcribe {
+                utterance,
+                frames,
+                gain,
+                rate_hz,
+            } => f
+                .debug_struct("Transcribe")
+                .field("utterance", utterance)
+                .field(
+                    "frames",
+                    &(frames.stream(), frames.channels(), frames.held()),
+                )
+                .field("gain", gain)
+                .field("rate_hz", rate_hz)
+                .finish(),
+            Self::Subscribe(s) => f.debug_tuple("Subscribe").field(s).finish(),
+            Self::Publish { publish, purpose } => f
+                .debug_struct("Publish")
+                .field("publish", publish)
+                .field("purpose", purpose)
+                .finish(),
+            Self::Unread { utterance, why } => f
+                .debug_struct("Unread")
+                .field("utterance", utterance)
+                .field("why", why)
+                .finish(),
+            Self::Unplaced { turn } => f.debug_struct("Unplaced").field("turn", turn).finish(),
+            Self::Outside { stamp, input } => f
+                .debug_struct("Outside")
+                .field("stamp", stamp)
+                .field("input", input)
+                .finish(),
+        }
+    }
+}
+
+/// Why a settled utterance cannot be lent.
+///
+/// **Clocks.** Each compares the utterance's address with what is held of
+/// its stream's clock now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    /// Its address's epoch is not the one its stream's clock is in: its
+    /// frames went with the epoch that ended.
+    EpochEnded,
+    /// Its span starts before the floor it was kept with: frames of it lie
+    /// across a break or a loss.
+    BeforeFloor,
+    /// The ring does not hold its whole span.
+    NotHeld,
+}
+
+/// Where an outside input was taken in.
+///
+/// **Clocks.** `at` is of the capture's clock in the epoch it is in; `now` is
+/// a reading of the host's clock the caller handed. The one is set beside
+/// the other and related no more closely than the call they were taken in.
+/// A loss moves `at` to its end; a break leaves it where it was, so an input
+/// taken just before a break and one taken just after it carry the same
+/// `at`. Which side of the break an input was on is the order of its
+/// [`Said::Outside`] against the break's [`Said::Front`] discontinuity: a
+/// record that is replayed keeps the order in which gaps and inputs were
+/// handed, and the stamp's index orders an input against blocks only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// Where the capture stream stood: its key, its clock's epoch, and the
+    /// empty span at the index it goes on from. `None` before the first
+    /// block, gap or loss of the epoch the clock is in.
+    pub at: Option<Address>,
+    /// The reading the operation was handed.
+    pub now: Duration,
+}
+
+/// An outside input, by reference: the arguments of the operation that took
+/// it in, less the reading, which is in its [`Stamp`].
+///
+/// **Clocks.** An address is of the capture's clock; nothing else here is on
+/// a frame clock.
+#[derive(Clone, Copy, Debug)]
+pub enum Input<'a> {
+    /// [`crate::Pipeline::transcript`].
+    Transcript {
+        utterance: &'a Address,
+        heard: Result<&'a Transcript, &'a Failure>,
+    },
+    /// [`crate::Pipeline::bus_event`].
+    BusEvent(&'a Event),
+    /// [`crate::Pipeline::bus_ended`].
+    BusEnded(&'a End),
+    /// [`crate::Pipeline::subscribed`].
+    Subscribed {
+        channel: &'a str,
+        answer: &'a Result<Subscribed, CallFailure>,
+    },
+    /// [`crate::Pipeline::published`].
+    Published {
+        purpose: &'a Purpose,
+        outcome: &'a Result<(), CallFailure>,
+    },
+    /// [`crate::Pipeline::voice`].
+    Voice { turn: &'a TurnRef, voice: Voice },
+    /// [`crate::Pipeline::time`].
+    Time,
+}
+
+/// Why [`crate::Pipeline::new`] refused its configuration. Nothing is held.
+///
+/// **Clocks.** Frame counts are of the capture's clock; a wait is on the
+/// host's clock of `now`.
+#[derive(Debug)]
+pub enum BuildError {
+    /// The front end refused.
+    Front(FrontError),
+    /// The wake scoring refused.
+    Scoring(ScoringError),
+    /// The wake policy refused its words or `saying_frames`.
+    Policy(wake_policy::InvalidPolicy),
+    /// Utterance capture refused its figures.
+    Capture(utterance_capture::InvalidRule),
+    /// The transcript gate refused its figures.
+    Gate(transcript_gate::InvalidRule),
+    /// The turn ledger refused its configuration.
+    Ledger(turn_ledger::InvalidConfig),
+    /// The capture's clock is not at the scorers' rate.
+    Rate { hz: u32, scorers_hz: u32 },
+    /// `listen_gain`'s factor is not finite and above zero.
+    ListenGain { gain: f64 },
+    /// A word's route that utterance capture does not take.
+    RouteName {
+        word: String,
+        error: utterance_capture::RouteError,
+    },
+    /// A word's route the link's routes do not hold.
+    UnknownRoute { word: String, route: String },
+    /// `ledger.continuation_wait` is not a whole number of seconds.
+    ContinuationWait { wait: Duration },
+    /// More claims could pend than the policy holds.
+    Pending { most: u64, capacity: usize },
+    /// `front.retain_frames` is below `least`, the least that would do.
+    Retention { retain_frames: usize, least: u64 },
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Front(e) => write!(f, "the front end: {e}"),
+            Self::Scoring(e) => write!(f, "the wake scoring: {e}"),
+            Self::Policy(e) => write!(f, "the wake policy: {e:?}"),
+            Self::Capture(e) => write!(f, "utterance capture: {e:?}"),
+            Self::Gate(e) => write!(f, "the transcript gate: {e:?}"),
+            Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
+            Self::Rate { hz, scorers_hz } => write!(
+                f,
+                "the capture's clock is at {hz} Hz and the scorers take {scorers_hz} Hz"
+            ),
+            Self::ListenGain { gain } => {
+                write!(f, "listen_gain {gain} is not finite and above zero")
+            }
+            Self::RouteName { word, error } => write!(f, "word {word:?}: {error}"),
+            Self::UnknownRoute { word, route } => {
+                write!(
+                    f,
+                    "word {word:?} names route {route:?}, which routes does not hold"
+                )
+            }
+            Self::ContinuationWait { wait } => write!(
+                f,
+                "ledger.continuation_wait {wait:?} is not a whole number of seconds"
+            ),
+            Self::Pending { most, capacity } => write!(
+                f,
+                "{most} claims could pend, more than the wake policy's {capacity}"
+            ),
+            Self::Retention {
+                retain_frames,
+                least,
+            } => write!(
+                f,
+                "front.retain_frames {retain_frames} is below the least that would do, {least}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Why a call of [`crate::Pipeline`]'s refused or failed.
+///
+/// [`PipelineError::BlockTooLong`], [`PipelineError::NotOldest`],
+/// [`PipelineError::Purpose`], [`PipelineError::Voice`] and the front end's
+/// refusals before anything changes leave the pipeline as it was. Every other
+/// error is a fault in the wiring or a scorer, after which every call answers
+/// [`PipelineError::Unusable`].
+///
+/// **Clocks.** Frame indices and counts are of the capture's clock in the
+/// epoch it is in.
+#[derive(Debug)]
+pub enum PipelineError {
+    /// The front end refused or failed.
+    Front(FrontError),
+    /// The wake scoring failed.
+    Scoring(ScoringError),
+    /// The wake policy refused.
+    Policy(PolicyError),
+    /// The speech scorer failed.
+    Speech(SileroError),
+    /// Utterance capture refused.
+    Capture(CaptureError),
+    /// The turn ledger refused what another stage said.
+    Ledger(Misuse),
+    /// The table of clocks refused.
+    Clock(ClockError),
+    /// A block of `frames` frames, longer than `longest_block`.
+    BlockTooLong { frames: u64, longest_block: u64 },
+    /// A transcript for another address than the oldest asked and
+    /// unanswered, or with none asked.
+    NotOldest { utterance: Address },
+    /// A publish outcome the link refused.
+    Purpose(UnaskedPurpose),
+    /// A play's fate the ledger refused.
+    Voice(Misuse),
+    /// The beams' ring no longer held `frame`, the next frame a window had to
+    /// read.
+    ListenUnread { frame: u64 },
+    /// A beam's sample at `frame` was not finite.
+    NonFinite { channel: usize, frame: u64 },
+    /// An earlier call failed part-way.
+    Unusable,
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Front(e) => write!(f, "the front end: {e}"),
+            Self::Scoring(e) => write!(f, "the wake scoring: {e}"),
+            Self::Policy(e) => write!(f, "the wake policy: {e:?}"),
+            Self::Speech(e) => write!(f, "the speech scorer: {e}"),
+            Self::Capture(e) => write!(f, "utterance capture: {e}"),
+            Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
+            Self::Clock(e) => write!(f, "the table of clocks: {e}"),
+            Self::BlockTooLong {
+                frames,
+                longest_block,
+            } => write!(
+                f,
+                "a block of {frames} frames is longer than longest_block {longest_block}"
+            ),
+            Self::NotOldest { utterance } => write!(
+                f,
+                "a transcript for {utterance:?}, which is not the oldest asked"
+            ),
+            Self::Purpose(e) => write!(f, "the brain link: {e}"),
+            Self::Voice(e) => write!(f, "the turn ledger: {e}"),
+            Self::ListenUnread { frame } => {
+                write!(
+                    f,
+                    "the beams' ring no longer held frame {frame}, which a window had to read"
+                )
+            }
+            Self::NonFinite { channel, frame } => {
+                write!(f, "beam {channel} at frame {frame} is not finite")
+            }
+            Self::Unusable => f.write_str("an earlier call failed and the pipeline is unusable"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}

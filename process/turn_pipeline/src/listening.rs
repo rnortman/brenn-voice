@@ -1,0 +1,518 @@
+//! The speech scorer's reading of an open window, and the utterances settled
+//! and waiting to be lent.
+
+use std::collections::VecDeque;
+
+use audio_input::ConvertError;
+use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, MessageSink, Planar, Span};
+use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
+use speech_probability::SpeechProbability;
+use utterance_capture::{Capture, CaptureError, Heard, Listen, Rule, Said, Utterance};
+use wake_policy::WakeRequest;
+use wake_scoring_pipeline::{Clipped, channel_to_s16};
+
+use crate::said::{PipelineError, Said as PipelineSaid, Unreadable};
+
+/// Where the speech scorer reads while a window is open.
+///
+/// **Clocks.** `next` is a frame index of the listened stream's clock in the
+/// epoch it is in.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// The channel the window listens on.
+    channel: usize,
+    /// The next frame to read.
+    next: u64,
+    /// Whether the window opened since the scorer last read: the scorer is
+    /// reset before it reads.
+    fresh: bool,
+}
+
+/// What one reading of a window's channel gave: the samples that saturated
+/// over the span read, and the probabilities in order. `failed` is the speech
+/// scorer's failure after the probabilities before it.
+pub(crate) struct Scored {
+    pub(crate) clipped: Option<Message<Clipped>>,
+    pub(crate) probabilities: Vec<Message<SpeechProbability>>,
+    pub(crate) channel: usize,
+    pub(crate) failed: Option<SileroError>,
+}
+
+/// The listening: the speech model and scorer, utterance capture and its
+/// rule, the gain a window's channel is converted at, the floor, and where an
+/// open window is read.
+///
+/// **Clocks.** Every index is of the listened stream's clock, the capture's,
+/// in the epoch it is in. The floor is the first frame the ring held at the
+/// epoch's first showing, then the end of each discontinuity's span: from it
+/// on, no frame the ring holds is missing and none lies across a break. A
+/// window is read from no earlier than the floor; a discontinuity closes the
+/// window, so the floor stands from a window's opening to its settling. A new
+/// epoch forgets the floor.
+pub(crate) struct Listening {
+    model: SileroModel,
+    vad: SileroVad,
+    capture: Capture,
+    rule: Rule,
+    gain: f64,
+    samples: Vec<i16>,
+    floor: Option<u64>,
+    reading: Option<Reading>,
+}
+
+impl Listening {
+    /// Listening by `rule` with `model`, converting at `gain`; no window, no
+    /// floor.
+    pub(crate) fn new(model: SileroModel, rule: Rule, gain: f64) -> Self {
+        Self {
+            model,
+            vad: SileroVad::new(),
+            capture: Capture::new(),
+            rule,
+            gain,
+            samples: Vec::new(),
+            floor: None,
+            reading: None,
+        }
+    }
+
+    pub(crate) fn floor(&self) -> Option<u64> {
+        self.floor
+    }
+
+    pub(crate) fn gain(&self) -> f64 {
+        self.gain
+    }
+
+    /// A showing of the ring holding `held`: with no floor, it becomes
+    /// `held`'s start.
+    pub(crate) fn shown(&mut self, held: Span) {
+        self.floor.get_or_insert(held.start());
+    }
+
+    /// A new epoch: the floor is forgotten.
+    pub(crate) fn forget(&mut self) {
+        self.floor = None;
+    }
+
+    /// A granted request under its address less the epoch, listening `on`:
+    /// what capture says.
+    pub(crate) fn granted(
+        &mut self,
+        request: Message<WakeRequest<'_>>,
+        on: Heard,
+    ) -> Result<Vec<Said>, CaptureError> {
+        let mut said = Vec::new();
+        self.capture
+            .granted(&self.rule, request, on, &mut |s| said.push(s))?;
+        self.follow(&said);
+        Ok(said)
+    }
+
+    /// A request to listen again: what capture says.
+    pub(crate) fn listen(
+        &mut self,
+        request: Message<Listen<'_>>,
+    ) -> Result<Vec<Said>, CaptureError> {
+        let mut said = Vec::new();
+        self.capture
+            .listen(&self.rule, request, &mut |s| said.push(s))?;
+        self.follow(&said);
+        Ok(said)
+    }
+
+    /// A discontinuity: capture is told. What capture says, which belongs to
+    /// the side before it and is routed under the floor as it stood there,
+    /// before [`Listening::moved_floor`].
+    pub(crate) fn discontinuity(&mut self) -> Vec<Said> {
+        let mut said = Vec::new();
+        self.capture.discontinuity(&mut |s| said.push(s));
+        self.follow(&said);
+        said
+    }
+
+    /// The floor becomes `end`, the end of a discontinuity's span.
+    pub(crate) fn moved_floor(&mut self, end: u64) {
+        self.floor = Some(end);
+    }
+
+    /// Whether a window is being read.
+    pub(crate) fn reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// While a window is open, its channel of `ring` from where it reads, no
+    /// earlier than the floor, to the ring's end, converted at the gain and
+    /// scored. `None` with no window open or nothing new to read.
+    ///
+    /// Fails, with nothing scored: the ring no longer holds the next frame
+    /// to read ([`PipelineError::ListenUnread`]); a sample that is not finite
+    /// ([`PipelineError::NonFinite`]).
+    pub(crate) fn score(
+        &mut self,
+        ring: &(impl FrameSource<f32> + ?Sized),
+    ) -> Result<Option<Scored>, PipelineError> {
+        let Some(reading) = self.reading else {
+            return Ok(None);
+        };
+        let held = ring.held();
+        if reading.next < held.start() {
+            return Err(PipelineError::ListenUnread {
+                frame: reading.next,
+            });
+        }
+        if reading.next >= held.end() {
+            return Ok(None);
+        }
+        let span = Span::new(reading.next, held.end()).expect("next is before the ring's end");
+        let channel = reading.channel;
+        let saturated = channel_to_s16(ring, channel, span, self.gain, &mut self.samples).map_err(
+            |e| match e {
+                ConvertError::NonFinite { at } => PipelineError::NonFinite {
+                    channel,
+                    frame: span.start() + at as u64,
+                },
+                e => unreachable!("a gain taken when built: {e}"),
+            },
+        )?;
+        if reading.fresh {
+            self.vad.reset();
+        }
+        self.reading = Some(Reading {
+            next: span.end(),
+            fresh: false,
+            ..reading
+        });
+        let stream = ring.stream();
+        let one = [self.samples.as_slice()];
+        let converted =
+            Planar::new(stream, span.start(), &one).expect("the span read ends within the index");
+        let mut probabilities = Vec::new();
+        let failed = self
+            .vad
+            .score(&mut self.model, &converted, span, &mut |p| {
+                probabilities.push(p)
+            })
+            .err();
+        Ok(Some(Scored {
+            clipped: (saturated > 0).then_some(Message {
+                stream,
+                span,
+                body: Clipped {
+                    channel,
+                    samples: saturated,
+                },
+            }),
+            probabilities,
+            channel,
+            failed,
+        }))
+    }
+
+    /// One speech probability handed to capture: what it says.
+    pub(crate) fn probability(
+        &mut self,
+        probability: Message<SpeechProbability>,
+    ) -> Result<Vec<Said>, CaptureError> {
+        let mut said = Vec::new();
+        self.capture
+            .probability(&self.rule, probability, &mut |s| said.push(s))?;
+        self.follow(&said);
+        Ok(said)
+    }
+
+    /// An opening sets where to read: its span's start less the speech
+    /// scorer's context, saturating, raised to the floor. A closing stops
+    /// the reading.
+    fn follow(&mut self, said: &[Said]) {
+        for said in said {
+            match said {
+                Said::Opened(opened) => {
+                    let floor = self
+                        .floor
+                        .expect("a window opens only after a showing of the epoch");
+                    self.reading = Some(Reading {
+                        channel: opened.body.channel,
+                        next: opened
+                            .span
+                            .start()
+                            .saturating_sub(SILERO_TIMING.context)
+                            .max(floor),
+                        fresh: true,
+                    });
+                }
+                Said::Closed(_) => self.reading = None,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A settled utterance, kept with the floor as it stood when its transcript
+/// was asked for: its window's.
+///
+/// **Clocks.** The utterance's address is of its stream's clock in the epoch
+/// it was said in; `floor` is an index of that clock in that epoch.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    utterance: Addressed<Utterance>,
+    floor: u64,
+}
+
+/// The utterances settled and waiting to be lent, and those lent and not yet
+/// answered, each in order.
+///
+/// **Clocks.** Each utterance's address is of its stream's clock in the
+/// epoch it was said in. An utterance is lent only from a ring of its stream
+/// in that epoch, holding its whole span, with the span starting at or after
+/// the floor it was kept with: consecutive frames, none missing, none across
+/// a break.
+#[derive(Debug, Default)]
+pub(crate) struct Lending {
+    waiting: VecDeque<Kept>,
+    asked: VecDeque<Addressed<Utterance>>,
+}
+
+impl Lending {
+    /// A settled utterance whose transcript was asked for, kept with `floor`.
+    pub(crate) fn wait(&mut self, utterance: Addressed<Utterance>, floor: u64) {
+        self.waiting.push_back(Kept { utterance, floor });
+    }
+
+    /// Each utterance waiting, in order, lent from `ring` as
+    /// [`PipelineSaid::Transcribe`] at `gain` and `rate_hz` and then asked,
+    /// or said [`PipelineSaid::Unread`]: when its epoch is not `current`, the
+    /// epoch `ring`'s stream's clock is in; when its span starts before the
+    /// floor it was kept with; when `ring` does not hold its whole span.
+    ///
+    /// # Panics
+    ///
+    /// On an utterance of another stream than `ring`'s.
+    pub(crate) fn lend<'r>(
+        &mut self,
+        ring: &'r dyn FrameSource<f32>,
+        current: Option<EpochId>,
+        gain: f64,
+        rate_hz: u32,
+        said: &mut impl MessageSink<PipelineSaid<'r>>,
+    ) {
+        let held = ring.held();
+        while let Some(Kept { utterance, floor }) = self.waiting.pop_front() {
+            let Address {
+                stream,
+                epoch,
+                span,
+            } = utterance.address;
+            assert_eq!(
+                stream,
+                ring.stream(),
+                "an utterance is lent from its stream's ring"
+            );
+            let why = if Some(epoch) != current {
+                Some(Unreadable::EpochEnded)
+            } else if span.start() < floor {
+                Some(Unreadable::BeforeFloor)
+            } else if !held.contains(&span) {
+                Some(Unreadable::NotHeld)
+            } else {
+                None
+            };
+            match why {
+                Some(why) => said.emit(PipelineSaid::Unread { utterance, why }),
+                None => {
+                    self.asked.push_back(utterance);
+                    said.emit(PipelineSaid::Transcribe {
+                        utterance,
+                        frames: ring,
+                        gain,
+                        rate_hz,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The oldest utterance lent and not yet answered.
+    pub(crate) fn oldest(&self) -> Option<&Addressed<Utterance>> {
+        self.asked.front()
+    }
+
+    /// The oldest utterance lent is answered.
+    pub(crate) fn answered(&mut self) -> Option<Addressed<Utterance>> {
+        self.asked.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use brenn_stage::StreamKey;
+    use utterance_capture::{End, Opening, Route};
+    use wake_claim::Direction;
+
+    use super::*;
+
+    const BEAMS: StreamKey = StreamKey(2);
+    const EPOCH: EpochId = EpochId(5);
+
+    fn utterance(start: u64, end: u64) -> Addressed<Utterance> {
+        Addressed {
+            address: Address {
+                stream: BEAMS,
+                epoch: EPOCH,
+                span: Span::new(start, end).unwrap(),
+            },
+            body: Utterance {
+                channel: 1,
+                direction: Direction::FixedBeam { angle: 0.0 },
+                route: Route::new("assistant").unwrap(),
+                opening: Opening::Listen,
+                end: End::Speech,
+            },
+        }
+    }
+
+    /// What lending `kept` from a ring of two channels holding `[first,
+    /// first + len)` says, as `Some(why)` for an unread utterance and `None`
+    /// for one lent, with the frames lent checked against the ring.
+    fn lend(
+        kept: &[(Addressed<Utterance>, u64)],
+        first: u64,
+        len: usize,
+        current: Option<EpochId>,
+    ) -> (Vec<Option<Unreadable>>, Lending) {
+        let samples: Vec<f32> = (0..len).map(|i| i as f32 / len as f32).collect();
+        let channels = [samples.as_slice(), samples.as_slice()];
+        let ring = Planar::new(BEAMS, first, &channels).unwrap();
+        let mut lending = Lending::default();
+        for &(utterance, floor) in kept {
+            lending.wait(utterance, floor);
+        }
+        let mut out = Vec::new();
+        lending.lend(&ring, current, 2.0, 16_000, &mut |said: PipelineSaid<
+            '_,
+        >| match said {
+            PipelineSaid::Unread { why, .. } => out.push(Some(why)),
+            PipelineSaid::Transcribe {
+                utterance,
+                frames,
+                gain,
+                rate_hz,
+            } => {
+                assert!(frames.held().contains(&utterance.address.span));
+                assert_eq!((frames.stream(), gain, rate_hz), (BEAMS, 2.0, 16_000));
+                out.push(None);
+            }
+            other => panic!("unexpected {other:?}"),
+        });
+        (out, lending)
+    }
+
+    #[test]
+    fn an_utterance_kept_with_a_floor_above_its_start_is_unread() {
+        let (out, lending) = lend(&[(utterance(100, 200), 101)], 0, 1_000, Some(EPOCH));
+        assert_eq!(out, [Some(Unreadable::BeforeFloor)]);
+        assert!(lending.oldest().is_none());
+    }
+
+    #[test]
+    fn an_utterance_kept_with_a_floor_at_or_below_its_start_is_lent() {
+        // The floor has since moved past the span: the ring held frames from
+        // 0, and the floor kept is the window's.
+        let kept = [(utterance(100, 200), 100), (utterance(300, 400), 0)];
+        let (out, mut lending) = lend(&kept, 0, 1_000, Some(EPOCH));
+        assert_eq!(out, [None, None]);
+        assert_eq!(lending.answered(), Some(kept[0].0));
+        assert_eq!(lending.oldest(), Some(&kept[1].0));
+    }
+
+    #[test]
+    fn an_utterance_the_ring_no_longer_holds_whole_is_unread() {
+        let kept = [
+            (utterance(100, 200), 0),
+            (utterance(150, 250), 0),
+            (utterance(900, 1_001), 0),
+        ];
+        let (out, lending) = lend(&kept, 150, 850, Some(EPOCH));
+        assert_eq!(
+            out,
+            [Some(Unreadable::NotHeld), None, Some(Unreadable::NotHeld)]
+        );
+        assert_eq!(lending.oldest(), Some(&kept[1].0));
+    }
+
+    #[test]
+    fn an_utterance_of_an_epoch_that_ended_is_unread() {
+        let kept = [(utterance(100, 200), 0)];
+        let (out, _) = lend(&kept, 0, 1_000, Some(EpochId(6)));
+        assert_eq!(out, [Some(Unreadable::EpochEnded)]);
+        let (out, _) = lend(&kept, 0, 1_000, None);
+        assert_eq!(out, [Some(Unreadable::EpochEnded)]);
+    }
+
+    /// Listening with a window open on `channel`, reading from `next`, at a
+    /// gain of 1.
+    fn reading_from(channel: usize, next: u64) -> Listening {
+        let model = SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
+        let rule = Rule::new(utterance_capture::Figures::PORTED).unwrap();
+        let mut listening = Listening::new(model, rule, 1.0);
+        listening.reading = Some(Reading {
+            channel,
+            next,
+            fresh: true,
+        });
+        listening
+    }
+
+    /// Where `listening` reads next and whether it is fresh.
+    fn read_at(listening: &Listening) -> (u64, bool) {
+        let reading = listening.reading.expect("a window is open");
+        (reading.next, reading.fresh)
+    }
+
+    #[test]
+    fn a_window_read_from_before_the_ring_s_start_is_unread_at_that_frame() {
+        let samples = [0.0f32; 1_000];
+        let channels = [samples.as_slice(), samples.as_slice()];
+        let ring = Planar::new(BEAMS, 500, &channels).unwrap();
+        let mut listening = reading_from(1, 499);
+        let error = listening.score(&ring).err().expect("refused");
+        assert!(
+            matches!(error, PipelineError::ListenUnread { frame: 499 }),
+            "{error}"
+        );
+        assert_eq!(read_at(&listening), (499, true));
+
+        // From the ring's start it reads to the ring's end.
+        let mut listening = reading_from(1, 500);
+        let scored = listening.score(&ring).unwrap().expect("read");
+        assert_eq!(scored.channel, 1);
+        assert!(scored.clipped.is_none() && scored.failed.is_none());
+        assert_eq!(read_at(&listening), (1_500, false));
+    }
+
+    #[test]
+    fn a_sample_not_finite_is_named_by_its_channel_and_frame() {
+        let clean = [0.0f32; 1_000];
+        let mut bad = [0.0f32; 1_000];
+        bad[300] = f32::NAN;
+        let channels = [clean.as_slice(), bad.as_slice()];
+        let ring = Planar::new(BEAMS, 500, &channels).unwrap();
+        let mut listening = reading_from(1, 600);
+        let error = listening.score(&ring).err().expect("refused");
+        assert!(
+            matches!(
+                error,
+                PipelineError::NonFinite {
+                    channel: 1,
+                    frame: 800
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(read_at(&listening), (600, true));
+
+        // The other channel reads the same span.
+        let mut listening = reading_from(0, 600);
+        assert!(listening.score(&ring).unwrap().is_some());
+    }
+}

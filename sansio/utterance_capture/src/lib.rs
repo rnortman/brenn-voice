@@ -253,6 +253,50 @@ impl Rule {
             context: 0,
         }
     }
+
+    /// How long an utterance's audio must stay readable, in frames of the
+    /// clock of the stream listened on: the most frames from the start of an
+    /// utterance's span to the end of the probability at which the stage says
+    /// it settled, when every probability's span is at most
+    /// `probability_frames` long. Saturating.
+    ///
+    /// It is the sum of three bounds, `p` for `probability_frames`:
+    ///
+    /// - from a run's start to its settling, `max_utterance_frames +
+    ///   continuation_frames + 2 * (p - 1)`: a run released just inside the
+    ///   cap, resumed by the last probability the continuation allows and
+    ///   capped by the next; or `preroll_frames + onset_frames + 1 + 2 * (p -
+    ///   1)` where that is more, for a cap shorter than the onset;
+    /// - from a granted utterance's start to its run's start,
+    ///   `wake_back_frames + wake_tail_frames + command_wait_frames - 2 -
+    ///   preroll_frames`: an utterance starting at the window's `from` whose
+    ///   held wake re-dated the deadline as late as it can, and whose run's
+    ///   onset began one frame before that deadline;
+    /// - nothing for a listen window, whose utterance starts at its run's
+    ///   start.
+    ///
+    /// The sum is reached by probabilities of lengths up to `p`, and no
+    /// script of such probabilities exceeds it. It reads no clock and relates
+    /// the stream's frames to nothing else.
+    pub fn hold_frames(&self, probability_frames: u64) -> u64 {
+        let f = &self.figures;
+        let run = f
+            .max_utterance_frames
+            .saturating_add(f.continuation_frames)
+            .max(
+                f.preroll_frames
+                    .saturating_add(f.onset_frames)
+                    .saturating_add(1),
+            );
+        let late = probability_frames.saturating_sub(1).saturating_mul(2);
+        let before_run = f
+            .wake_back_frames
+            .saturating_add(f.wake_tail_frames)
+            .saturating_add(f.command_wait_frames)
+            .saturating_sub(2)
+            .saturating_sub(f.preroll_frames);
+        run.saturating_add(late).saturating_add(before_run)
+    }
 }
 
 /// The most bytes of a [`Route`].
@@ -574,8 +618,8 @@ impl Window {
 /// **Clocks**.
 // TODO(utterance-capture-own-playback): nothing here takes a statement of
 // when the source's own playback was audible, and no rule answers to one.
-// TODO(utterance-capture-turn-inputs): no operation takes a dispatch or a
-// decline of an utterance from the turn.
+// TODO(utterance-capture-turn-inputs): no operation takes a decline of an
+// utterance from the turn, or a wake's wait that keeps a listen window open.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capture {
     window: Option<Window>,

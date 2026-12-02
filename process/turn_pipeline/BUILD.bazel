@@ -1,0 +1,92 @@
+"""turn_pipeline: the turn's glue. The front end of
+//process/aec_beams_pipeline, the wake scoring of
+//process/wake_scoring_pipeline over its rings, the wake policy, the
+arbiter, utterance capture with the speech scorer, the transcript gate, the
+turn ledger and the brain link, called in one fixed order, with what
+happens outside them (a transcript, the bus, a play's fate, the time) taken
+in and stamped.
+
+Glue, as a library: it names nothing under io/ and reads no clock. It calls
+two scorers on ONNX Runtime, which allocate on every chunk, so it has no
+no-allocation test and is in no tier. Every test that links it is an
+onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "turn_pipeline",
+    srcs = [
+        "src/lib.rs",
+        "src/listening.rs",
+        "src/said.rs",
+        "src/showing.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//process/aec_beams_pipeline",
+        "//process/wake_scoring_pipeline",
+        "//sansio/audio_input",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/openwakeword",
+        "//sansio/silero_vad",
+        "//sansio/speech_probability",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
+        "//sansio/turn_ledger",
+        "//sansio/utterance_capture",
+        "//sansio/wake_arbiter",
+        "//sansio/wake_claim",
+        "//sansio/wake_policy",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "turn_pipeline_test",
+    size = "small",
+    crate = ":turn_pipeline",
+)
+
+onnxruntime_rust_test(
+    name = "turn_test",
+    size = "small",
+    srcs = ["tests/turn.rs"],
+    edition = "2024",
+    deps = [
+        ":turn_pipeline",
+        "//process/aec_beams_pipeline",
+        "//process/wake_scoring_pipeline",
+        "//sansio/audio_input",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/openwakeword",
+        "//sansio/silero_vad",
+        "//sansio/speech_probability",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
+        "//sansio/turn_ledger",
+        "//sansio/utterance_capture",
+        "//sansio/wake_arbiter",
+        "//sansio/wake_policy",
+        "//tools/oww_test_data",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":turn_pipeline",
+        ":turn_pipeline_test",
+        ":turn_test",
+    ],
+)

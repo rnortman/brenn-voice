@@ -863,7 +863,7 @@ pub enum OutWrite {
 /// write takes what its script says, and everything offered once the script
 /// is spent; a drain answers its script, and `Idle` once it is spent.
 // TODO(reuse-third-scripted-frames-out-fake): one scripted seam for this
-// suite, `reply_playback`'s and the turn pipeline's.
+// suite and `reply_playback`'s.
 #[derive(Default)]
 pub struct FakeOut {
     pub written: Vec<i16>,

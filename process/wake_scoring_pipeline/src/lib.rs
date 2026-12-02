@@ -63,8 +63,8 @@
 use audio_input::{ConvertError, f32_to_s16};
 use brenn_acoustics::level::{LevelError, mean_square};
 use brenn_stage::{
-    Address, Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message, MessageSink,
-    Planar, Span, SpanError, StreamClocks, StreamKey, Timing, chunks,
+    Address, Addressed, ClockEpochs, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message,
+    MessageSink, Planar, Span, SpanError, StreamClocks, StreamKey, Timing, chunks,
 };
 use openwakeword::{
     ChunkScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwError, OwwModels, OwwStream, WakeDetected,
@@ -353,16 +353,7 @@ impl StreamState {
     }
 }
 
-/// One clock the streams are on, and its stated epoch.
-// TODO(reuse-clock-epoch-rows-copied-from-aec-pipeline): these rows, their
-// fill and their lookup repeat aec_beams_pipeline's beside its StreamClocks.
-#[derive(Clone, Copy, Debug)]
-struct ClockRow {
-    id: ClockId,
-    epoch: Option<EpochId>,
-}
-
-/// The streams scored, and so the most clocks the glue holds rows for.
+/// The streams scored, and so the most clocks the glue holds an epoch for.
 const STREAMS: usize = 2;
 
 /// Wake scorers over a stream of beams and one channel of a stream of
@@ -379,7 +370,7 @@ pub struct Scoring {
     threshold: f32,
     gain: f64,
     clocks: StreamClocks<STREAMS>,
-    rows: [Option<ClockRow>; STREAMS],
+    epochs: ClockEpochs<STREAMS>,
     streams: [StreamState; STREAMS],
     /// One channel's new frames, converted, for the scorer to read.
     samples: Vec<i16>,
@@ -433,18 +424,6 @@ impl Scoring {
             return Err(ScoringError::Gain { gain: config.gain });
         }
 
-        let mut rows = [None; STREAMS];
-        for clock in [config.beams_clock.id, config.mics_clock.id] {
-            if !rows.iter().flatten().any(|r: &ClockRow| r.id == clock) {
-                *rows
-                    .iter_mut()
-                    .find(|r| r.is_none())
-                    .expect("one row per stream at most") = Some(ClockRow {
-                    id: clock,
-                    epoch: None,
-                });
-            }
-        }
         let beams = StreamState {
             key: config.beams,
             channels: config.beam_directions.len(),
@@ -478,7 +457,7 @@ impl Scoring {
             threshold: word.threshold,
             gain: config.gain,
             clocks,
-            rows,
+            epochs: ClockEpochs::new(),
             streams: [beams, mics],
             samples: Vec::new(),
             chunks: Vec::new(),
@@ -512,21 +491,19 @@ impl Scoring {
         said: &mut impl for<'w> MessageSink<Said<'w>>,
     ) -> Result<(), ScoringError> {
         self.check_usable()?;
-        let row = self
-            .rows
-            .iter_mut()
-            .flatten()
-            .find(|r| r.id == clock)
-            .ok_or(ScoringError::UnknownClock { clock })?;
-        let ended = match row.epoch {
-            None => {
-                row.epoch = Some(epoch);
-                return Ok(());
-            }
-            Some(stated) if stated == epoch => return Ok(()),
-            Some(ended) => ended,
+        let scored = self.streams.iter().any(|s| {
+            self.clocks
+                .shared(&[s.key])
+                .expect("a scored stream is registered")
+                .id
+                == clock
+        });
+        if !scored {
+            return Err(ScoringError::UnknownClock { clock });
+        }
+        let Some(ended) = self.epochs.began(clock, epoch)? else {
+            return Ok(());
         };
-        row.epoch = Some(epoch);
         for stream in &mut self.streams {
             let on = self
                 .clocks
@@ -779,12 +756,8 @@ impl Scoring {
             .ok_or(ScoringError::UnknownStream { stream })?;
         let clock = self.clocks.shared(&[stream])?.id;
         let epoch = self
-            .rows
-            .iter()
-            .flatten()
-            .find(|r| r.id == clock)
-            .expect("every clock in the table has a row")
-            .epoch
+            .epochs
+            .of(clock)
             .ok_or(ScoringError::NoEpoch { stream })?;
         Ok((index, epoch))
     }

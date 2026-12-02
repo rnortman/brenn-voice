@@ -9,7 +9,7 @@
 //! Speech --span end - start >= max_utterance------> Idle    (Endpoint::Ended, End::Capped)
 //! Ended  --P>=onset-------------------------------> Speech  (Endpoint::Resumed, same start)
 //! Ended  --continuation_frames with no resume-----> Idle    (Endpoint::Final)
-//! any    --close() or reset()---------------------> Idle
+//! any    --reset()--------------------------------> Idle
 //! ```
 //!
 //! # Clocks
@@ -203,19 +203,11 @@ impl Endpointer {
         matches!(self.state, State::Idle { onset_from: None })
     }
 
-    /// Ends whatever is in progress because what was heard was dispatched:
-    /// returns to idle from any state, dropping a speech run, a continuation
-    /// wait or a building onset run, so speech after it must begin with a
-    /// fresh onset and resumes nothing. It is no discontinuity: the next span
-    /// must still start where the last ended.
-    pub fn close(&mut self) {
-        self.state = IDLE;
-    }
-
     /// States a discontinuity, for any frames the machine will not be given:
-    /// a loss, a break, a new epoch. Returns to idle as
-    /// [`close`](Endpointer::close) does, and the next span may start
-    /// anywhere.
+    /// a loss, a break, a new epoch. Returns to idle from any state, dropping
+    /// a speech run, a continuation wait or a building onset run, so speech
+    /// after it begins with a fresh onset and resumes nothing; the next span
+    /// may start anywhere.
     pub fn reset(&mut self) {
         self.state = IDLE;
         self.cursor.lost();
@@ -371,49 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn close_from_a_continuation_wait_goes_idle() {
-        let mut ep = Endpointer::new();
-        let events = feed(&mut ep, &[0.9, 0.9, 0.1, 0.1, 0.1]);
-        assert_eq!(events, vec![(4, ended(0, 2 * CHUNK, End::Speech))]);
-        ep.close();
-        assert!(ep.idle());
-        assert_eq!(
-            feed_from(&mut ep, 5, &[0.9]),
-            vec![],
-            "no resume: speech after a close begins afresh"
-        );
-    }
-
-    #[test]
-    fn close_from_speech_drops_the_run_and_reonsets_fresh() {
-        let mut ep = Endpointer::new();
-        feed(&mut ep, &[0.9, 0.9, 0.9]);
-        ep.close();
-        assert_eq!(feed_from(&mut ep, 3, &[0.9]), vec![]);
-        assert_eq!(ep.speaking(), None, "one chunk is no onset");
-        assert!(!ep.idle(), "the fresh run is building");
-        assert_eq!(feed_from(&mut ep, 4, &[0.9]), vec![]);
-        assert_eq!(ep.speaking(), Some(3 * CHUNK - 100));
-        let events = feed_from(&mut ep, 5, &[0.1, 0.1, 0.1]);
-        assert_eq!(
-            events,
-            vec![(7, ended(3 * CHUNK - 100, 5 * CHUNK, End::Speech))],
-            "the run starts at the fresh onset, not the old start"
-        );
-    }
-
-    #[test]
-    fn close_when_idle_changes_nothing_and_drops_a_building_run() {
-        let mut ep = Endpointer::new();
-        ep.close();
-        assert_eq!(ep, Endpointer::new());
-        feed(&mut ep, &[0.9]);
-        assert!(!ep.idle());
-        ep.close();
-        assert!(ep.idle(), "the building run is dropped");
-    }
-
-    #[test]
     fn a_span_that_does_not_continue_is_refused_and_changes_nothing() {
         let mut ep = Endpointer::new();
         feed(&mut ep, &[0.9, 0.9]);
@@ -440,20 +389,6 @@ mod tests {
         assert_eq!(ep.probability(&rule(), chunk(1), 0.1), Ok(None));
         ep.reset();
         assert_eq!(ep.probability(&rule(), chunk(1000), 0.1), Ok(None));
-    }
-
-    #[test]
-    fn after_close_a_span_that_does_not_continue_is_still_refused() {
-        let mut ep = Endpointer::new();
-        feed(&mut ep, &[0.9, 0.9]);
-        ep.close();
-        assert_eq!(
-            ep.probability(&rule(), chunk(5), 0.1),
-            Err(SpanError::NotContinuous {
-                expected: 2 * CHUNK,
-                got: 5 * CHUNK
-            })
-        );
     }
 
     #[test]

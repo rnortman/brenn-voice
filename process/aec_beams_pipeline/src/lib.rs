@@ -40,8 +40,8 @@ use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::{BeamError, FixedBeams};
 use brenn_acoustics::kalman_echo::{KalmanCanceller, KalmanConfig, KalmanError, Observation};
 use brenn_stage::{
-    Address, Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSink, FrameSource, Message,
-    MessageSink, Span, StreamClocks, StreamKey, Timing,
+    Address, Addressed, ClockEpochs, ClockError, ClockSpec, EpochId, FrameSink, FrameSource,
+    Message, MessageSink, Span, StreamClocks, StreamKey, Timing,
 };
 use frame_retention::{Retention, RetentionError};
 
@@ -303,19 +303,8 @@ impl From<ConvertError> for PipelineError {
     }
 }
 
-/// One clock the pipeline's streams are on: its description, its current
-/// epoch once stated, and the index of its latest break in that epoch.
-// TODO(reuse-clock-epoch-rows-copied-from-aec-pipeline): these rows, their
-// fill and their lookup are repeated in wake_scoring_pipeline.
-#[derive(Clone, Copy, Debug)]
-struct ClockRow {
-    spec: ClockSpec,
-    epoch: Option<EpochId>,
-    last_break: Option<u64>,
-}
-
-/// The streams the pipeline registers, and so the most clocks it holds rows
-/// for.
+/// The streams the pipeline registers, and so the most clocks it holds an
+/// epoch for.
 const STREAMS: usize = 3;
 
 /// The echo canceller ahead of fixed beams, over a capture stream's
@@ -334,7 +323,9 @@ pub struct Pipeline {
     cancelled_key: StreamKey,
     beams_key: StreamKey,
     clocks: StreamClocks<STREAMS>,
-    rows: [Option<ClockRow>; STREAMS],
+    epochs: ClockEpochs<STREAMS>,
+    /// The index of the capture clock's latest break in its stated epoch.
+    last_break: Option<u64>,
     rate_hz: u32,
     format: SampleFormat,
     roles: Box<[ChannelRole]>,
@@ -407,25 +398,6 @@ impl Pipeline {
         clocks.register(config.captured, config.clock)?;
         clocks.register(config.cancelled, config.clock)?;
         clocks.register(config.beams, config.clock)?;
-        let mut rows = [None; STREAMS];
-        for key in [config.captured, config.cancelled, config.beams] {
-            let spec = clocks.shared(&[key])?;
-            if !rows
-                .iter()
-                .flatten()
-                .any(|r: &ClockRow| r.spec.id == spec.id)
-            {
-                let free = rows
-                    .iter_mut()
-                    .find(|r| r.is_none())
-                    .expect("one row per stream at most");
-                *free = Some(ClockRow {
-                    spec,
-                    epoch: None,
-                    last_break: None,
-                });
-            }
-        }
 
         let canceller_config = KalmanConfig {
             mics,
@@ -463,7 +435,8 @@ impl Pipeline {
             cancelled_key: config.cancelled,
             beams_key: config.beams,
             clocks,
-            rows,
+            epochs: ClockEpochs::new(),
+            last_break: None,
             rate_hz: spec.rate_hz(),
             format: spec.format(),
             roles: roles.into(),
@@ -505,10 +478,9 @@ impl Pipeline {
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
         let id = self.clocks.shared(&[self.captured])?.id;
-        let row = self.row(id);
-        match row.epoch {
+        match self.epochs.of(id) {
             None => {
-                self.row_mut(id).epoch = Some(epoch);
+                self.epochs.began(id, epoch)?;
                 Ok(())
             }
             Some(stated) if stated == epoch => Ok(()),
@@ -534,9 +506,8 @@ impl Pipeline {
                 for ring in self.rings_mut() {
                     ring.restart(0);
                 }
-                let row = self.row_mut(id);
-                row.epoch = Some(epoch);
-                row.last_break = None;
+                self.epochs.began(id, epoch)?;
+                self.last_break = None;
                 self.expected = None;
                 self.restart_pending = true;
                 self.usable = true;
@@ -667,7 +638,7 @@ impl Pipeline {
     ///
     /// Refuses a stream that is not one of the pipeline's three.
     pub fn unbroken(&self, stream: StreamKey) -> Result<Span, PipelineError> {
-        let clock = self.clocks.shared(&[stream])?;
+        self.clocks.shared(&[stream])?;
         let held = if stream == self.captured {
             self.captured_mics.held()
         } else if stream == self.cancelled_key {
@@ -675,7 +646,7 @@ impl Pipeline {
         } else {
             self.beams_ring.held()
         };
-        let from = self.row(clock.id).last_break.unwrap_or(0);
+        let from = self.last_break.unwrap_or(0);
         let start = held.start().max(from).min(held.end());
         Ok(Span::new(start, held.end()).expect("the start is at or before the end"))
     }
@@ -734,14 +705,14 @@ impl Pipeline {
         self.captured_reference.wrote(piece)?;
 
         let clock = self.clocks.shared(&[self.captured])?;
-        let epoch = self.row(clock.id).epoch.ok_or(PipelineError::NoEpoch)?;
+        let epoch = self.epochs.of(clock.id).ok_or(PipelineError::NoEpoch)?;
         self.reference
             .process(&self.captured_reference, piece, &mut |m: Message<Block>| {
                 said.emit(Said::Reference(m.addressed(epoch)))
             })?;
 
         let clock = self.clocks.shared(&[self.captured, self.cancelled_key])?;
-        let epoch = self.row(clock.id).epoch.ok_or(PipelineError::NoEpoch)?;
+        let epoch = self.epochs.of(clock.id).ok_or(PipelineError::NoEpoch)?;
         // TODO(front-end-zero-run-costs-cancellation): a run of frames zero in
         // every channel reaches the canceller as audio.
         // TODO(front-end-mic-level-step-costs-cancellation): a step in the
@@ -763,6 +734,20 @@ impl Pipeline {
         }
         said.wrote(self.rings());
         Ok(())
+    }
+
+    /// The index of the capture's clock, in the stated epoch, that the next
+    /// block, gap or loss must start at: the end of the last block or loss,
+    /// or a break's index. `None` before the first block, gap or loss of the
+    /// stated epoch, and between a new epoch and its first.
+    pub fn expected(&self) -> Option<u64> {
+        self.expected
+    }
+
+    /// Whether the pipeline takes calls: `false` once an error other than a
+    /// refusal before anything changes has left it unusable, for good.
+    pub fn usable(&self) -> bool {
+        self.usable
     }
 
     /// The four rings together, as a [`Tap`] is shown them: each as its own
@@ -833,10 +818,9 @@ impl Pipeline {
         self.usable = false;
         let (cancelled_flushed, beams_flushed) = self.flush(epoch, said)?;
         said.wrote(self.rings());
-        let clock = self.clocks.shared(&[self.captured])?.id;
         match lost {
             None => {
-                self.row_mut(clock).last_break = Some(at);
+                self.last_break = Some(at);
                 self.expected = Some(at);
             }
             Some(lost) => {
@@ -875,7 +859,7 @@ impl Pipeline {
     /// The capture clock's stated epoch.
     fn check_epoch(&self) -> Result<EpochId, PipelineError> {
         let id = self.clocks.shared(&[self.captured])?.id;
-        self.row(id).epoch.ok_or(PipelineError::NoEpoch)
+        self.epochs.of(id).ok_or(PipelineError::NoEpoch)
     }
 
     fn check_position(&self, at: u64) -> Result<(), PipelineError> {
@@ -894,22 +878,6 @@ impl Pipeline {
             &mut self.cancelled,
             &mut self.beams_ring,
         ]
-    }
-
-    fn row(&self, id: ClockId) -> &ClockRow {
-        self.rows
-            .iter()
-            .flatten()
-            .find(|r| r.spec.id == id)
-            .expect("every clock in the table has a row")
-    }
-
-    fn row_mut(&mut self, id: ClockId) -> &mut ClockRow {
-        self.rows
-            .iter_mut()
-            .flatten()
-            .find(|r| r.spec.id == id)
-            .expect("every clock in the table has a row")
     }
 }
 
@@ -940,6 +908,8 @@ fn convert(
 mod tests {
     use std::num::NonZeroU32;
 
+    use brenn_stage::ClockId;
+
     use super::*;
 
     const ROLES: [ChannelRole; 3] = [
@@ -948,13 +918,8 @@ mod tests {
         ChannelRole::Microphone { index: 1 },
     ];
 
-    /// No failure in the middle of a call is reachable through the public
-    /// interface, so the state one leaves is set here: every call refuses,
-    /// `epoch_began` with a new identity included, and nothing is said.
-    #[test]
-    fn an_unusable_pipeline_refuses_every_call() {
-        let spec = StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap();
-        let config = Config {
+    fn config() -> Config<'static> {
+        Config {
             captured: StreamKey(1),
             cancelled: StreamKey(2),
             beams: StreamKey(3),
@@ -969,10 +934,58 @@ mod tests {
             retain_frames: 4_096,
             reference_block: 256,
             reference_floor: 0.0,
-        };
-        let mut pipeline = Pipeline::new(config, spec).unwrap();
+        }
+    }
+
+    /// The index expected next follows a block's end, a break's index and a
+    /// loss's end, and is forgotten at a new epoch.
+    #[test]
+    fn the_index_expected_follows_what_was_handed() {
+        let spec = StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap();
+        let mut pipeline = Pipeline::new(config(), spec).unwrap();
         pipeline.epoch_began(EpochId(1), &mut |_| {}).unwrap();
+        assert_eq!(pipeline.expected(), None);
+        let bytes = vec![0; 320 * spec.frame_bytes()];
+        let block = InputBlock::new(spec, 0, &bytes).unwrap();
+        pipeline.block(&block, &mut |_| {}).unwrap();
+        assert_eq!(pipeline.expected(), Some(320));
+        let at = |at_frame, frames| Gap {
+            at_frame,
+            frames,
+            cause: LossCause::Overrun,
+        };
+        pipeline.gap(&at(320, None), &mut |_| {}).unwrap();
+        assert_eq!(pipeline.expected(), Some(320));
+        pipeline.gap(&at(320, Some(80)), &mut |_| {}).unwrap();
+        assert_eq!(pipeline.expected(), Some(400));
+        pipeline
+            .not_taken(Span::new(400, 450).unwrap(), &mut |_| {})
+            .unwrap();
+        assert_eq!(pipeline.expected(), Some(450));
+        assert_eq!(
+            pipeline.gap(&at(451, None), &mut |_| {}),
+            Err(PipelineError::NotContinuous {
+                expected: 450,
+                got: 451
+            })
+        );
+        assert_eq!(pipeline.expected(), Some(450));
+        assert!(pipeline.usable());
+        pipeline.epoch_began(EpochId(2), &mut |_| {}).unwrap();
+        assert_eq!(pipeline.expected(), None);
+    }
+
+    /// No failure in the middle of a call is reachable through the public
+    /// interface, so the state one leaves is set here: every call refuses,
+    /// `epoch_began` with a new identity included, and nothing is said.
+    #[test]
+    fn an_unusable_pipeline_refuses_every_call() {
+        let spec = StreamSpec::new(16_000, SampleFormat::S16Le, &ROLES).unwrap();
+        let mut pipeline = Pipeline::new(config(), spec).unwrap();
+        pipeline.epoch_began(EpochId(1), &mut |_| {}).unwrap();
+        assert!(pipeline.usable());
         pipeline.usable = false;
+        assert!(!pipeline.usable());
 
         let bytes = vec![0; 320 * spec.frame_bytes()];
         let block = InputBlock::new(spec, 0, &bytes).unwrap();

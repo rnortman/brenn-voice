@@ -2,10 +2,6 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
-# TODO(quality-test-runtime-macros-do-not-compose): this macro and
-# alsa_rust_test each call rust_test, so no one target can carry both pinned
-# runtimes; a test that opens a PCM and links ONNX Runtime needs them to
-# compose.
 def onnxruntime_rust_test(name, link_deps = [], rustc_flags = [], **kwargs):
     """A rust_test for code that links ONNX Runtime.
 
@@ -17,7 +13,8 @@ def onnxruntime_rust_test(name, link_deps = [], rustc_flags = [], **kwargs):
     loaded.
 
     Every test target that links ONNX Runtime is declared with this macro and
-    not with rust_test.
+    not with rust_test. A test that also opens a PCM is declared with
+    alsa_rust_test, `rule = onnxruntime_rust_test`.
 
     Args:
       name: the test target's name.

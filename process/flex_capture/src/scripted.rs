@@ -2,8 +2,9 @@
 //! accounting, a playback device that follows a script, a destination in
 //! memory that can hold its writes, refuse its header or report itself under
 //! the floor, a series' directory in memory whose one file is such a
-//! destination, records over it or over a real directory, and the device
-//! states a recording carries.
+//! destination, records over it or over a real directory, the device states
+//! a recording carries, a consumer that counts what it is handed and can
+//! hold blocks at a gate, and a run of a scripted capture to its end.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -13,28 +14,34 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use aec_beams_front_end::{FrontArgs, FrontEnd};
+use aec_beams_front_end::FrontArgs;
 use alsa_pcm::{
     CaptureError, Captured, CardInfo, ClockPair, Opened, STALL_TIMEOUTS, StreamGranted,
     WAIT_TIMEOUT, clock_pair,
 };
-use audio_input::{CaptureAccounting, ChannelRole, LossCause, SampleFormat, StreamSpec, Waited};
+use audio_input::{
+    CaptureAccounting, ChannelLevel, ChannelRole, LossCause, SampleFormat, StreamSpec, Waited,
+};
 use audio_output::{Drained, FramesOut, PlaybackFault};
+use block_relay::{Consumer, Handed};
+use capture_lines::CaptureLines;
 use capture_recorder::{Destination, RecordDir, STOP_BOUND, SeriesDir, open_series};
 use frame_log::capture_stream::{Limits, Recording, Truncate};
 use frame_log::{
     CutShortWhy, DeviceState, Epoch, RegisterEntry, RegisterReading, RegisterRefusal, Timebase,
     UsbLocation,
 };
+use openwakeword::OwwModels;
+use wake_scoring_front_end::WakeArgs;
 use wav_frames::WavFrames;
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
 use crate::cli::{Args, FrontFlags, RecordArgs};
-use crate::front::Front;
-use crate::play::Loaded;
+use crate::front::{Behind, Front};
+use crate::play::{Loaded, Plays};
 use crate::recording;
-use crate::run::{Record, Stream};
+use crate::run::{Record, Stream, run};
 
 pub const RATE: u32 = 1000;
 pub const PERIOD: u32 = 20;
@@ -79,6 +86,14 @@ pub fn periods(n: usize) -> impl Iterator<Item = Turn> {
     (0..n).map(|_| late(0))
 }
 
+/// `n` reads of `frames` frames each, none late.
+pub fn periods_of(frames: u32, n: usize) -> impl Iterator<Item = Turn> {
+    (0..n).map(move |_| Turn::Period {
+        frames: frames as usize,
+        backlog: 0,
+    })
+}
+
 /// A period with `backlog` frames behind it: late from [`PERIOD`] on.
 pub fn late(backlog: u32) -> Turn {
     Turn::Period {
@@ -106,6 +121,108 @@ pub fn act(f: impl FnMut() + 'static) -> Turn {
     Turn::Act(Box::new(f))
 }
 
+#[derive(Default)]
+pub struct PaceState {
+    pub open: bool,
+    /// A block is held at the closed gate.
+    pub waiting: bool,
+    /// Blocks handed on.
+    pub blocks: u64,
+    /// Blocks, gaps and losses handed on.
+    pub events: u64,
+}
+
+/// What a [`Paced`] consumer has been handed, and the gate it waits at while
+/// closed; its clones share it.
+#[derive(Clone, Default)]
+pub struct Pace(Arc<(Mutex<PaceState>, Condvar)>);
+
+impl Pace {
+    /// A pace whose gate is open from the start.
+    pub fn open() -> Pace {
+        let pace = Pace::default();
+        pace.change(|s| s.open = true);
+        pace
+    }
+
+    pub fn wait_until(&self, done: impl Fn(&PaceState) -> bool) {
+        let (state, changed) = &*self.0;
+        let mut s = state.lock().unwrap();
+        while !done(&s) {
+            s = changed.wait(s).unwrap();
+        }
+    }
+
+    pub fn change(&self, f: impl FnOnce(&mut PaceState)) {
+        let (state, changed) = &*self.0;
+        f(&mut state.lock().unwrap());
+        changed.notify_all();
+    }
+
+    /// A turn that waits until `blocks` blocks have been handed.
+    pub fn handed(&self, blocks: u64) -> Turn {
+        let pace = self.clone();
+        act(move || pace.wait_until(|s| s.blocks >= blocks))
+    }
+
+    /// A turn that waits until `events` blocks, gaps and losses have been
+    /// handed.
+    pub fn handed_events(&self, events: u64) -> Turn {
+        let pace = self.clone();
+        act(move || pace.wait_until(|s| s.events >= events))
+    }
+}
+
+/// A consumer that holds each block at the gate while it is closed, and
+/// counts the blocks and events it has handed on.
+pub struct Paced<K> {
+    pub inner: K,
+    pub pace: Pace,
+}
+
+impl<K: Consumer> Consumer for Paced<K> {
+    type Error = K::Error;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), K::Error> {
+        let block = matches!(handed, Handed::Block(_));
+        if block {
+            self.pace.change(|s| s.waiting = true);
+            self.pace.wait_until(|s| s.open);
+            self.pace.change(|s| s.waiting = false);
+        }
+        let result = self.inner.handed(handed);
+        self.pace.change(|s| {
+            s.events += 1;
+            s.blocks += u64::from(block);
+        });
+        result
+    }
+
+    fn spent(&mut self, frames: u64, spent_us: u64) {
+        self.inner.spent(frames, spent_us);
+    }
+
+    fn finish(&mut self) {
+        self.inner.finish();
+    }
+}
+
+/// Runs `stream`, a capture of [`FRONT_ROLES`], to its end into `record`,
+/// with `front` behind it when given and no play; returns the exit status
+/// and the process's lines.
+pub fn run_with<S: SeriesDir, K: Consumer>(
+    stream: &mut Scripted<'_>,
+    stop: &AtomicBool,
+    record: Record<S>,
+    front: Option<Front<K>>,
+) -> (u8, Vec<serde_json::Value>) {
+    let mut lines = CaptureLines::new(event_lines::Lines::new("flex_capture", Vec::new()));
+    let mut levels = [ChannelLevel::default(); FRONT_ROLES.len()];
+    let plays: Option<&mut Plays<'_, FakeOut>> = None;
+    let status = run(stream, &mut levels, stop, &mut lines, record, plays, front);
+    (status, recorded_series::parsed(&lines.into_inner()))
+}
+
 /// A stream the front end can run on: the reference and two microphones.
 pub const FRONT_ROLES: [ChannelRole; 3] = [
     ChannelRole::PlaybackReference,
@@ -125,7 +242,7 @@ pub fn front(
     queue_blocks: usize,
     detail: front_end_lines::Detail,
     lines: SharedBuf,
-) -> Front<FrontEnd<SharedBuf>> {
+) -> Front<Behind<SharedBuf>> {
     front_over(
         &FRONT_ROLES,
         SampleFormat::S16Le,
@@ -156,10 +273,54 @@ pub fn front_over(
     front: FrontArgs,
     queue_blocks: usize,
     lines: SharedBuf,
-) -> Front<FrontEnd<SharedBuf>> {
+) -> Front<Behind<SharedBuf>> {
+    built_front(roles, RATE, format, front, None, queue_blocks, lines)
+}
+
+/// The front end `front` configures, with the wake scoring `wake`
+/// configures on `models` behind it, over a [`scripted_at`] stream of
+/// `roles` at `rate_hz` in [`SampleFormat::S16Le`], in the epoch
+/// [`EPOCH_ID`], behind a queue of `queue_blocks`, its lines on `lines`.
+pub fn wake_front_over(
+    roles: &[ChannelRole],
+    rate_hz: u32,
+    front: FrontArgs,
+    wake: WakeArgs,
+    models: OwwModels,
+    queue_blocks: usize,
+    lines: SharedBuf,
+) -> Front<Behind<SharedBuf>> {
+    built_front(
+        roles,
+        rate_hz,
+        SampleFormat::S16Le,
+        front,
+        Some((wake, models)),
+        queue_blocks,
+        lines,
+    )
+}
+
+/// The front end `front` configures, with the wake scoring `wake`'s flags
+/// configure on its models behind it when given, built over a scripted
+/// stream as this process builds it and started in the epoch [`EPOCH_ID`].
+fn built_front(
+    roles: &[ChannelRole],
+    rate_hz: u32,
+    format: SampleFormat,
+    front: FrontArgs,
+    wake: Option<(WakeArgs, OwwModels)>,
+    queue_blocks: usize,
+    lines: SharedBuf,
+) -> Front<Behind<SharedBuf>> {
+    let flags = FrontFlags {
+        args: front.clone(),
+        queue_blocks,
+        wake: wake.as_ref().map(|(wake, _)| wake.clone()),
+    };
     let args = Args {
         card: "scripted".to_owned(),
-        rate_hz: RATE,
+        rate_hz,
         format,
         roles: roles.to_vec(),
         op_all: None,
@@ -172,12 +333,13 @@ pub fn front_over(
             clock_id: CLOCK_ID,
         },
         play: None,
-        front: Some(FrontFlags {
-            args: front.clone(),
-            queue_blocks,
-        }),
+        front: Some(flags),
     };
-    let built = crate::front::build(&args, &front).expect("the scripted front end builds");
+    let built = match wake {
+        None => crate::front::build(&args, &front, None),
+        Some((wake, models)) => crate::front::build(&args, &front, Some((&wake, models))),
+    }
+    .expect("the scripted front end builds");
     Front::new(
         built,
         brenn_stage::EpochId(EPOCH_ID),
@@ -203,7 +365,7 @@ pub fn front_args(detail: front_end_lines::Detail) -> FrontArgs {
 }
 
 /// A capture with no front end behind it.
-pub fn no_front() -> Option<Front<FrontEnd<io::Sink>>> {
+pub fn no_front() -> Option<Front<Behind<io::Sink>>> {
     None
 }
 
@@ -231,10 +393,12 @@ impl Write for SharedBuf {
 }
 
 /// A stream that turns its script in order through a [`CaptureAccounting`]
-/// of the granted period, and sets `stop` once the script is spent. Every
-/// delivered byte is its index in the delivered stream modulo 251, so a
-/// block's bytes say which frames they are. `on_stop`, when set, is called
-/// once, when the stream is stopped.
+/// of the granted period, and sets `stop` once the script is spent. Made by
+/// [`scripted`], every delivered byte is its index in the delivered stream
+/// modulo 251, so a block's bytes say which frames they are; made by
+/// [`scripted_at`], the delivered frames are the supplied ones in order, and
+/// silence past their end. `on_stop`, when set, is called once, when the
+/// stream is stopped.
 pub struct Scripted<'a> {
     accounting: CaptureAccounting<'static>,
     opened: Opened,
@@ -246,26 +410,60 @@ pub struct Scripted<'a> {
     stop: &'a AtomicBool,
     buf: Vec<u8>,
     delivered_bytes: usize,
+    /// The bytes delivered in order, silence past their end; `None` delivers
+    /// the generated bytes.
+    supplied: Option<Vec<u8>>,
 }
 
+/// A stream of `roles` in `format` at [`RATE`] with a period of [`PERIOD`],
+/// delivering the generated bytes.
 pub fn scripted<'a>(
     stop: &'a AtomicBool,
     roles: &'static [ChannelRole],
     format: SampleFormat,
     script: impl IntoIterator<Item = Turn>,
 ) -> Scripted<'a> {
-    let spec = StreamSpec::new(RATE, format, roles).unwrap();
+    stream_of(stop, roles, format, RATE, PERIOD, None, script)
+}
+
+/// A stream of `roles` in [`SampleFormat::S16Le`] at `rate_hz` with a period
+/// of `period` frames, delivering `samples`, interleaved frames in `roles`'
+/// order, and silence past their end.
+pub fn scripted_at<'a>(
+    stop: &'a AtomicBool,
+    roles: &'static [ChannelRole],
+    rate_hz: u32,
+    period: u32,
+    samples: &[i16],
+    script: impl IntoIterator<Item = Turn>,
+) -> Scripted<'a> {
+    assert_eq!(samples.len() % roles.len(), 0, "whole frames are supplied");
+    let bytes = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let format = SampleFormat::S16Le;
+    stream_of(stop, roles, format, rate_hz, period, Some(bytes), script)
+}
+
+fn stream_of<'a>(
+    stop: &'a AtomicBool,
+    roles: &'static [ChannelRole],
+    format: SampleFormat,
+    rate_hz: u32,
+    period: u32,
+    supplied: Option<Vec<u8>>,
+    script: impl IntoIterator<Item = Turn>,
+) -> Scripted<'a> {
+    let spec = StreamSpec::new(rate_hz, format, roles).unwrap();
     Scripted {
-        accounting: CaptureAccounting::new(spec, PERIOD, STALL_TIMEOUTS).unwrap(),
+        accounting: CaptureAccounting::new(spec, period, STALL_TIMEOUTS).unwrap(),
         opened: Opened {
             card: None,
             device: "scripted".to_owned(),
             granted: StreamGranted {
-                rate_hz: RATE,
+                rate_hz,
                 channels: roles.len() as u32,
                 format,
-                period_frames: PERIOD,
-                buffer_frames: PERIOD * 16,
+                period_frames: period,
+                buffer_frames: period * 16,
             },
         },
         start_fails: false,
@@ -276,6 +474,7 @@ pub fn scripted<'a>(
         stop,
         buf: Vec::new(),
         delivered_bytes: 0,
+        supplied,
     }
 }
 
@@ -481,9 +680,11 @@ impl<'s> Stream<'s> for Scripted<'_> {
                 Turn::Act(mut f) => f(),
                 Turn::Period { frames, backlog } => {
                     let n = frames * self.accounting.spec().frame_bytes();
-                    self.buf = (self.delivered_bytes..self.delivered_bytes + n)
-                        .map(|i| (i % 251) as u8)
-                        .collect();
+                    let at = self.delivered_bytes..self.delivered_bytes + n;
+                    self.buf = match &self.supplied {
+                        None => at.map(|i| (i % 251) as u8).collect(),
+                        Some(bytes) => at.map(|i| bytes.get(i).copied().unwrap_or(0)).collect(),
+                    };
                     self.delivered_bytes += n;
                     let read_at = clock_pair();
                     let delivered = self

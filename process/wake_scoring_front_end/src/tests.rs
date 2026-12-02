@@ -4,19 +4,19 @@
 use std::num::NonZeroU32;
 
 use aec_beams_front_end::FrontArgs;
-use aec_beams_front_end::replay::{Recorded, Replayed};
+use aec_beams_front_end::replay::Replayed;
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, StreamKey};
 use event_lines::Lines;
 use front_end_lines::Detail;
-use openwakeword::WAKE_HEARD_SAMPLES;
+use openwakeword::{OwwModels, WAKE_HEARD_SAMPLES};
 use oww_test_data::{models, models_with_a_broken_wake_head};
 use recorded_series::Shared;
 use serde_json::Value;
 use wake_scoring_pipeline::ScoringError;
 
-use crate::{WakeArgs, WakeError, WakeFrontEnd, build};
+use crate::{Built, WakeArgs, WakeError, WakeFrontEnd, build};
 
 const ROLES: [ChannelRole; 3] = [
     ChannelRole::PlaybackReference,
@@ -37,13 +37,14 @@ fn spec(hz: u32) -> StreamSpec<'static> {
     StreamSpec::new(hz, SampleFormat::S16Le, &ROLES).unwrap()
 }
 
-fn recorded(hz: u32) -> Recorded<'static> {
-    Recorded {
-        captured: CAPTURED,
-        clock: clock(hz),
-        spec: spec(hz),
-        epoch: EPOCH,
-    }
+/// [`build`] over the captured stream [`CAPTURED`] at `hz`.
+fn build_at(
+    front: &FrontArgs,
+    wake: &WakeArgs,
+    models: OwwModels,
+    hz: u32,
+) -> Result<Built, String> {
+    build(front, wake, models, CAPTURED, clock(hz), spec(hz))
 }
 
 fn front(retain_frames: usize) -> FrontArgs {
@@ -98,14 +99,9 @@ fn block(first: u64, bytes: &[u8]) -> Handed<'_> {
 }
 
 fn built(retain_frames: usize, out: Shared) -> WakeFrontEnd<Shared> {
-    build(
-        &front(retain_frames),
-        &wake(),
-        models(),
-        &recorded(16_000),
-        Lines::new("test", out),
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    build_at(&front(retain_frames), &wake(), models(), 16_000)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .start(EPOCH, Lines::new("test", out))
 }
 
 #[test]
@@ -119,32 +115,20 @@ fn the_consumer_is_a_relay_s_consumer_and_a_replay_s() {
 fn a_wake_microphone_not_in_the_array_is_refused() {
     let mut beyond = wake();
     beyond.mic = 2;
-    let refused = build(
-        &front(64_000),
-        &beyond,
-        models(),
-        &recorded(16_000),
-        Lines::new("test", Vec::new()),
-    )
-    .err()
-    .unwrap();
+    let refused = build_at(&front(64_000), &beyond, models(), 16_000)
+        .err()
+        .unwrap();
     assert_eq!(refused, "--wake-mic 2 is not below --array-mics 2");
 }
 
 #[test]
 fn a_recording_at_another_rate_is_refused() {
-    let refused = build(
-        &front(64_000),
-        &wake(),
-        models(),
-        &recorded(48_000),
-        Lines::new("test", Vec::new()),
-    )
-    .err()
-    .unwrap();
+    let refused = build_at(&front(64_000), &wake(), models(), 48_000)
+        .err()
+        .unwrap();
     assert_eq!(
         refused,
-        "the wake scoring takes a stream at 16000 Hz and the recorded stream is at 48000 Hz"
+        "the wake scoring takes a stream at 16000 Hz and the captured stream is at 48000 Hz"
     );
 }
 
@@ -153,15 +137,9 @@ fn a_retention_that_takes_no_block_is_refused_naming_both_terms() {
     let lags = lags();
     let least = lags + WAKE_HEARD_SAMPLES;
     for retain in [16_000, least as usize] {
-        let refused = build(
-            &front(retain),
-            &wake(),
-            models(),
-            &recorded(16_000),
-            Lines::new("test", Vec::new()),
-        )
-        .err()
-        .unwrap();
+        let refused = build_at(&front(retain), &wake(), models(), 16_000)
+            .err()
+            .unwrap();
         assert_eq!(
             refused,
             format!(
@@ -180,15 +158,7 @@ fn a_retention_that_takes_no_block_is_refused_naming_both_terms() {
 fn a_front_end_the_pipeline_refuses_is_its_usage_text() {
     let mut odd = front(64_000);
     odd.beams_stream_key = CAPTURED.0;
-    let refused = build(
-        &odd,
-        &wake(),
-        models(),
-        &recorded(16_000),
-        Lines::new("test", Vec::new()),
-    )
-    .err()
-    .unwrap();
+    let refused = build_at(&odd, &wake(), models(), 16_000).err().unwrap();
     assert!(refused.starts_with("the front end: "), "{refused}");
 }
 
@@ -334,6 +304,62 @@ fn the_opening_lines_are_the_front_end_s_then_the_scoring_s() {
     assert!(!consumer.lines_failed());
 }
 
+#[test]
+fn the_announcement_states_a_queue_where_one_is_given() {
+    let consumer = built(64_000, Shared::default());
+    let replayed = Shared::default();
+    consumer.started(&mut Lines::new("test", replayed.clone()));
+    let without = Shared::default();
+    let announcement = consumer.announcement().clone();
+    announcement.started(&mut Lines::new("test", without.clone()), None);
+    let with = Shared::default();
+    announcement.started(&mut Lines::new("test", with.clone()), Some(100));
+
+    let unstamped = |out: &Shared| {
+        out.lines()
+            .into_iter()
+            .map(|mut l| {
+                l.as_object_mut().unwrap().remove("ts_ms");
+                l
+            })
+            .collect::<Vec<Value>>()
+    };
+    assert_eq!(unstamped(&without), unstamped(&replayed));
+    let with = unstamped(&with);
+    assert_eq!(with.len(), 2);
+    assert_eq!(with[0]["event"], "front_end_started");
+    assert_eq!(with[0]["queue_blocks"], 100);
+    assert_eq!(with[1], unstamped(&replayed)[1]);
+}
+
+#[test]
+fn the_longest_block_is_the_retention_less_the_lags_and_the_heard_frames() {
+    for retain in [64_000usize, 40_000] {
+        let built = build_at(&front(retain), &wake(), models(), 16_000).unwrap();
+        assert_eq!(
+            built.longest_block(),
+            retain as u64 - lags() - WAKE_HEARD_SAMPLES
+        );
+        // The least retention for the longest block is the retention given.
+        assert_eq!(
+            built.least_retain_frames(built.longest_block()),
+            retain as u64
+        );
+        assert_eq!(
+            built.least_retain_frames(320),
+            lags() + WAKE_HEARD_SAMPLES + 320
+        );
+    }
+    // The consumer takes a block of exactly that length.
+    let longest = 640;
+    let retain = (lags() + WAKE_HEARD_SAMPLES) as usize + longest;
+    let built = build_at(&front(retain), &wake(), models(), 16_000).unwrap();
+    assert_eq!(built.longest_block(), longest as u64);
+    let mut consumer = built.start(EPOCH, Lines::new("test", Shared::default()));
+    let bytes = pcm(0, longest);
+    consumer.handed(block(0, &bytes)).unwrap();
+}
+
 /// A scorer that fails inside a call ends that call with the scoring's error,
 /// no wake line is written after it, and every later call is refused as
 /// unusable with no wake line.
@@ -342,14 +368,14 @@ fn a_scoring_failure_ends_the_call_and_every_call_after() {
     let longest = 640;
     let retain = (lags() + WAKE_HEARD_SAMPLES) as usize + longest;
     let out = Shared::default();
-    let mut consumer = build(
+    let mut consumer = build_at(
         &front(retain),
         &wake(),
         models_with_a_broken_wake_head(),
-        &recorded(16_000),
-        Lines::new("test", out.clone()),
+        16_000,
     )
-    .unwrap_or_else(|e| panic!("{e}"));
+    .unwrap_or_else(|e| panic!("{e}"))
+    .start(EPOCH, Lines::new("test", out.clone()));
 
     let mut first = 0;
     let (error, before) = loop {

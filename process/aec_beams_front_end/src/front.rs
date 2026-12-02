@@ -81,6 +81,13 @@ pub fn build(
 }
 
 impl Built {
+    /// The canceller's and the beams' lags together, in frames of the
+    /// captured stream's clock: how far the beams' written end trails the
+    /// captured stream's.
+    pub fn lags(&self) -> u64 {
+        self.pipeline.canceller_timing().lag + self.pipeline.beams_timing().lag
+    }
+
     /// The consumer: the pipeline told `epoch` of the captured stream's
     /// clock, minted where counting started (live) or read from the record
     /// (a replay), and no other; its per-frame lines on `lines`; its figures
@@ -121,6 +128,7 @@ impl Built {
 /// pipeline was built with and the timings it reports, the captured stream's
 /// key and clock and the epoch it was told, and the flags' choices for its
 /// lines.
+#[derive(Clone)]
 pub struct Announcement {
     clock: ClockSpec,
     epoch: EpochId,
@@ -398,6 +406,20 @@ mod tests {
         assert_eq!(started.queue_blocks, None);
         assert_eq!(started.lines_out, "front.jsonl");
         assert_eq!(announcement.started(Some(4)).queue_blocks, Some(4));
+    }
+
+    #[test]
+    fn the_lags_before_a_start_are_the_two_timings_the_announcement_states() {
+        let built = build(&args(), StreamKey(7), clock(), spec()).unwrap();
+        let lags = built.lags();
+        let (_front, announcement) = built.start(EpochId(0x42), Lines::new("test", Vec::new()));
+        let copy = announcement.clone();
+        let started = copy.started(None);
+        assert!(lags > 0);
+        assert_eq!(
+            lags,
+            started.canceller_timing.lag + started.beams_timing.lag
+        );
     }
 
     #[test]

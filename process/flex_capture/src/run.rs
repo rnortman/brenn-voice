@@ -112,7 +112,8 @@ pub fn open_record<S: SeriesDir, W: Write>(
 /// the meter, and a running play is stopped before the capture is.
 ///
 /// Given `front`, a block relay runs its consumer on a thread of its own,
-/// started after `capture_started` and announced as `front_end_started`.
+/// started after `capture_started` and announced as `front_end_started`,
+/// followed by `wake_scoring_started` when the wake scoring runs behind it.
 /// Each block is offered to the relay before the recorder, and recorded as
 /// not taken by the front end when the relay did not take it; each gap is
 /// offered after the recorder. Neither offer waits for the front end. The
@@ -279,7 +280,7 @@ enum FrontRun {
 }
 
 impl FrontRun {
-    /// `front_end_started` on `lines`, then `front`'s consumer started behind
+    /// `front`'s opening lines on `lines`, then its consumer started behind
     /// a relay of `spec`. A thread that will not start is `front_end_failed`
     /// at frame 0, and the capture goes on without a front end.
     fn start<K: Consumer, W: Write>(
@@ -287,7 +288,7 @@ impl FrontRun {
         spec: &StreamSpec<'_>,
         lines: &mut CaptureLines<W>,
     ) -> FrontRun {
-        front_end_lines::started(lines.lines(), &front.started());
+        front.started(lines.lines());
         match Relay::start(
             spec.rate_hz(),
             spec.format(),
@@ -1194,9 +1195,10 @@ mod tests {
             front: Some(FrontFlags {
                 args: front_args.clone(),
                 queue_blocks,
+                wake: None,
             }),
         };
-        let built = crate::front::build(&args, &front_args).expect("the front end builds");
+        let built = crate::front::build(&args, &front_args, None).expect("the front end builds");
         let file =
             front_end_lines::open_lines_out(&front_args.lines_out).expect("the lines file opens");
         let front = Front::new(

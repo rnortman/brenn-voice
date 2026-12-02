@@ -63,19 +63,13 @@ fn phrase(c: &mut Capture) {
     let phrase = oww_test_data::phrase_s16();
     let start = c.position();
     let frames = (BEFORE + phrase.len() as u64 + ACROSS + AFTER).div_ceil(BLOCK) * BLOCK;
-    let sample = |mic_at: u64, i: u64| -> i16 {
-        i.checked_sub(mic_at)
-            .and_then(|k| phrase.get(k as usize).copied())
-            .unwrap_or(0)
-    };
-    let mut block = Vec::with_capacity(BLOCK as usize * ROLES.len());
-    for i in 0..frames {
-        // The reference, microphone 0, microphone 1.
-        block.extend([0, sample(phrase_at() + ACROSS, i), sample(phrase_at(), i)]);
-        if block.len() == block.capacity() {
-            c.given(&block);
-            block.clear();
-        }
+    let wave = oww_test_data::phrase_across_two_mics(
+        phrase_at() as usize,
+        ACROSS as usize,
+        frames as usize,
+    );
+    for block in wave.chunks(BLOCK as usize * ROLES.len()) {
+        c.given(block);
     }
     assert_eq!(c.position(), start + frames);
 }

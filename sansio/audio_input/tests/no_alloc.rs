@@ -1,11 +1,12 @@
 //! Steady-state capture accounting, conversion (whole, one channel over a
-//! range, and back to S16 at a gain that saturates) and level reading
+//! range, back to S16 at a gain that saturates, and S16 at a gain) and level
+//! reading
 //! allocate nothing: after set-up, a thousand rounds on one thread are counted by a
 //! global allocator that counts that thread's allocations.
 
 use audio_input::{
     CaptureAccounting, ChannelLevel, ChannelRole, LevelMeter, LossCause, SampleFormat, StreamSpec,
-    f32_to_s16,
+    f32_to_s16, gain_s16,
 };
 use counting_alloc::{Counting, allocations};
 
@@ -63,6 +64,8 @@ fn a_thousand_blocks_accounted_converted_and_metered_allocate_nothing() {
             block.channel_to_f32(2, PERIOD - head.len(), head).unwrap();
             block.channel_to_f32(5, 0, tail).unwrap();
             saturated += f32_to_s16(&b[..], 40.0, &mut s16).unwrap();
+            saturated += gain_s16(&mut s16, 0.5).unwrap();
+            saturated += gain_s16(&mut s16, 4.0).unwrap();
             if meter.add(&block).unwrap() {
                 completed += 1;
                 meter.reset();

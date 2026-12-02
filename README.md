@@ -29,8 +29,9 @@ Thirty-two libraries and four processes:
   lost samples are reported as gaps beside the blocks. It also counts a
   capture stream's position, gaps, late blocks and stalls, converts blocks to
   planar `f32`, whole or one channel over a range, converts `f32` at that
-  scale back to S16 at a gain, counting what saturates, and reads each
-  channel's level.
+  scale back to S16 at a gain, counting what saturates, gains S16 samples in
+  place with the same rounding and saturation, and reads each channel's
+  level.
 - `//sansio/frame_retention`, a sans-I/O library: a ring of one stream's
   frames in storage its caller supplies, read and written through
   brenn-acoustics' stage protocol. Handing out room ends the holding of the
@@ -194,7 +195,30 @@ Thirty-two libraries and four processes:
   with `messages`, a `front_end_observation` per microphone per block go to
   the file `--front-end-lines-out` names, appended to. A front end that fails
   or stalls leaves the capture and its record running and makes the exit
-  status 1. Its account
+  status 1. Given the four wake flags too, all or none and only with the
+  front-end flags, it scores every beam and microphone `--wake-mic` for the
+  wake word through `//process/wake_scoring_front_end`, on the front end's
+  thread: `wake_scoring_started` follows `front_end_started` on stdout, and
+  `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped` and
+  `wake_reset` go to the lines file among the front end's lines, at the point
+  each was said; `front_end_time` then includes the scorers. A wake
+  configuration that cannot run, a retention that cannot take one 20 ms
+  period among them, is a command-line error, exit 2. A scoring failure
+  fails the front end as any failure does. A live run and
+  `//process/aec_beams_replay` over its recording with the same flags write
+  the same `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped`,
+  `wake_reset`, `front_end_observation`, `front_end_depth` and
+  `front_end_discontinuity` lines, in order, without `ts_ms`, but where the
+  replay's limits stand: a recording whose first files were pruned, blocks
+  the recorder dropped, and a front end that failed or did not stop
+  cleanly. The lines file is never rotated and is outside
+  `--record-budget-bytes`: with the wake flags it takes a `wake_score` line
+  for every 1280-frame chunk of every scored channel, 75 lines a second with
+  five beams and one microphone at 16 kHz, whatever `--front-end-lines`
+  says. The binary embeds openWakeWord's three graphs and links ONNX
+  Runtime, so it starts only where `libonnxruntime.so.1` is found through
+  its runfiles and a C++ runtime is installed, with or without the wake
+  flags. Its account
   must be able to open the Flex's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
 - `//process/frame_log_summary`, a process: prints what one frame log holds
@@ -207,8 +231,10 @@ Thirty-two libraries and four processes:
   position a frame index of the recording. Its first line, `stream`, states
   the recorded stream's key, clock, nominal rate, epoch and host boot and the
   channel scored, so the lines together give the full address of what was
-  scored; a recording whose header states no `timebase` is refused. It embeds
-  the three openWakeWord graphs.
+  scored; a recording whose header states no `timebase` is refused. Its
+  threshold and gain are read by the parses the wake flags use, so a gain
+  whose factor is not finite and above zero is refused, and its samples are
+  gained by `//sansio/audio_input`. It embeds the three openWakeWord graphs.
 - `//process/aec_beams_replay`, a process: replays a recording
   `flex_capture` made through the front end, given the ten front-end flags
   of `//process/aec_beams_front_end` and the recording as `frame_log_summary
@@ -291,8 +317,10 @@ Thirty-two libraries and four processes:
   that runs the wake scoring behind the front end shares. The four wake
   flags, `--wake-word` (a label for the embedded wake head, selecting
   nothing), `--wake-threshold`, `--wake-gain-db` and `--wake-mic` (the
-  microphone the single-microphone detector scores), their parse and their
-  usage text; and the consumer, a `//io/block_relay` consumer and a replay's,
+  microphone the single-microphone detector scores), their parse, the
+  threshold and decibel parses and the decibel factor `wake_score` shares,
+  and their usage text; and the consumer, built before anything is opened
+  and started in an epoch, a `//io/block_relay` consumer and a replay's,
   that runs the front end with `//process/wake_scoring_pipeline` behind it:
   the beams and the captured microphones are read inside each of the
   pipeline's calls, wherever frames were written, and every discontinuity
@@ -302,8 +330,9 @@ Thirty-two libraries and four processes:
   longest block handed; a retention that takes no block is refused when it
   is built, and a block too long for the retention when it is handed.
 
-`//process/flex_capture` runs the front end when given its flags, and
-`//process/aec_beams_replay` runs it over what `flex_capture` recorded.
+`//process/flex_capture` runs the front end, and the wake scoring behind
+it, when given their flags, and `//process/aec_beams_replay` runs them over
+what `flex_capture` recorded.
 
 `//sansio/audio_input`, `//sansio/audio_output`, `//sansio/frame_retention`,
 `//sansio/wake_claim` and `//sansio/xvf3800_ctrl` form the constrained tier, libraries fit to run on a microcontroller, and the

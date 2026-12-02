@@ -31,6 +31,7 @@ rust_library(
         "//process/aec_beams_front_end",
         "//process/aec_beams_pipeline",
         "//process/wake_scoring_pipeline",
+        "//sansio/audio_input",
         "//sansio/openwakeword",
         "//sansio/wake_claim",
         "@brenn_acoustics//brenn_stage",

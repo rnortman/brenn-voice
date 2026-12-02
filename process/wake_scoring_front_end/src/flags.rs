@@ -52,16 +52,43 @@ pub struct WakeArgs {
 impl WakeArgs {
     /// The factor `10^(gain_db / 20)`.
     pub fn gain(&self) -> f64 {
-        gain_of(self.gain_db)
+        gain_factor(self.gain_db)
     }
 }
 
-// TODO(quality-wake-gain-and-threshold-copied-from-wake-score-and-already-diverged):
-// this factor, and the threshold and decibel parses in `parse`, repeat
-// wake_score's; wake_score does not refuse a finite gain whose factor
-// overflows.
-fn gain_of(db: f64) -> f64 {
+/// The factor of `db` decibels, `10^(db / 20)`. On no clock.
+pub fn gain_factor(db: f64) -> f64 {
     10_f64.powf(db / 20.0)
+}
+
+/// `text`, the value of `flag`, read as a detection threshold: a number
+/// inside (0, 1). `Err` names `flag` and the value. On no clock.
+pub fn parse_threshold(text: &str, flag: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(t) if t > 0.0 && t < 1.0 => Ok(t),
+        _ => Err(format!("{flag} {text:?} is not a number inside (0, 1)")),
+    }
+}
+
+/// `text`, the value of `flag`, read as a gain in decibels: finite, and its
+/// [`gain_factor`] finite and above zero. `Err` names `flag` and the value.
+/// On no clock.
+pub fn parse_gain_db(text: &str, flag: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(db) if db.is_finite() => {
+            let gain = gain_factor(db);
+            if gain.is_finite() && gain > 0.0 {
+                Ok(db)
+            } else {
+                Err(format!(
+                    "{flag} {db}: a factor of {gain} is not finite and above zero"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "{flag} {text:?} is not a finite number of decibels"
+        )),
+    }
 }
 
 /// The four flags' values, in [`FLAGS`]' order, read. `Err` says which value
@@ -80,34 +107,10 @@ pub fn parse(values: [OsString; FLAGS.len()]) -> Result<WakeArgs, String> {
     if word.is_empty() {
         return Err("--wake-word is empty".to_owned());
     }
-    let threshold = match threshold.parse::<f32>() {
-        Ok(t) if t > 0.0 && t < 1.0 => t,
-        _ => {
-            return Err(format!(
-                "--wake-threshold {threshold:?} is not a number inside (0, 1)"
-            ));
-        }
-    };
-    let gain_db = match gain_db.parse::<f64>() {
-        Ok(db) if db.is_finite() => {
-            let gain = gain_of(db);
-            if !(gain.is_finite() && gain > 0.0) {
-                return Err(format!(
-                    "--wake-gain-db {db}: a factor of {gain} is not finite and above zero"
-                ));
-            }
-            db
-        }
-        _ => {
-            return Err(format!(
-                "--wake-gain-db {gain_db:?} is not a finite number of decibels"
-            ));
-        }
-    };
     Ok(WakeArgs {
         word,
-        threshold,
-        gain_db,
+        threshold: parse_threshold(&threshold, "--wake-threshold")?,
+        gain_db: parse_gain_db(&gain_db, "--wake-gain-db")?,
         mic: parse_decimal(&mic, "--wake-mic", COUNT)?,
     })
 }
@@ -211,6 +214,45 @@ mod tests {
                 "{flag} {value}"
             );
         }
+    }
+
+    #[test]
+    fn the_shared_parses_name_the_flag_they_are_given() {
+        for flag in ["--wake-threshold", "--threshold"] {
+            assert_eq!(parse_threshold("0.25", flag), Ok(0.25));
+            for t in ["0", "1", "-0.5", "1.5", "NaN", "inf", "half", ""] {
+                assert_eq!(
+                    parse_threshold(t, flag).unwrap_err(),
+                    format!("{flag} {t:?} is not a number inside (0, 1)")
+                );
+            }
+        }
+        for flag in ["--wake-gain-db", "--gain-db"] {
+            assert_eq!(parse_gain_db("-6.5", flag), Ok(-6.5));
+            assert_eq!(parse_gain_db("0", flag), Ok(0.0));
+            for db in ["inf", "-inf", "NaN", "loud", "1e400"] {
+                assert_eq!(
+                    parse_gain_db(db, flag).unwrap_err(),
+                    format!("{flag} {db:?} is not a finite number of decibels")
+                );
+            }
+            assert_eq!(
+                parse_gain_db("7000", flag).unwrap_err(),
+                format!("{flag} 7000: a factor of inf is not finite and above zero")
+            );
+            assert_eq!(
+                parse_gain_db("-7000", flag).unwrap_err(),
+                format!("{flag} -7000: a factor of 0 is not finite and above zero")
+            );
+        }
+    }
+
+    #[test]
+    fn the_gain_factor_is_ten_to_the_twentieth_of_the_decibels() {
+        assert_eq!(gain_factor(0.0), 1.0);
+        assert!((gain_factor(20.0) - 10.0).abs() < 1e-12);
+        assert!((gain_factor(-6.0) - 0.501_187_233_627_272_2).abs() < 1e-12);
+        assert_eq!(gain_factor(7000.0), f64::INFINITY);
     }
 
     #[test]

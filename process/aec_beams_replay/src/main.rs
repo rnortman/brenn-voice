@@ -130,8 +130,8 @@ use openwakeword::{OwwGraphs, OwwModels};
 
 /// openWakeWord's three graphs, embedded: loaded only with the wake flags.
 // TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
-// and its `compile_data`/`rustc_env` stanza are also in `wake_score` and
-// `oww_test_data`.
+// and its `compile_data`/`rustc_env` stanza are also in `wake_score`,
+// `flex_capture` and `oww_test_data`.
 const GRAPHS: OwwGraphs<'static> = OwwGraphs {
     melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
     embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
@@ -199,7 +199,15 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
     let front_lines = Lines::new(FRONT_LINES, front_lines);
     let ended = match wake {
         Some((wake, models)) => replay_with(walk, &mut out, |recorded| {
-            wake_scoring_front_end::build(&args.front, &wake, models, recorded, front_lines)
+            wake_scoring_front_end::build(
+                &args.front,
+                &wake,
+                models,
+                recorded.captured,
+                recorded.clock,
+                recorded.spec,
+            )
+            .map(|built| built.start(recorded.epoch, front_lines))
         }),
         None => replay(walk, &args.front, &mut out, front_lines),
     };

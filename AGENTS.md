@@ -146,14 +146,18 @@ runs `cargo`.
   that open a PCM are declared with `alsa_rust_test`
   (`//third_party/alsa:defs.bzl`), which supplies a pinned library and a
   configuration defining only `null`. A test that needs a real device is not a
-  test this gate runs.
+  test this gate runs. A test that opens a PCM and links ONNX Runtime is
+  declared `alsa_rust_test(..., rule = onnxruntime_rust_test)`: the ALSA macro
+  adds its library and configuration and hands the call to the ONNX Runtime
+  macro, which adds the C++ runtime.
 - ONNX Runtime: the shared library of the pinned Maven Central jar,
   `com.microsoft.onnxruntime:onnxruntime`, fetched by checksum by
   `//third_party/onnxruntime:jar.bzl`. Every library that depends on
   `ort` lists `//third_party/onnxruntime` in its `link_deps`. Every test that
   links it is declared with `onnxruntime_rust_test`
-  (`//third_party/onnxruntime:defs.bzl`), which supplies a pinned C++ runtime.
-  `ort`'s API feature, the jar's version and the C++ runtime package move
+  (`//third_party/onnxruntime:defs.bzl`), which supplies a pinned C++ runtime;
+  one that also opens a PCM, through `alsa_rust_test` with
+  `rule = onnxruntime_rust_test`. `ort`'s API feature, the jar's version and the C++ runtime package move
   together. openWakeWord's three graphs are fetched by checksum as
   repositories declared in `MODULE.bazel` and are never committed; their
   licence is stated in `sansio/openwakeword/README.md`. A target takes them

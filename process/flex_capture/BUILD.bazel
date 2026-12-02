@@ -10,20 +10,28 @@ budget by deleting the oldest first. Given a WAV file, it plays
 it through the card it captures from, at the times it is told, and reports
 each play as event lines. Given the front-end flags, it runs the echo
 canceller and the beams behind the capture on a thread the capture never
-waits for, its per-frame lines going to a file of their own.
+waits for, its per-frame lines going to a file of their own. Given the wake
+flags too, it scores the beams and one microphone for the wake word on the
+same thread, through //process/wake_scoring_front_end, its lines among the
+front end's.
 
 A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines,
 //io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //io/xvf_device_state,
 //sansio/xvf_routing,
 //io/route_lines, //io/capture_recorder, //io/frame_log_file,
 //sansio/frame_log, //sansio/audio_output, //sansio/wav_frames,
-//io/playback_lines, //io/block_relay, //process/aec_beams_front_end and
+//io/playback_lines, //io/block_relay, //process/aec_beams_front_end,
+//process/wake_scoring_front_end, //sansio/openwakeword and
 //io/front_end_lines together and owns the command line, but for the front
-end's ten flags, which are //process/aec_beams_front_end's, and what the
-log's header states. It carries no run-time
-library and loads the libasound of the machine it runs on; its link is the one
-here that resolves libasound from the C toolchain's sysroot alone. Started
-with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
+end's ten flags, which are //process/aec_beams_front_end's, the four wake
+flags, which are //process/wake_scoring_front_end's, and what the log's
+header states. It embeds openWakeWord's three graphs, which are under
+CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
+carries them. It links ONNX Runtime, so it starts only where
+libonnxruntime.so.1 is found through its runfiles and a C++ runtime is
+installed, with or without the wake flags. It carries no run-time library
+and loads the libasound and the C++ runtime of the machine it runs on.
+Started with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
 
 Of the machine it needs a reSpeaker Flex on its six-channel USB image
 (2886:0022), and an account that can open that device's usbfs node,
@@ -34,6 +42,7 @@ none is in this tree.
 
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
 load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
 
 rust_binary(
     name = "flex_capture",
@@ -46,10 +55,22 @@ rust_binary(
         "src/recorded_tests.rs",
         "src/recording.rs",
         "src/run.rs",
+        "src/runtimes_tests.rs",
         "src/scripted.rs",
         "src/series_tests.rs",
+        "src/wake_tests.rs",
+    ],
+    compile_data = [
+        "//sansio/openwakeword:embedding_model",
+        "//sansio/openwakeword:hey_jarvis",
+        "//sansio/openwakeword:melspectrogram",
     ],
     edition = "2024",
+    rustc_env = {
+        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
+        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
+        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
+    },
     visibility = ["//visibility:public"],
     deps = [
         "//io/alsa_pcm",
@@ -66,9 +87,11 @@ rust_binary(
         "//io/xvf_device_state",
         "//io/xvf_route",
         "//process/aec_beams_front_end",
+        "//process/wake_scoring_front_end",
         "//sansio/audio_input",
         "//sansio/audio_output",
         "//sansio/frame_log",
+        "//sansio/openwakeword",
         "//sansio/wav_frames",
         "//sansio/wire_frames",
         "//sansio/xvf_routing",
@@ -76,12 +99,16 @@ rust_binary(
     ],
 )
 
-# Opens only `null`.
+# Opens only `null`. Declared through both runtime macros, so it runs on the
+# pinned libasound and the pinned C++ runtime; runtimes_tests.rs holds that.
 alsa_rust_test(
     name = "flex_capture_test",
     size = "small",
     crate = ":flex_capture",
+    rule = onnxruntime_rust_test,
     deps = [
+        "//io/wake_lines",
+        "//tools/oww_test_data",
         "//tools/recorded_series",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:serde_json",

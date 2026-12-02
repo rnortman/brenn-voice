@@ -10,7 +10,8 @@
 //! (0, 1), is handed to the scorer's fire step on every chunk. `--gain-db`
 //! multiplies every sample by `10^(dB/20)` before it is scored, rounded to
 //! nearest and saturated to the 16-bit range; it is a measurement's knob, and
-//! absent the samples are scored as recorded. The process embeds the chain's
+//! absent the samples are scored as recorded. A `--gain-db` whose factor is
+//! not finite and above zero is refused. The process embeds the chain's
 //! three graphs, `hey_jarvis_v0.1` as the wake head.
 //!
 //! The recording's header must state its `timebase`: the scored channel is
@@ -170,7 +171,7 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
     let mut scorer = Scorer {
         models,
         threshold: args.threshold,
-        gain: args.gain_db.map(|db| 10_f64.powf(db / 20.0)),
+        gain: args.gain_db.map(wake_scoring_front_end::gain_factor),
         out,
         channels,
         channel,
@@ -414,11 +415,13 @@ impl<W: Write> Scorer<W> {
         self.samples.clear();
         for frame in audio.pcm.chunks_exact(2 * channels) {
             let at = 2 * channel;
-            let sample = i16::from_le_bytes([frame[at], frame[at + 1]]);
-            self.samples.push(match self.gain {
-                Some(factor) => gained(sample, factor, &mut self.samples_clipped),
-                None => sample,
-            });
+            self.samples
+                .push(i16::from_le_bytes([frame[at], frame[at + 1]]));
+        }
+        if let Some(factor) = self.gain {
+            // The parse refuses a gain whose factor is not finite.
+            self.samples_clipped += audio_input::gain_s16(&mut self.samples, factor)
+                .expect("the gain's factor is finite");
         }
         let one = [self.samples.as_slice()];
         // The walker refuses audio whose end overflows.
@@ -495,21 +498,6 @@ impl<W: Write> Scorer<W> {
         };
         self.line("summary", &summary)?;
         self.out.flush().map_err(|e| format!("writing stdout: {e}"))
-    }
-}
-
-/// `sample` times `factor`, rounded to nearest and saturated to the 16-bit
-/// range; a sample that had to be saturated is counted in `clipped`.
-fn gained(sample: i16, factor: f64, clipped: &mut u64) -> i16 {
-    let scaled = (f64::from(sample) * factor).round();
-    if scaled > f64::from(i16::MAX) {
-        *clipped += 1;
-        i16::MAX
-    } else if scaled < f64::from(i16::MIN) {
-        *clipped += 1;
-        i16::MIN
-    } else {
-        scaled as i16
     }
 }
 
@@ -1516,6 +1504,8 @@ mod tests {
             "--log a --channel mic0 --threshold 1.5",
             "--log a --channel mic0 --threshold half",
             "--log a --channel mic0 --threshold 0.5 --gain-db inf",
+            "--log a --channel mic0 --threshold 0.5 --gain-db 7000",
+            "--log a --channel mic0 --threshold 0.5 --gain-db -7000",
         ] {
             let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             let args: Vec<&dyn AsRef<std::ffi::OsStr>> = words
@@ -1575,7 +1565,17 @@ mod tests {
         let ended = aec_beams_front_end::replay::replay_with(
             recorded_series::walk_of(files),
             &mut out,
-            |recorded| wake_scoring_front_end::build(&front, &wake, models, recorded, front_lines),
+            |recorded| {
+                wake_scoring_front_end::build(
+                    &front,
+                    &wake,
+                    models,
+                    recorded.captured,
+                    recorded.clock,
+                    recorded.spec,
+                )
+                .map(|built| built.start(recorded.epoch, front_lines))
+            },
         );
         match ended {
             aec_beams_front_end::replay::ReplayEnd::Ended(ended) => {

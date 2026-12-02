@@ -78,9 +78,67 @@ pub fn phrase_f32() -> &'static [f32] {
     })
 }
 
+/// The test phrase as a plane wave across two microphones: `frames` frames
+/// of three channels interleaved, in the order reference, microphone 0,
+/// microphone 1. The reference is silent; microphone 1 carries
+/// [`phrase_s16`] from frame `before` and microphone 0 the same from frame
+/// `before + across`; every other sample is silence.
+///
+/// Panics if `frames` does not hold the phrase on both microphones.
+///
+/// **Clocks:** the frames are of no stream; placing frame 0 at an index of a
+/// clock is the caller's.
+pub fn phrase_across_two_mics(before: usize, across: usize, frames: usize) -> Vec<i16> {
+    let phrase = phrase_s16();
+    assert!(
+        before + across + phrase.len() <= frames,
+        "{frames} frames do not hold the phrase from frame {before} plus {across}"
+    );
+    let sample = |mic_at: usize, i: usize| -> i16 {
+        i.checked_sub(mic_at)
+            .and_then(|k| phrase.get(k).copied())
+            .unwrap_or(0)
+    };
+    (0..frames)
+        .flat_map(|i| [0, sample(before + across, i), sample(before, i)])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plane_wave_carries_the_phrase_on_both_microphones_apart() {
+        let phrase = phrase_s16();
+        let (before, across) = (5, 2);
+        let frames = before + across + phrase.len() + 3;
+        let wave = phrase_across_two_mics(before, across, frames);
+        assert_eq!(wave.len(), 3 * frames);
+        let channel = |c: usize| -> Vec<i16> { wave.iter().skip(c).step_by(3).copied().collect() };
+        assert!(channel(0).iter().all(|&s| s == 0));
+        let mic1 = channel(2);
+        assert!(mic1[..before].iter().all(|&s| s == 0));
+        assert_eq!(&mic1[before..before + phrase.len()], phrase);
+        assert!(mic1[before + phrase.len()..].iter().all(|&s| s == 0));
+        let mic0 = channel(1);
+        assert!(mic0[..before + across].iter().all(|&s| s == 0));
+        assert_eq!(
+            &mic0[before + across..before + across + phrase.len()],
+            phrase
+        );
+        assert!(
+            mic0[before + across + phrase.len()..]
+                .iter()
+                .all(|&s| s == 0)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "do not hold the phrase")]
+    fn a_plane_wave_too_short_for_the_phrase_panics() {
+        phrase_across_two_mics(5, 2, phrase_s16().len() + 6);
+    }
 
     #[test]
     fn the_phrase_converts_at_the_s16_scale() {

@@ -399,18 +399,47 @@ pub fn f32_to_s16(input: &[f32], gain: f64, out: &mut [i16]) -> Result<u64, Conv
     }
     let mut saturated = 0;
     for (o, &x) in out.iter_mut().zip(input) {
-        let v = (f64::from(x) * SampleFormat::S16Le.full_scale() * gain).round();
-        *o = if v > f64::from(i16::MAX) {
-            saturated += 1;
-            i16::MAX
-        } else if v < f64::from(i16::MIN) {
-            saturated += 1;
-            i16::MIN
-        } else {
-            v as i16
-        };
+        *o = to_s16(
+            f64::from(x) * SampleFormat::S16Le.full_scale() * gain,
+            &mut saturated,
+        );
     }
     Ok(saturated)
+}
+
+/// Multiplies every sample of `samples` by `gain`, in place: each sample
+/// times `gain`, in `f64`, rounded to nearest, saturated to the 16-bit range,
+/// as [`f32_to_s16`] converts. Returns how many samples were saturated.
+///
+/// Refuses a `gain` that is not finite before anything is written. One pass,
+/// no allocation.
+///
+/// It takes samples and no index: each sample is gained where it is, of
+/// whatever frame that is, and it assumes nothing of one call after another.
+pub fn gain_s16(samples: &mut [i16], gain: f64) -> Result<u64, ConvertError> {
+    if !gain.is_finite() {
+        return Err(ConvertError::Gain);
+    }
+    let mut saturated = 0;
+    for s in samples.iter_mut() {
+        *s = to_s16(f64::from(*s) * gain, &mut saturated);
+    }
+    Ok(saturated)
+}
+
+/// `v` rounded to nearest and saturated to the 16-bit range; a saturated
+/// sample is counted in `saturated`.
+fn to_s16(v: f64, saturated: &mut u64) -> i16 {
+    let v = v.round();
+    if v > f64::from(i16::MAX) {
+        *saturated += 1;
+        i16::MAX
+    } else if v < f64::from(i16::MIN) {
+        *saturated += 1;
+        i16::MIN
+    } else {
+        v as i16
+    }
 }
 
 /// Calls `f(frame, channel, sample)` for every sample of `bytes`, in memory
@@ -461,7 +490,8 @@ impl fmt::Display for BlockError {
 impl std::error::Error for BlockError {}
 
 /// Why output buffers were refused by [`InputBlock::to_planar_f32`] or
-/// [`InputBlock::channel_to_f32`], or samples by [`f32_to_s16`].
+/// [`InputBlock::channel_to_f32`], or samples by [`f32_to_s16`] or
+/// [`gain_s16`].
 ///
 /// Its frame counts are of the block's clock; `Range::from` is counted from
 /// the block's first frame and is not a stream index. `Lengths` and
@@ -954,6 +984,46 @@ mod tests {
             ConvertError::NonFinite { at: 2 }.to_string(),
             "input sample 2 is not finite"
         );
+    }
+
+    #[test]
+    fn gain_s16_at_gain_1_is_the_identity_for_every_value() {
+        let (samples, _) = every_s16();
+        let mut gained = samples.clone();
+        assert_eq!(gain_s16(&mut gained, 1.0), Ok(0));
+        assert_eq!(gained, samples);
+    }
+
+    #[test]
+    fn gain_s16_equals_f32_to_s16_of_the_same_samples_at_any_gain() {
+        let (samples, plane) = every_s16();
+        let mut want = vec![0i16; plane.len()];
+        for gain in [0.5f64, 10f64.powf(10.0 / 20.0), 10.0, 0.0, -1.0, 1e300] {
+            let want_saturated = f32_to_s16(&plane, gain, &mut want).unwrap();
+            let mut gained = samples.clone();
+            assert_eq!(gain_s16(&mut gained, gain), Ok(want_saturated), "{gain}");
+            assert_eq!(gained, want, "gain {gain}");
+        }
+    }
+
+    #[test]
+    fn gain_s16_rounds_to_nearest_and_counts_what_it_saturates() {
+        let mut samples = [1i16, -1, 3, -3, 20000, -20000, 0];
+        assert_eq!(gain_s16(&mut samples, 0.5), Ok(0));
+        // 0.5 and 1.5 round away from zero.
+        assert_eq!(samples, [1, -1, 2, -2, 10000, -10000, 0]);
+        let mut loud = [20000i16, -20000, 16383, -16384, 0];
+        assert_eq!(gain_s16(&mut loud, 2.0), Ok(2));
+        assert_eq!(loud, [i16::MAX, i16::MIN, 32766, i16::MIN, 0]);
+    }
+
+    #[test]
+    fn gain_s16_refuses_a_gain_that_is_not_finite_and_writes_nothing() {
+        let mut samples = [7i16, -7, 0];
+        for gain in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(gain_s16(&mut samples, gain), Err(ConvertError::Gain));
+        }
+        assert_eq!(samples, [7, -7, 0]);
     }
 
     #[test]

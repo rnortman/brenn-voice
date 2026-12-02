@@ -24,8 +24,10 @@
 mod flags;
 mod wake;
 
-pub use flags::{FLAGS, USAGE_FLAGS, USAGE_NOTES, WakeArgs, parse};
-pub use wake::{WakeError, WakeFrontEnd, build};
+pub use flags::{
+    FLAGS, USAGE_FLAGS, USAGE_NOTES, WakeArgs, gain_factor, parse, parse_gain_db, parse_threshold,
+};
+pub use wake::{Announcement, Built, WakeError, WakeFrontEnd, build};
 
 #[cfg(test)]
 mod tests;

@@ -3,8 +3,10 @@ frame log and prints every score, every fire and every reset as event lines on
 stdout.
 
 A process and glue on brenn-acoustics' brenn_stage protocol: it wires
-//io/frame_log_file, //sansio/frame_log, //sansio/openwakeword and
-//io/event_lines together and owns the command line. It retains one buffer of
+//io/frame_log_file, //sansio/frame_log, //sansio/openwakeword,
+//sansio/audio_input and //io/event_lines together and owns the command line,
+reading its threshold and gain through //process/wake_scoring_front_end's
+parses, the same the wake flags use. It retains one buffer of
 the chosen channel's samples, holds the scorer's state, calls the scorer over
 each audio step's span and prints its messages.
 It embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see
@@ -36,6 +38,8 @@ rust_binary(
     deps = [
         "//io/event_lines",
         "//io/frame_log_file",
+        "//process/wake_scoring_front_end",
+        "//sansio/audio_input",
         "//sansio/frame_log",
         "//sansio/openwakeword",
         "//sansio/wire_frames",
@@ -56,8 +60,6 @@ onnxruntime_rust_test(
     deps = [
         "//io/capture_recorder",
         "//process/aec_beams_front_end",
-        "//process/wake_scoring_front_end",
-        "//sansio/audio_input",
         "//tools/recorded_series",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:tempfile",

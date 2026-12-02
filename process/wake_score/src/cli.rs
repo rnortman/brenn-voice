@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use wake_scoring_front_end::{parse_gain_db, parse_threshold};
+
 pub const USAGE: &str =
     "usage: wake_score --log <PATH> --channel <NAME> --threshold <T> [--gain-db <DB>]";
 
@@ -16,8 +18,8 @@ pub struct Args {
     pub channel: String,
     /// Handed to the scorer's fire step on every chunk; inside (0, 1).
     pub threshold: f32,
-    /// Decibels applied to every sample before it is scored; `None` scores the
-    /// samples as recorded.
+    /// Decibels applied to every sample before it is scored, finite and with a
+    /// factor finite and above zero; `None` scores the samples as recorded.
     pub gain_db: Option<f64>,
 }
 
@@ -65,28 +67,13 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     if channel.is_empty() {
         return Err("--channel is empty".to_owned());
     }
-    let threshold = text(required(threshold, "--threshold")?, "--threshold")?;
-    let threshold = match threshold.parse::<f32>() {
-        Ok(t) if t > 0.0 && t < 1.0 => t,
-        _ => {
-            return Err(format!(
-                "--threshold {threshold:?} is not a number inside (0, 1)"
-            ));
-        }
-    };
+    let threshold = parse_threshold(
+        &text(required(threshold, "--threshold")?, "--threshold")?,
+        "--threshold",
+    )?;
     let gain_db = match gain_db {
         None => None,
-        Some(value) => {
-            let value = text(value, "--gain-db")?;
-            match value.parse::<f64>() {
-                Ok(db) if db.is_finite() => Some(db),
-                _ => {
-                    return Err(format!(
-                        "--gain-db {value:?} is not a finite number of decibels"
-                    ));
-                }
-            }
-        }
+        Some(value) => Some(parse_gain_db(&text(value, "--gain-db")?, "--gain-db")?),
     };
     Ok(Args {
         log,
@@ -204,6 +191,18 @@ mod tests {
         }
         let zero = parse(&words(&format!("{FULL} --gain-db 0"))).unwrap();
         assert_eq!(zero.gain_db, Some(0.0));
+    }
+
+    #[test]
+    fn a_gain_whose_factor_is_not_finite_and_above_zero_is_refused() {
+        assert_eq!(
+            parse(&words(&format!("{FULL} --gain-db 7000"))).unwrap_err(),
+            "--gain-db 7000: a factor of inf is not finite and above zero"
+        );
+        assert_eq!(
+            parse(&words(&format!("{FULL} --gain-db -7000"))).unwrap_err(),
+            "--gain-db -7000: a factor of 0 is not finite and above zero"
+        );
     }
 
     #[test]

@@ -15,6 +15,8 @@
 //!      --retain-frames <N>
 //!      --front-end-lines <summary|messages> --front-end-lines-out <PATH>
 //!      --front-end-queue-blocks <N>]
+//!     [--wake-word <NAME> --wake-threshold <T> --wake-gain-db <DB>
+//!      --wake-mic <N>]
 //! ```
 //!
 //! With the front-end flags, all eleven or none, the echo canceller and the
@@ -35,9 +37,44 @@
 //! `front_end_stopped` go to stdout; the front end's per-frame lines
 //! (`front_end_depth`, `front_end_discontinuity`, `front_end_time`, and with
 //! `messages` about 250 `front_end_observation` lines a second at 16 kHz
-//! with four microphones) go to the file, which is never rotated and must not
-//! be stdout. A front end that fails or stalls leaves the capture and its
-//! record running, and a run that otherwise stops cleanly then exits 1.
+//! with four microphones, and the wake lines below) go to the file, which
+//! must not be stdout, is never rotated, and is outside
+//! `--record-budget-bytes`, which counts only the recording's series: with
+//! the wake flags it takes 75 `wake_score` lines a second with five beams and
+//! one microphone at 16 kHz, whatever `--front-end-lines` says.
+//! `TODO(front-end-lines-file-unbounded-outside-the-recording-budget)`:
+//! nothing bounds the file. A front end that fails or stalls leaves the
+//! capture and its record running, and a run that otherwise stops cleanly
+//! then exits 1.
+//!
+//! With the four wake flags too, all or none and only with the front-end
+//! flags, every beam is scored for the wake word and claims it, and
+//! microphone `--wake-mic` of the captured microphones is scored and never
+//! claims, on the front end's thread and inside each of its calls, through
+//! `wake_scoring_front_end`. `wake_scoring_started` follows
+//! `front_end_started` on stdout; `wake_score`, `wake_claim`,
+//! `wake_crossing`, `wake_clipped` and `wake_reset` go to the lines file
+//! among the front end's lines, at the point each was said, each
+//! `front_end_discontinuity` followed by one `wake_reset` per scored stream;
+//! `front_end_time` then includes the scorers, which run once per 1280-frame
+//! chunk. `TODO(wake-claims-on-no-play-cause-unknown)`: a `wake_claim` has
+//! been written where no phrase was played, and the cause is not established.
+//! A scorer too slow for the capture loses blocks to the front end as
+//! any slow front end does. The scoring takes only a stream at 16 kHz, and
+//! `--retain-frames` must be at least the stages' lags plus
+//! `WAKE_HEARD_SAMPLES` (31 840) plus one 20 ms period, the longest block a
+//! capture hands; a configuration it refuses is a command-line error, and a
+//! block too long for the retention, or a scoring failure, fails the front
+//! end. A live run and `aec_beams_replay` over its recording with the same
+//! flags write the same `wake_score`, `wake_claim`, `wake_crossing`,
+//! `wake_clipped`, `wake_reset`, `front_end_observation`, `front_end_depth`
+//! and `front_end_discontinuity` lines, in order, without `ts_ms`, but where
+//! the replay states its limits. The binary embeds openWakeWord's three
+//! graphs, which are under CC BY-NC-SA 4.0 (see `//sansio/openwakeword`'s
+//! `README.md`), and loads them only with the wake flags, before the
+//! directory is checked; it links ONNX Runtime either way, so it starts only
+//! where `libonnxruntime.so.1` is found through its runfiles and a C++
+//! runtime is installed.
 //!
 //! With `--play`, the file, which must be UTF-8 in its name, 16-bit integer
 //! PCM at `--rate`, and of one or two channels, is played through the card's
@@ -125,11 +162,19 @@
 //! synced; 1 after `capture_failed`, a recording's failures among
 //! them, after `playback_failed`, after
 //! `routing_refused` (nothing is captured) or when the routing was not put
-//! back, 2 for a command line it does not understand. A routing that was not
+//! back, or when the graphs would not load (told on stderr, before any line),
+//! 2 for a command line it does not understand, a front end or a wake
+//! configuration it refuses among them. A routing that was not
 //! put back is also told on stderr, so that an operator whose reader of stdout
 //! has gone still sees it. SIGINT, SIGTERM and SIGHUP stop the capture, and
 //! the routing is put back; a SIGHUP ignored at start, as under `nohup`, is
 //! ignored.
+//!
+//! **Clocks.** With the wake flags, the scoring is told the epoch this
+//! process minted directly before the card is opened, of the capture's
+//! clock, `--clock-id` at `--rate`, and no other: the beams and the captured
+//! microphones are on that clock in that epoch. Every wake line carries its
+//! stream, that epoch and its span; `ts_ms` is the host's wall clock.
 
 mod cli;
 mod front;
@@ -141,9 +186,13 @@ mod recorded_tests;
 mod recording;
 mod run;
 #[cfg(test)]
+mod runtimes_tests;
+#[cfg(test)]
 mod scripted;
 #[cfg(test)]
 mod series_tests;
+#[cfg(test)]
+mod wake_tests;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -152,7 +201,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use aec_beams_front_end::FrontEnd;
 use alsa_pcm::{Capture, PROC, Playback, SYS, clock_pair};
 use audio_input::{ChannelLevel, ClockPair};
 use brenn_stage::EpochId;
@@ -161,7 +209,8 @@ use capture_recorder::{DestinationError, RecordDir};
 use cli::{Args, RecordArgs};
 use event_lines::{Lines, note};
 use frame_log::{DeviceState, Epoch, Timebase};
-use front::Front;
+use front::{Behind, Front};
+use openwakeword::{OwwGraphs, OwwModels};
 use play::Plays;
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
@@ -171,17 +220,33 @@ use xvf3800_usb::sysfs::UsbDevice;
 
 const PROGRAM: &str = "flex_capture";
 
+/// openWakeWord's three graphs, embedded: loaded only with the wake flags.
+// TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
+// and its `compile_data`/`rustc_env` stanza are also in `wake_score`,
+// `aec_beams_replay` and `oww_test_data`.
+const GRAPHS: OwwGraphs<'static> = OwwGraphs {
+    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
+    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
+    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
+};
+
 /// Exit status for a command line not understood.
 const USAGE_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    ExitCode::from(main_with(&args, std::io::stdout(), Path::new(PROC)))
+    ExitCode::from(main_with(
+        &args,
+        std::io::stdout(),
+        Path::new(PROC),
+        &GRAPHS,
+    ))
 }
 
 /// The whole process: `args` without the program name, event lines on `out`,
-/// the host's boot identity read under `proc_root`. Returns the exit status.
-fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
+/// the host's boot identity read under `proc_root`, and `graphs` loaded when
+/// the wake flags are given. Returns the exit status.
+fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &OwwGraphs<'_>) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => {
@@ -189,12 +254,26 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
             return USAGE_ERROR;
         }
     };
-    let built = match args.front.as_ref().map(|f| front::build(&args, &f.args)) {
+    let built = match &args.front {
         None => None,
-        Some(Ok(built)) => Some(built),
-        Some(Err(why)) => {
-            note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
-            return USAGE_ERROR;
+        Some(f) => {
+            let wake = match &f.wake {
+                None => None,
+                Some(wake) => match OwwModels::from_bytes(graphs) {
+                    Ok(models) => Some((wake, models)),
+                    Err(e) => {
+                        note(PROGRAM, format_args!("loading the graphs: {e}"));
+                        return run::FAILED;
+                    }
+                },
+            };
+            match front::build(&args, &f.args, wake) {
+                Ok(built) => Some(built),
+                Err(why) => {
+                    note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
+                    return USAGE_ERROR;
+                }
+            }
         }
     };
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
@@ -360,7 +439,7 @@ fn captured<'s, W: Write>(
     lines: &mut CaptureLines<W>,
     plays: Option<&mut Plays<'_, Playback>>,
     timebase: Timebase,
-    front: Option<Front<FrontEnd<File>>>,
+    front: Option<Front<Behind<File>>>,
 ) -> u8 {
     let record = &args.record;
     let card = capture
@@ -537,7 +616,7 @@ mod tests {
         for args in &lines {
             let mut out = Vec::new();
             assert_eq!(
-                main_with(args, &mut out, Path::new(PROC)),
+                main_with(args, &mut out, Path::new(PROC), &GRAPHS),
                 USAGE_ERROR,
                 "{args:?}"
             );
@@ -599,7 +678,7 @@ mod tests {
         for args in &lines {
             let mut out = Vec::new();
             assert_eq!(
-                main_with(args, &mut out, Path::new(PROC)),
+                main_with(args, &mut out, Path::new(PROC), &GRAPHS),
                 USAGE_ERROR,
                 "{args:?}"
             );
@@ -623,7 +702,7 @@ mod tests {
     fn recorded_under(dir: &Path, proc_root: &Path) -> (u8, Vec<serde_json::Value>) {
         let args = record_flags_on_a_card(dir);
         let mut written = Vec::new();
-        let status = main_with(&args, &mut written, proc_root);
+        let status = main_with(&args, &mut written, proc_root, &GRAPHS);
         let lines = std::str::from_utf8(&written)
             .unwrap()
             .lines()
@@ -791,7 +870,7 @@ mod tests {
             args.extend(["--play-at".into(), at.into()]);
         }
         let mut written = Vec::new();
-        let status = main_with(&args, &mut written, Path::new(PROC));
+        let status = main_with(&args, &mut written, Path::new(PROC), &GRAPHS);
         let lines = std::str::from_utf8(&written)
             .unwrap()
             .lines()
@@ -988,13 +1067,13 @@ mod tests {
             let args = fronted(dir.path(), roles, flag, value);
             let mut out = Vec::new();
             assert_eq!(
-                main_with(&args, &mut out, Path::new(PROC)),
+                main_with(&args, &mut out, Path::new(PROC), &GRAPHS),
                 USAGE_ERROR,
                 "{why}"
             );
             assert!(out.is_empty(), "{why}");
-            let built =
-                cli::parse(&args).map(|a| front::build(&a, &a.front.as_ref().unwrap().args).err());
+            let built = cli::parse(&args)
+                .map(|a| front::build(&a, &a.front.as_ref().unwrap().args, None).err());
             let refusal = match built {
                 Ok(Some(refusal)) | Err(refusal) => refusal,
                 Ok(None) => panic!("{why}: the front end was built"),
@@ -1009,7 +1088,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let args = fronted(dir.path(), REFERENCE_ROLES, "--retain-frames", "275");
         let mut written = Vec::new();
-        let status = main_with(&args, &mut written, Path::new(PROC));
+        let status = main_with(&args, &mut written, Path::new(PROC), &GRAPHS);
         assert_eq!(status, run::FAILED);
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
             .unwrap()
@@ -1027,6 +1106,153 @@ mod tests {
         );
     }
 
+    /// The wake flags: the word, threshold 0.5, 0 dB, microphone `mic`.
+    fn wake_flags(mic: &str) -> Vec<OsString> {
+        [
+            "--wake-word",
+            "hey_jarvis",
+            "--wake-threshold",
+            "0.5",
+            "--wake-gain-db",
+            "0",
+            "--wake-mic",
+            mic,
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect()
+    }
+
+    /// The stages' lags of [`front_flags`] over [`REFERENCE_ROLES`] at
+    /// 16 kHz, plus `WAKE_HEARD_SAMPLES`: frames of the capture's clock.
+    const WAKE_LAGS: u64 = 274 + openwakeword::WAKE_HEARD_SAMPLES;
+
+    /// A 16 kHz period, in frames.
+    const PERIOD_16K: u64 = 320;
+
+    /// `args` exit 2 with nothing on stdout, the directory left empty and
+    /// so the card unopened, and `why` the refusal [`cli::parse`] or
+    /// [`front::build`] gives.
+    fn assert_wake_refused(args: &[OsString], dir: &Path, why: &str) {
+        let mut out = Vec::new();
+        assert_eq!(
+            main_with(args, &mut out, Path::new(PROC), &GRAPHS),
+            USAGE_ERROR,
+            "{why}"
+        );
+        assert!(out.is_empty(), "{why}");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "{why}");
+        let refusal = match cli::parse(args) {
+            Err(refusal) => refusal,
+            Ok(a) => {
+                let f = a.front.as_ref().unwrap();
+                let wake = f.wake.as_ref().map(|w| (w, oww_test_data::models()));
+                match front::build(&a, &f.args, wake) {
+                    Err(refusal) => refusal,
+                    Ok(_) => panic!("{why}: the front end was built"),
+                }
+            }
+        };
+        assert_eq!(refusal, why);
+    }
+
+    #[test]
+    fn wake_flags_that_cannot_run_exit_2_before_anything_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = fronted(dir.path(), REFERENCE_ROLES, "", "");
+        let front_len = front_flags(&dir.path().join("front.jsonl")).len();
+        let unfronted = &plain[..plain.len() - front_len];
+        let with = |base: &[OsString], wake: &[OsString]| [base, wake].concat();
+
+        assert_wake_refused(
+            &with(unfronted, &wake_flags("0")),
+            dir.path(),
+            "--wake-word is given without the front-end flags",
+        );
+        let wake = wake_flags("0");
+        for (i, flag) in wake_scoring_front_end::FLAGS.iter().enumerate() {
+            let fewer: Vec<OsString> = wake
+                .chunks(2)
+                .enumerate()
+                .filter(|(at, _)| *at != i)
+                .flat_map(|(_, pair)| pair.to_vec())
+                .collect();
+            let given = wake_scoring_front_end::FLAGS[if i == 0 { 1 } else { 0 }];
+            for base in [&plain[..], unfronted] {
+                assert_wake_refused(
+                    &with(base, &fewer),
+                    dir.path(),
+                    &format!("{flag} is required with {given}"),
+                );
+            }
+        }
+        assert_wake_refused(
+            &with(&plain, &wake_flags("4")),
+            dir.path(),
+            "--wake-mic 4 is not below --array-mics 4",
+        );
+        let short = (WAKE_LAGS + PERIOD_16K - 1).to_string();
+        assert_wake_refused(
+            &with(
+                &fronted(dir.path(), REFERENCE_ROLES, "--retain-frames", &short),
+                &wake,
+            ),
+            dir.path(),
+            &format!(
+                "--retain-frames {short} lets the wake scoring take a block of at most {} \
+                 frames and a period is {PERIOD_16K}: it must be at least {}",
+                PERIOD_16K - 1,
+                WAKE_LAGS + PERIOD_16K
+            ),
+        );
+    }
+
+    #[test]
+    fn a_retention_that_takes_one_period_with_the_wake_flags_opens_the_lines_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let least = (WAKE_LAGS + PERIOD_16K).to_string();
+        let args = [
+            fronted(dir.path(), REFERENCE_ROLES, "--retain-frames", &least),
+            wake_flags("3"),
+        ]
+        .concat();
+        let mut written = Vec::new();
+        assert_eq!(
+            main_with(&args, &mut written, Path::new(PROC), &GRAPHS),
+            run::FAILED
+        );
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["event"], "capture_failed");
+        assert_ne!(lines[0]["reason"], "destination");
+        assert_eq!(std::fs::read(dir.path().join("front.jsonl")).unwrap(), b"");
+    }
+
+    #[test]
+    fn graphs_that_will_not_load_exit_1_before_anything_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            fronted(dir.path(), REFERENCE_ROLES, "", ""),
+            wake_flags("0"),
+        ]
+        .concat();
+        let broken = OwwGraphs {
+            melspectrogram: b"not a graph",
+            ..GRAPHS
+        };
+        let mut written = Vec::new();
+        assert_eq!(
+            main_with(&args, &mut written, Path::new(PROC), &broken),
+            run::FAILED
+        );
+        assert!(written.is_empty(), "{written:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn a_lines_file_that_will_not_open_is_a_destination_failure_before_the_card() {
         let dir = tempfile::tempdir().unwrap();
@@ -1037,7 +1263,7 @@ mod tests {
             dir.path().to_str().unwrap(),
         );
         let mut written = Vec::new();
-        let status = main_with(&args, &mut written, Path::new(PROC));
+        let status = main_with(&args, &mut written, Path::new(PROC), &GRAPHS);
         assert_eq!(status, run::FAILED);
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
             .unwrap()

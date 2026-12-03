@@ -273,6 +273,13 @@ Fifty-four libraries and five processes:
   a roll costs measured gaps in the log and never a held-up capture; it ends
   the log itself when the destination runs low, a write fails, or a roll or a
   deletion fails. A directory is held by one recorder at a time.
+- `//io/line_series`, an I/O library: event lines written as a series of
+  files of one kind, `<run>-<record_id>-<seq>.<kind>.jsonl`, rolled between
+  lines and held under a required byte budget by deleting the oldest files
+  of that kind first, earlier runs' included, and touching no other file, so
+  a series can share a recording's directory; and one run's files selected
+  and read back line by line, a torn last line left out. One writer per
+  directory and kind is the caller's to keep.
 - `//io/block_relay`, an I/O library: hands a capture's blocks and gaps to a
   consumer on a thread of its own and never waits for it. A block the bounded
   queue cannot take, or that would overtake an event still waiting, is not
@@ -306,6 +313,17 @@ Fifty-four libraries and five processes:
   slow answer holds up no read; its caller pumps it.
 - `//io/brain_lines`, an I/O library: what the brain link says, as event
   lines.
+- `//io/turn_lines`, an I/O library: the turn's record as event lines. Its
+  header, `turn_record_started`, and each outside input the turn pipeline
+  took, `turn_input`, with its frame stamp and its reading of the host's
+  clock, are written and read back equal, transcripts and deliveries whole
+  and floats to the last bit; any other line reads back as its event name.
+  It also writes the lines for the turn pipeline's requests to transcribe,
+  subscribe and publish, an utterance not lent and a listen not placed, and
+  one line for each message of the turn ledger, replies and the utterance
+  bodies published whole. A
+  request to transcribe is recorded as the utterance's address, never its
+  samples.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It reads the chip's routing
@@ -560,13 +578,29 @@ Fifty-four libraries and five processes:
   transcript, the bus's events, a subscribe's answer, a publish's outcome,
   what became of a thing said and the time, each said back with its stamp
   (the capture's position and the reading) before what follows from it, so
-  that the blocks and the stamped inputs handed again say the same. Its
+  that the blocks and the stamped inputs handed again in the order said say
+  the same. Its
   requests (transcribe, subscribe, publish, say) leave as messages and name
   no transport; a transcript's request lends the utterance's frames for the
   call. Its retention is checked when it is built against the endpointing
   rule's `hold_frames`, and an utterance whose frames cannot be read whole
   is said unread. It names nothing under `io/`, reads no clock, and
   allocates. No process runs it yet.
+- `//process/turn_front_end`, glue as a library: the turn's record.
+  `Record` writes a header and then every message `//process/turn_pipeline`
+  says as its event line, in the order said, through the line functions of
+  the front end's, the scoring's, the wake, brain and turn line libraries.
+  Set to `decisions`, it leaves out the front end's observations and
+  references, the wake scores and the speech probabilities, which a replay
+  regenerates from the audio; the front end's discontinuities are written
+  under every setting. `replay` reads a recording back with its turn
+  record through a fresh pipeline: each recorded outside input is handed
+  at its place, its stamp's index and the number of discontinuity lines
+  before it in the record, and the pipeline's messages are written as a
+  record of its own, which a faithful replay makes equal to the live one.
+  It starts only at a run's start and in a pipeline's first epoch, and a
+  record that goes on past its recording ends it refused. No process runs
+  it yet. It names nothing that opens a device or a file.
 
 `//process/flex_capture` runs the front end, and the wake scoring behind
 it, when given their flags, and `//process/aec_beams_replay` runs them over

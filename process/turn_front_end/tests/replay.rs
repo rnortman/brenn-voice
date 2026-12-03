@@ -1,0 +1,1001 @@
+//! [`turn_front_end::replay`] on scripted turns: a run's blocks and gaps
+//! written as a recording and its messages as a turn record, then both read
+//! back through a fresh pipeline, whose record is compared with the run's
+//! line for line without `ts_ms`.
+//!
+//! **Clocks.** The run's indices are of `turn_script`'s capture clock in the
+//! recording's epoch, which the run is told in place of `turn_script`'s own;
+//! the run through two epochs then tells it `turn_script`'s next epoch, whose
+//! indices count again from 0 and whose recording states that epoch. Its
+//! readings are the [`Duration`]s it keeps from zero.
+
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
+
+use aec_beams_front_end::replay::{EndKind, Recorded, ReplayEnd};
+use brenn_stage::{ClockId, EpochId, StreamKey};
+use bus::{End, Event, Facts};
+use event_lines::Lines;
+use line_series::{Limits, LineSeries, Name};
+use recorded_series::{Capture, Shared, walk_of, without_ts};
+use serde_json::Value;
+use turn_front_end::{Record, replay};
+use turn_lines::{Detail, Started};
+use turn_pipeline::Pipeline;
+use turn_script::{AUDIBLE_WAIT, BLOCK, CAPTURED, CLOCK, Call, NEXT_EPOCH, Rec, Run, Taken, s};
+
+/// The recording's epoch, which every run here is told.
+const EPOCH: EpochId = EpochId(recorded_series::EPOCH);
+
+/// The header of a record of the recording [`recorded_series`] writes.
+fn header(detail: Detail) -> Started {
+    let timebase = recorded_series::recording(&recorded_series::ROLES).timebase;
+    Started {
+        record_id: recorded_series::ID.to_owned(),
+        stream_key: CAPTURED,
+        clock_id: CLOCK.id,
+        nominal_rate_hz: CLOCK.nominal_hz.get(),
+        epoch_id: EPOCH,
+        epoch_first_seen_wall_us: timebase.epoch.first_seen_wall_us,
+        host_boot_id: timebase.host_boot_id,
+        now_origin_mono_us: 5_000_000,
+        turn_tag: "t".to_owned(),
+        earlier_epochs: 0,
+        detail,
+    }
+}
+
+/// The records a [`Live`] run writes its messages into, in turn.
+type Records = Rc<RefCell<Vec<Record<Box<dyn Write>>>>>;
+
+/// `header` started on `to`.
+fn record_on(to: impl Write + 'static, header: &Started) -> Record<Box<dyn Write>> {
+    Record::start(Lines::new("test", Box::new(to) as Box<dyn Write>), header).unwrap()
+}
+
+/// A run in the recording's epoch whose messages are written into a record
+/// of each detail, and into any record added to `records`.
+struct Live {
+    run: Run,
+    everything: Shared,
+    decisions: Shared,
+    records: Records,
+}
+
+impl Live {
+    fn new() -> Live {
+        let everything = Shared::default();
+        let decisions = Shared::default();
+        let records: Records = Rc::new(RefCell::new(vec![
+            record_on(everything.clone(), &header(Detail::Everything)),
+            record_on(decisions.clone(), &header(Detail::Decisions)),
+        ]));
+        let tee = records.clone();
+        let run = Run::built_in(
+            turn_script::config(),
+            turn_script::models(),
+            EPOCH,
+            Some(Box::new(move |said| {
+                for record in tee.borrow_mut().iter_mut() {
+                    record.said(said);
+                }
+            })),
+        );
+        Live {
+            run,
+            everything,
+            decisions,
+            records,
+        }
+    }
+
+    /// The run's blocks and gaps, as a recording's files.
+    fn recording(&self) -> Vec<(String, Vec<u8>)> {
+        self.recording_with(self.run.calls.len(), |_| false)
+    }
+
+    /// The run's first `upto` calls, as a recording's files, rolled before
+    /// each call `roll_before` names by its position.
+    fn recording_with(
+        &self,
+        upto: usize,
+        roll_before: impl Fn(usize) -> bool,
+    ) -> Vec<(String, Vec<u8>)> {
+        recording_of(capture(), &self.run.calls[..upto], |i, capture| {
+            if roll_before(i) {
+                capture.roll();
+            }
+        })
+    }
+
+    /// The record of `detail`, as lines.
+    fn record(&self, detail: Detail) -> Vec<String> {
+        let shared = match detail {
+            Detail::Everything => &self.everything,
+            Detail::Decisions => &self.decisions,
+        };
+        lines_of(shared)
+    }
+}
+
+/// The lines written to `shared`.
+fn lines_of(shared: &Shared) -> Vec<String> {
+    shared.lines().iter().map(Value::to_string).collect()
+}
+
+/// A capture of the recording [`header`] names, in blocks of
+/// `turn_script`'s.
+fn capture() -> Capture {
+    Capture::with_block(&recorded_series::ROLES, BLOCK as u64)
+}
+
+/// `calls` written into `capture` as a recording, `before` given the
+/// capture before each call, by its position, and once more after the last.
+fn recording_of(
+    mut capture: Capture,
+    calls: &[Call],
+    mut before: impl FnMut(usize, &mut Capture),
+) -> Vec<(String, Vec<u8>)> {
+    for (i, call) in calls.iter().enumerate() {
+        before(i, &mut capture);
+        match call {
+            Call::Block(first, bytes) => {
+                assert_eq!(*first, capture.position());
+                let samples: Vec<i16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| i16::from_le_bytes(b))
+                    .collect();
+                capture.given(&samples);
+            }
+            Call::Gap(gap) => {
+                assert_eq!(gap.cause, audio_input::LossCause::Overrun);
+                capture.gap(wire_frames::wide::LossCause::Overrun, gap.frames);
+            }
+            Call::NotTaken(span) => {
+                assert_eq!(span.start(), capture.position());
+                assert_eq!(span.len(), BLOCK as u64);
+                capture.lost_block();
+            }
+        }
+    }
+    before(calls.len(), &mut capture);
+    capture.end()
+}
+
+/// What a replay gave: its end, its own lines and its record.
+struct Replayed {
+    end: ReplayEnd,
+    out: Vec<Value>,
+    record: Vec<Value>,
+}
+
+/// `files` replayed with the record `record` through a pipeline of
+/// `turn_script`'s configuration under the header's tag, its record of
+/// `detail`.
+fn replayed(
+    files: &[(String, Vec<u8>)],
+    record: impl IntoIterator<Item = io::Result<String>, IntoIter: Send + 'static>,
+    detail: Detail,
+) -> Replayed {
+    replayed_tagged(files, record, detail, None)
+}
+
+/// [`replayed`], the pipeline's ledger tagged `tag` where one is given in
+/// place of the header's.
+fn replayed_tagged(
+    files: &[(String, Vec<u8>)],
+    record: impl IntoIterator<Item = io::Result<String>, IntoIter: Send + 'static>,
+    detail: Detail,
+    tag: Option<&str>,
+) -> Replayed {
+    let out = Shared::default();
+    let lines = Shared::default();
+    let given = lines.clone();
+    let end = replay(
+        walk_of(files),
+        record.into_iter(),
+        &mut Lines::new("test", out.clone()),
+        |recorded, header| {
+            let mut config = turn_script::config();
+            config.ledger.tag = tag.map_or_else(|| header.turn_tag.clone(), str::to_owned);
+            let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
+                .map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", given), detail))
+        },
+    );
+    Replayed {
+        end,
+        out: out.lines(),
+        record: lines.lines(),
+    }
+}
+
+/// [`replayed`] with `record`'s lines, each read without error.
+fn replayed_lines(files: &[(String, Vec<u8>)], record: Vec<String>, detail: Detail) -> Replayed {
+    replayed(files, record.into_iter().map(Ok), detail)
+}
+
+/// `lines` without their `ts_ms`.
+fn bare(lines: &[Value]) -> Vec<Value> {
+    lines.iter().map(without_ts).collect()
+}
+
+/// `lines` parsed.
+fn parsed(lines: &[String]) -> Vec<Value> {
+    lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn event_of(line: &Value) -> &str {
+    line["event"].as_str().expect("an event line")
+}
+
+/// The replay ran to the recording's end, whole, with nothing refused.
+fn assert_whole(end: &ReplayEnd) {
+    match end {
+        ReplayEnd::Ended(ended) => {
+            assert_eq!(ended.end, EndKind::RecordingEnd, "{ended:?}");
+            assert!(ended.whole(), "{ended:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The `turn_input` lines of `record`, in order.
+fn inputs(record: &[Value]) -> Vec<&Value> {
+    record
+        .iter()
+        .filter(|l| event_of(l) == turn_lines::INPUT_EVENT)
+        .collect()
+}
+
+/// The replay was refused part-way, or at the recording's end: its detail.
+fn assert_refused(end: &ReplayEnd) -> &str {
+    match end {
+        ReplayEnd::Ended(ended) => {
+            assert_eq!(ended.end, EndKind::Refused, "{ended:?}");
+            assert!(!ended.whole(), "{ended:?}");
+            ended.detail.as_deref().expect("a refusal states its text")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The bus attached.
+fn attached() -> Taken {
+    Taken::BusEvent(Event::Attached(Facts {
+        session: "s-1".to_owned(),
+        protocol: 6,
+        max_body_bytes: 65_536,
+        alert_granted: false,
+    }))
+}
+
+/// The publish of the turn the run last started, accepted.
+fn published(run: &Run) -> Taken {
+    Taken::Published {
+        purpose: brain_link::Purpose::Utterance {
+            route: turn_script::ROUTE.to_owned(),
+            turn: run.turn(),
+        },
+        outcome: Ok(()),
+    }
+}
+
+/// A whole turn, with the bus attached before the first block and ended
+/// after the last: wake, utterance, transcript, dispatch, the publish's
+/// outcome, a reply, a say, the play's fate, the horizon, the end. The index
+/// the run stands at after the last block.
+fn whole_turn(run: &mut Run) -> u64 {
+    run.now = s(1);
+    run.taken(attached());
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.now = s(2);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(published(run));
+    run.taken(Taken::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>It is noon."
+    ))));
+    run.voice(turn_ledger::Voice::Started);
+    run.sound(3_200);
+    run.feed(3_200);
+    run.now = s(3);
+    run.voice(turn_ledger::Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    run.now = s(4);
+    run.taken(Taken::BusEnded(End::Closed));
+    run.next
+}
+
+#[test]
+fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_recorded() {
+    let mut live = Live::new();
+    let last = whole_turn(&mut live.run);
+
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        let replay = replayed_lines(&files, record, detail);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
+
+        let inputs = inputs(&wrote);
+        assert_eq!(inputs.first().unwrap()["at_frame"], Value::Null);
+        assert_eq!(inputs.last().unwrap()["at_frame"], last);
+        assert_eq!(inputs.last().unwrap()["input"]["kind"], "bus_ended");
+        let reached: Vec<&str> = wrote.iter().map(event_of).collect();
+        for want in [
+            "turn_started",
+            "turn_say",
+            "turn_horizon",
+            "turn_ended",
+            "brenn_ended",
+        ] {
+            assert!(reached.contains(&want), "{want}: {reached:?}");
+        }
+
+        // The replay's own lines name the record it replayed.
+        let started: Vec<&Value> = replay
+            .out
+            .iter()
+            .filter(|l| event_of(l) == "turn_replay_started")
+            .collect();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["record_id"], recorded_series::ID);
+        assert_eq!(started[0]["turn_tag"], "t");
+        assert_eq!(started[0]["now_origin_mono_us"], 5_000_000);
+        assert_eq!(started[0]["detail"], serde_json::to_value(detail).unwrap());
+    }
+}
+
+/// A turn whose reply asks to keep listening, played whole, then after its
+/// audible wait the time that asks to listen again taken before a break at
+/// the index the capture goes on from, or after it, then two blocks.
+fn listened_across_a_break(time_first: bool) -> Live {
+    let mut live = Live::new();
+    let run = &mut live.run;
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(published(run));
+    run.taken(Taken::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>Anything else?<listen/>"
+    ))));
+    run.voice(turn_ledger::Voice::Started);
+    run.voice(turn_ledger::Voice::Played);
+    run.now += AUDIBLE_WAIT;
+    if time_first {
+        run.taken(Taken::Time);
+        run.gap(None);
+    } else {
+        run.gap(None);
+        run.taken(Taken::Time);
+    }
+    run.feed(2 * BLOCK);
+    live
+}
+
+#[test]
+fn a_time_input_either_side_of_a_break_is_handed_on_its_own_side() {
+    let before = listened_across_a_break(true);
+    let after = listened_across_a_break(false);
+    let records: Vec<Vec<String>> = [&before, &after]
+        .iter()
+        .map(|l| l.record(Detail::Decisions))
+        .collect();
+
+    // The last input of each is the time, at the same index, after one
+    // discontinuity fewer before the break than after it.
+    let placed = |record: &[String]| {
+        let wrote = parsed(record);
+        let at = wrote
+            .iter()
+            .rposition(|l| event_of(l) == turn_lines::INPUT_EVENT)
+            .unwrap();
+        assert_eq!(wrote[at]["input"]["kind"], "time");
+        let count = wrote[..at]
+            .iter()
+            .filter(|l| event_of(l) == front_end_lines::DISCONTINUITY_EVENT)
+            .count();
+        (wrote[at]["at_frame"].clone(), count)
+    };
+    let (at_before, count_before) = placed(&records[0]);
+    let (at_after, count_after) = placed(&records[1]);
+    assert_eq!(at_before, at_after);
+    assert_eq!(count_before + 1, count_after);
+    assert_ne!(bare(&parsed(&records[0])), bare(&parsed(&records[1])));
+
+    for (live, record) in [before, after].iter().zip(records) {
+        let wrote = parsed(&record);
+        let replay = replayed_lines(&live.recording(), record, Detail::Decisions);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote));
+    }
+}
+
+/// A recording of three blocks of silence.
+fn silence() -> Vec<(String, Vec<u8>)> {
+    let mut capture = capture();
+    for _ in 0..3 {
+        capture.given(&[0; BLOCK * 3]);
+    }
+    capture.end()
+}
+
+/// `header` as its line.
+fn header_line(header: &Started) -> String {
+    let shared = Shared::default();
+    turn_lines::started(&mut Lines::new("test", shared.clone()), header).unwrap();
+    shared.lines()[0].to_string()
+}
+
+/// `files` replayed with `record`, refused before anything is built or
+/// written: the refusal's text.
+fn not_started(files: &[(String, Vec<u8>)], record: Vec<io::Result<String>>) -> String {
+    let out = Shared::default();
+    let end = replay(
+        walk_of(files),
+        record.into_iter(),
+        &mut Lines::new("test", out.clone()),
+        |_, _| -> Result<(Pipeline, Lines<Shared>, Detail), String> { panic!("nothing is built") },
+    );
+    assert!(out.lines().is_empty());
+    match end {
+        ReplayEnd::NotStarted(text) => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_replay_is_refused_before_anything_is_handed() {
+    let good = || vec![Ok(header_line(&header(Detail::Decisions)))];
+
+    // A recording with a missing prefix.
+    let mut capture = capture();
+    capture.given(&[0; BLOCK * 3]);
+    capture.roll();
+    capture.given(&[0; BLOCK * 3]);
+    let files = capture.end();
+    let text = not_started(&files[1..], good());
+    assert!(text.contains("first file is absent"), "{text}");
+
+    let files = silence();
+    // A record with no line, a first line that is no header, and an error as
+    // its first item.
+    let text = not_started(&files, Vec::new());
+    assert!(text.contains("no line"), "{text}");
+    let text = not_started(
+        &files,
+        vec![Ok(r#"{"ts_ms":1,"event":"wake_claim"}"#.into())],
+    );
+    assert!(text.contains("is not a turn_record_started"), "{text}");
+    let text = not_started(
+        &files,
+        vec![Err(io::Error::new(io::ErrorKind::InvalidData, "torn"))],
+    );
+    assert!(text.contains("line 1 of the turn record: torn"), "{text}");
+
+    // A header naming another recording, another epoch.
+    let other = Started {
+        record_id: "fedcba9876543210fedcba9876543210".to_owned(),
+        ..header(Detail::Decisions)
+    };
+    let text = not_started(&files, vec![Ok(header_line(&other))]);
+    assert!(text.contains("names the recording fedcba98"), "{text}");
+    let other = Started {
+        epoch_id: EpochId(1),
+        ..header(Detail::Decisions)
+    };
+    let text = not_started(&files, vec![Ok(header_line(&other))]);
+    assert!(text.contains("names epoch 0000000000000001"), "{text}");
+
+    // A header naming another stream, clock, first sighting of the epoch, or
+    // boot.
+    let base = header(Detail::Decisions);
+    let seen = base.epoch_first_seen_wall_us + 1;
+    let boot = "00000000-0000-4000-8000-000000000000";
+    for (other, names) in [
+        (
+            Started {
+                stream_key: StreamKey(CAPTURED.0 + 1),
+                ..base.clone()
+            },
+            format!("names stream key {}", CAPTURED.0 + 1),
+        ),
+        (
+            Started {
+                clock_id: ClockId(CLOCK.id.0 + 1),
+                ..base.clone()
+            },
+            format!("names clock {}", CLOCK.id.0 + 1),
+        ),
+        (
+            Started {
+                epoch_first_seen_wall_us: seen,
+                ..base.clone()
+            },
+            format!(
+                "names epoch {} first seen at {seen}",
+                event_lines::epoch_text(EPOCH)
+            ),
+        ),
+        (
+            Started {
+                host_boot_id: boot.to_owned(),
+                ..base.clone()
+            },
+            format!("names boot {boot}"),
+        ),
+    ] {
+        let text = not_started(&files, vec![Ok(header_line(&other))]);
+        assert!(text.contains(&names), "{names}: {text}");
+    }
+
+    // The same recording with a good header replays.
+    let replay = replayed_lines(
+        &files,
+        vec![header_line(&header(Detail::Decisions))],
+        Detail::Decisions,
+    );
+    assert_whole(&replay.end);
+}
+
+/// The `front_end_discontinuity` lines of `record`: each one's cause and
+/// frames.
+fn discontinuities(record: &[Value]) -> Vec<(String, Value)> {
+    record
+        .iter()
+        .filter(|l| event_of(l) == front_end_lines::DISCONTINUITY_EVENT)
+        .map(|l| (l["cause"].as_str().unwrap().to_owned(), l["frames"].clone()))
+        .collect()
+}
+
+#[test]
+fn a_loss_and_a_block_not_taken_replay_as_recorded() {
+    let mut live = Live::new();
+    live.run.phrase_and_command();
+    live.run.until(Rec::is_transcribe);
+    live.run.now = s(1);
+    live.run.taken(attached());
+    live.run.gap(Some(320));
+    live.run.now = s(2);
+    live.run.transcript("what time is it");
+    live.run.not_taken();
+    live.run.taken(published(&live.run));
+    live.run.feed(2 * BLOCK);
+
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        assert_eq!(
+            discontinuities(&wrote),
+            [
+                ("overrun".to_owned(), Value::from(320)),
+                ("not_taken".to_owned(), Value::from(BLOCK)),
+            ],
+            "{detail:?}"
+        );
+        let replay = replayed_lines(&files, record, detail);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
+        assert_eq!(inputs(&replay.record).len(), 3);
+    }
+}
+
+/// Two blocks, then what `cut` hands, which the recording is cut before,
+/// then the bus attached and ended at the index the run stands at: the run,
+/// the number of its calls before the cut, and the number of lines of its
+/// `decisions` record before the cut.
+fn cut_by(cut: impl FnOnce(&mut Run)) -> (Live, usize, usize) {
+    let mut live = Live::new();
+    live.run.feed(2 * BLOCK);
+    let calls = live.run.calls.len();
+    let lines = live.record(Detail::Decisions).len();
+    cut(&mut live.run);
+    live.run.now = s(1);
+    live.run.taken(attached());
+    live.run.now = s(2);
+    live.run.taken(Taken::BusEnded(End::Closed));
+    (live, calls, lines)
+}
+
+/// [`cut_by`] `cut`, replayed from the recording cut there: the lines before
+/// the cut are the run's, and the first input past the recording's end is
+/// named at `place` (its index and count).
+fn assert_cut(cut: impl FnOnce(&mut Run), place: &str) {
+    let (live, calls, before) = cut_by(cut);
+    let record = live.record(Detail::Decisions);
+    let wrote = parsed(&record);
+    let first = 1 + wrote
+        .iter()
+        .position(|l| event_of(l) == turn_lines::INPUT_EVENT)
+        .unwrap();
+    let replay = replayed_lines(
+        &live.recording_with(calls, |_| false),
+        record,
+        Detail::Decisions,
+    );
+    let text = assert_refused(&replay.end);
+    assert!(
+        text.starts_with(&format!(
+            "the turn replay refused: line {first} of the turn record, an input at {place} \
+             discontinuities"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("the replay ended at frame 1280 after 0"),
+        "{text}"
+    );
+    assert_eq!(bare(&replay.record), bare(&wrote[..before]));
+}
+
+#[test]
+fn a_recording_cut_before_the_record_s_last_input_ends_the_replay_refused() {
+    assert_cut(Run::block, "frame 1920 after 0");
+    assert_cut(|run| run.gap(None), "frame 1280 after 1");
+}
+
+#[test]
+fn a_recording_and_a_turn_record_each_in_several_files_replay_as_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = Live::new();
+    let series = LineSeries::open(
+        dir.path(),
+        Name::first("turn", 1, recorded_series::ID).unwrap(),
+        Limits::new(16_384, 1 << 30).unwrap(),
+    )
+    .unwrap();
+    live.records
+        .borrow_mut()
+        .push(record_on(series, &header(Detail::Everything)));
+    whole_turn(&mut live.run);
+    assert!(live.records.borrow().iter().all(|r| !r.failed()));
+
+    let files = live.recording_with(live.run.calls.len(), |i| i > 0 && i % 40 == 0);
+    assert!(files.len() > 2, "{}", files.len());
+    let selected = line_series::select(dir.path(), "turn", 1, recorded_series::ID).unwrap();
+    assert!(selected.files.len() > 2, "{selected:?}");
+
+    let replay = replayed(&files, line_series::lines(&selected), Detail::Everything);
+    assert_whole(&replay.end);
+    let wrote = parsed(&live.record(Detail::Everything));
+    assert_eq!(bare(&replay.record), bare(&wrote));
+}
+
+/// The wall-clock reading [`NEXT_EPOCH`] was first seen at, in the run
+/// through two epochs.
+const NEXT_SEEN_WALL_US: u64 = 1_794_000_100_000_000;
+
+#[test]
+fn a_run_through_two_epochs_writes_a_record_of_each_and_replays_only_the_first() {
+    let mut live = Live::new();
+    live.run.feed(2 * BLOCK);
+    live.run.taken(attached());
+    live.run.feed(BLOCK);
+    let first_calls = live.run.calls.len();
+    let first_record = live.everything.clone();
+    let before = live.record(Detail::Everything).len();
+
+    // The second epoch is told into the first epoch's record; its own record
+    // starts once that call has returned, and its indices start again at 0.
+    live.run.epoch(NEXT_EPOCH);
+    let second_record = Shared::default();
+    let second_header = Started {
+        epoch_id: NEXT_EPOCH,
+        epoch_first_seen_wall_us: NEXT_SEEN_WALL_US,
+        earlier_epochs: 1,
+        ..header(Detail::Everything)
+    };
+    *live.records.borrow_mut() = vec![record_on(second_record.clone(), &second_header)];
+    live.run.next = 0;
+    live.run.feed(2 * BLOCK);
+    live.run.now = s(1);
+    live.run.taken(Taken::BusEnded(End::Closed));
+    live.run.feed(BLOCK);
+
+    // The first record ends with what the second epoch's call said: the
+    // epoch's end, under the first epoch, and after it the scoring's resets
+    // alone. It replays up to those lines.
+    let wrote = parsed(&lines_of(&first_record));
+    assert!(wrote.len() > before);
+    assert_eq!(
+        discontinuities(&wrote[before..]),
+        [("epoch_ended".to_owned(), Value::Null)]
+    );
+    let ended = before
+        + wrote[before..]
+            .iter()
+            .position(|l| event_of(l) == front_end_lines::DISCONTINUITY_EVENT)
+            .unwrap();
+    assert_eq!(wrote[ended]["epoch_id"], event_lines::epoch_text(EPOCH));
+    let after: Vec<&str> = wrote[ended + 1..].iter().map(event_of).collect();
+    assert!(
+        !after.is_empty() && after.iter().all(|&e| e == "wake_reset"),
+        "{after:?}"
+    );
+    let first_files = live.recording_with(first_calls, |_| false);
+    let replay = replayed_lines(&first_files, lines_of(&first_record), Detail::Everything);
+    assert_whole(&replay.end);
+    assert_eq!(bare(&replay.record), bare(&wrote[..before]));
+
+    let second = lines_of(&second_record);
+    match turn_lines::read(&second[0]).unwrap() {
+        turn_lines::Read::Started(read) => assert_eq!(read, second_header),
+        other => panic!("{other:?}"),
+    }
+    let second_lines = parsed(&second);
+    for line in &second_lines {
+        if let Some(epoch) = line.get("epoch_id") {
+            assert_eq!(*epoch, event_lines::epoch_text(NEXT_EPOCH), "{line}");
+        }
+    }
+    assert_eq!(inputs(&second_lines).len(), 1);
+
+    // Its replay is refused before anything is handed.
+    let second_files = recording_of(
+        Capture::in_epoch(
+            &recorded_series::ROLES,
+            BLOCK as u64,
+            NEXT_EPOCH.0,
+            NEXT_SEEN_WALL_US,
+        ),
+        &live.run.calls[first_calls..],
+        |_, _| {},
+    );
+    let text = not_started(&second_files, second.into_iter().map(Ok).collect());
+    assert!(text.contains("told 1 epoch(s) before its own"), "{text}");
+}
+
+#[test]
+fn a_replay_under_another_tag_departs_from_the_run_at_the_first_token() {
+    let mut live = Live::new();
+    whole_turn(&mut live.run);
+    let files = live.recording();
+    let record = live.record(Detail::Decisions);
+    let wrote = bare(&parsed(&record));
+
+    // The pipeline refuses no input for a turn its ledger never minted: the
+    // link takes a publish's outcome for any token, and the ledger passes
+    // over a reply and a play of a turn it does not hold. The replay runs to
+    // the end and its record is the run's up to the first token minted.
+    let replay = replayed_tagged(
+        &files,
+        record.into_iter().map(Ok),
+        Detail::Decisions,
+        Some("u"),
+    );
+    assert_whole(&replay.end);
+    let replayed = bare(&replay.record);
+    let at = wrote
+        .iter()
+        .zip(&replayed)
+        .position(|(w, r)| w != r)
+        .expect("the two records part");
+    assert!(wrote[at].to_string().contains("\"t-1\""), "{}", wrote[at]);
+    assert!(
+        replayed[at].to_string().contains("\"u-1\""),
+        "{}",
+        replayed[at]
+    );
+    assert!(
+        wrote[..at]
+            .iter()
+            .all(|l| !l.to_string().contains("\"t-1\"")),
+        "{wrote:?}"
+    );
+}
+
+#[test]
+fn a_turn_input_that_does_not_parse_ends_the_replay_refused_at_its_line() {
+    let mut live = Live::new();
+    whole_turn(&mut live.run);
+    let files = live.recording();
+    let record = live.record(Detail::Decisions);
+    let wrote = parsed(&record);
+
+    // What the replay wrote before the broken line is the run's.
+    let transcript = 1 + wrote
+        .iter()
+        .position(|l| event_of(l) == turn_lines::INPUT_EVENT && l["input"]["kind"] == "transcript")
+        .unwrap();
+    let mut broken = record;
+    let mut line: Value = serde_json::from_str(&broken[transcript - 1]).unwrap();
+    line.as_object_mut().unwrap().remove("now_ns");
+    broken[transcript - 1] = line.to_string();
+    let replay = replayed_lines(&files, broken, Detail::Decisions);
+    let text = assert_refused(&replay.end);
+    assert!(
+        text.starts_with(&format!(
+            "the turn replay refused: line {transcript} of the turn record: "
+        )),
+        "{text}"
+    );
+    let n = replay.record.len();
+    assert!(n < transcript, "{n}");
+    assert_eq!(bare(&replay.record), bare(&wrote[..n]));
+}
+
+#[test]
+fn a_record_refused_part_way_ends_the_replay_refused_at_its_line() {
+    let mut live = Live::new();
+    whole_turn(&mut live.run);
+    let files = live.recording();
+    let record = live.record(Detail::Decisions);
+    let wrote = parsed(&record);
+    let transcript = 1 + wrote
+        .iter()
+        .position(|l| event_of(l) == turn_lines::INPUT_EVENT && l["input"]["kind"] == "transcript")
+        .unwrap();
+
+    // `record` edited by `edit`, replayed: refused, with a text that starts
+    // with `starts`, and a record that is the run's up to where it stopped.
+    let refused = |edit: &dyn Fn(&mut Vec<io::Result<String>>), starts: String| {
+        let mut edited: Vec<io::Result<String>> = record.iter().cloned().map(Ok).collect();
+        edit(&mut edited);
+        let replay = replayed(&files, edited, Detail::Decisions);
+        let text = assert_refused(&replay.end);
+        assert!(text.starts_with(&starts), "{starts}: {text}");
+        let n = replay.record.len();
+        assert_eq!(bare(&replay.record), bare(&wrote[..n]), "{starts}");
+    };
+    let at = |line: usize| format!("the turn replay refused: line {line} of the turn record: ");
+    // The transcript's line with `field` set to `value`.
+    let restamped = |field: &str, value: Value| {
+        let mut line: Value = serde_json::from_str(&record[transcript - 1]).unwrap();
+        line[field] = value;
+        line.to_string()
+    };
+
+    // A second header after the transcript.
+    refused(
+        &|r| r.insert(transcript, Ok(header_line(&header(Detail::Decisions)))),
+        format!("{}a second turn_record_started", at(transcript + 1)),
+    );
+    // The transcript stamped in another epoch, and in another stream.
+    let epoch = restamped("epoch_id", event_lines::epoch_text(EpochId(1)).into());
+    refused(
+        &|r| r[transcript - 1] = Ok(epoch.clone()),
+        format!(
+            "{}an input stamped in stream {} epoch 0000000000000001, not the recording's",
+            at(transcript),
+            CAPTURED.0
+        ),
+    );
+    let stream = restamped("stream_key", (CAPTURED.0 + 1).into());
+    refused(
+        &|r| r[transcript - 1] = Ok(stream.clone()),
+        format!(
+            "{}an input stamped in stream {} epoch {}, not the recording's",
+            at(transcript),
+            CAPTURED.0 + 1,
+            event_lines::epoch_text(EPOCH)
+        ),
+    );
+    // The transcript's line read as an error.
+    refused(
+        &|r| r[transcript - 1] = Err(io::Error::other("torn")),
+        format!("{}torn", at(transcript)),
+    );
+    // The transcript handed twice: the pipeline asked for one.
+    refused(
+        &|r| r.insert(transcript, Ok(record[transcript - 1].clone())),
+        format!("{}the turn pipeline refused: ", at(transcript + 1)),
+    );
+}
+
+/// A replay of [`silence`] with `header`'s record, through the pipeline
+/// `start` gives, refused before anything is written: the refusal's text.
+fn unbuildable(
+    header: &Started,
+    start: impl FnOnce(&Recorded<'_>) -> Result<Pipeline, String>,
+) -> String {
+    let out = Shared::default();
+    let lines = Shared::default();
+    let given = lines.clone();
+    let end = replay(
+        walk_of(&silence()),
+        vec![Ok(header_line(header))].into_iter(),
+        &mut Lines::new("test", out.clone()),
+        |recorded, _| {
+            Ok((
+                start(recorded)?,
+                Lines::new("test", given),
+                Detail::Decisions,
+            ))
+        },
+    );
+    assert!(out.lines().is_empty(), "{end:?}: {:?}", out.lines());
+    assert!(lines.lines().is_empty(), "{end:?}: {:?}", lines.lines());
+    match end {
+        ReplayEnd::Unbuildable(text) => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_replay_that_cannot_be_built_is_unbuildable_and_writes_nothing() {
+    let hz = CLOCK.nominal_hz.get();
+    let other_rate = Started {
+        nominal_rate_hz: hz + 1,
+        ..header(Detail::Decisions)
+    };
+    let text = unbuildable(&other_rate, |_| panic!("nothing is built"));
+    assert_eq!(
+        text,
+        format!(
+            "the turn record states a rate of {} Hz and the recording {hz} Hz",
+            hz + 1
+        )
+    );
+
+    let good = header(Detail::Decisions);
+    let text = unbuildable(&good, |_| Err("no pipeline".to_owned()));
+    assert_eq!(text, "no pipeline");
+
+    // A pipeline handed a block in the recorded epoch, and one handed a
+    // block in another epoch.
+    let handed_a_block_in = |epoch| -> Result<Pipeline, String> {
+        let mut run = Run::built_in(turn_script::config(), turn_script::models(), epoch, None);
+        run.block();
+        Ok(run.pipeline)
+    };
+    let text = unbuildable(&good, |_| handed_a_block_in(EPOCH));
+    assert_eq!(
+        text,
+        format!("the turn pipeline start gave is not fresh: its capture stands at frame {BLOCK}")
+    );
+    let text = unbuildable(&good, |_| handed_a_block_in(NEXT_EPOCH));
+    assert_eq!(
+        text,
+        "the turn pipeline start gave is not fresh: told the recorded epoch, it ended one it \
+         was told before"
+    );
+}
+
+/// A writer every write to fails.
+struct Fails;
+
+impl Write for Fails {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("the disk is full"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_replay_whose_own_record_cannot_be_written_is_not_whole() {
+    let end = replay(
+        walk_of(&silence()),
+        vec![Ok(header_line(&header(Detail::Decisions)))].into_iter(),
+        &mut Lines::new("test", Shared::default()),
+        |recorded, header| {
+            let mut config = turn_script::config();
+            config.ledger.tag = header.turn_tag.clone();
+            let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
+                .map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", Fails), Detail::Decisions))
+        },
+    );
+    match end {
+        ReplayEnd::Ended(ended) => {
+            assert_eq!(ended.end, EndKind::RecordingEnd, "{ended:?}");
+            assert!(ended.lines_failed, "{ended:?}");
+            assert!(!ended.whole(), "{ended:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

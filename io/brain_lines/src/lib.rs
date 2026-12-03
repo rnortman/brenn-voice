@@ -36,6 +36,11 @@
 //! - `brenn_contract_published`, `brenn_contract_publish_failed`: the
 //!   contract document's publish was accepted, or failed with `detail`.
 //!
+//! [`FactsFields`], [`EndFields`], [`GapFields`] and [`ReplyFields`] are the
+//! forms these lines give an attachment's facts, its end, a subscription's
+//! gap and a reply, for any other line that states one; the first three are
+//! read back too.
+//!
 //! Every line that concerns a route names it, and every line that concerns a
 //! channel names the channel. A `detail` is the failure's own text. No line
 //! carries a credential.
@@ -46,11 +51,11 @@
 
 use std::io::Write;
 
-use brain_codec::{Answers, CueKind, Mark, TurnRef};
+use brain_codec::{Answers, CueKind, Mark, Reply, TurnRef};
 use brain_link::{DropReason, Notice, Said};
-use bus::{End, Gap};
+use bus::{End, Facts, Gap};
 use event_lines::Lines;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests;
@@ -63,21 +68,16 @@ pub struct Fields<'a>(Inner<'a>);
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Inner<'a> {
-    Attached {
-        session: &'a str,
-        protocol: u32,
-        max_body_bytes: u64,
-        alert_granted: bool,
-    },
+    Attached(FactsFields),
     Detail {
         detail: &'a str,
     },
-    Ended(EndFields<'a>),
+    Ended(EndFields),
     Subscribed {
         route: &'a str,
         channel: &'a str,
         replay_count: u32,
-        gap: Option<&'static str>,
+        gap: Option<GapFields>,
     },
     Unavailable {
         route: &'a str,
@@ -95,9 +95,8 @@ enum Inner<'a> {
         message_id: &'a str,
         seq: u64,
         dropped: u64,
-        speech: &'a str,
-        answers: Option<&'a TurnRef>,
-        marks: Vec<MarkLine<'a>>,
+        #[serde(flatten)]
+        reply: ReplyFields<'a>,
     },
     Dropped {
         channel: &'a str,
@@ -128,15 +127,169 @@ enum Inner<'a> {
     },
 }
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "cause", rename_all = "snake_case")]
-enum EndFields<'a> {
+/// An attachment's facts as `brenn_attached` states them: `session`,
+/// `protocol`, `max_body_bytes` and `alert_granted`. Written and read back.
+///
+/// **Clocks.** On no clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactsFields {
+    session: String,
+    protocol: u32,
+    max_body_bytes: u64,
+    alert_granted: bool,
+}
+
+impl From<&Facts> for FactsFields {
+    fn from(facts: &Facts) -> Self {
+        let Facts {
+            session,
+            protocol,
+            max_body_bytes,
+            alert_granted,
+        } = facts.clone();
+        FactsFields {
+            session,
+            protocol,
+            max_body_bytes,
+            alert_granted,
+        }
+    }
+}
+
+impl From<FactsFields> for Facts {
+    fn from(fields: FactsFields) -> Self {
+        let FactsFields {
+            session,
+            protocol,
+            max_body_bytes,
+            alert_granted,
+        } = fields;
+        Facts {
+            session,
+            protocol,
+            max_body_bytes,
+            alert_granted,
+        }
+    }
+}
+
+/// An attachment's end as `brenn_ended` states it: `cause`, with `status`,
+/// `detail` or `attachments` where the cause has one. Written and read back.
+///
+/// **Clocks.** On no clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EndFields {
     Closed,
     CredentialRejected { status: u16 },
-    Incompatible { detail: &'a str },
+    Incompatible { detail: String },
     Futile { attachments: u32 },
-    Protocol { detail: &'a str },
-    Fault { detail: &'a str },
+    Protocol { detail: String },
+    Fault { detail: String },
+}
+
+impl From<&End> for EndFields {
+    fn from(end: &End) -> Self {
+        match end.clone() {
+            End::Closed => Self::Closed,
+            End::CredentialRejected { status } => Self::CredentialRejected { status },
+            End::Incompatible { detail } => Self::Incompatible { detail },
+            End::Futile { attachments } => Self::Futile { attachments },
+            End::Protocol { detail } => Self::Protocol { detail },
+            End::Fault { detail } => Self::Fault { detail },
+        }
+    }
+}
+
+impl From<EndFields> for End {
+    fn from(fields: EndFields) -> Self {
+        match fields {
+            EndFields::Closed => End::Closed,
+            EndFields::CredentialRejected { status } => End::CredentialRejected { status },
+            EndFields::Incompatible { detail } => End::Incompatible { detail },
+            EndFields::Futile { attachments } => End::Futile { attachments },
+            EndFields::Protocol { detail } => End::Protocol { detail },
+            EndFields::Fault { detail } => End::Fault { detail },
+        }
+    }
+}
+
+/// Why a subscription's replay fell short, as `brenn_subscribed`'s `gap`
+/// states it: `epoch_changed` or `beyond_retained`. Written and read back.
+///
+/// **Clocks.** On no clock: the epoch named is the bus's, not a frame
+/// clock's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapFields {
+    EpochChanged,
+    BeyondRetained,
+}
+
+impl From<Gap> for GapFields {
+    fn from(gap: Gap) -> Self {
+        match gap {
+            Gap::EpochChanged => Self::EpochChanged,
+            Gap::BeyondRetained => Self::BeyondRetained,
+        }
+    }
+}
+
+impl From<GapFields> for Gap {
+    fn from(fields: GapFields) -> Self {
+        match fields {
+            GapFields::EpochChanged => Gap::EpochChanged,
+            GapFields::BeyondRetained => Gap::BeyondRetained,
+        }
+    }
+}
+
+/// A reply's fields as `brenn_reply` states them: `speech`, `answers`, the
+/// turn it names or `null`, and `marks`, each mark with its byte offset `at`
+/// into the speech and its kind as `mark`, in the reply's order. For
+/// `#[serde(flatten)]` in any line that states a reply.
+///
+/// **Clocks.** On no clock: an offset is a byte count into the speech.
+#[derive(Debug, Serialize)]
+pub struct ReplyFields<'a> {
+    speech: &'a str,
+    answers: Option<&'a TurnRef>,
+    marks: Marks<'a>,
+}
+
+impl<'a> ReplyFields<'a> {
+    pub fn of(reply: &'a Reply) -> Self {
+        let Reply { speech, marks: _ } = reply;
+        ReplyFields {
+            speech,
+            answers: match reply.answers() {
+                Answers::Named(turn) => Some(turn),
+                Answers::Unnamed => None,
+            },
+            marks: Marks::of(reply),
+        }
+    }
+}
+
+/// A reply's marks, in the reply's order.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct Marks<'a>(Vec<MarkLine<'a>>);
+
+impl<'a> Marks<'a> {
+    fn of(reply: &'a Reply) -> Self {
+        Marks(
+            reply
+                .marks
+                .iter()
+                .map(|placed| MarkLine {
+                    at: placed.at,
+                    mark: mark_fields(&placed.mark),
+                })
+                .collect(),
+        )
+    }
 }
 
 /// One mark of a reply, at its byte offset into the speech.
@@ -177,17 +330,9 @@ enum MarkFields<'a> {
 /// The event name and the fields of `said`'s line.
 pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
     let (event, inner) = match said {
-        Said::Attached(facts) => (
-            "brenn_attached",
-            Inner::Attached {
-                session: &facts.session,
-                protocol: facts.protocol,
-                max_body_bytes: facts.max_body_bytes,
-                alert_granted: facts.alert_granted,
-            },
-        ),
+        Said::Attached(facts) => ("brenn_attached", Inner::Attached(facts.into())),
         Said::Detached { detail } => ("brenn_detached", Inner::Detail { detail }),
-        Said::Ended(end) => ("brenn_ended", Inner::Ended(end_fields(end))),
+        Said::Ended(end) => ("brenn_ended", Inner::Ended(end.into())),
         Said::Listening {
             route,
             channel,
@@ -199,7 +344,7 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
                 route,
                 channel,
                 replay_count: *replay_count,
-                gap: gap.map(gap_reason),
+                gap: gap.map(GapFields::from),
             },
         ),
         Said::NotListening {
@@ -238,19 +383,7 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
                 message_id,
                 seq: *seq,
                 dropped: *dropped,
-                speech: &reply.speech,
-                answers: match reply.answers() {
-                    Answers::Named(turn) => Some(turn),
-                    Answers::Unnamed => None,
-                },
-                marks: reply
-                    .marks
-                    .iter()
-                    .map(|placed| MarkLine {
-                        at: placed.at,
-                        mark: mark_fields(&placed.mark),
-                    })
-                    .collect(),
+                reply: ReplyFields::of(reply),
             },
         ),
         Said::Dropped {
@@ -328,26 +461,6 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
 pub fn emit<W: Write>(lines: &mut Lines<W>, said: &Said) {
     let (event, fields) = line(said);
     lines.emit(event, &fields);
-}
-
-fn end_fields(end: &End) -> EndFields<'_> {
-    match end {
-        End::Closed => EndFields::Closed,
-        End::CredentialRejected { status } => EndFields::CredentialRejected { status: *status },
-        End::Incompatible { detail } => EndFields::Incompatible { detail },
-        End::Futile { attachments } => EndFields::Futile {
-            attachments: *attachments,
-        },
-        End::Protocol { detail } => EndFields::Protocol { detail },
-        End::Fault { detail } => EndFields::Fault { detail },
-    }
-}
-
-fn gap_reason(gap: Gap) -> &'static str {
-    match gap {
-        Gap::EpochChanged => "epoch_changed",
-        Gap::BeyondRetained => "beyond_retained",
-    }
 }
 
 fn mark_fields(mark: &Mark) -> MarkFields<'_> {

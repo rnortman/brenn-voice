@@ -334,25 +334,38 @@ impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
     }
 }
 
-/// One thing the pipeline said, as lines: an observation as
-/// `front_end_observation` when `detail` asks for it, and into the depth
-/// meter, whose closed intervals are `front_end_depth`; a block of the
-/// reference's as `front_end_reference` when `detail` asks for it, and
-/// nothing otherwise; a discontinuity as `front_end_discontinuity`.
+/// One thing the pipeline said, as lines: its own line as [`said_line`]
+/// writes it, and an observation into the depth meter, whose closed
+/// intervals are `front_end_depth`.
 fn say<F: Write>(lines: &mut Lines<F>, depth: &mut DepthMeter, detail: Detail, said: Said) {
+    said_line(lines, detail, &said);
+    if let Said::Observation(o) = said {
+        depth.observe(&o, &mut |d: Addressed<IntervalDepth>| {
+            front_end_lines::depth(lines, &d)
+        });
+    }
+}
+
+/// One thing the pipeline said, as its own line: an observation as
+/// `front_end_observation` and a block of the reference's as
+/// `front_end_reference` when `detail` is [`Detail::Messages`], and nothing
+/// otherwise; a discontinuity as `front_end_discontinuity` under every
+/// `detail`. No figure: the depth meter is [`FrontEnd`]'s.
+///
+/// **Clocks.** Each line carries the message's full address, as said;
+/// nothing is re-stamped, and nothing is assumed of one call against the
+/// next.
+pub fn said_line<F: Write>(lines: &mut Lines<F>, detail: Detail, said: &Said) {
     match said {
         Said::Reference(r) => {
             if detail == Detail::Messages {
-                front_end_lines::reference(lines, &r);
+                front_end_lines::reference(lines, r);
             }
         }
         Said::Observation(o) => {
             if detail == Detail::Messages {
-                front_end_lines::observation(lines, &o);
+                front_end_lines::observation(lines, o);
             }
-            depth.observe(&o, &mut |d: Addressed<IntervalDepth>| {
-                front_end_lines::depth(lines, &d)
-            });
         }
         Said::Discontinuity(d) => front_end_lines::discontinuity(
             lines,

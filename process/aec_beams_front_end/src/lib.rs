@@ -34,5 +34,6 @@ pub use flags::{
     COUNT, FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse, parse_decimal,
 };
 pub use front::{
-    Announcement, Built, FIGURES_INTERVAL_SECONDS, Follow, FrontEnd, build, figures_interval_frames,
+    Announcement, Built, FIGURES_INTERVAL_SECONDS, Follow, FrontEnd, build,
+    figures_interval_frames, said_line,
 };

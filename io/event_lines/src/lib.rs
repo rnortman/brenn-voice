@@ -118,7 +118,26 @@ impl<W: Write> Lines<W> {
 /// and a record name one epoch alike. For
 /// `#[serde(serialize_with = "event_lines::epoch_id")]`.
 pub fn epoch_id<S: Serializer>(epoch: &EpochId, s: S) -> Result<S::Ok, S::Error> {
-    s.collect_str(&format_args!("{:016x}", epoch.0))
+    s.collect_str(&epoch_text(*epoch))
+}
+
+/// An epoch's identity as an event line's `epoch_id` states it, as text:
+/// what [`epoch_id`] writes.
+pub fn epoch_text(epoch: EpochId) -> String {
+    format!("{:016x}", epoch.0)
+}
+
+/// The epoch whose identity `text` states as [`epoch_id`] writes it: exactly
+/// 16 lowercase hex digits; `None` for any other text.
+pub fn parse_epoch_id(text: &str) -> Option<EpochId> {
+    if text.len() != 16
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u64::from_str_radix(text, 16).ok().map(EpochId)
 }
 
 /// A frame address as an event line's fields: `stream_key`, `epoch_id` (as
@@ -291,6 +310,19 @@ mod tests {
                 },
             ));
             assert_eq!(line["epoch_id"], text);
+            assert_eq!(epoch_text(EpochId(id)), text);
+            assert_eq!(parse_epoch_id(text), Some(EpochId(id)));
+        }
+        for bad in [
+            "",
+            "ab",
+            "00000000000000AB",
+            "+0000000000000ab",
+            "00000000000000ab0",
+            "000000000000000g",
+            "0000000000000éa",
+        ] {
+            assert_eq!(parse_epoch_id(bad), None, "{bad:?}");
         }
     }
 

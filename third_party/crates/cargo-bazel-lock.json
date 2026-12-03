@@ -1,5 +1,5 @@
 {
-  "checksum": "dc2d4da1a426630ff5635f579f8d0920240010a9b531753e43d8de6b2cc1ab50",
+  "checksum": "4a39455a8b7458c1f9fc7ede678d62684cfb0ac2027fbfa3671221d8b6179d6b",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -2973,6 +2973,7 @@
       "common_attrs": {
         "crate_features": [
           "default",
+          "float_roundtrip",
           "std"
         ],
         "deps": {

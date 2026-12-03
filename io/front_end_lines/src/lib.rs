@@ -396,6 +396,10 @@ pub fn depth<W: Write>(lines: &mut Lines<W>, depth: &Addressed<IntervalDepth>) {
     );
 }
 
+/// The event of [`discontinuity`]'s line, for a reader that tells it from
+/// other lines by name.
+pub const DISCONTINUITY_EVENT: &str = "front_end_discontinuity";
+
 /// `front_end_discontinuity`: the stages were told of a discontinuity at its
 /// envelope's address: the lost frames, or the empty span at a break's index
 /// or at the end of an epoch, in that epoch. The line's stream, epoch and
@@ -403,7 +407,7 @@ pub fn depth<W: Write>(lines: &mut Lines<W>, depth: &Addressed<IntervalDepth>) {
 pub fn discontinuity<W: Write>(lines: &mut Lines<W>, discontinuity: &Addressed<Discontinuity>) {
     let Addressed { address, body } = discontinuity;
     lines.emit(
-        "front_end_discontinuity",
+        DISCONTINUITY_EVENT,
         &DiscontinuityLine {
             stream_key: address.stream.0,
             epoch_id: address.epoch,

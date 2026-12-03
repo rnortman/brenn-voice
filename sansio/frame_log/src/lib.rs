@@ -47,9 +47,9 @@ mod walk;
 
 pub use header::{
     BuildSource, CaptureGranted, CaptureMeta, CaptureMetaInvalid, Clocks, CutShortWhy, Device,
-    DeviceControl, DeviceState, Epoch, LogMeta, NotAttemptedWhy, RegisterEntry, RegisterReading,
-    RegisterRefusal, Timebase, UnavailableWhy, UsbLocation, WriterBuild, WriterInfo,
-    is_build_commit,
+    DeviceControl, DeviceState, Epoch, LogMeta, NotAttemptedWhy, RECORD_ID_DIGITS, RegisterEntry,
+    RegisterReading, RegisterRefusal, Timebase, UnavailableWhy, UsbLocation, WriterBuild,
+    WriterInfo, is_build_commit, is_record_id,
 };
 pub use log::{FrameLogError, FrameLogReader, LogItem, write_header, write_record};
 pub use series_summary::{

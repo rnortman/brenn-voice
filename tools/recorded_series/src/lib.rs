@@ -8,7 +8,8 @@
 //! from ([`Shared`]).
 //!
 //! **Clocks.** Every capture is one stream ([`STREAM_KEY`]) on one clock
-//! ([`CLOCK_ID`], [`RATE`] Hz nominal) in one epoch ([`EPOCH`]), counted from
+//! ([`CLOCK_ID`], [`RATE`] Hz nominal) in one epoch ([`EPOCH`], or the one
+//! [`Capture::in_epoch`] is given), counted from
 //! index 0 at its open; blocks are written at the writer's position unless a
 //! test places one elsewhere, and every roll carries the position on.
 
@@ -113,7 +114,18 @@ impl Capture {
 
     /// As [`Capture::new`], in periods and blocks of `frames` frames.
     pub fn with_block(layout: &[&str], frames: u64) -> Capture {
+        Capture::of(recording(layout), frames)
+    }
+
+    /// As [`Capture::with_block`], in the epoch `epoch`, first seen at the
+    /// wall-clock reading `first_seen_wall_us`, in place of [`EPOCH`].
+    pub fn in_epoch(layout: &[&str], frames: u64, epoch: u64, first_seen_wall_us: u64) -> Capture {
         let mut rec = recording(layout);
+        rec.timebase.epoch = Epoch::new(epoch, first_seen_wall_us);
+        Capture::of(rec, frames)
+    }
+
+    fn of(mut rec: Recording, frames: u64) -> Capture {
         rec.granted.period_frames = u32::try_from(frames).unwrap();
         rec.granted.buffer_frames = 4 * rec.granted.period_frames;
         let w = rec.open(Vec::new(), 77, HostMicros(1234)).unwrap();

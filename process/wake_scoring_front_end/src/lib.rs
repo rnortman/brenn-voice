@@ -53,7 +53,7 @@ pub use flags::{
     parse_listening, parse_listening_group, parse_threshold, parse_transcribing,
     parse_transcribing_group,
 };
-pub use wake::{Announcement, Built, Transcribing, WakeError, WakeFrontEnd, build};
+pub use wake::{Announcement, Built, Transcribing, WakeError, WakeFrontEnd, build, said_line};
 
 #[cfg(test)]
 mod tests;

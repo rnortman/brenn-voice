@@ -9,7 +9,9 @@ use aec_beams_pipeline::{PipelineError, Rings, Said};
 use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, EpochId, FrameSource, StreamKey};
 use event_lines::Lines;
-use frame_log::{FrameLogReader, LogMeta, Selection, series_walk, write_header};
+use frame_log::{
+    FrameLogReader, HostMicros, LogMeta, Selection, series_walk, write_header, write_record,
+};
 use front_end_lines::Detail;
 use recorded_series::{
     BLOCK, CLOCK_ID, Capture, EPOCH, ID, RATE, ROLES, STREAM_KEY, Shared, name, of, parsed,
@@ -338,6 +340,14 @@ impl ReplayedConsumer for Following {
 
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
+    }
+
+    fn finish_refused(&self) -> Option<String> {
+        None
+    }
+
+    fn refuser(&self) -> &'static str {
+        "the front end"
     }
 }
 
@@ -772,6 +782,125 @@ fn a_read_that_fails_part_way_ends_the_replay_finished_and_not_whole() {
         depth.iter().all(|d| d["end_frame"] == 2 * BLOCK),
         "{depth:?}"
     );
+}
+
+/// The front end as `replay` builds it, refusing at its finish.
+struct RefusesAtFinish {
+    front: FrontEnd<Shared>,
+    announcement: Announcement,
+}
+
+impl Consumer for RefusesAtFinish {
+    type Error = PipelineError;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
+        self.front.handed(handed)
+    }
+
+    fn spent(&mut self, frames: u64, spent_us: u64) {
+        self.front.spent(frames, spent_us);
+    }
+
+    fn finish(&mut self) {
+        self.front.finish();
+    }
+}
+
+impl ReplayedConsumer for RefusesAtFinish {
+    fn started<W: Write>(&self, out: &mut Lines<W>) {
+        front_end_lines::started(out, &self.announcement.started(None));
+    }
+
+    fn lines_failed(&self) -> bool {
+        self.front.lines_failed()
+    }
+
+    fn finish_refused(&self) -> Option<String> {
+        Some("an input past the recording's end".to_owned())
+    }
+
+    fn refuser(&self) -> &'static str {
+        "the finishing consumer"
+    }
+}
+
+/// [`RefusesAtFinish`]'s refusal as a replay states it.
+const REFUSED_AT_FINISH: &str = "the finishing consumer refused: an input past the recording's end";
+
+/// The replay of `walk` through [`RefusesAtFinish`]: its end and its own
+/// lines.
+fn refused_at_finish<R: Read, O>(walk: frame_log::SeriesWalk<R, O>) -> (Ended, Vec<Value>)
+where
+    O: FnMut(usize) -> Result<FrameLogReader<R>, frame_log::FrameLogError>,
+{
+    let mut out = Lines::new("test", Vec::new());
+    let end = replay_with(walk, &mut out, |recorded| {
+        let built = build(&args(), recorded.captured, recorded.clock, recorded.spec)?;
+        let (front, announcement) =
+            built.start(recorded.epoch, Lines::new("test", Shared::default()));
+        Ok(RefusesAtFinish {
+            front,
+            announcement,
+        })
+    });
+    let ReplayEnd::Ended(ended) = end else {
+        panic!("{end:?}")
+    };
+    (ended, parsed(&out.into_inner()))
+}
+
+#[test]
+fn a_refusal_at_the_consumer_s_finish_ends_a_walk_that_reached_the_end_as_refused() {
+    let files = c_with_blocks(4);
+    let (ended, out) = refused_at_finish(walk_of(&files));
+    assert_eq!(ended.end, EndKind::Refused);
+    assert_eq!(ended.detail.as_deref(), Some(REFUSED_AT_FINISH));
+    assert_eq!(ended.tail.as_ref().unwrap().name(), "ended");
+    assert_eq!(ended.blocks, 4);
+    assert!(!ended.whole());
+    assert_eq!(ended.not_whole(), [REFUSED_AT_FINISH]);
+    let line = of(&out, "replay_ended")[0];
+    assert_eq!(line["end"], "refused");
+    assert_eq!(line["detail"], REFUSED_AT_FINISH);
+    assert_eq!(line["tail"]["end"], "ended");
+}
+
+#[test]
+fn a_walk_that_stopped_short_keeps_its_end_and_the_consumer_s_finish_is_not_asked() {
+    // A read that fails part-way.
+    let files = c_with_blocks(4);
+    let offsets = record_offsets(&files[0].1);
+    let selection = Selection::of_names(&[name(0)]).unwrap();
+    let bytes = &files[0].1;
+    let open = |_| {
+        FrameLogReader::new(FailsAt {
+            bytes,
+            at: 0,
+            fails_at: offsets[offsets.len() - 2],
+        })
+    };
+    let (ended, _) = refused_at_finish(series_walk(selection, open).unwrap());
+    assert_eq!(ended.end, EndKind::ReadFailed);
+    let detail = ended.detail.as_deref().unwrap();
+    assert!(detail.contains("the disk went away"), "{detail}");
+    assert!(ended.tail.is_none());
+
+    // A last file whose tail is corrupt.
+    let mut files = c_with_blocks(4);
+    write_record(&mut files[0].1, HostMicros(1), &[0xff, 0xff, 0xff]).unwrap();
+    let (ended, _) = refused_at_finish(walk_of(&files));
+    assert_eq!(ended.end, EndKind::RecordingEnd);
+    assert_eq!(ended.tail.as_ref().unwrap().name(), "corrupt");
+    let detail = ended.detail.as_deref().unwrap();
+    assert!(!detail.contains("an input past"), "{detail}");
+    assert!(!ended.whole());
+}
+
+/// The files of a capture of `blocks` blocks.
+fn c_with_blocks(blocks: u64) -> Vec<(String, Vec<u8>)> {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(blocks);
+    c.end()
 }
 
 /// A writer every write to fails.

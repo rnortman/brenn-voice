@@ -1,0 +1,934 @@
+//! The turn's record, as event lines: the lines the turn pipeline's own
+//! messages lack, and the record's header and outside inputs, which are
+//! read back.
+//!
+//! Functions over the caller's [`Lines`], in the envelope of
+//! [`event_lines`]. Each takes a stage's own type or a plain type of this
+//! library's, and names no pipeline.
+//!
+//! Written and read back by [`read`]:
+//!
+//! - `turn_record_started`: the record's first line, [`Started`]: the
+//!   recording it refers to, the capture stream's address apart from its
+//!   indices, the clock every `now_ns` reads and its origin, the turn ledger's
+//!   tag, how many epochs the pipeline was told before this record's, and
+//!   the record's [`Detail`].
+//! - `turn_input`: one outside input as it was taken in: `stream_key`,
+//!   `epoch_id` and `at_frame` (each `null` before the epoch's first capture
+//!   call), `now_ns`, and `input`, an object tagged by `kind`:
+//!   `transcript`, `bus_event`, `bus_ended`, `subscribed`, `published`,
+//!   `voice` or `time`, carrying every field of the input.
+//!
+//! Written only:
+//!
+//! - `transcribe_asked`: a request to transcribe an utterance: its address,
+//!   its body as `utterance` states one, `gain` and `rate_hz`. No frames.
+//! - `subscribe_asked`: a request to subscribe: the hold, every field.
+//! - `publish_asked`: a request to publish: the publish and its purpose.
+//! - `turn_utterance_unread`: a settled utterance not lent, its address and
+//!   body, and `why`: `epoch_ended`, `before_floor` or `not_held`.
+//! - `turn_unplaced`: a turn's listen that opened no window: the turn's
+//!   token.
+//! - What the turn ledger says, one line for each of its messages, `turn_nudge`
+//!   to `turn_reply_dropped`, by [`ledger`].
+//!
+//! **What the record holds.** Transcripts, the brain's deliveries and its
+//! replies, and the utterance bodies published, whole.
+//!
+//! **Clocks.** An address is of the stream it names, in its epoch: the
+//! capture's clock. A `turn_input`'s `at_frame` orders it against blocks and
+//! losses only; which side of a break it was taken on is its line's place
+//! among the record's discontinuity lines, so a reader keeps the lines'
+//! order. `now_ns` and `now_origin_mono_us` are readings of the host's
+//! `CLOCK_MONOTONIC` in the boot the header names; nothing compares one
+//! with a frame index. `rate_hz` and `nominal_rate_hz` are the nominal rate
+//! of the capture's clock. A delivery's `published_unix_ms` is the server's
+//! wall clock, carried for a record. `earlier_epochs` is a count, on no
+//! clock. The envelope's `ts_ms` is the writer's wall clock, a diagnostic
+//! stamp and no part of the record's content.
+
+use std::io::Write;
+use std::time::Duration;
+
+use brain_codec::TurnRef;
+use brain_lines::{EndFields, ReplyFields};
+use brain_link::Purpose;
+use brenn_stage::{Address, Addressed, ClockId, EpochId, Span, StreamKey};
+use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
+use event_lines::{AddressLine, Lines};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
+use transcript::{Failure, Transcript};
+use transcript_gate::Provenance;
+use turn_ledger::{Answer, DropReason, Notice, Voice, What};
+use utterance_capture::Utterance;
+use wake_lines::{DirectionLine, UtteranceFields};
+
+use wire::{
+    EventWire, HeardWire, OutcomeWire, PurposeWire, ResumeWire, SubscribedWire, UrgencyWire,
+    VoiceWire,
+};
+
+#[cfg(test)]
+mod tests;
+mod wire;
+
+/// The record's first line's event.
+pub const STARTED_EVENT: &str = "turn_record_started";
+
+/// An outside input's event.
+pub const INPUT_EVENT: &str = "turn_input";
+
+/// The clock every `now_ns` of a record reads, as its header names it.
+pub const NOW_CLOCK: &str = "CLOCK_MONOTONIC";
+
+/// Which of the pipeline's messages a record holds.
+///
+/// **Clocks.** On no clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Detail {
+    /// Every message but the front end's observations and references, the
+    /// wake scores and the speech probabilities, which a replay regenerates
+    /// from the audio.
+    Decisions,
+    /// Every message.
+    Everything,
+}
+
+/// A record's header: what `turn_record_started` states.
+///
+/// **Clocks.** `stream_key`, `clock_id`, `nominal_rate_hz`, `epoch_id` and
+/// `epoch_first_seen_wall_us` are the capture stream's address apart from its
+/// indices, as its recording's header states them: every frame index of the
+/// record is of that clock in that epoch. `now_origin_mono_us` is the
+/// reading of [`NOW_CLOCK`], in microseconds, in the boot `host_boot_id`
+/// names, at which every `now_ns` of the record is zero. `epoch_first_seen_wall_us`
+/// is a wall clock's reading, which tells two epochs apart should their
+/// identities collide. `earlier_epochs` is a count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Started {
+    /// The recording the record refers to: 32 lowercase hex digits.
+    pub record_id: String,
+    pub stream_key: StreamKey,
+    pub clock_id: ClockId,
+    pub nominal_rate_hz: u32,
+    pub epoch_id: EpochId,
+    pub epoch_first_seen_wall_us: u64,
+    /// The kernel's boot identity, 8-4-4-4-12 lowercase hex digits.
+    pub host_boot_id: String,
+    pub now_origin_mono_us: u64,
+    /// The turn ledger's tag for the run: a turn token.
+    pub turn_tag: String,
+    /// How many epochs the pipeline whose messages the record holds was told
+    /// before this record's; zero for its first epoch's record.
+    pub earlier_epochs: u64,
+    pub detail: Detail,
+}
+
+/// Where an outside input was taken in: the plain form of the turn
+/// pipeline's stamp.
+///
+/// **Clocks.** `at` is of the capture's clock in its epoch: the empty span at
+/// the index the stream goes on from, `None` before the epoch's first capture
+/// call. Only its start is written. `now` is the reading of the host's clock
+/// the input was handed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub at: Option<Address>,
+    pub now: Duration,
+}
+
+/// An outside input, owned: the plain form of the turn pipeline's input.
+///
+/// **Clocks.** An utterance's address is of the capture's clock; nothing else
+/// here is on a frame clock.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Transcript {
+        utterance: Address,
+        heard: Result<Transcript, Failure>,
+    },
+    BusEvent(Event),
+    BusEnded(End),
+    Subscribed {
+        channel: String,
+        answer: Result<Subscribed, CallFailure>,
+    },
+    Published {
+        purpose: Purpose,
+        outcome: Result<(), CallFailure>,
+    },
+    Voice {
+        turn: TurnRef,
+        voice: Voice,
+    },
+    Time,
+}
+
+/// Why a settled utterance was not lent: the plain form of the turn
+/// pipeline's reason.
+///
+/// **Clocks.** Each compares the utterance's address with what was held of
+/// its stream's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unread {
+    EpochEnded,
+    BeforeFloor,
+    NotHeld,
+}
+
+#[derive(Serialize)]
+struct StartedOut<'a> {
+    record_id: &'a str,
+    stream_key: u32,
+    clock_id: u32,
+    nominal_rate_hz: u32,
+    #[serde(serialize_with = "event_lines::epoch_id")]
+    epoch_id: EpochId,
+    epoch_first_seen_wall_us: u64,
+    host_boot_id: &'a str,
+    now_clock: &'static str,
+    now_origin_mono_us: u64,
+    turn_tag: &'a str,
+    earlier_epochs: u64,
+    detail: Detail,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartedIn {
+    #[serde(rename = "ts_ms")]
+    _ts_ms: IgnoredAny,
+    #[serde(rename = "event")]
+    _event: IgnoredAny,
+    record_id: String,
+    stream_key: u32,
+    clock_id: u32,
+    nominal_rate_hz: u32,
+    epoch_id: String,
+    epoch_first_seen_wall_us: u64,
+    host_boot_id: String,
+    now_clock: String,
+    now_origin_mono_us: u64,
+    turn_tag: String,
+    earlier_epochs: u64,
+    detail: Detail,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum InputWire {
+    Transcript {
+        stream_key: u32,
+        epoch_id: String,
+        start_frame: u64,
+        end_frame: u64,
+        heard: HeardWire,
+    },
+    BusEvent {
+        event: EventWire,
+    },
+    BusEnded {
+        end: EndFields,
+    },
+    Subscribed {
+        channel: String,
+        answer: SubscribedWire,
+    },
+    Published {
+        purpose: PurposeWire,
+        outcome: OutcomeWire,
+    },
+    Voice {
+        turn: String,
+        voice: VoiceWire,
+    },
+    Time,
+}
+
+#[derive(Serialize)]
+struct InputOut {
+    stream_key: Option<u32>,
+    epoch_id: Option<String>,
+    at_frame: Option<u64>,
+    now_ns: u128,
+    input: InputWire,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputIn {
+    #[serde(rename = "ts_ms")]
+    _ts_ms: IgnoredAny,
+    #[serde(rename = "event")]
+    _event: IgnoredAny,
+    #[serde(deserialize_with = "wire::required")]
+    stream_key: Option<u32>,
+    #[serde(deserialize_with = "wire::required")]
+    epoch_id: Option<String>,
+    #[serde(deserialize_with = "wire::required")]
+    at_frame: Option<u64>,
+    now_ns: u128,
+    input: InputWire,
+}
+
+/// An event line's envelope, as far as telling events apart needs.
+#[derive(Deserialize)]
+struct EnvelopeIn {
+    #[serde(rename = "ts_ms")]
+    _ts_ms: u64,
+    event: String,
+}
+
+/// An utterance's address and body, as the `utterance` line states them.
+fn utterance_fields(utterance: &Addressed<Utterance>) -> UtteranceFields<'_> {
+    UtteranceFields::of(AddressLine::of(&utterance.address), &utterance.body)
+}
+
+#[derive(Serialize)]
+struct TranscribeLine<'r> {
+    #[serde(flatten)]
+    utterance: UtteranceFields<'r>,
+    gain: f64,
+    rate_hz: u32,
+}
+
+#[derive(Serialize)]
+struct HoldLine<'a> {
+    channel: &'a str,
+    push_depth: u64,
+    retain_depth: u64,
+    resume: ResumeWire,
+}
+
+#[derive(Serialize)]
+struct PublishLine<'a> {
+    channel: &'a str,
+    text: &'a str,
+    urgency: UrgencyWire,
+    #[serde(flatten)]
+    purpose: PurposeWire,
+}
+
+#[derive(Serialize)]
+struct UnreadLine<'r> {
+    #[serde(flatten)]
+    utterance: UtteranceFields<'r>,
+    why: Unread,
+}
+
+#[derive(Serialize)]
+struct UnplacedLine<'a> {
+    turn: &'a TurnRef,
+}
+
+/// Why a header was not written: a value [`read`] would refuse.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a turn_record_started header with {0}")]
+pub struct InvalidStarted(pub String);
+
+/// The fault [`read`] finds in a header's `record_id`, `host_boot_id` or
+/// `turn_tag`, if any.
+fn header_fault(record_id: &str, host_boot_id: &str, turn_tag: &str) -> Result<(), String> {
+    if !frame_log::is_record_id(record_id) {
+        return Err(format!(
+            "record_id {record_id:?}, which is not 32 lowercase hex digits"
+        ));
+    }
+    if !audio_input::is_boot_id(host_boot_id) {
+        return Err(format!(
+            "host_boot_id {host_boot_id:?}, which is not a boot identity"
+        ));
+    }
+    match wire::turn_ref(turn_tag.to_owned()) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!("turn_tag {turn_tag:?}, which is not a turn token")),
+    }
+}
+
+/// `turn_record_started`: the record's header, its first line. A header
+/// whose `record_id`, `host_boot_id` or `turn_tag` [`read`] would refuse is
+/// refused, and nothing is written.
+pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started) -> Result<(), InvalidStarted> {
+    header_fault(&s.record_id, &s.host_boot_id, &s.turn_tag).map_err(InvalidStarted)?;
+    let Started {
+        record_id,
+        stream_key,
+        clock_id,
+        nominal_rate_hz,
+        epoch_id,
+        epoch_first_seen_wall_us,
+        host_boot_id,
+        now_origin_mono_us,
+        turn_tag,
+        earlier_epochs,
+        detail,
+    } = s;
+    lines.emit(
+        STARTED_EVENT,
+        &StartedOut {
+            record_id,
+            stream_key: stream_key.0,
+            clock_id: clock_id.0,
+            nominal_rate_hz: *nominal_rate_hz,
+            epoch_id: *epoch_id,
+            epoch_first_seen_wall_us: *epoch_first_seen_wall_us,
+            host_boot_id,
+            now_clock: NOW_CLOCK,
+            now_origin_mono_us: *now_origin_mono_us,
+            turn_tag,
+            earlier_epochs: *earlier_epochs,
+            detail: *detail,
+        },
+    );
+    Ok(())
+}
+
+/// `turn_input`: one outside input, where it was taken in.
+pub fn input<W: Write>(lines: &mut Lines<W>, placed: &Placed, input: &Input) {
+    let input = match input {
+        Input::Transcript { utterance, heard } => InputWire::Transcript {
+            stream_key: utterance.stream.0,
+            epoch_id: event_lines::epoch_text(utterance.epoch),
+            start_frame: utterance.span.start(),
+            end_frame: utterance.span.end(),
+            heard: heard.into(),
+        },
+        Input::BusEvent(event) => InputWire::BusEvent {
+            event: event.into(),
+        },
+        Input::BusEnded(end) => InputWire::BusEnded { end: end.into() },
+        Input::Subscribed { channel, answer } => InputWire::Subscribed {
+            channel: channel.clone(),
+            answer: answer.into(),
+        },
+        Input::Published { purpose, outcome } => InputWire::Published {
+            purpose: purpose.into(),
+            outcome: outcome.into(),
+        },
+        Input::Voice { turn, voice } => InputWire::Voice {
+            turn: turn.as_str().to_owned(),
+            voice: (*voice).into(),
+        },
+        Input::Time => InputWire::Time,
+    };
+    lines.emit(
+        INPUT_EVENT,
+        &InputOut {
+            stream_key: placed.at.map(|a| a.stream.0),
+            epoch_id: placed.at.map(|a| event_lines::epoch_text(a.epoch)),
+            at_frame: placed.at.map(|a| a.span.start()),
+            now_ns: placed.now.as_nanos(),
+            input,
+        },
+    );
+}
+
+/// `transcribe_asked`: a request to transcribe `utterance`, whose frames
+/// were converted at `gain`, of a clock at nominal rate `rate_hz`.
+pub fn transcribe_asked<W: Write>(
+    lines: &mut Lines<W>,
+    utterance: &Addressed<Utterance>,
+    gain: f64,
+    rate_hz: u32,
+) {
+    lines.emit(
+        "transcribe_asked",
+        &TranscribeLine {
+            utterance: utterance_fields(utterance),
+            gain,
+            rate_hz,
+        },
+    );
+}
+
+/// `subscribe_asked`: a request to subscribe under `hold`.
+pub fn subscribe_asked<W: Write>(lines: &mut Lines<W>, hold: &Hold) {
+    let Hold {
+        channel,
+        push_depth,
+        retain_depth,
+        resume,
+    } = hold;
+    lines.emit(
+        "subscribe_asked",
+        &HoldLine {
+            channel,
+            push_depth: *push_depth,
+            retain_depth: *retain_depth,
+            resume: (*resume).into(),
+        },
+    );
+}
+
+/// `publish_asked`: a request to publish `publish`, for `purpose`.
+pub fn publish_asked<W: Write>(lines: &mut Lines<W>, publish: &Publish, purpose: &Purpose) {
+    let Publish {
+        channel,
+        text,
+        urgency,
+    } = publish;
+    lines.emit(
+        "publish_asked",
+        &PublishLine {
+            channel,
+            text,
+            urgency: (*urgency).into(),
+            purpose: purpose.into(),
+        },
+    );
+}
+
+/// `turn_utterance_unread`: a settled utterance not lent, and why.
+pub fn utterance_unread<W: Write>(
+    lines: &mut Lines<W>,
+    utterance: &Addressed<Utterance>,
+    why: Unread,
+) {
+    lines.emit(
+        "turn_utterance_unread",
+        &UnreadLine {
+            utterance: utterance_fields(utterance),
+            why,
+        },
+    );
+}
+
+/// `turn_unplaced`: `turn`'s listen opened no window.
+pub fn unplaced<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
+    lines.emit("turn_unplaced", &UnplacedLine { turn });
+}
+
+#[derive(Serialize)]
+struct RouteLine<'a> {
+    route: &'a str,
+}
+
+#[derive(Serialize)]
+struct DispatchLine<'a> {
+    route: &'a str,
+    body: serde_json::Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NoticeName {
+    Unsent,
+    Unanswered,
+    Unfinished,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+enum WhatLine<'a> {
+    Text { text: &'a str },
+    Notice { notice: NoticeName },
+}
+
+#[derive(Serialize)]
+struct SayLine<'a> {
+    turn: &'a TurnRef,
+    #[serde(flatten)]
+    what: WhatLine<'a>,
+    interruptible: bool,
+}
+
+#[derive(Serialize)]
+struct ListenLine<'a> {
+    turn: &'a TurnRef,
+    stream_key: u32,
+    channel: usize,
+    direction: DirectionLine,
+    route: &'a str,
+    after: Option<AddressLine>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProvenanceName {
+    Wake,
+    Listen,
+}
+
+#[derive(Serialize)]
+struct TurnStartedLine<'a> {
+    turn: &'a TurnRef,
+    turn_route: &'a str,
+    #[serde(flatten)]
+    utterance: UtteranceFields<'a>,
+    provenance: ProvenanceName,
+}
+
+#[derive(Serialize)]
+struct SegmentLine<'a> {
+    turn: &'a TurnRef,
+    index: u32,
+    assumed: bool,
+    #[serde(flatten)]
+    reply: ReplyFields<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+enum AnswerLine {
+    Final { listen: bool },
+    Capped,
+    Unsent,
+    Unanswered { waited_ns: u128 },
+    Unfinished { waited_ns: u128 },
+}
+
+#[derive(Serialize)]
+struct AnsweredLine<'a> {
+    turn: &'a TurnRef,
+    #[serde(flatten)]
+    answer: AnswerLine,
+}
+
+#[derive(Serialize)]
+struct HorizonLine<'a> {
+    turn: &'a TurnRef,
+    #[serde(flatten)]
+    audible: AddressLine,
+}
+
+#[derive(Serialize)]
+struct EndedLine<'a> {
+    turn: &'a TurnRef,
+    superseded_by: Option<&'a TurnRef>,
+    asked: u32,
+    played: u32,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+enum DropLine<'a> {
+    NoTurn,
+    Route,
+    Names {
+        named: &'a TurnRef,
+        open: &'a TurnRef,
+    },
+}
+
+#[derive(Serialize)]
+struct DroppedLine<'a> {
+    route: &'a str,
+    #[serde(flatten)]
+    reply: ReplyFields<'a>,
+    #[serde(flatten)]
+    reason: DropLine<'a>,
+}
+
+/// What the turn ledger said, as its line. Every field of every message is
+/// written; a reply whole with its marks, as `brenn_reply` states one, and a
+/// dispatch's body as the object it publishes.
+///
+/// - `turn_nudge`: `route`.
+/// - `turn_transcribe`: the utterance's address and body.
+/// - `turn_dispatch`: `route`, and `body`, the utterance body published.
+/// - `turn_say`: `turn`, `what` as `text` with `text` or `notice` with
+///   `notice` (`unsent`, `unanswered` or `unfinished`), and `interruptible`.
+/// - `turn_listen`: `turn`, the stream's `stream_key`, `channel`,
+///   `direction`, `route`, and `after`, the audible span's address as an
+///   object, or `null`.
+/// - `turn_started`: `turn`, `turn_route`, the utterance's address and body,
+///   and `provenance`, `wake` or `listen`.
+/// - `turn_segment`: `turn`, `index`, `assumed`, and the reply.
+/// - `turn_answered`: `turn`, and `answer`: `final` with `listen`, `capped`,
+///   `unsent`, or `unanswered` or `unfinished` with `waited_ns`.
+/// - `turn_horizon`: `turn`, and the audible span's address.
+/// - `turn_ended`: `turn`, `superseded_by` or `null`, `asked` and `played`.
+/// - `turn_reply_dropped`: `route`, the reply, and `reason`: `no_turn`,
+///   `route`, or `names` with `named` and `open`.
+///
+/// **Clocks.** An utterance's address is the capture's clock's; `after` and
+/// an audible span are the reference stream's, each in the epoch it names.
+/// `waited_ns` is a duration on the clock of the ledger's `now`, in whole
+/// nanoseconds. A token, a route, a count and a text are on no clock.
+pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
+    use turn_ledger::Said;
+    match said {
+        Said::Nudge { route } => lines.emit("turn_nudge", &RouteLine { route }),
+        Said::Transcribe(utterance) => lines.emit("turn_transcribe", &utterance_fields(utterance)),
+        Said::Dispatch { route, body } => lines.emit(
+            "turn_dispatch",
+            &DispatchLine {
+                route,
+                body: serde_json::from_str(&body.render())
+                    .expect("an utterance body renders as JSON"),
+            },
+        ),
+        Said::Say {
+            turn,
+            what,
+            interruptible,
+        } => lines.emit(
+            "turn_say",
+            &SayLine {
+                turn,
+                what: match what {
+                    What::Text(text) => WhatLine::Text { text },
+                    What::Notice(notice) => WhatLine::Notice {
+                        notice: match notice {
+                            Notice::Unsent => NoticeName::Unsent,
+                            Notice::Unanswered => NoticeName::Unanswered,
+                            Notice::Unfinished => NoticeName::Unfinished,
+                        },
+                    },
+                },
+                interruptible: *interruptible,
+            },
+        ),
+        Said::Listen {
+            turn,
+            stream,
+            channel,
+            direction,
+            route,
+            after,
+        } => lines.emit(
+            "turn_listen",
+            &ListenLine {
+                turn,
+                stream_key: stream.0,
+                channel: *channel,
+                direction: DirectionLine::from(*direction),
+                route,
+                after: after.as_ref().map(AddressLine::of),
+            },
+        ),
+        Said::Started {
+            turn,
+            route,
+            utterance,
+            provenance,
+        } => lines.emit(
+            "turn_started",
+            &TurnStartedLine {
+                turn,
+                turn_route: route,
+                utterance: utterance_fields(utterance),
+                provenance: match provenance {
+                    Provenance::Wake => ProvenanceName::Wake,
+                    Provenance::Listen => ProvenanceName::Listen,
+                },
+            },
+        ),
+        Said::Segment {
+            turn,
+            index,
+            assumed,
+            reply,
+        } => lines.emit(
+            "turn_segment",
+            &SegmentLine {
+                turn,
+                index: *index,
+                assumed: *assumed,
+                reply: ReplyFields::of(reply),
+            },
+        ),
+        Said::Answered { turn, answer } => lines.emit(
+            "turn_answered",
+            &AnsweredLine {
+                turn,
+                answer: match *answer {
+                    Answer::Final { listen } => AnswerLine::Final { listen },
+                    Answer::Capped => AnswerLine::Capped,
+                    Answer::Unsent => AnswerLine::Unsent,
+                    Answer::Unanswered { waited } => AnswerLine::Unanswered {
+                        waited_ns: waited.as_nanos(),
+                    },
+                    Answer::Unfinished { waited } => AnswerLine::Unfinished {
+                        waited_ns: waited.as_nanos(),
+                    },
+                },
+            },
+        ),
+        Said::Horizon { turn, audible } => lines.emit(
+            "turn_horizon",
+            &HorizonLine {
+                turn,
+                audible: AddressLine::of(audible),
+            },
+        ),
+        Said::Ended {
+            turn,
+            superseded_by,
+            asked,
+            played,
+        } => lines.emit(
+            "turn_ended",
+            &EndedLine {
+                turn,
+                superseded_by: superseded_by.as_ref(),
+                asked: *asked,
+                played: *played,
+            },
+        ),
+        Said::Dropped {
+            route,
+            reply,
+            reason,
+        } => lines.emit(
+            "turn_reply_dropped",
+            &DroppedLine {
+                route,
+                reply: ReplyFields::of(reply),
+                reason: match reason {
+                    DropReason::NoTurn => DropLine::NoTurn,
+                    DropReason::Route => DropLine::Route,
+                    DropReason::Names { named, open } => DropLine::Names { named, open },
+                },
+            },
+        ),
+    }
+}
+
+/// One line of a record, read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Read {
+    /// A `turn_record_started`.
+    Started(Started),
+    /// A `turn_input`.
+    Input(Placed, Input),
+    /// A line of any other event: its name, and nothing of its body.
+    Message(String),
+}
+
+/// Why [`read`] refused a line.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// Not JSON, or no `ts_ms` and `event`.
+    #[error("not an event line: {0}")]
+    NotEvent(serde_json::Error),
+    /// A field absent, of the wrong type, or unknown, an unknown `kind`
+    /// included.
+    #[error("a {event} line whose fields do not parse: {error}")]
+    Fields {
+        event: &'static str,
+        error: serde_json::Error,
+    },
+    /// Fields that parse and hold no value.
+    #[error("a {event} line with {why}")]
+    Invalid { event: &'static str, why: String },
+}
+
+/// One line of a record, as [`started`] and [`input`] wrote it, or another
+/// event's line by its name.
+pub fn read(line: &str) -> Result<Read, ReadError> {
+    let envelope: EnvelopeIn = serde_json::from_str(line).map_err(ReadError::NotEvent)?;
+    match envelope.event.as_str() {
+        STARTED_EVENT => read_started(line).map(Read::Started),
+        INPUT_EVENT => read_input(line).map(|(placed, input)| Read::Input(placed, input)),
+        _ => Ok(Read::Message(envelope.event)),
+    }
+}
+
+fn read_started(line: &str) -> Result<Started, ReadError> {
+    let fields = |error| ReadError::Fields {
+        event: STARTED_EVENT,
+        error,
+    };
+    let invalid = |why| ReadError::Invalid {
+        event: STARTED_EVENT,
+        why,
+    };
+    let s: StartedIn = serde_json::from_str(line).map_err(fields)?;
+    header_fault(&s.record_id, &s.host_boot_id, &s.turn_tag).map_err(invalid)?;
+    if s.now_clock != NOW_CLOCK {
+        return Err(invalid(format!(
+            "now_clock {:?}, which is not {NOW_CLOCK}",
+            s.now_clock
+        )));
+    }
+    Ok(Started {
+        record_id: s.record_id,
+        stream_key: StreamKey(s.stream_key),
+        clock_id: ClockId(s.clock_id),
+        nominal_rate_hz: s.nominal_rate_hz,
+        epoch_id: epoch_of(&s.epoch_id).map_err(invalid)?,
+        epoch_first_seen_wall_us: s.epoch_first_seen_wall_us,
+        host_boot_id: s.host_boot_id,
+        now_origin_mono_us: s.now_origin_mono_us,
+        turn_tag: s.turn_tag,
+        earlier_epochs: s.earlier_epochs,
+        detail: s.detail,
+    })
+}
+
+fn read_input(line: &str) -> Result<(Placed, Input), ReadError> {
+    let invalid = |why| ReadError::Invalid {
+        event: INPUT_EVENT,
+        why,
+    };
+    let i: InputIn = serde_json::from_str(line).map_err(|error| ReadError::Fields {
+        event: INPUT_EVENT,
+        error,
+    })?;
+    let at = match (i.stream_key, i.epoch_id, i.at_frame) {
+        (None, None, None) => None,
+        (Some(stream), Some(epoch), Some(frame)) => Some(Address {
+            stream: StreamKey(stream),
+            epoch: epoch_of(&epoch).map_err(invalid)?,
+            span: Span::new(frame, frame).expect("an empty span is a span"),
+        }),
+        _ => {
+            return Err(invalid(
+                "some of stream_key, epoch_id and at_frame null and some not".to_owned(),
+            ));
+        }
+    };
+    let now = duration_of(i.now_ns)
+        .ok_or_else(|| invalid(format!("now_ns {}, past the longest reading", i.now_ns)))?;
+    let input = match i.input {
+        InputWire::Transcript {
+            stream_key,
+            epoch_id,
+            start_frame,
+            end_frame,
+            heard,
+        } => Input::Transcript {
+            utterance: Address {
+                stream: StreamKey(stream_key),
+                epoch: epoch_of(&epoch_id).map_err(invalid)?,
+                span: Span::new(start_frame, end_frame).ok_or_else(|| {
+                    invalid(format!(
+                        "an utterance ending at {end_frame}, before its start {start_frame}"
+                    ))
+                })?,
+            },
+            heard: heard.try_into().map_err(invalid)?,
+        },
+        InputWire::BusEvent { event } => Input::BusEvent(event.into()),
+        InputWire::BusEnded { end } => Input::BusEnded(end.into()),
+        InputWire::Subscribed { channel, answer } => Input::Subscribed {
+            channel,
+            answer: answer.into(),
+        },
+        InputWire::Published { purpose, outcome } => Input::Published {
+            purpose: purpose.try_into().map_err(invalid)?,
+            outcome: outcome.into(),
+        },
+        InputWire::Voice { turn, voice } => Input::Voice {
+            turn: wire::turn_ref(turn).map_err(invalid)?,
+            voice: voice.into(),
+        },
+        InputWire::Time => Input::Time,
+    };
+    Ok((Placed { at, now }, input))
+}
+
+fn epoch_of(text: &str) -> Result<EpochId, String> {
+    event_lines::parse_epoch_id(text)
+        .ok_or_else(|| format!("epoch_id {text:?}, which is not 16 lowercase hex digits"))
+}
+
+/// `ns` nanoseconds, or `None` past the longest `Duration`.
+fn duration_of(ns: u128) -> Option<Duration> {
+    let secs = u64::try_from(ns / 1_000_000_000).ok()?;
+    Some(Duration::new(secs, (ns % 1_000_000_000) as u32))
+}

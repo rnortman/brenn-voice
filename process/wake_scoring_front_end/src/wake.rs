@@ -823,6 +823,14 @@ impl<F: Write + Send + 'static> Replayed for WakeFrontEnd<F> {
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
     }
+
+    fn finish_refused(&self) -> Option<String> {
+        None
+    }
+
+    fn refuser(&self) -> &'static str {
+        "the front end"
+    }
 }
 
 /// The scoring behind the pipeline inside one call: the beams then the
@@ -1026,16 +1034,40 @@ impl Requests {
     }
 }
 
-/// One thing the scoring said, as its line; a claim is then handed to
-/// `decider` when one is given, unless an earlier claim was refused, and its
-/// refusal kept in `refused`. Each body is taken apart whole, so a field the
-/// scoring's bodies gain does not compile here until its line carries it.
+/// One thing the scoring said, as [`said_line`] writes it; a claim is then
+/// handed to `decider` when one is given, unless an earlier claim was
+/// refused, and its refusal kept in `refused`.
 fn say<F: Write>(
     lines: &mut Lines<F>,
     decider: Option<&mut Decider<'_, '_>>,
     refused: &mut Option<PolicyError>,
     said: Said<'_>,
 ) {
+    said_line(lines, said);
+    if let Said::Claim(c) = said
+        && let Some(decider) = decider
+        && refused.is_none()
+    {
+        let claim = Message {
+            stream: c.address.stream,
+            span: c.address.span,
+            body: c.body,
+        };
+        if let Err(error) = decider.claim(lines, claim) {
+            *refused = Some(error);
+        }
+    }
+}
+
+/// One thing the scoring said, as its line: `wake_score`, `wake_claim`,
+/// `wake_crossing`, `wake_clipped` or `wake_reset`. Each body is taken apart
+/// whole, so a field the scoring's bodies gain does not compile here until
+/// its line carries it.
+///
+/// **Clocks.** Each line carries the message's full address, as said;
+/// nothing is re-stamped, and nothing is assumed of one call against the
+/// next.
+pub fn said_line<F: Write>(lines: &mut Lines<F>, said: Said<'_>) {
     match said {
         Said::Score(Addressed {
             address,
@@ -1059,21 +1091,7 @@ fn say<F: Write>(
                 },
             },
         ),
-        Said::Claim(c) => {
-            wake_lines::claim(lines, &c);
-            if let Some(decider) = decider
-                && refused.is_none()
-            {
-                let claim = Message {
-                    stream: c.address.stream,
-                    span: c.address.span,
-                    body: c.body,
-                };
-                if let Err(error) = decider.claim(lines, claim) {
-                    *refused = Some(error);
-                }
-            }
-        }
+        Said::Claim(c) => wake_lines::claim(lines, &c),
         Said::Crossing(Addressed {
             address,
             body:

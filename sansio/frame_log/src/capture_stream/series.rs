@@ -116,6 +116,11 @@ impl Limits {
 /// `<run>-<record_id>-<seq>.flog`, `run` and `seq` in ten decimal digits and
 /// `record_id` in 32 lowercase hex digits. Names sort, as bytes, by `run` and
 /// then, within a run, by `seq`.
+///
+/// The part before `.flog`, `<run>-<record_id>-<seq>`, is the stem
+/// ([`SeriesName::stem`], [`SeriesName::parse_stem`]); another series kept
+/// beside a recording names its files by the same stem, so that a recording's
+/// run and `record_id` find them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeriesName {
     /// The run that wrote the file: one more than the highest run in the
@@ -129,25 +134,44 @@ pub struct SeriesName {
 
 const DIGITS: usize = 10;
 const EXTENSION: &str = ".flog";
-const NAME_BYTES: usize = DIGITS + 1 + RECORD_ID_DIGITS + 1 + DIGITS + EXTENSION.len();
+const STEM_BYTES: usize = DIGITS + 1 + RECORD_ID_DIGITS + 1 + DIGITS;
 
 impl fmt::Display for SeriesName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:010}-{}-{:010}{EXTENSION}",
-            self.run, self.record_id, self.seq
-        )
+        write!(f, "{}{EXTENSION}", self.stem())
+    }
+}
+
+/// A series name's stem, as [`SeriesName::stem`] gives it.
+struct Stem<'a>(&'a SeriesName);
+
+impl fmt::Display for Stem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SeriesName {
+            run,
+            record_id,
+            seq,
+        } = self.0;
+        write!(f, "{run:010}-{record_id}-{seq:010}")
     }
 }
 
 impl SeriesName {
     /// The name `name` states, when the whole of it is a series name.
     pub fn parse(name: &str) -> Option<SeriesName> {
-        if name.len() != NAME_BYTES || !name.is_ascii() {
+        SeriesName::parse_stem(name.strip_suffix(EXTENSION)?)
+    }
+
+    /// The stem `<run>-<record_id>-<seq>`, without `.flog`.
+    pub fn stem(&self) -> impl fmt::Display + '_ {
+        Stem(self)
+    }
+
+    /// The name whose stem is the whole of `stem`.
+    pub fn parse_stem(stem: &str) -> Option<SeriesName> {
+        if stem.len() != STEM_BYTES || !stem.is_ascii() {
             return None;
         }
-        let stem = name.strip_suffix(EXTENSION)?;
         let (run, rest) = stem.split_at(DIGITS);
         let rest = rest.strip_prefix('-')?;
         let (record_id, rest) = rest.split_at(RECORD_ID_DIGITS);
@@ -456,7 +480,14 @@ mod tests {
             s,
             "0000000007-0123456789abcdef0123456789abcdef-0000000012.flog"
         );
-        assert_eq!(SeriesName::parse(&s), Some(n));
+        assert_eq!(SeriesName::parse(&s), Some(n.clone()));
+        let stem = n.stem().to_string();
+        assert_eq!(
+            stem,
+            "0000000007-0123456789abcdef0123456789abcdef-0000000012"
+        );
+        assert_eq!(SeriesName::parse_stem(&stem), Some(n));
+        assert_eq!(SeriesName::parse_stem(&s), None);
         for (run, seq) in [(0, 0), (u32::MAX, u32::MAX), (1, 4_000_000_000)] {
             let n = SeriesName {
                 run,

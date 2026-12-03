@@ -1,0 +1,48 @@
+"""A scripted turn for tests: the turn pipeline of //process/turn_pipeline
+over the committed wake phrase and command across two microphones, its
+configuration, routes and models, the owned forms of what it says and of the
+outside inputs it takes, and a run that hands it blocks, gaps and inputs and
+keeps what it said.
+
+Test-only: a test of the turn pipeline, or of glue around it, takes its turn
+here in place of a harness of its own. It links ONNX Runtime through the
+pipeline and carries openWakeWord's graphs through //tools/oww_test_data,
+so every test that links it is an onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+
+rust_library(
+    name = "turn_script",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//process/aec_beams_pipeline",
+        "//process/turn_pipeline",
+        "//process/wake_scoring_pipeline",
+        "//sansio/audio_input",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/openwakeword",
+        "//sansio/silero_vad",
+        "//sansio/speech_probability",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
+        "//sansio/turn_ledger",
+        "//sansio/utterance_capture",
+        "//sansio/wake_arbiter",
+        "//sansio/wake_policy",
+        "//tools/oww_test_data",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":turn_script"],
+)

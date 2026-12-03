@@ -116,7 +116,11 @@ crate.spec(
     repositories = ["brenn_voice_crates"],
     version = "1",
 )
+
+# float_roundtrip: a float written in a line reads back to the last bit, which
+# //io/turn_lines' reading of the outside inputs relies on.
 crate.spec(
+    features = ["float_roundtrip"],
     package = "serde_json",
     repositories = ["brenn_voice_crates"],
     version = "1",

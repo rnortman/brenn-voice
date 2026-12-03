@@ -100,7 +100,7 @@ pub const REPRODUCIBLE_EVENTS: [&str; 4] = [
     "front_end_reference",
     "front_end_observation",
     "front_end_depth",
-    "front_end_discontinuity",
+    front_end_lines::DISCONTINUITY_EVENT,
 ];
 
 /// How a replay ended.
@@ -276,6 +276,14 @@ pub trait Replayed: Consumer {
     fn started<W: Write>(&self, out: &mut Lines<W>);
     /// A write to its own lines has failed.
     fn lines_failed(&self) -> bool;
+    /// Asked after [`Consumer::finish`] where the walk reached the
+    /// recording's end and its last file's tail is not corrupt: `Some` with
+    /// the text of a refusal the consumer came to at its finish, which ends
+    /// the replay [`EndKind::Refused`].
+    fn finish_refused(&self) -> Option<String>;
+    /// What a refusal of the consumer's is stated as coming from: a
+    /// refusal's detail is this, " refused: " and the refusal's text.
+    fn refuser(&self) -> &'static str;
 }
 
 /// The front end with what `front_end_started` states of it: the consumer
@@ -310,6 +318,14 @@ impl<F: Write + Send + 'static> Replayed for Announced<F> {
 
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
+    }
+
+    fn finish_refused(&self) -> Option<String> {
+        None
+    }
+
+    fn refuser(&self) -> &'static str {
+        "the front end"
     }
 }
 
@@ -347,8 +363,12 @@ where
 /// the recorded key, clock, spec and epoch, `Err` from `start` being
 /// [`ReplayEnd::Unbuildable`] with its text and nothing written; write the
 /// opening lines; hand every step as the mapping says; finish the consumer
-/// unless it refused; write `replay_ended`. A refusal by the consumer is
-/// stated as "the front end refused: " and its text. No `front_end_time`
+/// unless it refused; where the walk reached the recording's end and its
+/// last file's tail is not corrupt, ask [`Replayed::finish_refused`], a
+/// `Some` ending the replay [`EndKind::Refused`] with that text and the
+/// walk's tail kept; write `replay_ended`. A refusal by the consumer, in
+/// `handed` or at its finish, is stated as [`Replayed::refuser`],
+/// " refused: " and its text. No `front_end_time`
 /// line is written: the live host's time is not the replay's. The [`Ended`]
 /// returned counts a failed write of `replay_ended` itself in
 /// `lines_failed`.
@@ -479,7 +499,13 @@ where
                 SeriesEnd::Tail(t) if matches!(t.verdict, Verdict::Corrupt(_)) => {
                     (EndKind::RecordingEnd, Some(tail.reason()))
                 }
-                SeriesEnd::Tail(_) => (EndKind::RecordingEnd, None),
+                SeriesEnd::Tail(_) => match consumer.finish_refused() {
+                    Some(refused) => (
+                        EndKind::Refused,
+                        Some(format!("{} refused: {refused}", consumer.refuser())),
+                    ),
+                    None => (EndKind::RecordingEnd, None),
+                },
             };
             (end, detail, Some(Box::new(tail.clone())))
         }
@@ -562,7 +588,7 @@ impl Replaying<'_> {
     /// Hand `step` to `consumer` as the mapping says, writing a limit on
     /// `out` where the replay stops being the live run's. `Err` is the text
     /// of a refusal, the consumer's or the mapping's.
-    fn step<K: Consumer, W: Write>(
+    fn step<K: Replayed, W: Write>(
         &mut self,
         step: Step,
         consumer: &mut K,
@@ -571,7 +597,7 @@ impl Replaying<'_> {
         let hand = |consumer: &mut K, handed: Handed<'_>| {
             consumer
                 .handed(handed)
-                .map_err(|e| format!("the front end refused: {e}"))
+                .map_err(|e| format!("{} refused: {e}", consumer.refuser()))
         };
         match step {
             Step::Audio(audio) => {

@@ -1,0 +1,112 @@
+"""turn_front_end: the glue every process that runs //process/turn_pipeline
+shares. The writer of the turn's record: every message the pipeline says as
+its event line, through the line functions of //process/aec_beams_front_end,
+//process/wake_scoring_front_end, //io/wake_lines, //io/brain_lines and
+//io/turn_lines, under a record's header. The turn replay: a recording read
+back with its turn record through a fresh pipeline, each recorded outside
+input handed at the place it was taken.
+
+Glue, as a library: it names libraries under io/ for the lines, and none
+that opens a device or a file; the lines' writer, the recording's walk and
+the record's lines are its caller's. It links
+ONNX Runtime through the pipeline, so every test that links it is an
+onnxruntime_rust_test.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "turn_front_end",
+    srcs = [
+        "src/lib.rs",
+        "src/record.rs",
+        "src/replay.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/block_relay",
+        "//io/brain_lines",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/turn_lines",
+        "//io/wake_lines",
+        "//process/aec_beams_front_end",
+        "//process/aec_beams_pipeline",
+        "//process/turn_pipeline",
+        "//process/wake_scoring_front_end",
+        "//process/wake_scoring_pipeline",
+        "//sansio/frame_log",
+        "//sansio/wake_policy",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "record_test",
+    size = "small",
+    srcs = ["tests/record.rs"],
+    edition = "2024",
+    deps = [
+        ":turn_front_end",
+        "//io/brain_lines",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/turn_lines",
+        "//io/wake_lines",
+        "//process/aec_beams_pipeline",
+        "//process/turn_pipeline",
+        "//process/wake_scoring_front_end",
+        "//process/wake_scoring_pipeline",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/turn_ledger",
+        "//sansio/utterance_capture",
+        "//sansio/wake_arbiter",
+        "//sansio/wake_claim",
+        "//sansio/wake_policy",
+        "//tools/recorded_series",
+        "//tools/turn_script",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "replay_test",
+    size = "small",
+    srcs = ["tests/replay.rs"],
+    edition = "2024",
+    deps = [
+        ":turn_front_end",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/line_series",
+        "//io/turn_lines",
+        "//process/aec_beams_front_end",
+        "//process/turn_pipeline",
+        "//sansio/audio_input",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/turn_ledger",
+        "//sansio/wire_frames",
+        "//tools/recorded_series",
+        "//tools/turn_script",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":record_test",
+        ":replay_test",
+        ":turn_front_end",
+    ],
+)

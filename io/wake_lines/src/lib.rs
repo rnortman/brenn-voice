@@ -123,7 +123,7 @@ use serde::Serialize;
 use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
 use transcript_gate::{Decision, Provenance, Verdict};
-use utterance_capture::{Closing, End, Figures, Opening, Said};
+use utterance_capture::{Closing, End, Figures, Opening, Said, Utterance};
 use wake_arbiter::{Refusal, Ruling, SourceId};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Dropped, Meaning, Policy, Reason, WakeRequest};
@@ -293,9 +293,13 @@ struct ScoreLine<'w> {
     score: Option<f32>,
 }
 
+/// A direction's fields, as every line about a window states one: `kind`,
+/// and `angle_rad` for a fixed beam.
+///
+/// **Clocks.** On no clock.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum DirectionLine {
+pub enum DirectionLine {
     FixedBeam { angle_rad: f32 },
 }
 
@@ -796,13 +800,43 @@ enum EndName {
     Capped,
 }
 
+/// An utterance's address and body as the `utterance` line states them: the
+/// address's fields, `channel`, `direction`, `route`, `opening` with the
+/// claim's address and `wake_end_frame` for a grant, and `end`. For
+/// `#[serde(flatten)]` in any line that states an utterance.
+///
+/// **Clocks.** The address and the claim are of the capture's clock, each in
+/// the epoch the address names; `wake_end_frame` is an index on the claim's
+/// stream's clock.
 #[derive(Serialize)]
-struct UtteranceLine<'r> {
+pub struct UtteranceFields<'r> {
     #[serde(flatten)]
     at: AddressLine,
     #[serde(flatten)]
     window: WindowFields<'r>,
     end: EndName,
+}
+
+impl<'r> UtteranceFields<'r> {
+    /// The body is taken apart whole, so a field an utterance gains does not
+    /// compile here until its line carries it.
+    pub fn of(at: AddressLine, body: &'r Utterance) -> Self {
+        let Utterance {
+            channel,
+            direction,
+            route,
+            opening,
+            end,
+        } = body;
+        Self {
+            at,
+            window: WindowFields::of(*channel, *direction, route.as_str(), *opening),
+            end: match end {
+                End::Speech => EndName::Speech,
+                End::Capped => EndName::Capped,
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -926,22 +960,11 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
                 deadline_frame: body.deadline,
             },
         ),
-        Said::Utterance(Message { stream, span, body }) => lines.emit(
-            "utterance",
-            &UtteranceLine {
-                at: at(stream, span),
-                window: WindowFields::of(
-                    body.channel,
-                    body.direction,
-                    body.route.as_str(),
-                    body.opening,
-                ),
-                end: match body.end {
-                    End::Speech => EndName::Speech,
-                    End::Capped => EndName::Capped,
-                },
-            },
-        ),
+        Said::Utterance(Message {
+            stream,
+            span,
+            ref body,
+        }) => lines.emit("utterance", &UtteranceFields::of(at(stream, span), body)),
         Said::Withdrawn(Message { stream, span, .. }) => {
             lines.emit("utterance_withdrawn", &at(stream, span))
         }

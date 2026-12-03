@@ -1,0 +1,1151 @@
+use super::*;
+use brain_codec::Reply;
+use brenn_stage::{ClockId, StreamKey};
+use bus::{Body, Delivery, Facts, Gap, Refusal, Resume, Urgency};
+use serde_json::{Value, json};
+use transcript::{Confidence, FailureKind};
+use utterance_capture::{Opening, Route};
+use wake_claim::Direction;
+
+/// The one line `write` writes.
+fn written(write: impl FnOnce(&mut Lines<Vec<u8>>)) -> String {
+    let mut lines = Lines::new("test", Vec::new());
+    write(&mut lines);
+    assert!(!lines.failed());
+    let out = String::from_utf8(lines.into_inner()).expect("lines are UTF-8");
+    let line = out.strip_suffix('\n').expect("a line ends in a newline");
+    assert!(!line.contains('\n'), "one line: {out:?}");
+    line.to_owned()
+}
+
+/// A line's JSON without its `ts_ms`.
+fn body(line: &str) -> Value {
+    let mut value: Value = serde_json::from_str(line).expect("a line is JSON");
+    let stamp = value
+        .as_object_mut()
+        .expect("a line is an object")
+        .remove("ts_ms");
+    assert!(stamp.is_some_and(|s| s.is_u64()), "{line}");
+    value
+}
+
+fn address(stream: u32, epoch: u64, start: u64, end: u64) -> Address {
+    Address {
+        stream: StreamKey(stream),
+        epoch: EpochId(epoch),
+        span: Span::new(start, end).unwrap(),
+    }
+}
+
+fn turn(token: &str) -> TurnRef {
+    TurnRef::new(token).unwrap()
+}
+
+fn utterance(opening: Opening, end: utterance_capture::End) -> Addressed<Utterance> {
+    Addressed {
+        address: address(2, 0xab, 1600, 32_000),
+        body: Utterance {
+            channel: 3,
+            direction: Direction::FixedBeam { angle: 0.5 },
+            route: Route::new("kitchen").unwrap(),
+            opening,
+            end,
+        },
+    }
+}
+
+fn grant() -> Opening {
+    Opening::Grant {
+        stream: StreamKey(1),
+        span: Span::new(400, 1200).unwrap(),
+        wake_end: 1100,
+    }
+}
+
+fn granted_utterance_fields() -> Value {
+    json!({
+        "stream_key": 2,
+        "epoch_id": "00000000000000ab",
+        "start_frame": 1600,
+        "end_frame": 32000,
+        "channel": 3,
+        "direction": {"kind": "fixed_beam", "angle_rad": 0.5},
+        "route": "kitchen",
+        "opening": "grant",
+        "claim_stream_key": 1,
+        "claim_start_frame": 400,
+        "claim_end_frame": 1200,
+        "wake_end_frame": 1100,
+        "end": "speech",
+    })
+}
+
+fn with(mut base: Value, more: Value) -> Value {
+    let map = base.as_object_mut().unwrap();
+    for (k, v) in more.as_object().unwrap() {
+        map.insert(k.clone(), v.clone());
+    }
+    base
+}
+
+#[test]
+fn transcribe_asked_states_the_utterance_gain_and_rate_and_no_frames() {
+    let granted = utterance(grant(), utterance_capture::End::Speech);
+    assert_eq!(
+        body(&written(|l| transcribe_asked(l, &granted, 2.5, 16_000))),
+        with(
+            granted_utterance_fields(),
+            json!({"event": "transcribe_asked", "gain": 2.5, "rate_hz": 16000}),
+        )
+    );
+    let listened = utterance(Opening::Listen, utterance_capture::End::Capped);
+    assert_eq!(
+        body(&written(|l| transcribe_asked(l, &listened, 1.0, 16_000))),
+        json!({
+            "event": "transcribe_asked",
+            "stream_key": 2,
+            "epoch_id": "00000000000000ab",
+            "start_frame": 1600,
+            "end_frame": 32000,
+            "channel": 3,
+            "direction": {"kind": "fixed_beam", "angle_rad": 0.5},
+            "route": "kitchen",
+            "opening": "listen",
+            "end": "capped",
+            "gain": 1.0,
+            "rate_hz": 16000,
+        })
+    );
+}
+
+#[test]
+fn subscribe_asked_states_every_field_of_the_hold() {
+    for (resume, name) in [
+        (Resume::Resume, "resume"),
+        (Resume::Cursorless, "cursorless"),
+    ] {
+        let hold = Hold {
+            channel: "brenn:replies".to_owned(),
+            push_depth: 8,
+            retain_depth: 3,
+            resume,
+        };
+        assert_eq!(
+            body(&written(|l| subscribe_asked(l, &hold))),
+            json!({
+                "event": "subscribe_asked",
+                "channel": "brenn:replies",
+                "push_depth": 8,
+                "retain_depth": 3,
+                "resume": name,
+            })
+        );
+    }
+}
+
+#[test]
+fn publish_asked_states_the_publish_and_its_purpose() {
+    let urgencies = [
+        (Urgency::VeryLow, "very_low"),
+        (Urgency::Low, "low"),
+        (Urgency::Normal, "normal"),
+        (Urgency::High, "high"),
+    ];
+    let purposes = [
+        (
+            Purpose::Utterance {
+                route: "r".to_owned(),
+                turn: turn("t-1"),
+            },
+            json!({"purpose": "utterance", "route": "r", "turn": "t-1"}),
+        ),
+        (
+            Purpose::Interruption {
+                route: "r".to_owned(),
+            },
+            json!({"purpose": "interruption", "route": "r"}),
+        ),
+        (
+            Purpose::Wake {
+                route: "r".to_owned(),
+            },
+            json!({"purpose": "wake", "route": "r"}),
+        ),
+        (
+            Purpose::Contract {
+                route: "r".to_owned(),
+            },
+            json!({"purpose": "contract", "route": "r"}),
+        ),
+    ];
+    for ((urgency, urgency_name), (purpose, purpose_fields)) in urgencies.into_iter().zip(purposes)
+    {
+        let publish = Publish {
+            channel: "brenn:in".to_owned(),
+            text: "say \"hi\"\n".to_owned(),
+            urgency,
+        };
+        assert_eq!(
+            body(&written(|l| publish_asked(l, &publish, &purpose))),
+            with(
+                json!({
+                    "event": "publish_asked",
+                    "channel": "brenn:in",
+                    "text": "say \"hi\"\n",
+                    "urgency": urgency_name,
+                }),
+                purpose_fields,
+            )
+        );
+    }
+}
+
+#[test]
+fn an_unread_utterance_states_its_address_its_body_and_why() {
+    let granted = utterance(grant(), utterance_capture::End::Speech);
+    for (why, name) in [
+        (Unread::EpochEnded, "epoch_ended"),
+        (Unread::BeforeFloor, "before_floor"),
+        (Unread::NotHeld, "not_held"),
+    ] {
+        assert_eq!(
+            body(&written(|l| utterance_unread(l, &granted, why))),
+            with(
+                granted_utterance_fields(),
+                json!({"event": "turn_utterance_unread", "why": name}),
+            )
+        );
+    }
+}
+
+#[test]
+fn an_unplaced_turn_states_its_token() {
+    assert_eq!(
+        body(&written(|l| unplaced(l, &turn("abc-7")))),
+        json!({"event": "turn_unplaced", "turn": "abc-7"})
+    );
+}
+
+fn header(earlier_epochs: u64, detail: Detail) -> Started {
+    Started {
+        record_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        stream_key: StreamKey(4),
+        clock_id: ClockId(9),
+        nominal_rate_hz: 16_000,
+        epoch_id: EpochId(0xfeed_0000_0000_beef),
+        epoch_first_seen_wall_us: 1_700_000_000_000_000,
+        host_boot_id: "01234567-89ab-cdef-0123-456789abcdef".to_owned(),
+        now_origin_mono_us: 12_345_678,
+        turn_tag: "run7".to_owned(),
+        earlier_epochs,
+        detail,
+    }
+}
+
+#[test]
+fn the_header_states_every_field_and_reads_back_equal() {
+    assert_eq!(
+        body(&written(
+            |l| started(l, &header(0, Detail::Decisions)).unwrap()
+        )),
+        json!({
+            "event": "turn_record_started",
+            "record_id": "0123456789abcdef0123456789abcdef",
+            "stream_key": 4,
+            "clock_id": 9,
+            "nominal_rate_hz": 16000,
+            "epoch_id": "feed00000000beef",
+            "epoch_first_seen_wall_us": 1_700_000_000_000_000u64,
+            "host_boot_id": "01234567-89ab-cdef-0123-456789abcdef",
+            "now_clock": "CLOCK_MONOTONIC",
+            "now_origin_mono_us": 12_345_678,
+            "turn_tag": "run7",
+            "earlier_epochs": 0,
+            "detail": "decisions",
+        })
+    );
+    for (earlier, detail) in [
+        (0, Detail::Decisions),
+        (1, Detail::Everything),
+        (u64::MAX, Detail::Decisions),
+    ] {
+        let h = header(earlier, detail);
+        let line = written(|l| started(l, &h).unwrap());
+        assert_eq!(read(&line).unwrap(), Read::Started(h));
+    }
+}
+
+fn delivery(body: Body) -> Event {
+    Event::Delivery(Delivery {
+        channel: "brenn:replies".to_owned(),
+        body,
+        message_id: "m-1".to_owned(),
+        sender: "brain".to_owned(),
+        published_unix_ms: -5,
+        seq: u64::MAX,
+        dropped: 2,
+    })
+}
+
+fn ends() -> Vec<End> {
+    vec![
+        End::Closed,
+        End::CredentialRejected { status: 401 },
+        End::Incompatible {
+            detail: "v9".to_owned(),
+        },
+        End::Futile { attachments: 3 },
+        End::Protocol {
+            detail: "bad frame".to_owned(),
+        },
+        End::Fault {
+            detail: "panic".to_owned(),
+        },
+    ]
+}
+
+fn call_failures() -> Vec<CallFailure> {
+    let mut failures = vec![
+        CallFailure::NotAttached,
+        CallFailure::Refused(Refusal::RateLimited),
+        CallFailure::Refused(Refusal::BodyTooLarge { len: 9, max: 8 }),
+        CallFailure::Refused(Refusal::Failed),
+        CallFailure::Refused(Refusal::TextOnlyChannel),
+        CallFailure::Misuse {
+            detail: "held".to_owned(),
+        },
+        CallFailure::Lost {
+            detail: "reset".to_owned(),
+        },
+        CallFailure::TimedOut,
+        CallFailure::Interrupted,
+        CallFailure::Fault {
+            detail: "odd".to_owned(),
+        },
+    ];
+    failures.extend(ends().into_iter().map(CallFailure::Ended));
+    failures
+}
+
+fn purposes() -> Vec<Purpose> {
+    vec![
+        Purpose::Utterance {
+            route: "kitchen".to_owned(),
+            turn: turn("run7-12"),
+        },
+        Purpose::Interruption {
+            route: "kitchen".to_owned(),
+        },
+        Purpose::Wake {
+            route: "kitchen".to_owned(),
+        },
+        Purpose::Contract {
+            route: "kitchen".to_owned(),
+        },
+    ]
+}
+
+/// Text that JSON escapes, and text it does not.
+const AWKWARD: &str = "\"quoted\" \\ back\nnew\tline \u{0} é 日本 🎙";
+
+/// Every kind of input, every variant inside each.
+fn every_input() -> Vec<Input> {
+    let heard = |text: &str, confidence| Input::Transcript {
+        utterance: address(2, u64::MAX, 0, 16_000),
+        heard: Ok(Transcript {
+            text: text.to_owned(),
+            confidence,
+        }),
+    };
+    let edges = [
+        (f32::MIN_POSITIVE, f32::MAX, -f32::MAX),
+        (f32::from_bits(1), -f32::from_bits(1), 0.1),
+        (-0.0, 1.0e-7, 3.402_823_4e38),
+        (-1.234_567_9, f32::EPSILON, 16_777_217.0),
+    ];
+    let mut inputs: Vec<Input> = edges
+        .into_iter()
+        .map(|(a, b, c)| heard("", Some(Confidence::new(a, b, c, u32::MAX).unwrap())))
+        .collect();
+    inputs.push(heard(AWKWARD, None));
+    inputs.push(heard("turn the lights on", None));
+    for kind in [
+        FailureKind::Unreachable,
+        FailureKind::TimedOut,
+        FailureKind::Refused,
+        FailureKind::Unreadable,
+    ] {
+        inputs.push(Input::Transcript {
+            utterance: address(0, 0, 7, 7),
+            heard: Err(Failure {
+                kind,
+                detail: AWKWARD.to_owned(),
+            }),
+        });
+    }
+    for event in [
+        delivery(Body::Text(AWKWARD.to_owned())),
+        delivery(Body::Other {
+            content_type: Some("application/octet-stream".to_owned()),
+            bytes: vec![0, 1, 254, 255],
+        }),
+        delivery(Body::Other {
+            content_type: None,
+            bytes: Vec::new(),
+        }),
+        Event::Resubscribed {
+            channel: "c".to_owned(),
+            replay_count: 4,
+            gap: None,
+        },
+        Event::Resubscribed {
+            channel: "c".to_owned(),
+            replay_count: 0,
+            gap: Some(Gap::EpochChanged),
+        },
+        Event::Resubscribed {
+            channel: "c".to_owned(),
+            replay_count: u32::MAX,
+            gap: Some(Gap::BeyondRetained),
+        },
+        Event::SubscriptionDropped {
+            channel: "c".to_owned(),
+        },
+        Event::Attached(Facts {
+            session: "s".to_owned(),
+            protocol: 2,
+            max_body_bytes: 65_536,
+            alert_granted: true,
+        }),
+        Event::Detached {
+            detail: AWKWARD.to_owned(),
+        },
+    ] {
+        inputs.push(Input::BusEvent(event));
+    }
+    inputs.extend(ends().into_iter().map(Input::BusEnded));
+    let answers = [
+        Ok(Subscribed::Open {
+            replay_count: 1,
+            gap: None,
+        }),
+        Ok(Subscribed::Open {
+            replay_count: 2,
+            gap: Some(Gap::EpochChanged),
+        }),
+        Ok(Subscribed::Open {
+            replay_count: 3,
+            gap: Some(Gap::BeyondRetained),
+        }),
+        Ok(Subscribed::Unavailable),
+    ];
+    for answer in answers
+        .into_iter()
+        .chain(call_failures().into_iter().map(Err))
+    {
+        inputs.push(Input::Subscribed {
+            channel: "brenn:replies".to_owned(),
+            answer,
+        });
+    }
+    for purpose in purposes() {
+        inputs.push(Input::Published {
+            purpose: purpose.clone(),
+            outcome: Ok(()),
+        });
+        for failure in call_failures() {
+            inputs.push(Input::Published {
+                purpose: purpose.clone(),
+                outcome: Err(failure),
+            });
+        }
+    }
+    for voice in [Voice::Started, Voice::Played, Voice::Cut, Voice::Lost] {
+        inputs.push(Input::Voice {
+            turn: turn("run7-1"),
+            voice,
+        });
+    }
+    inputs.push(Input::Time);
+    inputs
+}
+
+fn placements() -> [Placed; 4] {
+    [
+        Placed {
+            at: None,
+            now: Duration::ZERO,
+        },
+        Placed {
+            at: Some(address(1, 0xab, 640, 640)),
+            now: Duration::new(12, 345_678_901),
+        },
+        Placed {
+            at: Some(address(u32::MAX, u64::MAX, u64::MAX, u64::MAX)),
+            now: Duration::MAX,
+        },
+        Placed {
+            at: Some(address(0, 0, 0, 0)),
+            now: Duration::from_nanos(1),
+        },
+    ]
+}
+
+#[test]
+fn every_input_reads_back_equal_to_what_was_written() {
+    let inputs = every_input();
+    for (n, input) in inputs.iter().enumerate() {
+        let placed = placements()[n % 4];
+        let line = written(|l| super::input(l, &placed, input));
+        assert_eq!(
+            read(&line).unwrap(),
+            Read::Input(placed, input.clone()),
+            "{line}"
+        );
+    }
+    for placed in placements() {
+        let line = written(|l| super::input(l, &placed, &Input::Time));
+        assert_eq!(read(&line).unwrap(), Read::Input(placed, Input::Time));
+    }
+}
+
+#[test]
+fn a_confidence_reads_back_to_the_last_bit() {
+    for input in every_input() {
+        let Input::Transcript {
+            heard:
+                Ok(Transcript {
+                    confidence: Some(written_confidence),
+                    ..
+                }),
+            ..
+        } = input
+        else {
+            continue;
+        };
+        let line = written(|l| super::input(l, &placements()[0], &input));
+        let Ok(Read::Input(
+            _,
+            Input::Transcript {
+                heard:
+                    Ok(Transcript {
+                        confidence: Some(read_confidence),
+                        ..
+                    }),
+                ..
+            },
+        )) = read(&line)
+        else {
+            panic!("{line}");
+        };
+        let bits = |c: Confidence| {
+            [
+                c.avg_logprob().to_bits(),
+                c.no_speech_prob().to_bits(),
+                c.compression_ratio().to_bits(),
+            ]
+        };
+        assert_eq!(bits(read_confidence), bits(written_confidence), "{line}");
+    }
+}
+
+#[test]
+fn an_input_line_states_its_place_and_its_input() {
+    let placed = Placed {
+        at: Some(address(1, 0xab, 640, 640)),
+        now: Duration::new(2, 5),
+    };
+    let input = Input::Voice {
+        turn: turn("run7-1"),
+        voice: Voice::Played,
+    };
+    assert_eq!(
+        body(&written(|l| super::input(l, &placed, &input))),
+        json!({
+            "event": "turn_input",
+            "stream_key": 1,
+            "epoch_id": "00000000000000ab",
+            "at_frame": 640,
+            "now_ns": 2_000_000_005u64,
+            "input": {"kind": "voice", "turn": "run7-1", "voice": "played"},
+        })
+    );
+    let before = Placed {
+        at: None,
+        now: Duration::ZERO,
+    };
+    assert_eq!(
+        body(&written(|l| super::input(l, &before, &Input::Time))),
+        json!({
+            "event": "turn_input",
+            "stream_key": null,
+            "epoch_id": null,
+            "at_frame": null,
+            "now_ns": 0,
+            "input": {"kind": "time"},
+        })
+    );
+}
+
+#[test]
+fn another_events_line_reads_as_its_name_alone() {
+    let line = r#"{"ts_ms":1,"event":"front_end_discontinuity","stream_key":1,"cause":"gap"}"#;
+    assert_eq!(
+        read(line).unwrap(),
+        Read::Message("front_end_discontinuity".to_owned())
+    );
+    let unplaced = written(|l| unplaced(l, &turn("t-1")));
+    assert_eq!(
+        read(&unplaced).unwrap(),
+        Read::Message("turn_unplaced".to_owned())
+    );
+}
+
+/// A `turn_input` line with `edit` made to its JSON.
+fn edited_input(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
+    let placed = placements()[1];
+    let line = written(|l| {
+        super::input(
+            l,
+            &placed,
+            &Input::Subscribed {
+                channel: "c".to_owned(),
+                answer: Ok(Subscribed::Open {
+                    replay_count: 1,
+                    gap: None,
+                }),
+            },
+        )
+    });
+    let mut value: Value = serde_json::from_str(&line).unwrap();
+    edit(value.as_object_mut().unwrap());
+    value.to_string()
+}
+
+#[test]
+fn a_line_that_is_not_an_event_line_is_refused() {
+    for line in [
+        "",
+        "not json",
+        "[1,2]",
+        r#"{"event":"turn_input"}"#,
+        r#"{"ts_ms":1}"#,
+    ] {
+        assert!(
+            matches!(read(line), Err(ReadError::NotEvent(_))),
+            "{line:?}: {:?}",
+            read(line)
+        );
+    }
+}
+
+#[test]
+fn an_input_with_a_field_missing_or_unknown_is_refused() {
+    let fields = |line: &str| matches!(read(line), Err(ReadError::Fields { event, .. }) if event == INPUT_EVENT);
+    for key in ["now_ns", "stream_key", "epoch_id", "at_frame", "input"] {
+        let line = edited_input(|m| {
+            m.remove(key);
+        });
+        assert!(fields(&line), "{key}: {:?}", read(&line));
+    }
+    let line = edited_input(|m| {
+        m["input"].as_object_mut().unwrap().remove("answer");
+    });
+    assert!(fields(&line), "{:?}", read(&line));
+    let line = edited_input(|m| {
+        m["input"]["answer"].as_object_mut().unwrap().remove("gap");
+    });
+    assert!(fields(&line), "a required null: {:?}", read(&line));
+    let line = edited_input(|m| {
+        m.insert("extra".to_owned(), json!(1));
+    });
+    assert!(fields(&line), "{:?}", read(&line));
+    let line = edited_input(|m| {
+        m["input"]
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_owned(), json!(1));
+    });
+    assert!(fields(&line), "{:?}", read(&line));
+}
+
+#[test]
+fn an_unknown_kind_is_refused() {
+    let line = edited_input(|m| {
+        m["input"]["kind"] = json!("grant");
+    });
+    assert!(
+        matches!(read(&line), Err(ReadError::Fields { .. })),
+        "{:?}",
+        read(&line)
+    );
+}
+
+#[test]
+fn an_input_whose_fields_hold_no_value_is_refused() {
+    let invalid = |line: &str| matches!(read(line), Err(ReadError::Invalid { event, .. }) if event == INPUT_EVENT);
+    let line = edited_input(|m| {
+        m["at_frame"] = Value::Null;
+    });
+    assert!(invalid(&line), "a place partly null: {:?}", read(&line));
+    let line = edited_input(|m| {
+        m["epoch_id"] = json!("00000000000000AB");
+    });
+    assert!(invalid(&line), "an upper-case epoch: {:?}", read(&line));
+    let line = edited_input(|m| {
+        m["epoch_id"] = json!("ab");
+    });
+    assert!(invalid(&line), "a short epoch: {:?}", read(&line));
+    let longest = Duration::MAX.as_nanos();
+    let line = edited_input(|_| {}).replace(
+        "\"now_ns\":12345678901",
+        &format!("\"now_ns\":{}", longest + 1),
+    );
+    assert!(invalid(&line), "a reading too long: {:?}", read(&line));
+    let line = line.replace(&(longest + 1).to_string(), &longest.to_string());
+    assert!(
+        matches!(
+            read(&line),
+            Ok(Read::Input(
+                Placed {
+                    now: Duration::MAX,
+                    ..
+                },
+                _
+            ))
+        ),
+        "the longest reading: {:?}",
+        read(&line)
+    );
+    let line = edited_input(|m| {
+        m["input"] = json!({"kind": "voice", "turn": "", "voice": "played"});
+    });
+    assert!(invalid(&line), "an empty token: {:?}", read(&line));
+    let line = edited_input(|m| {
+        m["input"] = json!({
+            "kind": "transcript", "stream_key": 1, "epoch_id": "00000000000000ab",
+            "start_frame": 9, "end_frame": 8,
+            "heard": {"result": "heard", "text": "", "confidence": null},
+        });
+    });
+    assert!(invalid(&line), "a span backwards: {:?}", read(&line));
+    let line = edited_input(|m| {
+        m["input"] = json!({
+            "kind": "transcript", "stream_key": 1, "epoch_id": "00000000000000ab",
+            "start_frame": 8, "end_frame": 9,
+            "heard": {"result": "heard", "text": "", "confidence": {
+                "avg_logprob": -1.0, "no_speech_prob": 0.1, "compression_ratio": 1.0,
+                "segments": 0,
+            }},
+        });
+    });
+    assert!(
+        invalid(&line),
+        "a confidence of no segments: {:?}",
+        read(&line)
+    );
+}
+
+#[test]
+fn a_header_whose_fields_hold_no_value_is_refused() {
+    let line = written(|l| started(l, &header(0, Detail::Everything)).unwrap());
+    let edited = |key: &str, value: Value| {
+        let mut v: Value = serde_json::from_str(&line).unwrap();
+        v[key] = value;
+        v.to_string()
+    };
+    for (key, value) in [
+        ("record_id", json!("0123")),
+        ("record_id", json!("0123456789ABCDEF0123456789ABCDEF")),
+        ("host_boot_id", json!("0123456789abcdef0123456789abcdef")),
+        ("now_clock", json!("CLOCK_REALTIME")),
+        ("turn_tag", json!("no spaces")),
+        ("epoch_id", json!("xyz")),
+    ] {
+        let bad = edited(key, value);
+        assert!(
+            matches!(read(&bad), Err(ReadError::Invalid { event, .. }) if event == STARTED_EVENT),
+            "{key}: {:?}",
+            read(&bad)
+        );
+    }
+    let bad = edited("detail", json!("most"));
+    assert!(
+        matches!(read(&bad), Err(ReadError::Fields { .. })),
+        "{:?}",
+        read(&bad)
+    );
+    let mut v: Value = serde_json::from_str(&line).unwrap();
+    v.as_object_mut().unwrap().remove("earlier_epochs");
+    assert!(
+        matches!(read(&v.to_string()), Err(ReadError::Fields { .. })),
+        "{:?}",
+        read(&v.to_string())
+    );
+}
+
+#[test]
+fn a_header_read_would_refuse_is_refused_at_writing_and_nothing_is_written() {
+    let good = header(0, Detail::Everything);
+    let bad = [
+        ("record_id", "0123".to_owned()),
+        ("record_id", good.record_id.to_uppercase()),
+        ("host_boot_id", good.host_boot_id.to_uppercase()),
+        ("turn_tag", "no spaces".to_owned()),
+    ];
+    for (field, value) in bad {
+        let mut h = good.clone();
+        match field {
+            "record_id" => h.record_id = value,
+            "host_boot_id" => h.host_boot_id = value,
+            _ => h.turn_tag = value,
+        }
+        let mut lines = Lines::new("test", Vec::new());
+        let refused = started(&mut lines, &h);
+        assert!(
+            matches!(&refused, Err(InvalidStarted(why)) if why.starts_with(field)),
+            "{field}: {refused:?}"
+        );
+        assert!(!lines.failed());
+        assert!(lines.into_inner().is_empty(), "{field}");
+    }
+}
+
+fn ledger_line(said: turn_ledger::Said) -> Value {
+    let line = written(|l| ledger(l, &said));
+    assert!(
+        matches!(read(&line), Ok(Read::Message(ref e)) if line.contains(&format!("\"event\":\"{e}\""))),
+        "a ledger line reads as a message: {line}"
+    );
+    body(&line)
+}
+
+/// A reply with a mark of each kind, and its fields as a line states them.
+fn reply() -> (Reply, Value) {
+    (
+        brain_codec::read_reply(
+            "<reply to=\"t-7\"/>Fine. <pose name=\"nod\" speed=\"1.5\"/>\"Thanks\"\n<volume db=\"-3\"/><whatever/>!<listen/><continued/>",
+        ),
+        json!({
+            "speech": "Fine. \"Thanks\"\n!",
+            "answers": "t-7",
+            "marks": [
+                {"at": 0, "mark": "reply", "to": "t-7"},
+                {"at": 6, "mark": "cue", "kind": "pose", "name": "nod", "speed": 1.5},
+                {
+                    "at": 15,
+                    "mark": "volume",
+                    "db": -3.0,
+                    "hold_db": null,
+                    "auto": null,
+                    "k_ambient": null,
+                    "ambient_ref_dbfs": null,
+                    "auto_min_db": null,
+                    "auto_max_db": null,
+                },
+                {"at": 15, "mark": "unknown", "raw": "<whatever/>"},
+                {"at": 16, "mark": "listen"},
+                {"at": 16, "mark": "continued"},
+            ],
+        }),
+    )
+}
+
+#[test]
+fn the_ledgers_nudge_and_transcribe_state_every_field() {
+    use turn_ledger::Said;
+    assert_eq!(
+        ledger_line(Said::Nudge {
+            route: "kitchen".to_owned()
+        }),
+        json!({"event": "turn_nudge", "route": "kitchen"})
+    );
+    assert_eq!(
+        ledger_line(Said::Transcribe(utterance(
+            grant(),
+            utterance_capture::End::Speech
+        ))),
+        with(
+            granted_utterance_fields(),
+            json!({"event": "turn_transcribe"})
+        )
+    );
+}
+
+#[test]
+fn a_dispatch_states_its_route_and_the_body_it_publishes() {
+    let body_published =
+        brain_codec::Utterance::new(turn("run7-1"), "pod", "den", " what's \"up\"\n")
+            .unwrap()
+            .with_speaker("ann");
+    assert_eq!(
+        ledger_line(turn_ledger::Said::Dispatch {
+            route: "kitchen".to_owned(),
+            body: body_published.clone(),
+        }),
+        json!({
+            "event": "turn_dispatch",
+            "route": "kitchen",
+            "body": serde_json::from_str::<Value>(&body_published.render()).unwrap(),
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_published.render()).unwrap(),
+        json!({
+            "type": "utterance",
+            "utterance": "run7-1",
+            "pod": "pod",
+            "room": "den",
+            "speaker": "ann",
+            "text": " what's \"up\"\n",
+        })
+    );
+}
+
+#[test]
+fn a_say_states_its_text_or_notice() {
+    use turn_ledger::{Notice, Said, What};
+    assert_eq!(
+        ledger_line(Said::Say {
+            turn: turn("run7-1"),
+            what: What::Text(" hi \"you\"\n".to_owned()),
+            interruptible: true,
+        }),
+        json!({
+            "event": "turn_say",
+            "turn": "run7-1",
+            "what": "text",
+            "text": " hi \"you\"\n",
+            "interruptible": true,
+        })
+    );
+    for (notice, name) in [
+        (Notice::Unsent, "unsent"),
+        (Notice::Unanswered, "unanswered"),
+        (Notice::Unfinished, "unfinished"),
+    ] {
+        assert_eq!(
+            ledger_line(Said::Say {
+                turn: turn("run7-2"),
+                what: What::Notice(notice),
+                interruptible: false,
+            }),
+            json!({
+                "event": "turn_say",
+                "turn": "run7-2",
+                "what": "notice",
+                "notice": name,
+                "interruptible": false,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_listen_states_its_stream_channel_direction_route_and_after() {
+    let listen = |after| turn_ledger::Said::Listen {
+        turn: turn("run7-1"),
+        stream: StreamKey(2),
+        channel: 4,
+        direction: Direction::FixedBeam { angle: -1.25 },
+        route: "kitchen".to_owned(),
+        after,
+    };
+    let fields = |after| {
+        json!({
+            "event": "turn_listen",
+            "turn": "run7-1",
+            "stream_key": 2,
+            "channel": 4,
+            "direction": {"kind": "fixed_beam", "angle_rad": -1.25},
+            "route": "kitchen",
+            "after": after,
+        })
+    };
+    assert_eq!(
+        ledger_line(listen(Some(address(5, 0x1f, 300, 900)))),
+        fields(json!({
+            "stream_key": 5,
+            "epoch_id": "000000000000001f",
+            "start_frame": 300,
+            "end_frame": 900,
+        }))
+    );
+    assert_eq!(ledger_line(listen(None)), fields(Value::Null));
+}
+
+#[test]
+fn a_turn_started_states_its_route_the_utterance_and_its_provenance() {
+    for (provenance, name) in [(Provenance::Wake, "wake"), (Provenance::Listen, "listen")] {
+        assert_eq!(
+            ledger_line(turn_ledger::Said::Started {
+                turn: turn("run7-3"),
+                route: "den".to_owned(),
+                utterance: utterance(grant(), utterance_capture::End::Speech),
+                provenance,
+            }),
+            with(
+                granted_utterance_fields(),
+                json!({
+                    "event": "turn_started",
+                    "turn": "run7-3",
+                    "turn_route": "den",
+                    "provenance": name,
+                }),
+            )
+        );
+    }
+}
+
+#[test]
+fn a_segment_states_the_reply_whole() {
+    let (reply, fields) = reply();
+    for assumed in [false, true] {
+        assert_eq!(
+            ledger_line(turn_ledger::Said::Segment {
+                turn: turn("run7-1"),
+                index: 3,
+                assumed,
+                reply: reply.clone(),
+            }),
+            with(
+                json!({
+                    "event": "turn_segment",
+                    "turn": "run7-1",
+                    "index": 3,
+                    "assumed": assumed,
+                }),
+                fields.clone(),
+            )
+        );
+    }
+    let unnamed = ledger_line(turn_ledger::Said::Segment {
+        turn: turn("run7-1"),
+        index: 1,
+        assumed: true,
+        reply: brain_codec::read_reply("hm"),
+    });
+    assert_eq!(unnamed["answers"], Value::Null);
+    assert_eq!(unnamed["marks"], json!([]));
+}
+
+#[test]
+fn an_answer_states_how_the_brains_part_ended() {
+    use turn_ledger::Answer;
+    for (answer, fields) in [
+        (
+            Answer::Final { listen: true },
+            json!({"answer": "final", "listen": true}),
+        ),
+        (
+            Answer::Final { listen: false },
+            json!({"answer": "final", "listen": false}),
+        ),
+        (Answer::Capped, json!({"answer": "capped"})),
+        (Answer::Unsent, json!({"answer": "unsent"})),
+        (
+            Answer::Unanswered {
+                waited: Duration::from_millis(1500),
+            },
+            json!({"answer": "unanswered", "waited_ns": 1_500_000_000u64}),
+        ),
+        (
+            Answer::Unfinished {
+                waited: Duration::new(7, 1),
+            },
+            json!({"answer": "unfinished", "waited_ns": 7_000_000_001u64}),
+        ),
+    ] {
+        assert_eq!(
+            ledger_line(turn_ledger::Said::Answered {
+                turn: turn("run7-1"),
+                answer,
+            }),
+            with(json!({"event": "turn_answered", "turn": "run7-1"}), fields)
+        );
+    }
+    // The longest wait is past what a JSON value holds as an integer, so its
+    // digits are read off the line.
+    let longest = Duration::MAX;
+    let line = written(|l| {
+        ledger(
+            l,
+            &turn_ledger::Said::Answered {
+                turn: turn("run7-1"),
+                answer: Answer::Unanswered { waited: longest },
+            },
+        )
+    });
+    assert!(
+        line.contains(&format!("\"waited_ns\":{}", longest.as_nanos())),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_horizon_and_an_end_state_every_field() {
+    use turn_ledger::Said;
+    assert_eq!(
+        ledger_line(Said::Horizon {
+            turn: turn("run7-1"),
+            audible: address(5, 0x1f, 300, 900),
+        }),
+        json!({
+            "event": "turn_horizon",
+            "turn": "run7-1",
+            "stream_key": 5,
+            "epoch_id": "000000000000001f",
+            "start_frame": 300,
+            "end_frame": 900,
+        })
+    );
+    for (superseded_by, name) in [(None, Value::Null), (Some(turn("run7-2")), json!("run7-2"))] {
+        assert_eq!(
+            ledger_line(Said::Ended {
+                turn: turn("run7-1"),
+                superseded_by,
+                asked: 3,
+                played: 2,
+            }),
+            json!({
+                "event": "turn_ended",
+                "turn": "run7-1",
+                "superseded_by": name,
+                "asked": 3,
+                "played": 2,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_dropped_reply_states_its_route_the_reply_and_why() {
+    use turn_ledger::DropReason;
+    let (reply, fields) = reply();
+    for (reason, why) in [
+        (DropReason::NoTurn, json!({"reason": "no_turn"})),
+        (DropReason::Route, json!({"reason": "route"})),
+        (
+            DropReason::Names {
+                named: turn("t-7"),
+                open: turn("run7-1"),
+            },
+            json!({"reason": "names", "named": "t-7", "open": "run7-1"}),
+        ),
+    ] {
+        assert_eq!(
+            ledger_line(turn_ledger::Said::Dropped {
+                route: "den".to_owned(),
+                reply: reply.clone(),
+                reason,
+            }),
+            with(
+                with(
+                    json!({"event": "turn_reply_dropped", "route": "den"}),
+                    fields.clone()
+                ),
+                why
+            )
+        );
+    }
+}

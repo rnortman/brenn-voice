@@ -379,11 +379,11 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
 }
 
 /// The length of a `record_id`, in lowercase hex digits.
-pub(crate) const RECORD_ID_DIGITS: usize = 32;
+pub const RECORD_ID_DIGITS: usize = 32;
 
 /// Whether `s` is a `record_id` the header states: exactly
 /// [`RECORD_ID_DIGITS`] lowercase hex digits.
-pub(crate) fn is_record_id(s: &str) -> bool {
+pub fn is_record_id(s: &str) -> bool {
     is_lower_hex(s, RECORD_ID_DIGITS)
 }
 

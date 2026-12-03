@@ -498,6 +498,9 @@ impl Link {
     /// did not make whose purpose names what the table holds. The link keeps
     /// no table of what is in flight, so it takes each outcome as the answer
     /// to the one ask it made with that purpose.
+    ///
+    /// TODO(brain-link-takes-an-outcome-it-did-not-ask-for): such an outcome
+    /// is said as any other, and nothing downstream refuses it.
     pub fn published(
         &mut self,
         purpose: Purpose,

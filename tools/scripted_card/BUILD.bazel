@@ -1,0 +1,58 @@
+"""Doubles for tests of code that owns a card: a capture stream that follows
+a script, a playback device that follows a script and records what it was
+given, recordings in memory or in a directory that counts what is written,
+the recording's header a scripted card states, a relay consumer that
+counts what it is handed and can hold items at a gate, nothing beside
+the capture or behind it, a series in a temporary directory that a capture
+is recorded into paced on its writes, and a recording read back and held
+to what the recorder writes.
+
+Test-only: the tests of //process/flex_card and of every process built on
+it take these in place of doubles of their own, and so do the tests of
+every package that plays through the output seam outside
+//sansio/audio_output and //sansio/reply_playback. It links //io/alsa_pcm,
+so a test built on it runs on the pinned ALSA library.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+
+rust_library(
+    name = "scripted_card",
+    testonly = True,
+    srcs = [
+        "src/bench.rs",
+        "src/dest.rs",
+        "src/header.rs",
+        "src/lib.rs",
+        "src/nothing.rs",
+        "src/pace.rs",
+        "src/read_back.rs",
+        "src/stream.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/block_relay",
+        "//io/capture_lines",
+        "//io/capture_recorder",
+        "//io/event_lines",
+        "//io/frame_log_file",
+        "//io/xvf3800_usb",
+        "//io/xvf_device_state",
+        "//process/flex_card",
+        "//sansio/audio_input",
+        "//sansio/audio_output",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "//tools/recorded_series",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":scripted_card"],
+)

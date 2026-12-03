@@ -275,13 +275,24 @@ pub enum Eviction {
     Died,
 }
 
-/// The play running when the stream died: its number and the frames the
-/// device had taken of it, a count over every epoch it ran in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct During {
+/// The play running when the stream died: its number, its owner and the
+/// frames the device had taken of it, a count over every epoch it ran in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct During<'a, O> {
     pub play: u64,
+    pub owner: &'a O,
     pub frames_taken: u64,
 }
+
+// Implemented by hand because derive would require `O: Copy`; only a borrow
+// of the owner is held.
+impl<O> Clone for During<'_, O> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O> Copy for During<'_, O> {}
 
 /// What the queue did, handed to its caller's function as it happens.
 ///
@@ -333,7 +344,7 @@ pub enum Event<'a, O> {
     /// gets no other ending.
     Died {
         reason: &'a str,
-        during: Option<During>,
+        during: Option<During<'a, O>>,
     },
 }
 
@@ -369,9 +380,10 @@ impl<O> Running<O> {
         self.frames.frames_taken() as u64
     }
 
-    fn during(&self) -> During {
+    fn during(&self) -> During<'_, O> {
         During {
             play: self.play,
+            owner: &self.owner,
             frames_taken: self.taken(),
         }
     }
@@ -628,8 +640,11 @@ impl<O: PartialEq> ReplyPlayback<O> {
     /// waiting play evicted. Nothing is played or accepted afterwards.
     fn die(&mut self, reason: &str, said: &mut impl FnMut(Event<'_, O>)) {
         self.dead = true;
-        let during = self.running.take().map(|running| running.during());
-        said(Event::Died { reason, during });
+        let running = self.running.take();
+        said(Event::Died {
+            reason,
+            during: running.as_ref().map(Running::during),
+        });
         self.evict_all(Eviction::Died, said);
     }
 

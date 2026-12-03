@@ -342,6 +342,7 @@ fn a_series_rolls_within_its_budget_and_reads_back_file_by_file() {
     )
     .unwrap();
     assert_eq!(series.first_file(), name(7, 0));
+    assert_eq!(series.run(), 7);
     assert_eq!((series.found_files(), series.found_bytes()), (2, 600_000));
     assert!(pruned.is_empty());
     let mut sw = series.start(clock.pair()).unwrap();

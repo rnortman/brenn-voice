@@ -135,9 +135,9 @@ impl std::error::Error for WakeError {}
 /// claiming. Built
 /// before anything is opened; [`Built::start`] makes the consumer.
 ///
-/// The beams' stream is `front.beams_stream_key` with one
+/// The beams' stream is `front.pipeline.beams_stream_key` with one
 /// [`Direction::FixedBeam`] per beam angle in order; the microphones' stream
-/// is `captured` with `front.array_mics` channels, the pipeline's captured
+/// is `captured` with `front.pipeline.array_mics` channels, the pipeline's captured
 /// microphones. Both are put on `clock`: the canceller and the beams keep the
 /// capture's clock, epoch and indices, as the pipeline's configuration
 /// states, and this is the one place the wiring relies on it. `captured` and
@@ -182,10 +182,10 @@ pub fn build(
     if transcribing.is_some() && listening.is_none() {
         return Err("the transcribing flags are given without the listening flags".to_owned());
     }
-    if wake.mic >= front.array_mics {
+    if wake.mic >= front.pipeline.array_mics {
         return Err(format!(
             "--wake-mic {} is not below --array-mics {}",
-            wake.mic, front.array_mics
+            wake.mic, front.pipeline.array_mics
         ));
     }
     let rate_hz = clock.nominal_hz.get();
@@ -217,7 +217,7 @@ pub fn build(
         .transpose()?;
     let front_built = aec_beams_front_end::build(front, captured, clock, spec)?;
     let lags = front_built.lags();
-    let retain_frames = front.retain_frames as u64;
+    let retain_frames = front.pipeline.retain_frames as u64;
     let reach = reach(deciding.as_ref(), listen.as_ref());
     if retain_frames <= lags.saturating_add(reach) {
         return Err(match &listen {
@@ -236,12 +236,12 @@ pub fn build(
         });
     }
 
-    let angles_rad = front.beam_angles_rad();
+    let angles_rad = front.pipeline.beam_angles_rad();
     let directions: Vec<Direction> = angles_rad
         .iter()
         .map(|&angle| Direction::FixedBeam { angle })
         .collect();
-    let beams = StreamKey(front.beams_stream_key);
+    let beams = StreamKey(front.pipeline.beams_stream_key);
     let config = Config {
         words: &[Word {
             name: &wake.word,
@@ -253,7 +253,7 @@ pub fn build(
         beam_directions: &directions,
         mics: captured,
         mics_clock: clock,
-        mics_channels: front.array_mics,
+        mics_channels: front.pipeline.array_mics,
         mic: wake.mic,
     };
     let scoring = Scoring::new(config, models).map_err(|e| format!("the wake scoring: {e}"))?;
@@ -286,7 +286,7 @@ pub fn build(
         beams,
         mics: captured,
         clock,
-        retain_frames: front.retain_frames,
+        retain_frames: front.pipeline.retain_frames,
         longest_block: retain_frames - lags - reach,
         lags,
         reach,
@@ -795,7 +795,7 @@ impl<F: Write + Send + 'static> Consumer for WakeFrontEnd<F> {
     /// The scoring has nothing to finish: a trailing partial chunk is not
     /// scored. An utterance said and not settled is not settled here, and a
     /// window still open is not closed.
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<(), WakeError> {
         let listening = self
             .deciding
             .as_mut()
@@ -808,6 +808,7 @@ impl<F: Write + Send + 'static> Consumer for WakeFrontEnd<F> {
                 );
             }
         });
+        Ok(())
     }
 }
 
@@ -822,10 +823,6 @@ impl<F: Write + Send + 'static> Replayed for WakeFrontEnd<F> {
 
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
-    }
-
-    fn finish_refused(&self) -> Option<String> {
-        None
     }
 
     fn refuser(&self) -> &'static str {

@@ -178,3 +178,22 @@ fn owned(input: Input<'_>) -> turn_lines::Input {
         Input::Time => turn_lines::Input::Time,
     }
 }
+
+/// `input`, borrowed: the [`Input`] it is the owned form of.
+pub(crate) fn borrowed(input: &turn_lines::Input) -> Input<'_> {
+    match input {
+        turn_lines::Input::Transcript { utterance, heard } => Input::Transcript {
+            utterance,
+            heard: heard.as_ref(),
+        },
+        turn_lines::Input::BusEvent(event) => Input::BusEvent(event),
+        turn_lines::Input::BusEnded(end) => Input::BusEnded(end),
+        turn_lines::Input::Subscribed { channel, answer } => Input::Subscribed { channel, answer },
+        turn_lines::Input::Published { purpose, outcome } => Input::Published { purpose, outcome },
+        turn_lines::Input::Voice { turn, voice } => Input::Voice {
+            turn,
+            voice: *voice,
+        },
+        turn_lines::Input::Time => Input::Time,
+    }
+}

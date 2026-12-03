@@ -20,7 +20,7 @@ use recorded_series::{
 use serde_json::Value;
 use wire_frames::wide::LossCause;
 
-use crate::flags::FrontArgs;
+use crate::flags::{FrontArgs, LinesArgs, PipelineArgs};
 use crate::front::{Announcement, Follow, FrontEnd, build};
 use crate::replay::{
     EndKind, Ended, REPRODUCIBLE_EVENTS, ReplayEnd, Replayed as ReplayedConsumer, replay,
@@ -29,18 +29,22 @@ use crate::replay::{
 
 fn args() -> FrontArgs {
     FrontArgs {
-        cancelled_stream_key: 8,
-        beams_stream_key: 9,
-        canceller_partitions: 1,
-        canceller_drift: 0.99,
-        array_mics: 2,
-        array_spacing_frames: 1.0,
-        beam_angles_deg: vec![90.0],
-        retain_frames: 1000,
-        reference_block_frames: 256,
-        reference_floor: 0.0,
-        lines: Detail::Messages,
-        lines_out: "replay.jsonl".to_owned(),
+        pipeline: PipelineArgs {
+            cancelled_stream_key: 8,
+            beams_stream_key: 9,
+            canceller_partitions: 1,
+            canceller_drift: 0.99,
+            array_mics: 2,
+            array_spacing_frames: 1.0,
+            beam_angles_deg: vec![90.0],
+            retain_frames: 1000,
+            reference_block_frames: 256,
+            reference_floor: 0.0,
+        },
+        lines: LinesArgs {
+            lines: Detail::Messages,
+            lines_out: "replay.jsonl".to_owned(),
+        },
     }
 }
 
@@ -328,8 +332,8 @@ impl Consumer for Following {
         self.front.spent(frames, spent_us);
     }
 
-    fn finish(&mut self) {
-        self.front.finish();
+    fn finish(&mut self) -> Result<(), PipelineError> {
+        self.front.finish()
     }
 }
 
@@ -340,10 +344,6 @@ impl ReplayedConsumer for Following {
 
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
-    }
-
-    fn finish_refused(&self) -> Option<String> {
-        None
     }
 
     fn refuser(&self) -> &'static str {
@@ -553,7 +553,7 @@ fn a_front_end_the_pipeline_refuses_over_the_recorded_stream_is_a_usage_text() {
     c.blocks(1);
     let files = c.end();
     let mut same_key = args();
-    same_key.cancelled_stream_key = STREAM_KEY;
+    same_key.pipeline.cancelled_stream_key = STREAM_KEY;
     let r = run_with(&files, &same_key);
     match &r.end {
         ReplayEnd::Unbuildable(text) => assert!(text.starts_with("the front end: "), "{text}"),
@@ -791,18 +791,19 @@ struct RefusesAtFinish {
 }
 
 impl Consumer for RefusesAtFinish {
-    type Error = PipelineError;
+    type Error = String;
 
-    fn handed(&mut self, handed: Handed<'_>) -> Result<(), PipelineError> {
-        self.front.handed(handed)
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
+        self.front.handed(handed).map_err(|e| e.to_string())
     }
 
     fn spent(&mut self, frames: u64, spent_us: u64) {
         self.front.spent(frames, spent_us);
     }
 
-    fn finish(&mut self) {
-        self.front.finish();
+    fn finish(&mut self) -> Result<(), String> {
+        self.front.finish().map_err(|e| e.to_string())?;
+        Err("an input past the recording's end".to_owned())
     }
 }
 
@@ -813,10 +814,6 @@ impl ReplayedConsumer for RefusesAtFinish {
 
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
-    }
-
-    fn finish_refused(&self) -> Option<String> {
-        Some("an input past the recording's end".to_owned())
     }
 
     fn refuser(&self) -> &'static str {

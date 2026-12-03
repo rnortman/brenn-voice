@@ -1,0 +1,41 @@
+"""Flag words: a process's command line scanned for the flags it knows, each
+taking one value, into one slot per flag, and the values read as text,
+decimals and finite numbers, with the refusals every process states in the
+same words.
+
+A sans-I/O library: it reads the words it is handed and nothing else. It is
+on no clock.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "flag_words",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "flag_words_test",
+    size = "small",
+    crate = ":flag_words",
+)
+
+rust_test(
+    name = "not_utf8_test",
+    size = "small",
+    srcs = ["tests/not_utf8.rs"],
+    edition = "2024",
+    deps = [":flag_words"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":flag_words",
+        ":flag_words_test",
+        ":not_utf8_test",
+    ],
+)

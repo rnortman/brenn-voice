@@ -18,7 +18,8 @@
 
 use std::ffi::OsString;
 
-use aec_beams_front_end::{COUNT, IDENTITY, parse_decimal};
+use aec_beams_front_end::holds_user_information;
+use flag_words::{COUNT, IDENTITY, all_or_none, parse_decimal, texts};
 use utterance_capture::Figures;
 
 /// The wake flags, in the order [`USAGE_FLAGS`] states them and [`parse`]
@@ -297,7 +298,8 @@ pub const TRANSCRIBE_USAGE_NOTES: &str = "The transcribing flags send each \
     settled utterance's beam, converted at --listen-gain-db, to a \
     speech-to-text service and pass its transcript or failure through the \
     transcript gate; they need the listening flags. --transcribe-url is the \
-    service's base URL, http only. --transcribe-model is the model as the \
+    service's base URL, http only, with no user information. \
+    --transcribe-model is the model as the \
     service names it. Neither has a default. An utterance is read back from \
     the beams' ring when it is settled, about 21000 frames after its speech \
     ended, so a run that transcribes needs a --retain-frames of the longest \
@@ -333,11 +335,15 @@ pub fn parse_transcribing_group(
 }
 
 /// The transcribing's two values, in [`TRANSCRIBE_FLAGS`]' order, read.
-/// `Err` names a value that is not UTF-8.
+/// `Err` names a value that is not UTF-8, or says the URL's authority holds
+/// user information.
 pub fn parse_transcribing(
     values: [OsString; TRANSCRIBE_FLAGS.len()],
 ) -> Result<TranscribeArgs, String> {
     let [url, model] = texts(TRANSCRIBE_FLAGS, values)?;
+    if holds_user_information(&url) {
+        return Err("--transcribe-url holds user information, which is not taken".to_owned());
+    }
     Ok(TranscribeArgs { url, model })
 }
 
@@ -408,38 +414,16 @@ fn group<const N: usize>(
     prerequisite_given: bool,
     prerequisite: &str,
 ) -> Result<Option<[OsString; N]>, String> {
-    let Some(given) = values.iter().position(Option::is_some) else {
+    let Some(values) = all_or_none(values, &flags)? else {
         return Ok(None);
     };
-    if let Some(missing) = values.iter().position(Option::is_none) {
-        return Err(format!(
-            "{} is required with {}",
-            flags[missing], flags[given]
-        ));
-    }
     if !prerequisite_given {
         return Err(format!(
             "{} is given without the {prerequisite} flags",
-            flags[given]
+            flags[0]
         ));
     }
-    Ok(Some(
-        values.map(|v| v.expect("every flag of the group is given")),
-    ))
-}
-
-/// `values` as text, in `flags`' order. `Err` names the first value that is
-/// not UTF-8 by its flag.
-fn texts<const N: usize>(flags: [&str; N], values: [OsString; N]) -> Result<[String; N], String> {
-    let mut texts = Vec::with_capacity(N);
-    for (value, flag) in values.into_iter().zip(flags) {
-        texts.push(
-            value
-                .into_string()
-                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
-        );
-    }
-    Ok(texts.try_into().expect("one text per flag"))
+    Ok(Some(values))
 }
 
 /// `text`, `flag`'s value, as a decimal count above zero.
@@ -921,5 +905,22 @@ mod tests {
             parse(v).unwrap_err(),
             "--wake-word \"hey\\xFF\" is not UTF-8"
         );
+    }
+
+    #[test]
+    fn a_transcribe_url_whose_authority_holds_user_information_is_refused() {
+        for url in [
+            "http://owner:secret@127.0.0.1:9",
+            "http://owner@127.0.0.1:9/v1",
+        ] {
+            assert_eq!(
+                parse_transcribing([url, "whisper-1"].map(OsString::from)).unwrap_err(),
+                "--transcribe-url holds user information, which is not taken"
+            );
+        }
+        let at_in_path =
+            parse_transcribing(["http://127.0.0.1:9/a@b", "whisper-1"].map(OsString::from))
+                .unwrap();
+        assert_eq!(at_in_path.url, "http://127.0.0.1:9/a@b");
     }
 }

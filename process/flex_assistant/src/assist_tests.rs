@@ -1,0 +1,742 @@
+//! The process's wiring without a card: [`assist`] called with a scripted
+//! stream's facts, and `flex_card`'s loop run over that stream behind it,
+//! with the recording in a real directory, the replies played into a
+//! [`FakeOut`], a bus server and the two services bound on the loopback
+//! address. The stream is the committed wake phrase and command across two
+//! microphones and then silence; the test answers the utterance's publish
+//! with a reply on the replies channel, and stops the run once the turn has
+//! ended. The record the run wrote is then replayed with the recording.
+//!
+//! The capture never waits for the pipeline, and a script runs faster than
+//! real time, so the script paces itself: each turn of it waits until the
+//! pipeline has been handed every block before it, so the relay takes every
+//! block, and the recorder's writer is paced likewise
+//! ([`Scripted::pace_writer`](scripted_card::Scripted::pace_writer)). In the
+//! silence after the command each turn waits a millisecond, so the services
+//! and the bus answer within a bounded count of blocks.
+//!
+//! **Clocks.** Every frame index is of the scripted capture's clock, stream
+//! `scripted_card::STREAM_KEY` and clock `scripted_card::CLOCK_ID` at
+//! 16 kHz, in the epoch
+//! [`EPOCH_ID`], from frame 0, one block of [`PERIOD`] frames at each turn.
+//! The pipeline's `now` and the lines' readings are this host's, as the
+//! process reads them; the test compares none of them, and the replay hands
+//! the recorded ones.
+
+use std::cell::RefCell;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use aec_beams_front_end::replay::{EndKind, ReplayEnd};
+use alsa_pcm::{Opened, StreamGranted};
+use audio_input::{ChannelLevel, ChannelRole, SampleFormat};
+use audio_output::{Drained, PlaybackFault};
+use bus::Body;
+use loopback_bus::{Delivery, Script, Server as BusServer};
+use loopback_http::{Behavior, Server as HttpServer};
+use recorded_series::{Shared, of, parsed, without_ts};
+use scripted_card::{
+    EPOCH_ID, FakeOut, Pace, Paced, RECORD_ID, Turn, act, counted_dir_record, scripted_at,
+    stop_flag,
+};
+use serde_json::Value;
+
+use super::*;
+use crate::cli::tests::{whole, with};
+
+/// The capture's rate, and one period at it, in frames.
+const RATE: u32 = 16_000;
+const PERIOD: u32 = 320;
+
+/// The scripted stream's channels, as `--roles` names them.
+static ROLES: [ChannelRole; 3] = [
+    ChannelRole::PlaybackReference,
+    ChannelRole::Microphone { index: 0 },
+    ChannelRole::Microphone { index: 1 },
+];
+
+/// Silence before the phrase, between the phrase and the command, and after
+/// the command, in frames.
+const BEFORE: usize = 40_000;
+const PAUSE: usize = 8_000;
+const AFTER: usize = 16_000;
+/// The plane wave from 60 degrees reaches microphone 1 first and microphone
+/// 0 this many frames later: the spacing times cos 60 degrees.
+const ACROSS: usize = 2;
+
+/// The most periods of silence after the command a run is given before it
+/// is stopped as having failed, and the most time.
+const MOST_SILENCE: usize = 15_000;
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// What the transcriber hears.
+const TRANSCRIPT: &str = r#"{"text":"what time is it"}"#;
+
+/// The reply the test publishes, and the synthesiser's speech for it: one
+/// channel at the capture's rate, every sample the same.
+const REPLY: &str = "It is noon.";
+const REPLY_FRAMES: usize = 1_600;
+const REPLY_SAMPLE: i16 = 10_000;
+/// `--reply-gain-db`, and what [`REPLY_SAMPLE`] comes to under it, with the
+/// rounding the gain may do.
+const REPLY_GAIN_DB: &str = "-6";
+const REPLY_PLAYED: std::ops::RangeInclusive<i16> = 5_000..=5_025;
+
+/// How a run ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    /// The test raises the stop once the turn has ended.
+    Stop,
+    /// The bus server refuses the credential once the turn has ended, and
+    /// drops the attachment.
+    BusRejects,
+    /// The turn record's writer fails every write once it has written this
+    /// many lines.
+    RecordFailsAfter(usize),
+}
+
+/// The turn record's limits in a run, and where the test reads it back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Record {
+    /// The command line's limits, which the run stays under; read back from
+    /// the directory.
+    Kept,
+    /// One byte a file and a budget of two: each line is a file of its own,
+    /// and each roll deletes the file before. Read back from the copy the
+    /// writer kept.
+    Rolled,
+}
+
+/// A one-channel 16-bit WAV of `frames` frames of `sample` at [`RATE`].
+fn wav(sample: i16, frames: usize) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut bytes = io::Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut bytes, spec).unwrap();
+    for _ in 0..frames {
+        w.write_sample(sample).unwrap();
+    }
+    w.finalize().unwrap();
+    bytes.into_inner()
+}
+
+/// The phrase, then the command [`PAUSE`] frames after it, from 60 degrees,
+/// with [`BEFORE`] and [`AFTER`] around them, in whole periods: interleaved
+/// frames of [`ROLES`], the reference silent.
+fn phrase_and_command() -> Vec<i16> {
+    let phrase = oww_test_data::phrase_s16();
+    let command = oww_test_data::command_s16();
+    let at = BEFORE + phrase.len() + PAUSE;
+    let frames = (at + command.len() + ACROSS + AFTER).div_ceil(PERIOD as usize) * PERIOD as usize;
+    oww_test_data::across_two_mics(&[(BEFORE, phrase), (at, command)], ACROSS, frames)
+}
+
+/// The turn record's writer: every line to the series and to a copy the
+/// test reads while the run goes on, failing every write once it has
+/// written `lines_left` lines, where that is given.
+struct Tee {
+    series: LineSeries,
+    copy: Shared,
+    lines_left: Option<usize>,
+}
+
+impl Write for Tee {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.lines_left == Some(0) {
+            return Err(io::Error::other("the disk is full"));
+        }
+        self.series.write_all(buf)?;
+        self.copy.write_all(buf)?;
+        if let Some(left) = self.lines_left.as_mut() {
+            let lines = buf.iter().filter(|&&b| b == b'\n').count();
+            *left = left.saturating_sub(lines);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.series.flush()
+    }
+}
+
+/// A [`FakeOut`] the test keeps a handle to, to read what it took after the
+/// run.
+#[derive(Clone, Default)]
+struct SharedOut(Arc<Mutex<FakeOut>>);
+
+impl FramesOut for SharedOut {
+    fn write_frames(&mut self, samples: &[i16]) -> Result<usize, PlaybackFault> {
+        self.0.lock().unwrap().write_frames(samples)
+    }
+
+    fn drain(&mut self) -> Result<Drained, PlaybackFault> {
+        self.0.lock().unwrap().drain()
+    }
+
+    fn stop(&mut self) -> Result<(), PlaybackFault> {
+        self.0.lock().unwrap().stop()
+    }
+}
+
+/// What the card's playback device states it opened: [`RATE`], two
+/// channels.
+fn playback_opened() -> Opened {
+    Opened {
+        card: None,
+        device: "scripted-out".to_owned(),
+        granted: StreamGranted {
+            rate_hz: RATE,
+            channels: PLAYBACK_CHANNELS,
+            format: SampleFormat::S16Le,
+            period_frames: PERIOD,
+            buffer_frames: PERIOD * 4,
+        },
+    }
+}
+
+/// What a run left: its exit status, its lines, the turn record read back
+/// from the directory, what the playback device took, and what a replay
+/// needs.
+struct Ran {
+    status: u8,
+    out: Vec<Value>,
+    record: Vec<Value>,
+    played: Vec<i16>,
+    args: Args,
+    dir: tempfile::TempDir,
+    run: u32,
+}
+
+/// The whole command line of a run recording into `dir`, attaching to
+/// `bus_url` with the token at `token`, with the services at
+/// `transcribe_url` and `speech_url`: the card is the scripted stream's,
+/// the front end two microphones four frames apart with beams at 60 and
+/// 120 degrees, the wake word scored on microphone 0, the listening at no
+/// gain, the record under `decisions`, and the retention `retain`.
+fn line(
+    dir: &Path,
+    bus_url: &str,
+    token: &Path,
+    transcribe_url: &str,
+    speech_url: &str,
+    retain: &str,
+) -> Vec<OsString> {
+    let mut line = whole(dir.to_str().unwrap(), bus_url, token.to_str().unwrap());
+    for (flag, value) in [
+        ("--roles", "reference,mic0,mic1"),
+        ("--array-mics", "2"),
+        ("--array-spacing-frames", "4"),
+        ("--beam-angles-deg", "60,120"),
+        ("--retain-frames", retain),
+        ("--wake-saying-frames", "6400"),
+        ("--listen-gain-db", "0"),
+        ("--listen-wake-tail-frames", "8000"),
+        ("--listen-command-wait-frames", "128000"),
+        ("--transcribe-url", transcribe_url),
+        ("--speech-url", speech_url),
+        ("--reply-gain-db", REPLY_GAIN_DB),
+        ("--bus-first-attach-ms", "5000"),
+        ("--turn-record-detail", "decisions"),
+    ] {
+        line = with(&line, flag, value);
+    }
+    line
+}
+
+/// The least retention the pipeline `line` configures takes, as the
+/// pipeline names it.
+fn least_retain(line: &[OsString]) -> String {
+    let args = cli::parse(line).unwrap();
+    let card = &args.card;
+    let pipeline = turn_front_end::build(
+        &args.settings,
+        card.stream_key(),
+        card.clock(),
+        card.spec(),
+        models(&GRAPHS).unwrap(),
+        &run(card, CHECK_TAG),
+    )
+    .unwrap();
+    pipeline.least_retain_frames().to_string()
+}
+
+/// The first line of `record` of `event`, if any.
+fn first<'a>(record: &'a [Value], event: &str) -> Option<&'a Value> {
+    record.iter().find(|l| l["event"] == event)
+}
+
+/// What the test does at each turn of the silence after the command: once
+/// the utterance is sent, publish the reply to its turn; once the turn has
+/// ended, end the run as `ending` says; past [`DEADLINE`], stop the run.
+struct Watch {
+    bus: Arc<BusServer>,
+    record: Shared,
+    stop: &'static AtomicBool,
+    ending: Ending,
+    deadline: Instant,
+    replied: bool,
+    ended: bool,
+}
+
+impl Watch {
+    fn turn(&mut self) {
+        if Instant::now() > self.deadline {
+            self.stop.store(true, Ordering::Release);
+            return;
+        }
+        if self.ended {
+            return;
+        }
+        let record = self.record.lines();
+        if !self.replied && first(&record, "brenn_utterance_sent").is_some() {
+            let started = first(&record, "turn_started").expect("a turn sent its utterance");
+            let turn = started["turn"].as_str().unwrap();
+            self.bus.deliver(&Delivery {
+                channel: "ephemeral:pod.replies".to_owned(),
+                body: Body::Text(format!("<reply to=\"{turn}\"/>{REPLY}")),
+                label: "reply".to_owned(),
+                seq: 1,
+                dropped: 0,
+            });
+            self.replied = true;
+        }
+        if first(&record, "turn_ended").is_some() {
+            self.ended = true;
+            match self.ending {
+                Ending::Stop => self.stop.store(true, Ordering::Release),
+                Ending::BusRejects => {
+                    self.bus.reject_from_now(401);
+                    self.bus.drop_connections();
+                }
+                Ending::RecordFailsAfter(_) => {}
+            }
+        }
+    }
+}
+
+/// One run of the process's wiring over the scripted stream, ending as
+/// `ending` says, its turn record under `limits`.
+fn whole_run(ending: Ending, limits: Record) -> Ran {
+    let dir = tempfile::tempdir().unwrap();
+    let (_token_dir, token) = token_file();
+    let bus = Arc::new(BusServer::start(Script::default()));
+    let transcriber = HttpServer::start(Behavior::Ok(TRANSCRIPT));
+    let synthesiser = HttpServer::start(Behavior::Sized(
+        "audio/wav",
+        wav(REPLY_SAMPLE, REPLY_FRAMES),
+    ));
+    let line_at = |retain: &str| {
+        let line = line(
+            dir.path(),
+            bus.url(),
+            &token,
+            transcriber.url(),
+            synthesiser.url(),
+            retain,
+        );
+        match limits {
+            Record::Kept => line,
+            Record::Rolled => with(
+                &with(&line, "--turn-record-file-bytes", "1"),
+                "--turn-record-budget-bytes",
+                "2",
+            ),
+        }
+    };
+    let args = cli::parse(&line_at(&least_retain(&line_at("1200000")))).unwrap();
+
+    let clients = Clients::new(&args).unwrap();
+    let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
+
+    let stop = stop_flag();
+    let pace = Pace::open();
+    let wave = phrase_and_command();
+    let periods = wave.len() / ROLES.len() / PERIOD as usize;
+    let copy = Shared::default();
+    let written = copy.clone();
+    let watch = Rc::new(RefCell::new(Watch {
+        bus: Arc::clone(&bus),
+        record: copy.clone(),
+        stop,
+        ending,
+        deadline: Instant::now() + DEADLINE,
+        replied: false,
+        ended: false,
+    }));
+    let mut script: Vec<Turn> = Vec::new();
+    for block in 0..periods + MOST_SILENCE {
+        script.push(pace.handed(block as u64));
+        if block >= periods {
+            let watch = Rc::clone(&watch);
+            script.push(act(move || {
+                watch.borrow_mut().turn();
+                std::thread::sleep(Duration::from_millis(1));
+            }));
+        }
+        script.push(Turn::Period {
+            frames: PERIOD as usize,
+            backlog: 0,
+        });
+    }
+    let mut stream = scripted_at(stop, &ROLES, RATE, PERIOD, &wave, script);
+    stream.pace_writer(&pace);
+    let recording = stream.recording();
+    let timebase = recording.timebase.clone();
+    let (record, _first) = counted_dir_record(dir.path(), recording, &pace);
+    let run_number = record.series.run();
+
+    let (deleting, pruned) = mpsc::channel();
+    let series = open_record(dir.path(), run_number, RECORD_ID, &args.settings, deleting).unwrap();
+    let writer = Tee {
+        series,
+        copy,
+        lines_left: match ending {
+            Ending::RecordFailsAfter(lines) => Some(lines),
+            Ending::Stop | Ending::BusRejects => None,
+        },
+    };
+    let out = SharedOut::default();
+    let facts = Facts {
+        epoch: EpochId(EPOCH_ID),
+        timebase: &timebase,
+        record_id: RECORD_ID,
+    };
+    let Running { beside, front } = assist(
+        &args,
+        &facts,
+        models(&GRAPHS).unwrap(),
+        clients,
+        Arc::clone(&attachment),
+        out.clone(),
+        Device::from(&playback_opened()),
+        writer,
+        &pruned,
+    )
+    .unwrap();
+    let mut beside = beside.expect("the wiring runs beside the capture");
+    let front = front.expect("the wiring runs behind the capture");
+    let front = Front {
+        consumer: Paced {
+            inner: front.consumer,
+            pace: pace.clone(),
+        },
+        queue_blocks: front.queue_blocks,
+        announcement: front.announcement,
+        on_end: front.on_end,
+    };
+
+    let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
+    let mut levels = [ChannelLevel::default(); ROLES.len()];
+    let status = served(&mut lines, &pruned, &attachment, |lines| {
+        let status = flex_card::run(
+            &mut stream,
+            &mut levels,
+            stop,
+            lines,
+            record,
+            Some(&mut beside),
+            Some(front),
+        );
+        drop(beside);
+        status
+    });
+
+    let record = match limits {
+        Record::Kept => {
+            let selected =
+                line_series::select(dir.path(), RECORD_KIND, run_number, RECORD_ID).unwrap();
+            line_series::lines(&selected)
+                .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+                .collect()
+        }
+        Record::Rolled => written.lines(),
+    };
+    let played = out.0.lock().unwrap().written.clone();
+    Ran {
+        status,
+        out: parsed(&lines.into_inner()),
+        record,
+        played,
+        args,
+        dir,
+        run: run_number,
+    }
+}
+
+/// A line wanted in a record: its name, for a failure, and what it is.
+type Wanted<'a> = (&'a str, &'a dyn Fn(&Value) -> bool);
+
+/// Panics unless `record` holds a line matching each of `wanted` in turn,
+/// each after the last, naming the first not found.
+fn in_order(record: &[Value], wanted: &[Wanted<'_>]) {
+    let mut from = 0;
+    for (name, is) in wanted {
+        match record[from..].iter().position(is) {
+            Some(at) => from += at + 1,
+            None => panic!("no {name} after line {from} in {record:#?}"),
+        }
+    }
+}
+
+fn event(name: &'static str) -> impl Fn(&Value) -> bool {
+    move |l: &Value| l["event"] == name
+}
+
+fn input(kind: &'static str) -> impl Fn(&Value) -> bool {
+    move |l: &Value| l["event"] == turn_lines::INPUT_EVENT && l["input"]["kind"] == kind
+}
+
+fn voice(voice: &'static str) -> impl Fn(&Value) -> bool {
+    move |l: &Value| {
+        l["event"] == turn_lines::INPUT_EVENT
+            && l["input"]["kind"] == "voice"
+            && l["input"]["voice"] == voice
+    }
+}
+
+/// `ran`'s recording replayed with its turn record through a pipeline built
+/// from the same arguments under the record's tag: the replay reached the
+/// recording's end, whole, and its record is the run's line for line
+/// without `ts_ms`.
+fn assert_replays(ran: &Ran) {
+    let recording = frame_log_file::select(&[ran.dir.path().to_path_buf()], Some(ran.run)).unwrap();
+    let walk = frame_log_file::walk_recording(&recording).unwrap();
+    let selected = line_series::select(ran.dir.path(), RECORD_KIND, ran.run, RECORD_ID).unwrap();
+    let replayed = Shared::default();
+    let given = replayed.clone();
+    let args = &ran.args;
+    let end = turn_front_end::replay(
+        walk,
+        line_series::lines(&selected),
+        &mut Lines::new(PROGRAM, Vec::new()),
+        |recorded, header| {
+            let card = &args.card;
+            let pipeline = turn_front_end::build(
+                &args.settings,
+                card.stream_key(),
+                card.clock(),
+                recorded.spec,
+                models(&GRAPHS)?,
+                &run(card, &header.turn_tag),
+            )?;
+            Ok((
+                pipeline,
+                Lines::new(PROGRAM, given),
+                args.settings.record.detail,
+            ))
+        },
+    );
+    match end {
+        ReplayEnd::Ended(ended) => {
+            assert_eq!(ended.end, EndKind::RecordingEnd, "{ended:?}");
+            assert!(ended.whole(), "{ended:?}");
+        }
+        other => panic!("the replay did not run: {other:?}"),
+    }
+    let bare = |lines: &[Value]| lines.iter().map(without_ts).collect::<Vec<_>>();
+    assert_eq!(bare(&replayed.lines()), bare(&ran.record));
+}
+
+#[test]
+fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
+    let ran = whole_run(Ending::Stop, Record::Kept);
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+
+    let record = &ran.record;
+    in_order(
+        record,
+        &[
+            ("the header", &event("turn_record_started")),
+            ("a grant", &event("wake_grant")),
+            ("a settled utterance", &event("utterance_settled")),
+            ("the transcriber asked", &event("transcribe_asked")),
+            ("the transcript", &input("transcript")),
+            ("a dispatch", &event("turn_dispatch")),
+            ("the publish asked", &event("publish_asked")),
+            ("the utterance sent", &event("brenn_utterance_sent")),
+            ("the reply", &event("brenn_reply")),
+            ("the say", &event("turn_say")),
+            ("the play started", &voice("started")),
+            ("the play played", &voice("played")),
+            ("the turn's end", &event("turn_ended")),
+        ],
+    );
+    let ended = first(record, "turn_ended").unwrap();
+    assert_eq!(ended["asked"], 1, "{ended}");
+    assert_eq!(ended["played"], 1, "{ended}");
+    let say = first(record, "turn_say").unwrap();
+    assert!(say.to_string().contains(REPLY), "{say}");
+
+    // The reply's frames, on both channels, at the gain given.
+    assert_eq!(ran.played.len(), REPLY_FRAMES * 2);
+    assert!(
+        ran.played.iter().all(|s| REPLY_PLAYED.contains(s)),
+        "{:?}",
+        &ran.played[..8]
+    );
+
+    for event in [
+        "turn_pipeline_started",
+        "speech_synthesised",
+        "playback_started",
+        "playback_ended",
+    ] {
+        assert_eq!(of(&ran.out, event).len(), 1, "{event}: {:#?}", ran.out);
+    }
+    let started = of(&ran.out, "turn_pipeline_started")[0];
+    assert_eq!(started["turn_tag"], &RECORD_ID[..TAG_CHARS], "{started}");
+    assert_eq!(started["front_end_queue_blocks"], 64, "{started}");
+    let stopped = of(&ran.out, "front_end_stopped");
+    assert_eq!(stopped.len(), 1, "{:#?}", ran.out);
+    assert_eq!(stopped[0]["end"], "stopped", "{}", stopped[0]);
+
+    assert_replays(&ran);
+}
+
+#[test]
+fn a_bus_that_ends_for_good_stops_the_capture_and_is_in_the_record() {
+    let ran = whole_run(Ending::BusRejects, Record::Kept);
+    assert_eq!(ran.status, flex_card::FAILED, "{:#?}", ran.out);
+    let stopping = of(&ran.out, "assistant_stopping");
+    assert_eq!(stopping.len(), 1, "{:#?}", ran.out);
+    assert_eq!(stopping[0]["reason"], "bus_ended", "{}", stopping[0]);
+    assert!(
+        first(&ran.out, "capture_stopped").is_some(),
+        "{:#?}",
+        ran.out
+    );
+    assert!(
+        first(&ran.record, "brenn_ended").is_some(),
+        "{:#?}",
+        ran.record
+    );
+    assert!(
+        ran.record.iter().any(|l| input("bus_ended")(l)),
+        "{:#?}",
+        ran.record
+    );
+}
+
+#[test]
+fn a_turn_record_that_cannot_be_written_stops_the_capture_with_front_end_failed() {
+    let ran = whole_run(Ending::RecordFailsAfter(3), Record::Kept);
+    assert_eq!(ran.status, flex_card::FAILED, "{:#?}", ran.out);
+    let failed = of(&ran.out, "front_end_failed");
+    assert!(!failed.is_empty(), "{:#?}", ran.out);
+    assert!(
+        failed[0].to_string().contains("turn record"),
+        "{}",
+        failed[0]
+    );
+    assert!(
+        first(&ran.out, "capture_stopped").is_some(),
+        "{:#?}",
+        ran.out
+    );
+    assert_eq!(ran.record.len(), 3, "{:#?}", ran.record);
+}
+
+#[test]
+fn every_turn_record_file_a_run_deleted_is_on_stdout_in_order() {
+    let ran = whole_run(Ending::Stop, Record::Rolled);
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    assert!(
+        first(&ran.record, "turn_ended").is_some(),
+        "{:#?}",
+        ran.record
+    );
+
+    let mut left: Vec<u32> = std::fs::read_dir(ran.dir.path())
+        .unwrap()
+        .filter_map(|entry| Name::parse(entry.unwrap().file_name().to_str()?))
+        .filter(|name| name.kind() == RECORD_KIND)
+        .map(|name| name.seq())
+        .collect();
+    left.sort_unstable();
+    let deleted: Vec<String> = record_names(ran.run)
+        .take_while(|name| name.seq() < left[0])
+        .map(|name| name.to_string())
+        .collect();
+    assert!(deleted.len() > 1, "{left:?}");
+    assert_eq!(pruned_files(&ran.out), deleted, "{:#?}", ran.out);
+}
+
+/// The names of run `run`'s turn record's files, from its first.
+fn record_names(run: u32) -> impl Iterator<Item = Name> {
+    std::iter::successors(Name::first(RECORD_KIND, run, RECORD_ID).ok(), Name::next)
+}
+
+/// The files `out`'s `turn_record_pruned` lines name, in order.
+fn pruned_files(out: &[Value]) -> Vec<&str> {
+    of(out, "turn_record_pruned")
+        .iter()
+        .map(|l| l["file"].as_str().unwrap())
+        .collect()
+}
+
+/// A token file only its owner can read, in a directory of its own.
+fn token_file() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "t0ken\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, token)
+}
+
+#[test]
+fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_token_dir, token) = token_file();
+    let bus = BusServer::start(Script::default());
+    let line = whole(
+        dir.path().to_str().unwrap(),
+        bus.url(),
+        token.to_str().unwrap(),
+    );
+    let line = with(&line, "--bus-first-attach-ms", "5000");
+    let line = with(&line, "--turn-record-file-bytes", "1");
+    let line = with(&line, "--turn-record-budget-bytes", "2");
+    let args = cli::parse(&line).unwrap();
+    let attachment = attach(&args.settings, &AtomicBool::new(false)).unwrap();
+    let (deleting, pruned) = mpsc::channel();
+
+    let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
+    let status = served(&mut lines, &pruned, &attachment, |lines| {
+        let mut series = open_record(dir.path(), 1, RECORD_ID, &args.settings, deleting).unwrap();
+        for n in 0..3 {
+            writeln!(series, "{{\"n\":{n}}}").unwrap();
+            series.flush().unwrap();
+        }
+        drop(series);
+        assert!(
+            !matches!(attachment.status(), bus::Status::Ended(_)),
+            "{:?}",
+            attachment.status()
+        );
+        turn_lines::assistant_stopping(lines.lines(), Stopping::BusEnded);
+        flex_card::FAILED
+    });
+    assert_eq!(status, flex_card::FAILED);
+    assert!(
+        matches!(attachment.status(), bus::Status::Ended(_)),
+        "{:?}",
+        attachment.status()
+    );
+
+    let out = parsed(&lines.into_inner());
+    let last_of_capture = out
+        .iter()
+        .position(|l| l["event"] == "assistant_stopping")
+        .unwrap();
+    let deleted: Vec<String> = record_names(1).take(2).map(|n| n.to_string()).collect();
+    assert_eq!(pruned_files(&out[last_of_capture..]), deleted, "{out:#?}");
+    let bytes = of(&out, "turn_record_pruned")[0]["bytes"].as_u64().unwrap();
+    assert!(bytes > 0, "{out:#?}");
+}

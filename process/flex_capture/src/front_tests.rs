@@ -26,14 +26,15 @@ use recorded_series::{of, parsed};
 use serde_json::Value;
 use wake_scoring_front_end::WakeError;
 
-use crate::recorded_tests::{assert_blocks_are_the_delivered_frames, held_writer};
-use crate::run::STOPPED;
+use crate::scripted::Wrap;
 use crate::scripted::{
-    FRONT_ROLES, MemDest, PERIOD, Pace, Paced, RATE, SharedBuf, Turn, WIDE_FRONT_ROLES, act,
-    dir_record, front, front_args, front_over, mem_record, no_front, overrun, periods, run_with,
-    scripted,
+    FRONT_ROLES, SharedBuf, WIDE_FRONT_ROLES, front, front_args, front_over, no_front, run_with,
 };
-use crate::series_tests::{Bench, record_behind, stop_flag};
+use flex_card::STOPPED;
+use scripted_card::{
+    Bench, MemDest, PERIOD, Pace, Paced, RATE, Turn, act, assert_blocks_are_the_delivered_frames,
+    dir_record, held_writer, mem_record, overrun, periods, record_behind, scripted, stop_flag,
+};
 
 /// The lines a replay can reproduce, without `ts_ms`.
 fn reproducible(lines: &[Value]) -> Vec<Value> {
@@ -173,10 +174,9 @@ const OVERRUN_AFTER: u64 = 650;
 
 /// [`front_args`] over the five microphones of [`WIDE_FRONT_ROLES`].
 fn wide_args(detail: Detail) -> FrontArgs {
-    FrontArgs {
-        array_mics: 5,
-        ..front_args(detail)
-    }
+    let mut args = front_args(detail);
+    args.pipeline.array_mics = 5;
+    args
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn a_recording_read_back_hands_a_recorder_s_loss_as_not_taken_and_a_capture_s_as
         ]
     );
     for d in of(&replayed, "front_end_discontinuity") {
-        assert_eq!(d["stream_key"], crate::scripted::STREAM_KEY);
+        assert_eq!(d["stream_key"], scripted_card::STREAM_KEY);
         assert_eq!(d["epoch_id"], "0123456789abcdef");
     }
 }

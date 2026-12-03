@@ -209,6 +209,14 @@ runs `cargo`.
   `process/<name>_front_end/`: one public `rust_library` named for its
   directory, with its sources listed by name. It may name libraries under
   `io/`, and names none that opens a device.
+- Glue that more than one process runs around a device it owns (the
+  device's flags, the order of opening it, its record's header, the loop
+  that turns it) is a package `process/<device>_card/`: one public
+  `rust_library` named for its directory, with its sources listed by name.
+  It may name any library under `io/`. It carries no run-time library; a
+  process built on it loads its machine's, as one built on `//io/alsa_pcm`
+  does. Its tests that open a PCM are declared with `alsa_rust_test` and
+  open only `null`.
 - A check that needs a real device is run by hand from the built binary and
   recorded outside the tree. No target in the tree needs a device, and none is
   tagged to be skipped.

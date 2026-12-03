@@ -60,6 +60,9 @@ impl Budgets {
 /// configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndpointError {
+    /// The URL's authority holds user information (`user:password@`). The
+    /// URL is not carried, so the refusal never writes it out.
+    Credentials,
     /// The URL has a query or a fragment, or the endpoint URL does not
     /// parse, or names no host.
     Url { url: String, reason: String },
@@ -74,6 +77,10 @@ pub enum EndpointError {
 impl fmt::Display for EndpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            EndpointError::Credentials => write!(
+                f,
+                "the URL holds user information, which is not taken; give it without"
+            ),
             EndpointError::Url { url, reason } => write!(f, "invalid URL {url:?}: {reason}"),
             EndpointError::Scheme { url, scheme } if scheme.eq_ignore_ascii_case("https") => {
                 write!(
@@ -105,11 +112,21 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// The endpoint at `path` under `base_url`, posted to within `budgets`.
-    /// Joins the URL, less trailing slashes, to `path`. Refuses a URL with a
-    /// query or a fragment, one that does not parse or names no host, a
-    /// scheme other than `http`, a budget of zero and a `total` below
-    /// `connect`. Opens nothing.
+    /// Joins the URL, less trailing slashes, to `path`. Refuses a URL whose
+    /// authority holds user information, before any other check and without
+    /// naming the URL; then a URL with a query or a fragment, one that does
+    /// not parse or names no host, a scheme other than `http`, a budget of
+    /// zero and a `total` below `connect`. Opens nothing.
     pub fn new(base_url: &str, path: &str, budgets: Budgets) -> Result<Endpoint, EndpointError> {
+        let authority = base_url
+            .split_once("://")
+            .map_or(base_url, |(_, rest)| rest)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return Err(EndpointError::Credentials);
+        }
         let url = base_url.to_owned();
         if url.contains(['?', '#']) {
             return Err(EndpointError::Url {

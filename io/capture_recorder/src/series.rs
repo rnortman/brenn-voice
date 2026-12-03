@@ -462,6 +462,12 @@ impl<S: SeriesDir> Series<S> {
         self.found_bytes
     }
 
+    /// The run the series' files are named for: one more than the highest
+    /// run its directory held when it was opened.
+    pub fn run(&self) -> u32 {
+        self.state.current.run
+    }
+
     /// The directory the series is in.
     pub fn dir(&self) -> &S {
         &self.state.dir

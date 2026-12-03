@@ -1,0 +1,141 @@
+"""flex_card: the glue every process that owns a reSpeaker Flex shares. The
+card's and its recording's command-line flags, their usage text and their
+values read into the card's arguments, and the relay's queue flag; the
+recording's header; the capture loop, which records every block, writes
+the capture's lines, and runs a process's step beside it and its consumer
+behind it on a block relay; and the session, which opens the record's
+directory, the card, its playback device and the chip's routing in order,
+hands the process what it needs to build what runs beside and behind, runs
+the loop, and puts the routing back.
+
+Glue around a device, as a library: it may name any library under io/, and
+links //io/alsa_pcm. It carries no run-time library; a process built on it
+loads the libasound of the machine it runs on.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "flex_card",
+    srcs = [
+        "src/flags.rs",
+        "src/lib.rs",
+        "src/recording.rs",
+        "src/run.rs",
+        "src/session.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/block_relay",
+        "//io/capture_lines",
+        "//io/capture_recorder",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/playback_lines",
+        "//io/route_lines",
+        "//io/xvf3800_usb",
+        "//io/xvf_device_state",
+        "//io/xvf_route",
+        "//sansio/audio_input",
+        "//sansio/flag_words",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "//sansio/xvf_routing",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+# Runs on the pinned ALSA library and opens only `null`.
+alsa_rust_test(
+    name = "flex_card_test",
+    size = "small",
+    crate = ":flex_card",
+    deps = [
+        "//tools/recorded_series",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+# The capture loop on `null` and on //tools/scripted_card's stream. Runs on
+# the pinned ALSA library and opens only `null`.
+alsa_rust_test(
+    name = "run_test",
+    size = "small",
+    srcs = ["tests/run.rs"],
+    edition = "2024",
+    deps = [
+        ":flex_card",
+        "//io/alsa_pcm",
+        "//io/block_relay",
+        "//io/capture_lines",
+        "//io/capture_recorder",
+        "//io/event_lines",
+        "//io/frame_log_file",
+        "//io/xvf_device_state",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "//tools/recorded_series",
+        "//tools/scripted_card",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+# The capture loop recorded into a series, in memory or in a directory, and
+# every log read back. Runs on the pinned ALSA library and opens no PCM.
+alsa_rust_test(
+    name = "recorded_test",
+    size = "small",
+    srcs = ["tests/recorded.rs"],
+    edition = "2024",
+    deps = [
+        ":flex_card",
+        "//io/alsa_pcm",
+        "//io/capture_lines",
+        "//io/capture_recorder",
+        "//io/event_lines",
+        "//io/xvf_device_state",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "//tools/recorded_series",
+        "//tools/scripted_card",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+# The capture loop's series rolling and pruning in a temporary directory,
+# paced on its writes. Runs on the pinned ALSA library and opens no PCM.
+alsa_rust_test(
+    name = "series_test",
+    size = "small",
+    srcs = ["tests/series.rs"],
+    edition = "2024",
+    deps = [
+        ":flex_card",
+        "//io/frame_log_file",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
+        "//sansio/wire_frames",
+        "//tools/scripted_card",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":flex_card",
+        ":flex_card_test",
+        ":recorded_test",
+        ":run_test",
+        ":series_test",
+    ],
+)

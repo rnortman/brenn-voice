@@ -129,10 +129,9 @@ enum Command {
 }
 
 /// What a connection answers its handshake with: the script without its
-/// answer queues, which [`Shared`] holds.
+/// refusal and its answer queues, which [`Shared`] holds.
 #[derive(Clone)]
 struct Handshake {
-    reject: Option<u16>,
     session: String,
     max_body_bytes: u64,
     alert_granted: bool,
@@ -140,6 +139,8 @@ struct Handshake {
 
 #[derive(Default)]
 struct Shared {
+    /// The HTTP status every upgrade from now on is refused with.
+    reject: Option<u16>,
     reads: Vec<Read>,
     /// Upgrades accepted, rejected ones not counted.
     attachments: usize,
@@ -188,7 +189,6 @@ impl Server {
             publishes,
         } = script;
         let handshake = Handshake {
-            reject,
             session,
             max_body_bytes,
             alert_granted,
@@ -203,6 +203,7 @@ impl Server {
         );
         let state = Arc::new(State {
             shared: Mutex::new(Shared {
+                reject,
                 subscribes: subscribes.into(),
                 publishes: publishes.into(),
                 ..Shared::default()
@@ -275,6 +276,13 @@ impl Server {
     /// attached included. The server keeps listening.
     pub fn drop_connections(&self) {
         self.send(|| Command::Drop);
+    }
+
+    /// Refuse every upgrade from now on with HTTP `status`, as
+    /// [`Script::reject`] does from the start. Connections already attached
+    /// are kept.
+    pub fn reject_from_now(&self, status: u16) {
+        self.state.lock().reject = Some(status);
     }
 
     fn send(&self, command: impl Fn() -> Command) {
@@ -390,7 +398,7 @@ fn accept_loop(listener: &TcpListener, handshake: &Handshake, state: &Arc<State>
 }
 
 fn connection(stream: TcpStream, handshake: &Handshake, state: &State) {
-    let reject = handshake.reject;
+    let reject = state.lock().reject;
     let upgrade = tungstenite::accept_hdr(stream, |_: &Request, response: Response| match reject {
         Some(status) => {
             let mut refusal = ErrorResponse::new(Some("refused by script".to_string()));

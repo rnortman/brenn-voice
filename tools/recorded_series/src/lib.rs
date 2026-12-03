@@ -321,6 +321,22 @@ pub fn of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
     lines.iter().filter(|l| l["event"] == event).collect()
 }
 
+/// Each line's `event`, in order.
+pub fn events(lines: &[Value]) -> Vec<&str> {
+    lines
+        .iter()
+        .map(|l| l["event"].as_str().expect("a line names its event"))
+        .collect()
+}
+
+/// The one line of `lines` whose `event` is `event`; panics unless there is
+/// exactly one.
+pub fn line<'a>(lines: &'a [Value], event: &str) -> &'a Value {
+    let found = of(lines, event);
+    assert_eq!(found.len(), 1, "one {event} line in {:?}", events(lines));
+    found[0]
+}
+
 /// `line` without its `ts_ms`.
 pub fn without_ts(line: &Value) -> Value {
     let mut line = line.clone();

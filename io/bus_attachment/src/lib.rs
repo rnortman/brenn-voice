@@ -45,6 +45,7 @@
 //! server's wall clock, carried and compared with nothing.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -53,7 +54,7 @@ use brenn_attach_proto::MessageBody;
 use bus::{
     CallFailure, DialFailure, End, Event, Facts, Hold, Publish, RecvFailure, Status, Subscribed,
 };
-use secret_file::Secret;
+use secret_file::{Posture, Secret, SecretError};
 
 mod translate;
 
@@ -73,6 +74,70 @@ pub struct Params {
     /// How long [`Attachment::attach`] waits for the first attachment, on the
     /// host's monotonic clock.
     pub first_attach: Duration,
+}
+
+impl Params {
+    /// The parameters with the token and the certificates read from their
+    /// files: the token file under [`Posture::OwnerOnly`], refused unread if
+    /// any other account may read it; the certificate file, when one is
+    /// named, read whole as PEM. Nothing is dialled. `first_attach` is a
+    /// duration on the host's monotonic clock.
+    pub fn from_files(
+        url: String,
+        token_file: &Path,
+        ident: String,
+        ca_file: Option<&Path>,
+        first_attach: Duration,
+    ) -> Result<Params, ParamsError> {
+        let token = Secret::read(token_file, "token file", Posture::OwnerOnly)
+            .map_err(ParamsError::Token)?;
+        let ca_pem = match ca_file {
+            None => None,
+            Some(path) => Some(std::fs::read(path).map_err(|source| ParamsError::CaFile {
+                path: path.to_path_buf(),
+                source,
+            })?),
+        };
+        Ok(Params {
+            url,
+            token,
+            ident,
+            ca_pem,
+            first_attach,
+        })
+    }
+}
+
+/// Why [`Params::from_files`] built no parameters.
+#[derive(Debug)]
+pub enum ParamsError {
+    /// The token file was refused or could not be read.
+    Token(SecretError),
+    /// The certificate file could not be read.
+    CaFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for ParamsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParamsError::Token(error) => error.fmt(f),
+            ParamsError::CaFile { path, source } => {
+                write!(f, "failed to read CA file {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParamsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ParamsError::Token(error) => Some(error),
+            ParamsError::CaFile { source, .. } => Some(source),
+        }
+    }
 }
 
 /// Why [`Attachment::attach`] returned no attachment.

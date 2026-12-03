@@ -127,8 +127,16 @@ enum Said {
     },
     Died {
         reason: String,
-        during: Option<During>,
+        during: Option<Ran>,
     },
+}
+
+/// The play a death names, owned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ran {
+    play: u64,
+    owner: u64,
+    frames_taken: u64,
 }
 
 impl From<Event<'_, u64>> for Said {
@@ -180,7 +188,11 @@ impl From<Event<'_, u64>> for Said {
             },
             Event::Died { reason, during } => Said::Died {
                 reason: reason.to_string(),
-                during,
+                during: during.map(|d| Ran {
+                    play: d.play,
+                    owner: *d.owner,
+                    frames_taken: d.frames_taken,
+                }),
             },
         }
     }
@@ -649,8 +661,9 @@ fn write_error_aborts_the_backlog() {
         bench.heard,
         [Said::Died {
             reason: "the device went away".into(),
-            during: Some(During {
+            during: Some(Ran {
                 play: 1,
+                owner: 1,
                 frames_taken: 0
             })
         }]
@@ -671,8 +684,9 @@ fn abort_drains_the_whole_backlog_with_per_job_events() {
         [
             Said::Died {
                 reason: "the device went away".into(),
-                during: Some(During {
+                during: Some(Ran {
                     play: 1,
+                    owner: 10,
                     frames_taken: 0
                 })
             },
@@ -1192,8 +1206,9 @@ fn a_drain_that_dies_names_the_running_play_and_evicts_the_waiting() {
         [
             Said::Died {
                 reason: "gone".into(),
-                during: Some(During {
+                during: Some(Ran {
                     play: 1,
+                    owner: 1,
                     frames_taken: 4
                 })
             },
@@ -1227,8 +1242,9 @@ fn a_stop_or_a_cut_the_device_fails_is_the_stream_dying() {
             [
                 Said::Died {
                     reason: "the stop failed".into(),
-                    during: Some(During {
+                    during: Some(Ran {
                         play: 1,
+                        owner: 1,
                         frames_taken: 3
                     })
                 },

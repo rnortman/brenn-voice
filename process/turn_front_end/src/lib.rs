@@ -1,13 +1,22 @@
-//! The glue every process that runs `turn_pipeline` shares: [`Record`], the
+//! The glue every process that runs `turn_pipeline` shares: the turn's own
+//! command-line flags, in six groups that with the front end's and the wake
+//! scoring's make [`Settings`], and [`build`], the pipeline they configure,
+//! with [`pipeline_started`], the line that states them; [`Record`], the
 //! writer of the turn's record, which writes every message the pipeline says
 //! as its event line under the record's header; and [`replay`], which reads
 //! a recording back with its turn record through a fresh pipeline, handing
 //! each recorded outside input at the place it was taken, and writes what
-//! that pipeline says as a record of its own.
+//! that pipeline says as a record of its own. [`Live`] runs the pipeline
+//! behind a live capture as the relay's consumer, keeping the rules below,
+//! and [`serve`] starts the workers that answer its requests on threads of
+//! their own, so the pipeline's thread waits for no service. [`Replies`]
+//! plays what the synthesiser made through a playback stream's queue, on
+//! the capture's thread, and tells each turn what became of it.
 //!
-//! Glue as a library: it names nothing that opens a device or a file. The
-//! lines' writer, the recording's walk and the record's lines are its
-//! caller's.
+//! Glue as a library: it names nothing that opens a device. The lines'
+//! writer, the recording's walk, the record's lines, the bus attachment and
+//! the playback stream are its caller's; [`BusArgs::params`] reads the bus's token and
+//! certificate files when its caller asks.
 //!
 //! TODO(turn-replay-process): no process runs [`replay`] yet.
 //!
@@ -44,8 +53,24 @@
 //! capture's clock and its reading of the host's monotonic clock. Nothing
 //! here reads a clock.
 
+mod build;
+mod flags;
+mod live;
 mod record;
 mod replay;
+mod replies;
+mod serve;
 
+pub use build::{Run, build, pipeline_started};
+pub use flags::{
+    BUS_FLAGS, BUS_OPTIONAL_FLAGS, BUS_USAGE_FLAGS, BusArgs, GATE_FLAGS, GATE_USAGE_FLAGS, Notices,
+    RECORD_FLAGS, RECORD_USAGE_FLAGS, ROUTE_FLAGS, ROUTE_OPTIONAL_FLAGS, ROUTE_USAGE_FLAGS,
+    RecordArgs, RouteArgs, SPEECH_FLAGS, SPEECH_OPTIONAL_FLAGS, SPEECH_USAGE_FLAGS, Settings,
+    SpeechArgs, TURN_FLAGS, TURN_USAGE_FLAGS, TurnArgs, USAGE_NOTES, parse_bus, parse_gate,
+    parse_record, parse_route, parse_speech, parse_turn,
+};
+pub use live::Live;
 pub use record::Record;
 pub use replay::replay;
+pub use replies::{Died, Replies};
+pub use serve::{Asks, Served, Services, Spoken, Workers, serve};

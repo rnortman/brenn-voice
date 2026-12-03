@@ -100,8 +100,10 @@ pub trait Consumer: Send + 'static {
     fn spent(&mut self, frames: u64, spent_us: u64);
 
     /// Once, when the relay is told to stop and everything before the stop
-    /// has been handed. Not called once `handed` has failed.
-    fn finish(&mut self);
+    /// has been handed. Not called once `handed` has failed. An error ends
+    /// the relay's thread as one from `handed` does; [`Relay::ended`] then
+    /// gives its text.
+    fn finish(&mut self) -> Result<(), Self::Error>;
 }
 
 /// What became of an offered block.
@@ -120,10 +122,10 @@ pub enum Offered {
 /// How the relay's thread ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// Told to stop, it handed over everything before the stop and called the
-    /// consumer's `finish`.
+    /// Told to stop, it handed over everything before the stop and the
+    /// consumer's `finish` succeeded.
     Stopped,
-    /// The consumer's `handed` failed, with its text.
+    /// The consumer's `handed` or `finish` failed, with its text.
     Failed(String),
     /// [`Relay::finish`]'s bound passed before the thread ended.
     Stalled,
@@ -426,8 +428,11 @@ fn run<C: Consumer>(
             Item::Pending(Pending::Gap(gap)) => consumer.handed(Handed::Gap(gap)),
             Item::Pending(Pending::NotTaken(span)) => consumer.handed(Handed::NotTaken(span)),
             Item::Stop => {
-                consumer.finish();
-                let _ = done.send(End::Stopped);
+                let end = match consumer.finish() {
+                    Ok(()) => End::Stopped,
+                    Err(e) => End::Failed(e.to_string()),
+                };
+                let _ = done.send(end);
                 return;
             }
         };

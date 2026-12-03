@@ -236,48 +236,36 @@ mod front_tests;
 mod play;
 #[cfg(test)]
 mod recorded_tests;
-mod recording;
-mod run;
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod runtimes_tests;
 #[cfg(test)]
 mod scripted;
 #[cfg(test)]
-mod series_tests;
-#[cfg(test)]
 mod wake_tests;
 
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 
-use alsa_pcm::{Capture, PROC, Playback, SYS, clock_pair};
-use audio_input::{ChannelLevel, ClockPair};
-use brenn_stage::EpochId;
+use alsa_pcm::{PROC, clock_pair};
 use capture_lines::{CaptureLines, FailReason};
-use capture_recorder::{DestinationError, RecordDir};
-use cli::{Args, RecordArgs};
 use event_lines::{Lines, note};
-use frame_log::{DeviceState, Epoch, Timebase};
-use front::{Behind, Front};
+use flex_card::{Running, Session};
 use http_synthesiser::{Budgets, HttpSynthesiser, Params as SynthParams};
 use openwakeword::{OwwGraphs, OwwModels};
 use play::{Plays, Schedule};
 use playback_lines::FailReason as PlaybackFail;
-use route_lines::RefuseReason;
 use xvf_routing::NotRestored;
-use xvf3800_usb::DEV_BUS_USB;
-use xvf3800_usb::sysfs::UsbDevice;
 
 const PROGRAM: &str = "flex_capture";
 
 /// openWakeWord's three graphs, embedded: loaded only with the wake flags.
 // TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
 // and its `compile_data`/`rustc_env` stanza are also in `wake_score`,
-// `aec_beams_replay` and `oww_test_data`.
+// `aec_beams_replay`, `flex_assistant` and `oww_test_data`.
 const GRAPHS: OwwGraphs<'static> = OwwGraphs {
     melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
     embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
@@ -317,11 +305,11 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
                     Ok(models) => Some((wake, models)),
                     Err(e) => {
                         note(PROGRAM, format_args!("loading the graphs: {e}"));
-                        return run::FAILED;
+                        return flex_card::FAILED;
                     }
                 },
             };
-            match front::build(&args, &f.args, wake) {
+            match front::build(&args.card, &f.args, wake) {
                 Ok(built) => Some(built),
                 Err(why) => {
                     note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
@@ -331,7 +319,8 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
         }
     };
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
-    let file = match args.play.as_ref().map(|p| play::load(p, args.rate_hz)) {
+    let rate_hz = args.card.rate_hz;
+    let file = match args.play.as_ref().map(|p| play::load(p, rate_hz)) {
         None => None,
         Some(Ok(file)) => Some(file),
         Some(Err(detail)) => {
@@ -345,7 +334,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
                 url: say.url.clone(),
                 model: say.model.clone(),
                 voice: say.voice.clone(),
-                rate_hz: args.rate_hz,
+                rate_hz,
                 budgets: Budgets::PORTED,
             }) {
                 Ok(synthesiser) => synthesiser,
@@ -354,9 +343,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
                     return USAGE_ERROR;
                 }
             };
-            // TODO(synthesiser-request-in-flight): the request blocks until it
-            // has ended, and only its end is written.
-            match play::synthesise(say, args.rate_hz, &mut synthesiser, lines.lines()) {
+            match play::synthesise(say, rate_hz, &mut synthesiser, lines.lines()) {
                 Ok(text) => Some(text),
                 Err(detail) => {
                     return playback_failed(&mut lines, PlaybackFail::Synthesis, &detail);
@@ -365,260 +352,55 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
         }
     };
     let schedule = Schedule::of(file, text);
-    let record_dir = match RecordDir::open(Path::new(&args.record.dir)) {
-        Ok(dir) => dir,
-        Err(e) => return destination_failed(&mut lines, &e),
-    };
     let front_lines = match &args.front {
         None => None,
-        Some(front) => match front_end_lines::open_lines_out(&front.args.lines_out) {
+        Some(front) => match front_end_lines::open_lines_out(&front.args.lines.lines_out) {
             Ok(file) => Some(file),
             Err(detail) => {
                 lines.failed_as(FailReason::Destination, &detail, None, clock_pair());
-                return run::FAILED;
+                return flex_card::FAILED;
             }
         },
     };
-    let stop = stop_signal::install();
-    let spec = args.spec();
-    let mut levels = vec![ChannelLevel::default(); spec.channels()];
-    let host_boot_id = match alsa_pcm::boot_id(proc_root) {
-        Ok(id) => id,
-        Err(e) => {
-            let detail = format!("the host's boot identity could not be read: {e}");
-            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
-            return run::FAILED;
-        }
-    };
-    let epoch_id = capture_recorder::epoch_id();
-    let first_seen = clock_pair();
-    let front = built
-        .zip(front_lines)
-        .zip(args.front.as_ref())
-        .map(|((built, file), flags)| {
-            Front::new(
-                built,
-                EpochId(epoch_id),
-                flags.queue_blocks,
-                Lines::new(PROGRAM, file),
-            )
-        });
-    let mut capture = match run::opened(Capture::open_card(&args.card, spec), &mut lines) {
-        Ok(capture) => capture,
-        Err(status) => return status,
-    };
-    let timebase = timebase(&args.record, epoch_id, first_seen, host_boot_id);
-    let card = capture
-        .opened()
-        .card
-        .clone()
-        .expect("a capture opened by card name records its card");
-    let mut plays = match schedule {
-        None => None,
-        Some(schedule) => {
-            match Playback::open_device(&card.hw_device(), play::spec(args.rate_hz)) {
-                Ok(playback) => {
-                    let opened = playback.opened().clone();
-                    Some(Plays::new(schedule, playback, opened))
-                }
-                Err(e) => return playback_failed(&mut lines, PlaybackFail::of(&e), &e),
-            }
-        }
-    };
-    let device = match xvf_route::flex_device(&card, Path::new(SYS)) {
-        Ok(device) => device,
-        Err(why) => return refused(&mut lines, RefuseReason::NotFlex, &why),
-    };
-    let dev_bus_usb = Path::new(DEV_BUS_USB);
-    let Some(op_all) = &args.op_all else {
-        let mut reader = match xvf3800_usb::open_reader(&device, dev_bus_usb) {
-            Ok(reader) => reader,
-            Err(e) => return refused(&mut lines, RefuseReason::Open, &e),
-        };
-        let node = PathBuf::from(reader.node_path());
-        if route_lines::check(&mut reader, &node, &args.roles, lines.lines()).is_none() {
-            return run::FAILED;
-        }
-        return captured(
-            &args,
-            record_dir,
-            &device,
-            &mut capture,
-            &mut levels,
-            stop,
-            &mut lines,
-            plays.as_mut(),
-            timebase,
-            front,
-        );
-    };
-    let mut writer = match xvf_route::open_writer(&device, dev_bus_usb) {
-        Ok(writer) => writer,
-        Err(e) => return refused(&mut lines, RefuseReason::Open, &e),
-    };
-    let node = PathBuf::from(writer.node_path());
-    let Some(routed) = route_lines::apply(
-        &mut writer,
-        &node,
-        op_all,
-        &args.roles,
+    let session = Session {
+        args: &args.card,
+        program: PROGRAM,
+        proc_root,
+        stop: stop_signal::install(),
+        playback: schedule.is_some().then(|| play::spec(rate_hz)),
         unrestored,
-        lines.lines(),
-    ) else {
-        return run::FAILED;
     };
-    let status = captured(
-        &args,
-        record_dir,
-        &device,
-        &mut capture,
-        &mut levels,
-        stop,
-        &mut lines,
-        plays.as_mut(),
-        timebase,
-        front,
-    );
-    if route_lines::restore(routed, unrestored, lines.lines()) {
-        status
-    } else {
-        run::FAILED
-    }
+    let queue_blocks = args.front.as_ref().map(|front| front.queue_blocks);
+    flex_card::session(&session, &mut lines, |opening| {
+        let front =
+            built
+                .zip(front_lines)
+                .zip(queue_blocks)
+                .map(|((built, file), queue_blocks)| {
+                    front::start(
+                        built,
+                        opening.epoch,
+                        queue_blocks,
+                        Lines::new(PROGRAM, file),
+                    )
+                });
+        let beside = schedule.zip(opening.playback).map(|(schedule, playback)| {
+            let opened = playback.opened().clone();
+            Plays::new(schedule, playback, opened)
+        });
+        Ok(Running { beside, front })
+    })
 }
 
-/// The record's timebase: `record`'s stream key and clock identity, the epoch
-/// `epoch_id` first seen at `first_seen`'s `CLOCK_REALTIME` reading, and the
-/// boot `host_boot_id`. `first_seen`'s monotonic reading is not used.
-fn timebase(
-    record: &RecordArgs,
-    epoch_id: u64,
-    first_seen: ClockPair,
-    host_boot_id: String,
-) -> Timebase {
-    Timebase {
-        stream_key: record.stream_key,
-        clock_id: record.clock_id,
-        epoch: Epoch::new(epoch_id, first_seen.wall_us),
-        host_boot_id,
-    }
-}
-
-/// The capture, recorded in `record_dir` and playing `plays` when given: the
-/// device's state read once, the recording assembled with it and with
-/// `timebase` (the epoch minted directly before the capture's PCM was opened,
-/// first seen at the wall reading taken directly after it was minted, and the
-/// boot of this host), its series opened, each deletion that makes as
-/// `capture_pruned`, then the stream run, with `front` behind it when given.
-/// Returns the exit status; a recording refused is `capture_failed` and
-/// [`run::FAILED`] before the stream starts.
-#[allow(clippy::too_many_arguments)]
-fn captured<'s, W: Write>(
-    args: &Args,
-    record_dir: RecordDir,
-    device: &UsbDevice,
-    capture: &mut Capture<'s>,
-    levels: &mut [ChannelLevel],
-    stop: &AtomicBool,
-    lines: &mut CaptureLines<W>,
-    plays: Option<&mut Plays<Playback>>,
-    timebase: Timebase,
-    front: Option<Front<Behind<File>>>,
-) -> u8 {
-    let record = &args.record;
-    let card = capture
-        .opened()
-        .card
-        .as_ref()
-        .expect("a capture opened by card name records its card");
-    let reading = xvf_device_state::read_device(
-        card.index,
-        Path::new(SYS),
-        |device| xvf3800_usb::open_reader(device, Path::new(DEV_BUS_USB)),
-        clock_pair,
-        stop,
-        xvf3800_usb::ReadError::interrupted,
-    );
-    note_reading(&reading.state);
-    let recording = match recording::recording(
-        args,
-        card,
-        capture.opened(),
-        device,
-        reading,
-        capture_recorder::record_id(),
-        timebase,
-    ) {
-        Ok(recording) => recording,
-        Err(detail) => {
-            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
-            return run::FAILED;
-        }
-    };
-    match run::open_record(
-        record_dir,
-        record.limits,
-        recording,
-        capture_recorder::STOP_BOUND,
-        lines,
-    ) {
-        Ok(record) => run::run(capture, levels, stop, lines, record, plays, front),
-        Err(status) => status,
-    }
-}
-
-/// A device state that could not be read, or whose read was cut short: one
-/// line of prose on stderr. The capture goes on either way.
-fn note_reading(state: &DeviceState) {
-    if let Some(line) = reading_note(state) {
-        note(PROGRAM, format_args!("{line}"));
-    }
-}
-
-/// The line [`note_reading`] writes for `state`, or `None` when it writes none.
-fn reading_note(state: &DeviceState) -> Option<String> {
-    match state {
-        DeviceState::Unavailable { detail, .. } => Some(format!(
-            "the device's state could not be read: {detail}; the capture goes on and its record says so"
-        )),
-        DeviceState::CutShort { detail, .. } => Some(format!(
-            "the device's state read was cut short: {detail}; the capture goes on and its record says so"
-        )),
-        DeviceState::NotAttempted { .. } | DeviceState::Read { .. } => None,
-    }
-}
-
-/// `playback_failed` for a file, a text or a stream refused before the
-/// capture started; the exit status [`run::FAILED`].
+/// `playback_failed` for a file or a text refused before the capture
+/// started; the exit status [`flex_card::FAILED`].
 fn playback_failed<W: Write>(
     lines: &mut CaptureLines<W>,
     reason: PlaybackFail,
     detail: &dyn std::fmt::Display,
 ) -> u8 {
     playback_lines::failed(lines.lines(), reason, detail, None, clock_pair());
-    run::FAILED
-}
-
-/// `capture_failed` for a destination refused before the stream started; the
-/// exit status [`run::FAILED`].
-fn destination_failed<W: Write>(lines: &mut CaptureLines<W>, error: &DestinationError) -> u8 {
-    lines.failed_as(
-        FailReason::from(error),
-        &error.to_string(),
-        None,
-        clock_pair(),
-    );
-    run::FAILED
-}
-
-/// `routing_refused` on `lines`; the exit status of a process that does not
-/// capture.
-fn refused<W: Write>(
-    lines: &mut CaptureLines<W>,
-    reason: RefuseReason,
-    detail: &dyn std::fmt::Display,
-) -> u8 {
-    route_lines::refused(lines.lines(), reason, detail);
-    run::FAILED
+    flex_card::FAILED
 }
 
 /// A restore of the routing that failed, after a write that did not take, after
@@ -631,6 +413,7 @@ fn unrestored(not: &NotRestored) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capture_recorder::RecordDir;
     use loopback_http::{Behavior, Server};
 
     /// The seven recording flags, recording into `dir`.
@@ -800,7 +583,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proc_root = tempfile::tempdir().unwrap();
         let (status, lines) = recorded_under(dir.path(), proc_root.path());
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");
         assert_eq!(lines[0]["reason"], "open");
@@ -811,36 +594,6 @@ mod tests {
             "{detail}"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn the_timebase_takes_each_identity_from_its_own_flag_and_the_wall_reading() {
-        let args = cli::parse(&record_flags_on_a_card(Path::new("unused"))).unwrap();
-        assert_eq!(
-            (args.record.stream_key, args.record.clock_id),
-            (7, 3),
-            "the flags this test relies on"
-        );
-        let first_seen = ClockPair {
-            mono_us: 11,
-            wall_us: 1_794_000_000_000_000,
-        };
-        let boot = "5f4c3887-6e7d-4daf-aa85-8b3d3ff103a7";
-        let timebase = timebase(
-            &args.record,
-            0x0123_4567_89ab_cdef,
-            first_seen,
-            boot.to_owned(),
-        );
-        assert_eq!(
-            timebase,
-            Timebase {
-                stream_key: 7,
-                clock_id: 3,
-                epoch: Epoch::new(0x0123_4567_89ab_cdef, 1_794_000_000_000_000),
-                host_boot_id: boot.to_owned(),
-            }
-        );
     }
 
     /// A whole command line on a card no name matches, recording into `dir`.
@@ -870,7 +623,7 @@ mod tests {
         dir: &Path,
         why: &str,
     ) {
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");
         assert_eq!(lines[0]["reason"], "destination");
@@ -978,7 +731,7 @@ mod tests {
     }
 
     fn assert_refused_as_file(status: u8, lines: &[serde_json::Value], wav: &Path) {
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "playback_failed");
         assert_eq!(lines[0]["reason"], "file");
@@ -1017,7 +770,7 @@ mod tests {
         wav(&two_seconds, 16_000, 1, 32_000);
         for at in ["10,12", "10,13"] {
             let (status, lines) = played(&two_seconds, Some(at));
-            assert_eq!(status, run::FAILED, "{at}");
+            assert_eq!(status, flex_card::FAILED, "{at}");
             assert_eq!(lines.len(), 1, "{at}: {lines:?}");
             assert_eq!(lines[0]["event"], "capture_failed", "{at}");
         }
@@ -1078,7 +831,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(wav_reply(wav_bytes(16_000, 1600)));
         let (status, lines) = said(dir.path(), server.url());
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
         assert_eq!(events, ["speech_synthesised", "capture_failed"]);
         assert_eq!(lines[0]["text"], "Hello there.");
@@ -1093,7 +846,7 @@ mod tests {
     /// One `playback_failed` with `synthesis`, its detail starting `kind`:
     /// the card was never looked for.
     fn assert_refused_as_synthesis(status: u8, lines: &[serde_json::Value], kind: &str) {
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "playback_failed");
         assert_eq!(lines[0]["reason"], "synthesis");
@@ -1252,7 +1005,7 @@ mod tests {
             );
             assert!(out.is_empty(), "{why}");
             let built = cli::parse(&args)
-                .map(|a| front::build(&a, &a.front.as_ref().unwrap().args, None).err());
+                .map(|a| front::build(&a.card, &a.front.as_ref().unwrap().args, None).err());
             let refusal = match built {
                 Ok(Some(refusal)) | Err(refusal) => refusal,
                 Ok(None) => panic!("{why}: the front end was built"),
@@ -1268,7 +1021,7 @@ mod tests {
         let args = fronted(dir.path(), REFERENCE_ROLES, "--retain-frames", "275");
         let mut written = Vec::new();
         let status = main_with(&args, &mut written, Path::new(PROC), &GRAPHS);
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
             .unwrap()
             .lines()
@@ -1326,7 +1079,7 @@ mod tests {
             Ok(a) => {
                 let f = a.front.as_ref().unwrap();
                 let wake = f.wake.as_ref().map(|w| (w, oww_test_data::models()));
-                match front::build(&a, &f.args, wake) {
+                match front::build(&a.card, &f.args, wake) {
                     Err(refusal) => refusal,
                     Ok(_) => panic!("{why}: the front end was built"),
                 }
@@ -1398,7 +1151,7 @@ mod tests {
         let mut written = Vec::new();
         assert_eq!(
             main_with(&args, &mut written, Path::new(PROC), &GRAPHS),
-            run::FAILED
+            flex_card::FAILED
         );
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
             .unwrap()
@@ -1426,7 +1179,7 @@ mod tests {
         let mut written = Vec::new();
         assert_eq!(
             main_with(&args, &mut written, Path::new(PROC), &broken),
-            run::FAILED
+            flex_card::FAILED
         );
         assert!(written.is_empty(), "{written:?}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -1443,7 +1196,7 @@ mod tests {
         );
         let mut written = Vec::new();
         let status = main_with(&args, &mut written, Path::new(PROC), &GRAPHS);
-        assert_eq!(status, run::FAILED);
+        assert_eq!(status, flex_card::FAILED);
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&written)
             .unwrap()
             .lines()
@@ -1462,36 +1215,5 @@ mod tests {
             "{detail}"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_state_unread_or_cut_short_is_noted_and_any_other_is_not() {
-        let unavailable = DeviceState::Unavailable {
-            why: frame_log::UnavailableWhy::Open,
-            detail: "permission denied".to_owned(),
-            kind: Some("xvf3800".to_owned()),
-            begun_mono_us: None,
-            wall_us: None,
-        };
-        assert_eq!(
-            reading_note(&unavailable).as_deref(),
-            Some(
-                "the device's state could not be read: permission denied; \
-                 the capture goes on and its record says so"
-            )
-        );
-        assert_eq!(
-            reading_note(&scripted::cut_short_state(frame_log::CutShortWhy::Stopped)).as_deref(),
-            Some(
-                "the device's state read was cut short: scripted; \
-                 the capture goes on and its record says so"
-            )
-        );
-        assert_eq!(reading_note(&scripted::read_state()), None);
-        let not_attempted = DeviceState::NotAttempted {
-            why: frame_log::NotAttemptedWhy::NotUsb,
-            detail: "card 2's device is not on USB".to_owned(),
-        };
-        assert_eq!(reading_note(&not_attempted), None);
     }
 }

@@ -202,7 +202,7 @@ fn scan(args: &[OsString]) -> Result<Given, String> {
     let mut given = BTreeMap::new();
     let mut words = args.iter();
     // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): this loop and
-    // its refusal texts repeat flex_capture's scan of its flags.
+    // its refusal texts repeat flag_words' scan, with a flag of no value.
     while let Some(word) = words.next() {
         let flag = word
             .to_str()

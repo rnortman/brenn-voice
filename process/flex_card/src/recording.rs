@@ -1,4 +1,4 @@
-//! What this process states of a capture it records: its log's header, hello
+//! What a process states of a capture it records: its log's header, hello
 //! and description.
 
 use alsa_pcm::{CardInfo, Opened};
@@ -8,20 +8,23 @@ use frame_log::{BuildSource, Device, DeviceControl, Timebase, WriterBuild, Write
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
 
-use crate::cli::Args;
+use crate::CardArgs;
 
-/// The writer's name in the header.
-const WRITER: &str = "flex_capture";
-
-/// The capture `args` asks for, of `card` opened as `opened` on the USB
-/// device `usb` whose state was read as `reading`, recorded as `args.record`
-/// asks as `record_id` (32 lowercase hex digits), its frames where `timebase`
-/// puts them. The selector is `--card` verbatim; the USB id is `usb`'s, and
-/// the location and the device state are the reading's; the layout is the
-/// roles by name; the device control is performed when a routing is written.
-/// `Err` is the detail of a card the header cannot state.
+/// The capture `args` asks for, written by the program `program`, of `card`
+/// opened as `opened` on the USB device `usb` whose state was read as
+/// `reading`, recorded as `args.record` asks as `record_id` (32 lowercase hex
+/// digits), its frames where `timebase` puts them. The selector is `--card`
+/// verbatim; the USB id is `usb`'s, and the location and the device state are
+/// the reading's; the layout is the roles by name; the device control is
+/// performed when a routing is written. `Err` is the detail of a card the
+/// header cannot state.
+///
+/// **Clocks.** The frames are on the clock `timebase` names, `--clock-id` at
+/// the granted rate, in its epoch; nothing here reads a clock.
+#[allow(clippy::too_many_arguments)]
 pub fn recording(
-    args: &Args,
+    args: &CardArgs,
+    program: &str,
     card: &CardInfo,
     opened: &Opened,
     usb: &UsbDevice,
@@ -37,7 +40,7 @@ pub fn recording(
         record_id,
         pod_id: record.pod_id.clone(),
         writer: WriterInfo {
-            program: WRITER.to_owned(),
+            program: program.to_owned(),
             build: WriterBuild {
                 commit: record.build_commit.clone(),
                 dirty: None,
@@ -69,16 +72,17 @@ pub fn recording(
     })
 }
 
+/// The header's inputs as the tests of this crate state them.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::cli::RecordArgs;
+    use crate::RecordArgs;
     use alsa_pcm::StreamGranted;
     use audio_input::SampleFormat;
     use frame_log::{DeviceState, Epoch, UnavailableWhy, UsbLocation};
     use std::path::PathBuf;
 
-    const ID: &str = "0123456789abcdef0123456789abcdef";
+    pub(crate) const ID: &str = "0123456789abcdef0123456789abcdef";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     fn record() -> RecordArgs {
         RecordArgs {
@@ -93,7 +97,7 @@ mod tests {
 
     const BOOT: &str = "6f0c1d2e-3f40-4162-8384-95a6b7c8d9e0";
 
-    fn timebase() -> Timebase {
+    pub(crate) fn timebase() -> Timebase {
         Timebase {
             stream_key: 7,
             clock_id: 3,
@@ -102,8 +106,8 @@ mod tests {
         }
     }
 
-    fn args(op_all: bool) -> Args {
-        Args {
+    pub(crate) fn args(op_all: bool) -> CardArgs {
+        CardArgs {
             card: "Flex".to_owned(),
             rate_hz: 16_000,
             format: SampleFormat::S32Le,
@@ -114,13 +118,10 @@ mod tests {
             ],
             op_all: op_all.then_some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]),
             record: record(),
-            play: None,
-            say: None,
-            front: None,
         }
     }
 
-    fn card(index: i32) -> CardInfo {
+    pub(crate) fn card(index: i32) -> CardInfo {
         CardInfo {
             index,
             name: "L16K6Ch".to_owned(),
@@ -142,7 +143,7 @@ mod tests {
         }
     }
 
-    fn usb(serial: Option<&str>) -> UsbDevice {
+    pub(crate) fn usb(serial: Option<&str>) -> UsbDevice {
         UsbDevice {
             dir: PathBuf::from("/sys/bus/usb/devices/3-2.2"),
             port: "3-2.2".to_owned(),
@@ -155,7 +156,7 @@ mod tests {
         }
     }
 
-    fn location() -> UsbLocation {
+    pub(crate) fn location() -> UsbLocation {
         UsbLocation {
             port: "3-2.2".to_owned(),
             bus: 3,
@@ -175,7 +176,7 @@ mod tests {
         }
     }
 
-    fn reading(usb: Option<UsbLocation>) -> DeviceReading {
+    pub(crate) fn reading(usb: Option<UsbLocation>) -> DeviceReading {
         DeviceReading {
             usb,
             state: state(),
@@ -185,6 +186,7 @@ mod tests {
     fn of(op_all: bool) -> Recording {
         recording(
             &args(op_all),
+            "flex_capture",
             &card(2),
             &opened(),
             &usb(Some("S1")),
@@ -254,6 +256,7 @@ mod tests {
     fn a_reading_with_no_location_states_no_usb_and_keeps_the_usb_id() {
         let r = recording(
             &args(false),
+            "flex_capture",
             &card(2),
             &opened(),
             &usb(None),
@@ -271,6 +274,7 @@ mod tests {
     fn a_negative_card_index_is_refused() {
         let err = recording(
             &args(false),
+            "flex_capture",
             &card(-1),
             &opened(),
             &usb(None),

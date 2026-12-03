@@ -2,9 +2,8 @@
 over the attachment, by hand, against a real server: an attachment's facts,
 one utterance and its reply, or one raw publish, as event lines on stdout.
 
-A process: it wires //io/secret_file, //io/bus_attachment, //sansio/brain_link,
-//io/brain_bus, //io/brain_lines and //io/stop_signal together and owns the
-command line. It opens no device. It links brenn's TLS stack through
+A process: it wires //io/bus_attachment, //sansio/brain_link, //io/brain_bus,
+//io/brain_lines and //io/stop_signal together and owns the command line. It opens no device. It links brenn's TLS stack through
 //io/bus_attachment and carries no run-time library; with no --ca-file it
 reads its machine's trust store. Started with
 `bazel run //process/brain_probe -- <args>` or from bazel-bin.
@@ -26,7 +25,6 @@ rust_binary(
         "//io/brain_lines",
         "//io/bus_attachment",
         "//io/event_lines",
-        "//io/secret_file",
         "//io/stop_signal",
         "//sansio/brain_codec",
         "//sansio/brain_link",

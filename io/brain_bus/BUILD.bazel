@@ -2,7 +2,8 @@
 
 An I/O library: it reads the attachment's events into the link, makes each
 call the link asks for on a thread of its own, and hands the answers back.
-It names no type of brenn's.
+The calls and the reading are also its caller's to take apart, for a link
+held elsewhere. It names no type of brenn's.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")

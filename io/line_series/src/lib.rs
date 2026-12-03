@@ -219,7 +219,6 @@ pub enum SeriesError {
 ///
 /// A failed write, roll, deletion or creation is an error from `flush`, and
 /// every later call fails too: a series that failed writes nothing more.
-#[derive(Debug)]
 pub struct LineSeries {
     dir: PathBuf,
     limits: Limits,
@@ -230,6 +229,24 @@ pub struct LineSeries {
     /// Bytes in the current file.
     bytes: u64,
     broken: bool,
+    pruned: Box<Pruned>,
+}
+
+/// What a series tells of each file it deletes: its name and length.
+type Pruned = dyn FnMut(&Name, u64) + Send;
+
+impl fmt::Debug for LineSeries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LineSeries")
+            .field("dir", &self.dir)
+            .field("limits", &self.limits)
+            .field("name", &self.name)
+            .field("file", &self.file)
+            .field("held", &self.held.len())
+            .field("bytes", &self.bytes)
+            .field("broken", &self.broken)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LineSeries {
@@ -239,7 +256,18 @@ impl LineSeries {
     /// `seq` 0, one whose file exists already, and one whose run is not
     /// above every run of its kind in `dir` are refused before anything is
     /// deleted.
-    pub fn open(dir: &Path, first: Name, limits: Limits) -> Result<LineSeries, SeriesError> {
+    ///
+    /// `pruned` is called once for each file of the kind the series deletes,
+    /// here and at each roll, with its name and its length in bytes as listed:
+    /// after it is deleted, or when it is found already gone as it comes to
+    /// be. It is called on the thread that opens or flushes the series, and
+    /// for no file of another kind.
+    pub fn open(
+        dir: &Path,
+        first: Name,
+        limits: Limits,
+        mut pruned: impl FnMut(&Name, u64) + Send + 'static,
+    ) -> Result<LineSeries, SeriesError> {
         if first.seq() != 0 {
             return Err(SeriesError::NotFirst {
                 name: first.to_string(),
@@ -265,7 +293,7 @@ impl LineSeries {
                 highest,
             });
         }
-        prune(listed, limits).map_err(SeriesError::Io)?;
+        prune(listed, limits, &mut pruned).map_err(SeriesError::Io)?;
         let file = create(&path).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => SeriesError::Exists(path.clone()),
             _ => SeriesError::Io(e),
@@ -278,6 +306,7 @@ impl LineSeries {
             held: Vec::new(),
             bytes: 0,
             broken: false,
+            pruned: Box::new(pruned),
         })
     }
 
@@ -320,7 +349,11 @@ impl LineSeries {
             io::Error::other(format!("{} is the last file a run can have", self.name))
         })?;
         drop(self.file.take());
-        prune(list(&self.dir, &self.name.kind)?, self.limits)?;
+        prune(
+            list(&self.dir, &self.name.kind)?,
+            self.limits,
+            &mut self.pruned,
+        )?;
         let file = create(&self.dir.join(next.to_string()))?;
         self.file = Some(file);
         self.name = next;
@@ -392,11 +425,13 @@ fn list(dir: &Path, kind: &str) -> io::Result<Vec<Listed>> {
 }
 
 /// Delete the oldest of the `listed` files of one kind, in the order given,
-/// while they and a whole file more exceed the budget. A file gone before it
-/// is deleted counts as deleted.
-// TODO(quality-line-series-prunes-without-a-trace): a deletion is reported
-// to no one.
-fn prune(listed: Vec<Listed>, limits: Limits) -> io::Result<()> {
+/// while they and a whole file more exceed the budget, each deletion handed
+/// to `pruned`. A file gone before it is deleted counts as deleted.
+fn prune(
+    listed: Vec<Listed>,
+    limits: Limits,
+    pruned: &mut dyn FnMut(&Name, u64),
+) -> io::Result<()> {
     let mut total: u128 =
         listed.iter().map(|l| u128::from(l.bytes)).sum::<u128>() + u128::from(limits.file_bytes);
     for l in &listed {
@@ -408,6 +443,7 @@ fn prune(listed: Vec<Listed>, limits: Limits) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(at(&l.path, "deleting", e)),
         }
+        pruned(&l.name, l.bytes);
         total -= u128::from(l.bytes);
     }
     Ok(())

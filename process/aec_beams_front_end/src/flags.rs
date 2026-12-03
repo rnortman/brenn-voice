@@ -4,15 +4,23 @@
 //! Which words are flags and which are values, and whether the flags are
 //! given all or none, is the caller's command line's: [`parse`] is handed one
 //! value per flag in [`FLAGS`]' order.
+//!
+//! The twelve are two groups: the pipeline's ten, [`PIPELINE_FLAGS`], read
+//! by [`parse_pipeline`] into [`PipelineArgs`], and the lines' two,
+//! [`LINES_FLAGS`], read by [`parse_lines`] into [`LinesArgs`]. A process
+//! that writes the front end's lines elsewhere takes the ten alone.
 
 use std::ffi::OsString;
-use std::str::FromStr;
 
+use aec_beams_pipeline::Config;
+use brenn_acoustics::array::LineArray;
+use brenn_stage::{ClockSpec, StreamKey};
+use flag_words::{COUNT, IDENTITY, parse_decimal, parse_finite, texts};
 use front_end_lines::Detail;
 
-/// The front end's flags, in the order [`USAGE_FLAGS`] states them and
-/// [`parse`] takes their values.
-pub const FLAGS: [&str; 12] = [
+/// The pipeline's flags, in the order [`PIPELINE_USAGE_FLAGS`] states them
+/// and [`parse_pipeline`] takes their values.
+pub const PIPELINE_FLAGS: [&str; 10] = [
     "--cancelled-stream-key",
     "--beams-stream-key",
     "--canceller-partitions",
@@ -23,18 +31,53 @@ pub const FLAGS: [&str; 12] = [
     "--retain-frames",
     "--reference-block-frames",
     "--reference-floor",
-    "--front-end-lines",
-    "--front-end-lines-out",
 ];
+
+/// The front end's lines' flags, in the order [`LINES_USAGE_FLAGS`] states
+/// them and [`parse_lines`] takes their values.
+pub const LINES_FLAGS: [&str; 2] = ["--front-end-lines", "--front-end-lines-out"];
+
+/// The front end's flags, the pipeline's then the lines', in the order
+/// [`USAGE_FLAGS`] states them and [`parse`] takes their values.
+pub const FLAGS: [&str; 12] = {
+    let mut flags = [""; 12];
+    let mut i = 0;
+    while i < PIPELINE_FLAGS.len() {
+        flags[i] = PIPELINE_FLAGS[i];
+        i += 1;
+    }
+    flags[10] = LINES_FLAGS[0];
+    flags[11] = LINES_FLAGS[1];
+    flags
+};
+
+macro_rules! pipeline_usage_flags {
+    () => {
+        "--cancelled-stream-key <N> --beams-stream-key <N> \
+         --canceller-partitions <N> --canceller-drift <F> \
+         --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]> \
+         --retain-frames <N> \
+         --reference-block-frames <N> --reference-floor <F>"
+    };
+}
+
+macro_rules! lines_usage_flags {
+    () => {
+        "--front-end-lines <summary|messages> --front-end-lines-out <PATH>"
+    };
+}
+
+/// The pipeline's ten flags with the shapes of their values, in
+/// [`PIPELINE_FLAGS`]' order, as a usage text states them.
+pub const PIPELINE_USAGE_FLAGS: &str = pipeline_usage_flags!();
+
+/// The lines' two flags with the shapes of their values, in
+/// [`LINES_FLAGS`]' order, as a usage text states them.
+pub const LINES_USAGE_FLAGS: &str = lines_usage_flags!();
 
 /// The flags with the shapes of their values, in [`FLAGS`]' order, as
 /// a usage text states them.
-pub const USAGE_FLAGS: &str = "--cancelled-stream-key <N> --beams-stream-key <N> \
-    --canceller-partitions <N> --canceller-drift <F> \
-    --array-mics <N> --array-spacing-frames <F> --beam-angles-deg <A[,A...]> \
-    --retain-frames <N> \
-    --reference-block-frames <N> --reference-floor <F> \
-    --front-end-lines <summary|messages> --front-end-lines-out <PATH>";
+pub const USAGE_FLAGS: &str = concat!(pipeline_usage_flags!(), " ", lines_usage_flags!());
 
 /// What a usage text says of the front end's flags for any process that
 /// takes them.
@@ -47,10 +90,23 @@ pub const USAGE_NOTES: &str = "--reference-block-frames is the block, in \
     microphones and a reference block of 256 frames. --front-end-lines-out \
     must not be the process's stdout.";
 
-/// How the front end is configured. The stages refuse what they cannot run
-/// when the front end is built; this holds what the command line could read.
+/// How the front end is configured: the pipeline's ten flags and the lines'
+/// two, as the command line could read them. The stages refuse what they
+/// cannot run when the front end is built.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrontArgs {
+    pub pipeline: PipelineArgs,
+    pub lines: LinesArgs,
+}
+
+/// How the front end's pipeline is configured: what its ten flags could
+/// read. The stages refuse what they cannot run when the pipeline is built.
+///
+/// **Clocks.** Each field states its own: the two keys are configuration,
+/// stable across starts; the frame counts are of the captured stream's
+/// clock at its nominal rate; the rest are on no clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineArgs {
     /// The cancelled microphones' stream key. Configuration, stable across
     /// starts, as the captured stream's key.
     pub cancelled_stream_key: u32,
@@ -74,33 +130,79 @@ pub struct FrontArgs {
     /// the reference samples' scale; finite, and the stage refuses a
     /// negative one. On no clock.
     pub reference_floor: f32,
+}
+
+impl PipelineArgs {
+    /// The beam angles in radians, in the order given.
+    pub fn beam_angles_rad(&self) -> Vec<f32> {
+        radians(&self.beam_angles_deg)
+    }
+}
+
+/// Where and how much of the front end's per-frame lines are written: what
+/// its two lines' flags could read. On no clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinesArgs {
     pub lines: Detail,
-    /// Where the front end's per-frame lines are appended: UTF-8, so
-    /// `front_end_started` names it.
+    /// Not empty; UTF-8, so `front_end_started` names it.
     pub lines_out: String,
 }
 
-impl FrontArgs {
-    /// The beam angles in radians, in the order given.
-    pub fn beam_angles_rad(&self) -> Vec<f32> {
-        self.beam_angles_deg
-            .iter()
-            .map(|a| a.to_radians())
-            .collect()
-    }
+fn radians(degrees: &[f32]) -> Vec<f32> {
+    degrees.iter().map(|a| a.to_radians()).collect()
 }
 
-/// The flags' values, in [`FLAGS`]' order, read. `Err` says which value
-/// was not understood and why.
+/// The front end pipeline's configuration from `args`, over the captured
+/// stream of key `captured` on `clock`, with `beam_angles`, the caller's
+/// [`PipelineArgs::beam_angles_rad`], borrowed. `clock` and `captured` are
+/// the captured stream's, configuration or a record's statement, never
+/// minted here; the cancelled microphones and the beams are put on the same
+/// clock. `Err` is a usage error's text: an array [`LineArray`] refuses,
+/// naming its two flags. Everything else the pipeline refuses when it is
+/// built.
+pub fn pipeline_config<'a>(
+    args: &PipelineArgs,
+    captured: StreamKey,
+    clock: ClockSpec,
+    beam_angles: &'a [f32],
+) -> Result<Config<'a>, String> {
+    let array = LineArray::new(args.array_mics, args.array_spacing_frames).map_err(|e| {
+        format!(
+            "--array-mics {} --array-spacing-frames {}: {e}",
+            args.array_mics, args.array_spacing_frames
+        )
+    })?;
+    Ok(Config {
+        captured,
+        cancelled: StreamKey(args.cancelled_stream_key),
+        beams: StreamKey(args.beams_stream_key),
+        clock,
+        canceller_partitions: args.canceller_partitions,
+        canceller_drift: args.canceller_drift,
+        array,
+        beam_angles,
+        retain_frames: args.retain_frames,
+        reference_block: args.reference_block_frames,
+        reference_floor: args.reference_floor,
+    })
+}
+
+/// The flags' values, in [`FLAGS`]' order, read: [`parse_pipeline`]'s ten,
+/// then [`parse_lines`]' two. `Err` says which value was not understood and
+/// why.
 pub fn parse(values: [OsString; FLAGS.len()]) -> Result<FrontArgs, String> {
-    let mut texts = Vec::with_capacity(FLAGS.len());
-    for (value, flag) in values.into_iter().zip(FLAGS) {
-        texts.push(
-            value
-                .into_string()
-                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
-        );
-    }
+    let mut values = values.into_iter();
+    let pipeline = std::array::from_fn(|_| values.next().expect("ten pipeline values"));
+    let lines = std::array::from_fn(|_| values.next().expect("two lines values"));
+    Ok(FrontArgs {
+        pipeline: parse_pipeline(pipeline)?,
+        lines: parse_lines(lines)?,
+    })
+}
+
+/// The pipeline's ten values, in [`PIPELINE_FLAGS`]' order, read. `Err` says
+/// which value was not understood and why.
+pub fn parse_pipeline(values: [OsString; PIPELINE_FLAGS.len()]) -> Result<PipelineArgs, String> {
     let [
         cancelled,
         beams,
@@ -112,9 +214,25 @@ pub fn parse(values: [OsString; FLAGS.len()]) -> Result<FrontArgs, String> {
         retain,
         reference_block,
         reference_floor,
-        lines,
-        lines_out,
-    ] = <[String; FLAGS.len()]>::try_from(texts).expect("one text per front-end flag");
+    ] = texts(PIPELINE_FLAGS, values)?;
+    Ok(PipelineArgs {
+        cancelled_stream_key: parse_decimal(&cancelled, "--cancelled-stream-key", IDENTITY)?,
+        beams_stream_key: parse_decimal(&beams, "--beams-stream-key", IDENTITY)?,
+        canceller_partitions: parse_decimal(&partitions, "--canceller-partitions", COUNT)?,
+        canceller_drift: parse_finite(&drift, "--canceller-drift")?,
+        array_mics: parse_decimal(&mics, "--array-mics", COUNT)?,
+        array_spacing_frames: parse_finite(&spacing, "--array-spacing-frames")?,
+        beam_angles_deg: parse_angles(&angles)?,
+        retain_frames: parse_decimal(&retain, "--retain-frames", COUNT)?,
+        reference_block_frames: parse_decimal(&reference_block, "--reference-block-frames", COUNT)?,
+        reference_floor: parse_finite(&reference_floor, "--reference-floor")?,
+    })
+}
+
+/// The lines' two values, in [`LINES_FLAGS`]' order, read. `Err` says which
+/// value was not understood and why.
+pub fn parse_lines(values: [OsString; LINES_FLAGS.len()]) -> Result<LinesArgs, String> {
+    let [lines, lines_out] = texts(LINES_FLAGS, values)?;
     let lines = match lines.as_str() {
         "summary" => Detail::Summary,
         "messages" => Detail::Messages,
@@ -127,46 +245,19 @@ pub fn parse(values: [OsString; FLAGS.len()]) -> Result<FrontArgs, String> {
     if lines_out.is_empty() {
         return Err("--front-end-lines-out is empty".to_owned());
     }
-    Ok(FrontArgs {
-        cancelled_stream_key: parse_decimal(&cancelled, "--cancelled-stream-key", IDENTITY)?,
-        beams_stream_key: parse_decimal(&beams, "--beams-stream-key", IDENTITY)?,
-        canceller_partitions: parse_decimal(&partitions, "--canceller-partitions", COUNT)?,
-        canceller_drift: parse_finite(&drift, "--canceller-drift")?,
-        array_mics: parse_decimal(&mics, "--array-mics", COUNT)?,
-        array_spacing_frames: parse_finite(&spacing, "--array-spacing-frames")?,
-        beam_angles_deg: parse_angles(&angles)?,
-        retain_frames: parse_decimal(&retain, "--retain-frames", COUNT)?,
-        reference_block_frames: parse_decimal(&reference_block, "--reference-block-frames", COUNT)?,
-        reference_floor: parse_finite(&reference_floor, "--reference-floor")?,
-        lines,
-        lines_out,
-    })
+    Ok(LinesArgs { lines, lines_out })
 }
 
-/// What a count's refusal by [`parse_decimal`] says it is not a decimal of.
-pub const COUNT: &str = "count";
-
-/// What an identity's refusal by [`parse_decimal`] says it is not a decimal
-/// of.
-pub const IDENTITY: &str = "u32";
-
-/// Decimal digits only, no sign and no suffix, that fit a `T`; refused as
-/// not a decimal `what`, naming `flag`.
-pub fn parse_decimal<T: FromStr>(value: &str, flag: &str, what: &str) -> Result<T, String> {
-    let refused = || format!("{flag} {value:?} is not a decimal {what}");
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(refused());
-    }
-    value.parse().map_err(|_| refused())
-}
-
-/// A finite number in Rust's decimal notation.
-fn parse_finite(value: &str, flag: &str) -> Result<f32, String> {
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("{flag} {value:?} is not a finite number"))
+/// Whether `url`'s authority, what follows its `scheme://` (or the whole of a
+/// URL without one) up to the first `/`, `?` or `#`, holds user information:
+/// an `@`.
+pub fn holds_user_information(url: &str) -> bool {
+    url.split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .contains('@')
 }
 
 /// Comma-separated degrees, each in `[0, 180]`.
@@ -228,30 +319,84 @@ mod tests {
         assert_eq!(
             front,
             FrontArgs {
-                cancelled_stream_key: 8,
-                beams_stream_key: 9,
-                canceller_partitions: 16,
-                canceller_drift: 0.99999,
-                array_mics: 4,
-                array_spacing_frames: 1.54,
-                beam_angles_deg: vec![30.0, 90.0, 150.0],
-                retain_frames: 16_000,
-                reference_block_frames: 256,
-                reference_floor: 1e-6,
-                lines: Detail::Messages,
-                lines_out: "/scratch/front.jsonl".to_owned(),
+                pipeline: PipelineArgs {
+                    cancelled_stream_key: 8,
+                    beams_stream_key: 9,
+                    canceller_partitions: 16,
+                    canceller_drift: 0.99999,
+                    array_mics: 4,
+                    array_spacing_frames: 1.54,
+                    beam_angles_deg: vec![30.0, 90.0, 150.0],
+                    retain_frames: 16_000,
+                    reference_block_frames: 256,
+                    reference_floor: 1e-6,
+                },
+                lines: LinesArgs {
+                    lines: Detail::Messages,
+                    lines_out: "/scratch/front.jsonl".to_owned(),
+                },
             }
         );
         let edges = parse(front_with("--reference-block-frames", "1")).unwrap();
-        assert_eq!(edges.reference_block_frames, 1);
+        assert_eq!(edges.pipeline.reference_block_frames, 1);
         let zero = parse(front_with("--reference-floor", "0")).unwrap();
-        assert_eq!(zero.reference_floor, 0.0);
-        let rad = front.beam_angles_rad();
+        assert_eq!(zero.pipeline.reference_floor, 0.0);
+        let rad = front.pipeline.beam_angles_rad();
         assert_eq!(rad.len(), 3);
         assert!((rad[0] - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
         assert!((rad[2] - 5.0 * std::f32::consts::FRAC_PI_6).abs() < 1e-6);
         let summary = parse(front_with("--front-end-lines", "summary")).unwrap();
-        assert_eq!(summary.lines, Detail::Summary);
+        assert_eq!(summary.lines.lines, Detail::Summary);
+    }
+
+    #[test]
+    fn the_ten_and_the_two_read_apart_are_what_the_twelve_read_together() {
+        assert_eq!(FLAGS[..10], PIPELINE_FLAGS);
+        assert_eq!(FLAGS[10..], LINES_FLAGS);
+        assert_eq!(
+            USAGE_FLAGS,
+            format!("{PIPELINE_USAGE_FLAGS} {LINES_USAGE_FLAGS}")
+        );
+        let [pipeline @ .., lines, lines_out] = values(FRONT);
+        let pipeline = parse_pipeline(pipeline).unwrap();
+        let lines = parse_lines([lines, lines_out]).unwrap();
+        let together = parse(values(FRONT)).unwrap();
+        assert_eq!(together, FrontArgs { pipeline, lines });
+        assert_eq!(
+            parse_lines(["all".into(), "x".into()]).unwrap_err(),
+            "--front-end-lines \"all\" is not summary or messages"
+        );
+    }
+
+    #[test]
+    fn the_configuration_is_the_ten_over_the_captured_stream() {
+        let args = parse(values(FRONT)).unwrap().pipeline;
+        let clock = ClockSpec {
+            id: brenn_stage::ClockId(3),
+            nominal_hz: std::num::NonZeroU32::new(16_000).unwrap(),
+        };
+        let angles = args.beam_angles_rad();
+        let config = pipeline_config(&args, StreamKey(7), clock, &angles).unwrap();
+        assert_eq!(config.captured, StreamKey(7));
+        assert_eq!(config.cancelled, StreamKey(8));
+        assert_eq!(config.beams, StreamKey(9));
+        assert_eq!(config.clock, clock);
+        assert_eq!(config.canceller_partitions, 16);
+        assert_eq!(config.canceller_drift, 0.99999);
+        assert_eq!(config.array.mics(), 4);
+        assert_eq!(config.beam_angles, &angles[..]);
+        assert_eq!(config.retain_frames, 16_000);
+        assert_eq!(config.reference_block, 256);
+        assert_eq!(config.reference_floor, 1e-6);
+        let one_mic = PipelineArgs {
+            array_mics: 1,
+            ..args.clone()
+        };
+        assert!(
+            pipeline_config(&one_mic, StreamKey(7), clock, &angles)
+                .unwrap_err()
+                .starts_with("--array-mics 1 --array-spacing-frames 1.54: ")
+        );
     }
 
     #[test]
@@ -326,7 +471,7 @@ mod tests {
     #[test]
     fn a_beam_angle_is_degrees_within_0_to_180() {
         let edges = parse(front_with("--beam-angles-deg", "0,180")).unwrap();
-        assert_eq!(edges.beam_angles_deg, vec![0.0, 180.0]);
+        assert_eq!(edges.pipeline.beam_angles_deg, vec![0.0, 180.0]);
         for (list, why) in [
             ("181", "181 is not within [0, 180]"),
             ("30,-1", "-1 is not within [0, 180]"),
@@ -355,19 +500,5 @@ mod tests {
             parse(v).unwrap_err(),
             "--front-end-lines-out \"/scratch/\\xFF\" is not UTF-8"
         );
-    }
-
-    #[test]
-    fn a_decimal_is_digits_only_and_fits() {
-        assert_eq!(
-            parse_decimal::<u32>("4294967295", "--n", IDENTITY),
-            Ok(u32::MAX)
-        );
-        for bad in ["", "+7", "-1", "0x7", "7a", "4294967296"] {
-            assert_eq!(
-                parse_decimal::<u32>(bad, "--n", IDENTITY).unwrap_err(),
-                format!("--n {bad:?} is not a decimal u32")
-            );
-        }
     }
 }

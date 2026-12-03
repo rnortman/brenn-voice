@@ -31,7 +31,9 @@ pub mod replay;
 mod replay_tests;
 
 pub use flags::{
-    COUNT, FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse, parse_decimal,
+    FLAGS, FrontArgs, LINES_FLAGS, LINES_USAGE_FLAGS, LinesArgs, PIPELINE_FLAGS,
+    PIPELINE_USAGE_FLAGS, PipelineArgs, USAGE_FLAGS, USAGE_NOTES, holds_user_information, parse,
+    parse_lines, parse_pipeline, pipeline_config,
 };
 pub use front::{
     Announcement, Built, FIGURES_INTERVAL_SECONDS, Follow, FrontEnd, build,

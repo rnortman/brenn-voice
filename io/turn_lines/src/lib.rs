@@ -32,6 +32,16 @@
 //! - What the turn ledger says, one line for each of its messages, `turn_nudge`
 //!   to `turn_reply_dropped`, by [`ledger`].
 //!
+//! Written beside the record, on the lines of the process that keeps it:
+//!
+//! - `turn_record_pruned`: a file of the record deleted to keep its budget,
+//!   its name and length.
+//! - `turn_pipeline_started`: the live pipeline's configuration,
+//!   [`PipelineStarted`]: every figure its process was given, by flag, with
+//!   the token file's path and never the token.
+//! - `assistant_stopping`: the process stops its capture because it can no
+//!   longer answer anyone, and why, [`Stopping`].
+//!
 //! **What the record holds.** Transcripts, the brain's deliveries and its
 //! replies, and the utterance bodies published, whole.
 //!
@@ -499,6 +509,121 @@ pub fn utterance_unread<W: Write>(
 /// `turn_unplaced`: `turn`'s listen opened no window.
 pub fn unplaced<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
     lines.emit("turn_unplaced", &UnplacedLine { turn });
+}
+
+/// What `turn_pipeline_started` states: a live turn pipeline's whole
+/// configuration as its process was given it, the figures the run adds, and
+/// the least retention the pipeline was built to take. Each figure's field
+/// is named for its flag, `-` as `_`. Plain values, as the flags read them.
+///
+/// **Clocks.** `stream_key`, `clock_id` and `nominal_rate_hz` are the
+/// captured stream's, on whose clock every field named `_frames` counts,
+/// `longest_block` and `least_retain_frames` among them; `array_spacing_frames`
+/// is in frames of that clock at its nominal rate. The fields named `_ms`
+/// and `_s` are durations on the host's monotonic clock. Gains, thresholds,
+/// floors, names and `front_end_queue_blocks`, a count of blocks, are on no
+/// clock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PipelineStarted<'a> {
+    pub stream_key: u32,
+    pub clock_id: u32,
+    pub nominal_rate_hz: u32,
+    pub turn_tag: &'a str,
+    pub pod: &'a str,
+    pub longest_block: u64,
+    pub least_retain_frames: u64,
+    /// The relay's queue in front of the pipeline, in blocks.
+    pub front_end_queue_blocks: u64,
+    pub cancelled_stream_key: u32,
+    pub beams_stream_key: u32,
+    pub canceller_partitions: u64,
+    pub canceller_drift: f32,
+    pub array_mics: u64,
+    pub array_spacing_frames: f32,
+    pub beam_angles_deg: &'a [f32],
+    pub retain_frames: u64,
+    pub reference_block_frames: u64,
+    pub reference_floor: f32,
+    pub wake_word: &'a str,
+    pub wake_threshold: f32,
+    pub wake_gain_db: f64,
+    pub wake_mic: u64,
+    /// `command`, or `address:` and the route.
+    pub wake_meaning: &'a str,
+    pub wake_saying_frames: u64,
+    pub wake_level_floor_db: Option<f64>,
+    pub wake_source: u32,
+    pub listen_gain_db: f64,
+    pub listen_wake_tail_frames: u64,
+    pub listen_command_wait_frames: u64,
+    pub transcribe_url: &'a str,
+    pub transcribe_model: &'a str,
+    pub gate_no_speech_max: f32,
+    pub gate_avg_logprob_min: Option<f32>,
+    pub room: &'a str,
+    pub response_wait_ms: u64,
+    pub continuation_wait_s: u64,
+    pub quiet_frames: u64,
+    pub audible_wait_ms: u64,
+    pub route_name: &'a str,
+    pub route_utterances: &'a str,
+    pub route_replies: &'a str,
+    pub route_wake: Option<&'a str>,
+    pub route_contract: Option<&'a str>,
+    pub bus_url: &'a str,
+    /// The file's path; the token is never written.
+    pub bus_token_file: &'a str,
+    pub bus_ident: &'a str,
+    pub bus_first_attach_ms: u64,
+    pub bus_ca_file: Option<&'a str>,
+    pub speech_url: &'a str,
+    pub speech_model: &'a str,
+    pub speech_voice: &'a str,
+    pub reply_gain_db: f32,
+    pub notice_unsent: Option<&'a str>,
+    pub notice_unanswered: Option<&'a str>,
+    pub notice_unfinished: Option<&'a str>,
+    pub turn_record_detail: Detail,
+    pub turn_record_budget_bytes: u64,
+    pub turn_record_file_bytes: u64,
+}
+
+/// `turn_pipeline_started`: `s`, every field, as given.
+pub fn pipeline_started<W: Write>(lines: &mut Lines<W>, s: &PipelineStarted<'_>) {
+    lines.emit("turn_pipeline_started", s);
+}
+
+/// `turn_record_pruned`: `file`, a file of a turn record that held `bytes`,
+/// is gone, deleted to keep the record's budget or found already gone when
+/// it came to be deleted.
+pub fn record_pruned<W: Write>(lines: &mut Lines<W>, file: &str, bytes: u64) {
+    lines.emit("turn_record_pruned", &PrunedLine { file, bytes });
+}
+
+#[derive(Serialize)]
+struct PrunedLine<'a> {
+    file: &'a str,
+    bytes: u64,
+}
+
+/// Why a process that keeps a turn record stops its capture of its own
+/// accord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stopping {
+    /// The bus attachment is over for good.
+    BusEnded,
+}
+
+/// `assistant_stopping`: the process stops its capture for `reason`. On no
+/// clock; the capture's own end, written after it, states the position.
+pub fn assistant_stopping<W: Write>(lines: &mut Lines<W>, reason: Stopping) {
+    lines.emit("assistant_stopping", &StoppingLine { reason });
+}
+
+#[derive(Serialize)]
+struct StoppingLine {
+    reason: Stopping,
 }
 
 #[derive(Serialize)]

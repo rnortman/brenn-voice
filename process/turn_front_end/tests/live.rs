@@ -1,0 +1,1036 @@
+//! [`turn_front_end::Live`] driven as a relay's consumer on the test's
+//! thread, over [`turn_front_end::serve`]'s workers with scripted services
+//! and a bus server bound on the loopback address; a whole turn so driven,
+//! written as a recording beside its record and replayed with
+//! [`turn_front_end::replay`]; and the workers on their own.
+//!
+//! **Clocks.** Every frame index is of `turn_script`'s capture clock in the
+//! epoch the `Live` was told: [`EPOCH`], or the recording's for a run that
+//! is replayed. Blocks are handed consecutively from frame 0; a gap moves
+//! the index by the frames it lost and a block not taken by a block's
+//! frames. `now` is a scripted clock that moves one millisecond at each
+//! reading, from zero. The synthesiser's clock is the synthesiser's thread's
+//! own scripted reading, which moves [`SYNTHESIS_TAKES`] at each synthesis
+//! and at nothing else.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use aec_beams_front_end::replay::{EndKind, ReplayEnd};
+use audio_input::{Gap, InputBlock, LossCause};
+use block_relay::{Consumer, Handed};
+use brain_codec::TurnRef;
+use brenn_stage::{Address, EpochId, Span};
+use bus::Event;
+use bus_attachment::{Attachment, Params};
+use event_lines::Lines;
+use loopback_bus::{Read, Script, Server};
+use playback_lines::Unsynthesised;
+use recorded_series::{Capture, Shared, of, walk_of, without_ts};
+use reply_playback::{ClipError, Gain, Shape};
+use secret_file::{Posture, Secret};
+use serde_json::Value;
+use synthesis::{Speech, Synthesiser, Text};
+use transcript::{Audio, Failure, FailureKind, Transcriber, Transcript};
+use turn_front_end::{Live, Notices, Served, Services, Spoken, Workers, replay, serve};
+use turn_ledger::{Notice, Voice, What};
+use turn_lines::{Detail, Input, Started};
+use turn_pipeline::Pipeline;
+use turn_script::{BLOCK, CAPTURED, CLOCK, EPOCH, spoken};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A clock that moves one millisecond at each reading.
+type Clock = Box<dyn FnMut() -> Duration + Send>;
+
+fn clock() -> Clock {
+    let ms = AtomicU64::new(0);
+    Box::new(move || Duration::from_millis(ms.fetch_add(1, Ordering::Relaxed) + 1))
+}
+
+thread_local! {
+    /// The reading of [`synthesis_clock`] on this thread.
+    static SYNTHESIS_NOW: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// How long each scripted synthesis takes on [`synthesis_clock`].
+const SYNTHESIS_TAKES: Duration = Duration::from_millis(250);
+
+/// A clock that reads the calling thread's [`SYNTHESIS_NOW`], which only a
+/// [`ScriptedSynth`] on that thread moves.
+fn synthesis_clock() -> Clock {
+    Box::new(|| SYNTHESIS_NOW.with(Cell::get))
+}
+
+/// The replies' gain every worker here is served with: not unity, so a clip
+/// made at another gain is told apart.
+fn reply_gain() -> Gain {
+    Gain::from_db(-6.0).unwrap()
+}
+
+/// A writer into `out` that fails every write once `broken` is raised.
+struct Breakable {
+    out: Shared,
+    broken: Arc<AtomicBool>,
+}
+
+impl Write for Breakable {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err(io::Error::other("the disk is full"));
+        }
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// A transcriber that reports each request's frames and rate, then waits
+/// for the test to release it, then hears `what time is it`.
+struct GatedTranscriber {
+    asked: Sender<(usize, u32)>,
+    release: Receiver<()>,
+}
+
+impl Transcriber for GatedTranscriber {
+    fn transcribe(&mut self, audio: Audio<'_>) -> Result<Transcript, Failure> {
+        let _ = self.asked.send((audio.frames().len(), audio.rate_hz()));
+        let _ = self.release.recv();
+        Ok(spoken("what time is it"))
+    }
+}
+
+/// A transcriber whose `n`th request waits `delays[n]`, then hears `n`.
+struct Delayed {
+    delays: VecDeque<Duration>,
+    n: usize,
+}
+
+impl Transcriber for Delayed {
+    fn transcribe(&mut self, _audio: Audio<'_>) -> Result<Transcript, Failure> {
+        std::thread::sleep(self.delays.pop_front().unwrap_or_default());
+        self.n += 1;
+        Ok(spoken(&format!("{}", self.n - 1)))
+    }
+}
+
+/// What a scripted synthesiser answers.
+#[derive(Clone)]
+enum Answer {
+    Speech { rate_hz: u32, channels: u16 },
+    Fails,
+}
+
+/// A synthesiser that reports each text, waits for the test to release it
+/// where it is gated, moves its thread's [`SYNTHESIS_NOW`] by
+/// [`SYNTHESIS_TAKES`], then answers as scripted.
+struct ScriptedSynth {
+    asked: Sender<String>,
+    release: Option<Receiver<()>>,
+    answer: Answer,
+}
+
+impl Synthesiser for ScriptedSynth {
+    fn synthesise(&mut self, text: Text<'_>) -> Result<Speech, Failure> {
+        let _ = self.asked.send(text.as_str().to_owned());
+        if let Some(release) = &self.release {
+            let _ = release.recv();
+        }
+        SYNTHESIS_NOW.with(|now| now.set(now.get() + SYNTHESIS_TAKES));
+        match self.answer {
+            Answer::Speech { rate_hz, channels } => {
+                Ok(Speech::new(vec![1_000; 320 * channels as usize], rate_hz, channels).unwrap())
+            }
+            Answer::Fails => Err(Failure {
+                kind: FailureKind::Refused,
+                detail: "no voice".to_owned(),
+            }),
+        }
+    }
+}
+
+fn params(url: &str, dir: &tempfile::TempDir) -> Params {
+    let path = dir.path().join("token");
+    std::fs::write(&path, "t0ken\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Params {
+        url: url.to_owned(),
+        token: Secret::read(&path, "token file", Posture::OwnerOnly).unwrap(),
+        ident: "turn_front_end test".to_owned(),
+        ca_pem: None,
+        first_attach: Duration::from_secs(5),
+    }
+}
+
+/// The playback stream every reply here is made for.
+const STREAM: Shape = Shape {
+    rate_hz: 16_000,
+    channels: 2,
+};
+
+/// The workers over `transcriber` and `synthesiser`, attached to `server`.
+fn served(
+    server: &Server,
+    transcriber: impl Transcriber + Send + 'static,
+    synthesiser: impl Synthesiser + Send + 'static,
+    notices: Notices,
+) -> Served {
+    let dir = tempfile::tempdir().unwrap();
+    let attachment = Attachment::attach(params(server.url(), &dir), &mut || false).unwrap();
+    serve(
+        Services {
+            transcriber: Box::new(transcriber),
+            synthesiser: Box::new(synthesiser),
+            attachment: Arc::new(attachment),
+            budgets: brain_bus::Budgets::default(),
+            notices,
+            stream: STREAM,
+            gain: reply_gain(),
+        },
+        synthesis_clock(),
+    )
+}
+
+fn header() -> Started {
+    Started {
+        record_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        stream_key: CAPTURED,
+        clock_id: CLOCK.id,
+        nominal_rate_hz: CLOCK.nominal_hz.get(),
+        epoch_id: EPOCH,
+        epoch_first_seen_wall_us: 1_700_000_000_000_000,
+        host_boot_id: "6f1c2d3e-4a5b-4c6d-8e7f-0123456789ab".to_owned(),
+        now_origin_mono_us: 0,
+        turn_tag: "t".to_owned(),
+        earlier_epochs: 0,
+        detail: Detail::Decisions,
+    }
+}
+
+/// A `Live` over a fresh pipeline and the workers around it, the record's
+/// lines in `record`, the wake phrase and command still to hand, and the
+/// recording every item handed is also written to, where one is kept.
+struct Rig {
+    live: Live<Breakable, Clock>,
+    record: Shared,
+    broken: Arc<AtomicBool>,
+    voices: Sender<Input>,
+    spoken: Receiver<Spoken>,
+    workers: Workers,
+    wave: VecDeque<[i16; 3]>,
+    next: u64,
+    capture: Option<Capture>,
+}
+
+impl Rig {
+    fn new(served: Served) -> Rig {
+        Rig::started(served, &header(), None)
+    }
+
+    /// A `Live` whose record starts with `started`, over a pipeline under
+    /// its tag told its epoch; each item handed is also written to
+    /// `capture`, where one is given, in the order handed.
+    fn started(served: Served, started: &Started, capture: Option<Capture>) -> Rig {
+        let Served {
+            asks,
+            inbox,
+            spoken,
+            voices,
+            workers,
+        } = served;
+        let record = Shared::default();
+        let broken = Arc::new(AtomicBool::new(false));
+        let writer = Breakable {
+            out: record.clone(),
+            broken: Arc::clone(&broken),
+        };
+        let mut config = turn_script::config();
+        config.ledger.tag = started.turn_tag.clone();
+        let pipeline = Pipeline::new(config, turn_script::spec(), turn_script::models()).unwrap();
+        let live = Live::start(
+            pipeline,
+            started.epoch_id,
+            Lines::new("test", writer),
+            started,
+            inbox,
+            asks,
+            clock(),
+        )
+        .unwrap();
+        let mut wave = VecDeque::new();
+        turn_script::phrase_and_command(&mut wave);
+        Rig {
+            live,
+            record,
+            broken,
+            voices,
+            spoken,
+            workers,
+            wave,
+            next: 0,
+            capture,
+        }
+    }
+
+    /// One block of the wave, silence past its end.
+    fn block(&mut self) -> Result<(), String> {
+        let samples: Vec<i16> = (0..BLOCK)
+            .flat_map(|_| self.wave.pop_front().unwrap_or([0; 3]))
+            .collect();
+        if let Some(capture) = &mut self.capture {
+            capture.given(&samples);
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let block = InputBlock::new(turn_script::spec(), self.next, &bytes).unwrap();
+        self.next += BLOCK as u64;
+        self.live.handed(Handed::Block(block))
+    }
+
+    /// An overrun of `frames` frames at the index the stream stands at.
+    fn gap(&mut self, frames: u64) -> Result<(), String> {
+        if let Some(capture) = &mut self.capture {
+            capture.gap(wire_frames::wide::LossCause::Overrun, Some(frames));
+        }
+        let gap = Gap {
+            at_frame: self.next,
+            frames: Some(frames),
+            cause: LossCause::Overrun,
+        };
+        self.next += frames;
+        self.live.handed(Handed::Gap(gap))
+    }
+
+    /// One block of the wave that the relay did not take.
+    fn not_taken(&mut self) -> Result<(), String> {
+        self.wave.drain(..BLOCK.min(self.wave.len()));
+        if let Some(capture) = &mut self.capture {
+            capture.lost_block();
+        }
+        let span = Span::new(self.next, self.next + BLOCK as u64).unwrap();
+        self.next += BLOCK as u64;
+        self.live.handed(Handed::NotTaken(span))
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        self.record.lines()
+    }
+
+    /// Blocks until the record holds a line of `event`, waiting a little
+    /// between blocks for the workers; panics past the wave and ten seconds
+    /// of silence.
+    fn until(&mut self, event: &str) -> Value {
+        for _ in 0..(turn_script::BUDGET / BLOCK) {
+            if let Some(line) = of(&self.lines(), event).first() {
+                return (*line).clone();
+            }
+            self.block().unwrap();
+            if self.wave.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("no {event} line in {:?}", self.lines());
+    }
+
+    fn input(&self, input: Input) {
+        self.voices.send(input).unwrap();
+    }
+}
+
+fn detached(detail: &str) -> Input {
+    Input::BusEvent(Event::Detached {
+        detail: detail.to_owned(),
+    })
+}
+
+/// The `turn_input` line of the bus event `Detached` with `detail`.
+fn detached_line(lines: &[Value], detail: &str) -> Value {
+    of(lines, "turn_input")
+        .into_iter()
+        .find(|l| l.to_string().contains(&format!("\"{detail}\"")))
+        .unwrap_or_else(|| panic!("no input {detail} in {lines:?}"))
+        .clone()
+}
+
+fn position(lines: &[Value], line: &Value) -> usize {
+    lines.iter().position(|l| l == line).unwrap()
+}
+
+fn quiet_services() -> (Server, Served) {
+    let server = Server::start(Script::default());
+    let (asked, _) = mpsc::channel();
+    let synth = ScriptedSynth {
+        asked,
+        release: None,
+        answer: Answer::Fails,
+    };
+    let served = served(
+        &server,
+        Delayed {
+            delays: VecDeque::new(),
+            n: 0,
+        },
+        synth,
+        Notices::default(),
+    );
+    (server, served)
+}
+
+#[test]
+fn inputs_waiting_are_handed_before_the_next_block_in_order_stamped_where_the_stream_stood() {
+    let (_server, served) = quiet_services();
+    let mut rig = Rig::new(served);
+    rig.input(detached("before"));
+    rig.block().unwrap();
+    rig.input(detached("first"));
+    rig.input(detached("second"));
+    rig.block().unwrap();
+
+    let lines = rig.lines();
+    assert_eq!(lines[0]["event"], "turn_record_started");
+    let before = detached_line(&lines, "before");
+    let first = detached_line(&lines, "first");
+    let second = detached_line(&lines, "second");
+    assert_eq!(before["at_frame"], Value::Null, "{before}");
+    assert_eq!(first["at_frame"], BLOCK as u64, "{first}");
+    assert_eq!(second["at_frame"], BLOCK as u64, "{second}");
+    assert!(position(&lines, &before) < position(&lines, &first));
+    assert!(position(&lines, &first) < position(&lines, &second));
+    assert!(first["now_ns"].as_u64() < second["now_ns"].as_u64());
+}
+
+#[test]
+fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
+    let server = Server::start(Script::default());
+    let (transcribe_asked, transcriber_saw) = mpsc::channel();
+    let (release_transcriber, transcriber_waits) = mpsc::channel();
+    let (say_asked, synthesiser_saw) = mpsc::channel();
+    let (release_synthesiser, synthesiser_waits) = mpsc::channel();
+    let served = served(
+        &server,
+        GatedTranscriber {
+            asked: transcribe_asked,
+            release: transcriber_waits,
+        },
+        ScriptedSynth {
+            asked: say_asked,
+            release: Some(synthesiser_waits),
+            answer: Answer::Speech {
+                rate_hz: 16_000,
+                channels: 1,
+            },
+        },
+        Notices::default(),
+    );
+    let mut rig = Rig::new(served);
+
+    // The bus's first event, handed at a block, subscribes the replies
+    // channel through the calls.
+    rig.until("subscribe_asked");
+    let reads = server.wait_reads(1, WAIT);
+    assert!(
+        matches!(&reads[0], Read::Subscribe { channel, .. } if channel == turn_script::REPLIES),
+        "{reads:?}"
+    );
+
+    // The request is in the record while the transcriber holds it.
+    let asked = rig.until("transcribe_asked");
+    let (frames, rate_hz) = transcriber_saw.recv_timeout(WAIT).unwrap();
+    let span = asked["end_frame"].as_u64().unwrap() - asked["start_frame"].as_u64().unwrap();
+    assert_eq!(frames as u64, span, "{asked}");
+    assert_eq!(rate_hz, 16_000);
+    assert_eq!(asked["gain"], 1.0);
+    for _ in 0..10 {
+        rig.block().unwrap();
+    }
+    let answered = |lines: &[Value]| {
+        of(lines, "turn_input")
+            .iter()
+            .any(|l| l["input"]["kind"] == "transcript" || l.to_string().contains("heard"))
+    };
+    assert!(!answered(&rig.lines()), "{:?}", rig.lines());
+    release_transcriber.send(()).unwrap();
+
+    // The transcript dispatches the turn; its publish reaches the server and
+    // its outcome comes back through the inbox.
+    let started = rig.until("turn_started");
+    assert!(answered(&rig.lines()));
+    let turn = started["turn"].as_str().unwrap().to_owned();
+    rig.until("publish_asked");
+    rig.until("brenn_utterance_sent");
+    let reads = server.reads();
+    assert!(
+        reads.iter().any(
+            |r| matches!(r, Read::Publish { channel, .. } if channel == turn_script::UTTERANCES)
+        ),
+        "{reads:?}"
+    );
+
+    // A reply handed into the inbox is said; the say is in the record while
+    // the synthesiser holds it.
+    rig.input(Input::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>It is noon."
+    ))));
+    let say = rig.until("turn_say");
+    assert_eq!(say["turn"], turn.as_str());
+    assert_eq!(synthesiser_saw.recv_timeout(WAIT).unwrap(), "It is noon.");
+    assert!(rig.spoken.try_recv().is_err());
+    release_synthesiser.send(()).unwrap();
+    match rig.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Ready {
+            turn: said_for,
+            text,
+            interruptible,
+            clip,
+            made,
+            frames,
+            took,
+        } => {
+            assert_eq!(said_for.as_str(), turn);
+            assert_eq!(text, "It is noon.");
+            assert!(interruptible);
+            assert_eq!(clip.frames(), 320);
+            assert_eq!(clip.gain(), reply_gain());
+            assert_eq!(took, SYNTHESIS_TAKES);
+            assert_eq!(
+                made,
+                Shape {
+                    rate_hz: 16_000,
+                    channels: 1
+                }
+            );
+            assert_eq!(frames, 320);
+        }
+        other => panic!("{other:?}"),
+    }
+    rig.workers.stop();
+}
+
+/// A transcript of an utterance nobody asked about, which the pipeline
+/// refuses and which leaves it as it was.
+fn unasked() -> Input {
+    Input::Transcript {
+        utterance: utterance(0),
+        heard: Ok(spoken("nothing")),
+    }
+}
+
+#[test]
+fn a_refused_input_ends_the_consumer_with_the_reason() {
+    let (_server, served) = quiet_services();
+    let mut rig = Rig::new(served);
+    rig.block().unwrap();
+    rig.input(unasked());
+    let error = rig.block().unwrap_err();
+    assert!(error.contains("refused"), "{error}");
+}
+
+#[test]
+fn a_record_that_cannot_be_written_ends_the_consumer() {
+    let (_server, served) = quiet_services();
+    let mut rig = Rig::new(served);
+    rig.block().unwrap();
+    rig.broken.store(true, Ordering::Release);
+    rig.input(detached("unwritten"));
+    let error = rig.block().unwrap_err();
+    assert!(error.contains("turn record"), "{error}");
+}
+
+#[test]
+fn finish_hands_what_is_left_in_the_inbox_into_the_record() {
+    let (_server, served) = quiet_services();
+    let mut rig = Rig::new(served);
+    rig.block().unwrap();
+    rig.input(detached("last"));
+    rig.live.finish().unwrap();
+    let last = detached_line(&rig.lines(), "last");
+    assert_eq!(last["at_frame"], BLOCK as u64, "{last}");
+}
+
+#[test]
+fn finish_returns_a_refusal_left_in_the_inbox_and_a_record_that_failed() {
+    let (_server, served) = quiet_services();
+    let mut rig = Rig::new(served);
+    rig.block().unwrap();
+    rig.input(unasked());
+    assert!(rig.live.finish().unwrap_err().contains("refused"));
+
+    let (_server, served) = quiet_services();
+    let mut rig = Rig::new(served);
+    rig.block().unwrap();
+    rig.broken.store(true, Ordering::Release);
+    rig.input(detached("unwritten"));
+    assert!(rig.live.finish().unwrap_err().contains("turn record"));
+}
+
+/// The inputs on `inbox` that are not the bus's own, until `count` are
+/// read.
+fn answers(inbox: &Receiver<Input>, count: usize) -> Vec<Input> {
+    let mut got = Vec::new();
+    while got.len() < count {
+        match inbox.recv_timeout(WAIT).unwrap() {
+            Input::BusEvent(_) => {}
+            input => got.push(input),
+        }
+    }
+    got
+}
+
+fn utterance(start: u64) -> Address {
+    Address {
+        stream: CAPTURED,
+        epoch: EPOCH,
+        span: Span::new(start, start + 1_600).unwrap(),
+    }
+}
+
+#[test]
+fn transcripts_come_back_in_the_order_asked_when_the_first_is_the_slower() {
+    let server = Server::start(Script::default());
+    let (asked, _) = mpsc::channel();
+    let served = served(
+        &server,
+        Delayed {
+            delays: VecDeque::from([Duration::from_millis(300), Duration::ZERO]),
+            n: 0,
+        },
+        ScriptedSynth {
+            asked,
+            release: None,
+            answer: Answer::Fails,
+        },
+        Notices::default(),
+    );
+    served
+        .asks
+        .transcribe(utterance(0), vec![1; 1_600], 16_000)
+        .unwrap();
+    served
+        .asks
+        .transcribe(utterance(3_200), vec![1; 1_600], 16_000)
+        .unwrap();
+    let got = answers(&served.inbox, 2);
+    let heard: Vec<_> = got
+        .iter()
+        .map(|i| match i {
+            Input::Transcript { utterance, heard } => {
+                (utterance.span.start(), heard.as_ref().unwrap().text.clone())
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(heard, [(0, "0".to_owned()), (3_200, "1".to_owned())]);
+}
+
+/// The workers with a synthesiser answering `answer`, the texts it was
+/// asked arriving on the receiver.
+fn synthesising(answer: Answer, notices: Notices) -> (Server, Served, Receiver<String>) {
+    let server = Server::start(Script::default());
+    let (asked, saw) = mpsc::channel();
+    let served = served(
+        &server,
+        Delayed {
+            delays: VecDeque::new(),
+            n: 0,
+        },
+        ScriptedSynth {
+            asked,
+            release: None,
+            answer,
+        },
+        notices,
+    );
+    (server, served, saw)
+}
+
+fn turn() -> TurnRef {
+    TurnRef::new("t-1").unwrap()
+}
+
+#[test]
+fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_asked() {
+    let speech = Answer::Speech {
+        rate_hz: 16_000,
+        channels: 2,
+    };
+    let notices = Notices {
+        unsent: Some("I could not send that.".to_owned()),
+        unanswered: None,
+        unfinished: None,
+    };
+    let (_server, served, saw) = synthesising(speech, notices);
+    served
+        .asks
+        .say(turn(), What::Notice(Notice::Unanswered), true)
+        .unwrap();
+    served
+        .asks
+        .say(turn(), What::Notice(Notice::Unsent), false)
+        .unwrap();
+    assert!(matches!(
+        &answers(&served.inbox, 1)[..],
+        [Input::Voice { turn: t, voice: Voice::Lost }] if *t == turn()
+    ));
+    match served.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Ready {
+            text,
+            interruptible,
+            ..
+        } => {
+            assert_eq!(text, "I could not send that.");
+            assert!(!interruptible);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        saw.try_iter().collect::<Vec<_>>(),
+        ["I could not send that."]
+    );
+}
+
+#[test]
+fn a_text_that_trims_to_nothing_is_lost_with_nothing_asked() {
+    let speech = Answer::Speech {
+        rate_hz: 16_000,
+        channels: 2,
+    };
+    let (_server, served, saw) = synthesising(speech, Notices::default());
+    served
+        .asks
+        .say(turn(), What::Text(" \n ".to_owned()), true)
+        .unwrap();
+    assert!(matches!(
+        &answers(&served.inbox, 1)[..],
+        [Input::Voice {
+            voice: Voice::Lost,
+            ..
+        }]
+    ));
+    assert!(saw.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_synthesis_and_speech_not_for_the_stream_are_failures_with_their_turn_and_text() {
+    let (_server, served, _saw) = synthesising(Answer::Fails, Notices::default());
+    served
+        .asks
+        .say(turn(), What::Text("Hello.".to_owned()), true)
+        .unwrap();
+    match served.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Failed {
+            turn: t,
+            text,
+            why,
+            took,
+        } => {
+            assert_eq!(t, turn());
+            assert_eq!(text, "Hello.");
+            assert_eq!(took, SYNTHESIS_TAKES);
+            assert!(
+                matches!(
+                    why,
+                    Unsynthesised::Source(Failure {
+                        kind: FailureKind::Refused,
+                        ..
+                    })
+                ),
+                "{why:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let other_rate = Answer::Speech {
+        rate_hz: 24_000,
+        channels: 1,
+    };
+    let (_server, served, _saw) = synthesising(other_rate, Notices::default());
+    served
+        .asks
+        .say(turn(), What::Text("Hello.".to_owned()), true)
+        .unwrap();
+    match served.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Failed { why, took, .. } => {
+            assert_eq!(
+                why,
+                Unsynthesised::Shape(ClipError::Rate {
+                    clip_hz: 24_000,
+                    stream_hz: 16_000
+                })
+            );
+            assert_eq!(took, SYNTHESIS_TAKES);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_bus_s_end_reaches_the_inbox_and_raises_the_flag() {
+    let (server, served) = quiet_services();
+    server.wait_attachments(1, WAIT);
+    assert!(!served.workers.bus_ended());
+    server.reject_from_now(401);
+    server.drop_connections();
+    loop {
+        match served.inbox.recv_timeout(WAIT).unwrap() {
+            Input::BusEnded(_) => break,
+            _ => continue,
+        }
+    }
+    // The end is sent before the flag is raised, so that whoever sees the
+    // flag finds the end in the inbox.
+    let deadline = std::time::Instant::now() + WAIT;
+    while !served.workers.bus_ended() {
+        assert!(std::time::Instant::now() < deadline, "the flag is raised");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A transcriber that hears `what time is it` at once.
+struct Hears;
+
+impl Transcriber for Hears {
+    fn transcribe(&mut self, _audio: Audio<'_>) -> Result<Transcript, Failure> {
+        Ok(spoken("what time is it"))
+    }
+}
+
+/// The header of a record of the recording [`recorded_series`] writes, of
+/// `detail`.
+fn recorded_header(detail: Detail) -> Started {
+    let timebase = recorded_series::recording(&recorded_series::ROLES).timebase;
+    Started {
+        record_id: recorded_series::ID.to_owned(),
+        stream_key: CAPTURED,
+        clock_id: CLOCK.id,
+        nominal_rate_hz: CLOCK.nominal_hz.get(),
+        epoch_id: EpochId(recorded_series::EPOCH),
+        epoch_first_seen_wall_us: timebase.epoch.first_seen_wall_us,
+        host_boot_id: timebase.host_boot_id,
+        now_origin_mono_us: 0,
+        turn_tag: "t".to_owned(),
+        earlier_epochs: 0,
+        detail,
+    }
+}
+
+/// Where a run through [`live_turn`] puts a loss of the capture's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Losses {
+    None,
+    /// An overrun after the reply is handed and before the play's start
+    /// is, and a block not taken after the start and before the play's
+    /// end.
+    BetweenInputs,
+}
+
+/// What a run through [`live_turn`] left: its record and its recording.
+struct LiveRun {
+    record: Vec<Value>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+/// The whole turn of `turn_script` through `Live` and the workers, with the
+/// bus server on the loopback address, a transcriber that hears the command
+/// and a synthesiser that speaks: wake, utterance, transcript, dispatch, the
+/// publish's outcome, a reply, a say, the play's fates as a reply player
+/// sends them, the turn's end, and the bus's end handed by `finish`. Every
+/// item handed is written to a recording beside the record of `detail`.
+fn live_turn(detail: Detail, losses: Losses) -> LiveRun {
+    let server = Server::start(Script::default());
+    let (asked, _saw) = mpsc::channel();
+    let served = served(
+        &server,
+        Hears,
+        ScriptedSynth {
+            asked,
+            release: None,
+            answer: Answer::Speech {
+                rate_hz: 16_000,
+                channels: 1,
+            },
+        },
+        Notices::default(),
+    );
+    let capture = Capture::with_block(&recorded_series::ROLES, BLOCK as u64);
+    let mut rig = Rig::started(served, &recorded_header(detail), Some(capture));
+
+    rig.until("brenn_subscribed");
+    let started = rig.until("turn_started");
+    let turn = started["turn"].as_str().unwrap().to_owned();
+    rig.until("brenn_utterance_sent");
+
+    rig.input(Input::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>It is noon."
+    ))));
+    if losses == Losses::BetweenInputs {
+        rig.gap(320).unwrap();
+    }
+    rig.until("turn_say");
+    assert!(
+        matches!(rig.spoken.recv_timeout(WAIT).unwrap(), Spoken::Ready { .. }),
+        "the reply is synthesised"
+    );
+    let turn = TurnRef::new(&turn).unwrap();
+    rig.input(Input::Voice {
+        turn: turn.clone(),
+        voice: Voice::Started,
+    });
+    if losses == Losses::BetweenInputs {
+        rig.not_taken().unwrap();
+    }
+    turn_script::sound(&mut rig.wave, 3_200);
+    for _ in 0..3_200 / BLOCK {
+        rig.block().unwrap();
+    }
+    rig.input(Input::Voice {
+        turn,
+        voice: Voice::Played,
+    });
+    rig.until("turn_ended");
+
+    // The bus over for good: its end reaches the inbox before the flag is
+    // raised, and the finish hands it after the last block.
+    server.reject_from_now(401);
+    server.drop_connections();
+    let deadline = std::time::Instant::now() + WAIT;
+    while !rig.workers.bus_ended() {
+        assert!(std::time::Instant::now() < deadline, "the bus ends");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rig.live.finish().unwrap();
+    rig.workers.stop();
+    LiveRun {
+        record: rig.record.lines(),
+        files: rig.capture.take().unwrap().end(),
+    }
+}
+
+/// `run`'s recording replayed with its record through a fresh pipeline of
+/// `turn_script`'s configuration under the record's tag, the replay's
+/// record of `detail`: the replay ran to the recording's end, whole, and
+/// its record is the run's line for line without `ts_ms`.
+fn assert_replays(run: &LiveRun, detail: Detail) {
+    let lines = Shared::default();
+    let given = lines.clone();
+    let record: Vec<io::Result<String>> = run.record.iter().map(|l| Ok(l.to_string())).collect();
+    let end = replay(
+        walk_of(&run.files),
+        record.into_iter(),
+        &mut Lines::new("test", Shared::default()),
+        |recorded, header| {
+            let mut config = turn_script::config();
+            config.ledger.tag = header.turn_tag.clone();
+            let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
+                .map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", given), detail))
+        },
+    );
+    match end {
+        ReplayEnd::Ended(ended) => {
+            assert_eq!(ended.end, EndKind::RecordingEnd, "{detail:?}: {ended:?}");
+            assert!(ended.whole(), "{detail:?}: {ended:?}");
+        }
+        other => panic!("{detail:?}: {other:?}"),
+    }
+    let bare = |lines: &[Value]| lines.iter().map(without_ts).collect::<Vec<_>>();
+    assert_eq!(bare(&lines.lines()), bare(&run.record), "{detail:?}");
+}
+
+/// The events of `record`, in order.
+fn events(record: &[Value]) -> Vec<&str> {
+    record.iter().filter_map(|l| l["event"].as_str()).collect()
+}
+
+/// The position in `record` of the first line that `is`.
+fn first_where(record: &[Value], is: impl Fn(&Value) -> bool) -> usize {
+    record
+        .iter()
+        .position(is)
+        .unwrap_or_else(|| panic!("no such line in {record:?}"))
+}
+
+#[test]
+fn a_whole_turn_through_live_replays_as_recorded_under_each_detail() {
+    for detail in [Detail::Decisions, Detail::Everything] {
+        let run = live_turn(detail, Losses::None);
+        let reached = events(&run.record);
+        for want in [
+            "transcribe_asked",
+            "turn_started",
+            "publish_asked",
+            "brenn_utterance_sent",
+            "brenn_reply",
+            "turn_say",
+            "turn_horizon",
+            "turn_ended",
+            "brenn_ended",
+        ] {
+            assert!(reached.contains(&want), "{detail:?} {want}: {reached:?}");
+        }
+        assert_eq!(
+            run.record
+                .iter()
+                .filter(|l| l["input"]["kind"] == "voice")
+                .count(),
+            2,
+            "{detail:?}"
+        );
+        let last = run.record.last().unwrap();
+        assert!(
+            run.record
+                .iter()
+                .rev()
+                .find(|l| l["event"] == turn_lines::INPUT_EVENT)
+                .is_some_and(|l| l["input"]["kind"] == "bus_ended"),
+            "{detail:?}: {last}"
+        );
+        assert_replays(&run, detail);
+    }
+}
+
+#[test]
+fn a_whole_turn_through_live_with_a_loss_between_two_inputs_replays_as_recorded() {
+    for detail in [Detail::Decisions, Detail::Everything] {
+        let run = live_turn(detail, Losses::BetweenInputs);
+        let record = &run.record;
+        let discontinuity = |cause: &'static str| {
+            move |l: &Value| {
+                l["event"] == front_end_lines::DISCONTINUITY_EVENT && l["cause"] == cause
+            }
+        };
+        let reply = first_where(record, |l| {
+            l["input"]["kind"] == "bus_event" && l.to_string().contains("It is noon.")
+        });
+        let overrun = first_where(record, discontinuity("overrun"));
+        let voices: Vec<usize> = record
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l["input"]["kind"] == "voice")
+            .map(|(i, _)| i)
+            .collect();
+        let not_taken = first_where(record, discontinuity("not_taken"));
+        assert_eq!(voices.len(), 2, "{detail:?}: {record:?}");
+        assert!(
+            reply < overrun
+                && overrun < voices[0]
+                && voices[0] < not_taken
+                && not_taken < voices[1],
+            "{detail:?}: reply {reply}, overrun {overrun}, started {}, not taken {not_taken}, \
+             played {}",
+            voices[0],
+            voices[1]
+        );
+        assert_eq!(record[overrun]["frames"], 320, "{detail:?}");
+        assert_eq!(record[not_taken]["frames"], BLOCK as u64, "{detail:?}");
+        assert!(events(record).contains(&"turn_ended"), "{detail:?}");
+        assert_replays(&run, detail);
+    }
+}

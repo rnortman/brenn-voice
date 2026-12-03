@@ -37,6 +37,14 @@
 //!   `text`, the service's `url`, `model` and `voice`, the frames' nominal
 //!   `rate_hz`, their `channels` and `frames`, and `elapsed_us`, how long the
 //!   request took.
+//! - `speech_not_synthesised`: a text was not made into frames for one play,
+//!   and the process goes on: `text`, the service's `url`, `model` and
+//!   `voice`, `kind` (the service's failure's kind, or `shape` for frames
+//!   that are not for the stream), `detail`, and `elapsed_us`.
+//!
+//! [`event`] writes the line of each [`reply_playback::Event`] and
+//! [`rejected`] that of an `enqueue` the queue refused, so every process that
+//! plays through the queue writes the same lines for the same plays.
 //!
 //! **Clocks.** Every `at_frame` is a frame index of the capture clock: the
 //! capture's position when the event was seen, not an index of the playback
@@ -48,7 +56,8 @@
 //! turn. An evicted or a rejected play was never on the playback clock; its
 //! `frames` is its length. A `speech_synthesised` line is about frames on no
 //! clock: `rate_hz` is their nominal rate, and `elapsed_us` is the difference
-//! of two of this host's monotonic readings taken around the request.
+//! of two of this host's monotonic readings taken around the request, as it
+//! is on a `speech_not_synthesised` line, which is about no frames.
 
 use std::fmt;
 use std::io::Write;
@@ -56,7 +65,9 @@ use std::io::Write;
 use alsa_pcm::{ClockPair, Opened, PlaybackOpenError};
 use event_lines::Lines;
 use pcm_lines::GrantedLine;
+use reply_playback::{ClipError, Ending, Event, Eviction, Rejected, Shape};
 use serde::Serialize;
+use source_failure::Failure;
 
 /// What a play plays, as its lines name it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -101,39 +112,94 @@ impl FailReason {
 /// How a play ended, as `playback_ended`'s `reason` states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EndReason {
-    /// Every frame was played and the stream is idle.
+enum EndReason {
     Played,
-    /// A cut for the play's owner ended it.
     Cut,
-    /// Everything held was stopped.
     Stopped,
+}
+
+impl From<Ending> for EndReason {
+    fn from(how: Ending) -> Self {
+        match how {
+            Ending::Played => Self::Played,
+            Ending::Cut => Self::Cut,
+            Ending::Stopped => Self::Stopped,
+        }
+    }
 }
 
 /// Why a play that never started was dropped, as `playback_evicted`'s
 /// `reason` states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EvictReason {
-    /// Everything held was stopped.
+enum EvictReason {
     Stopped,
-    /// A cut for the play's owner.
     Cut,
-    /// The stream died.
     StreamDied,
+}
+
+impl From<Eviction> for EvictReason {
+    fn from(why: Eviction) -> Self {
+        match why {
+            Eviction::Stopped => Self::Stopped,
+            Eviction::Cut => Self::Cut,
+            Eviction::Died => Self::StreamDied,
+        }
+    }
 }
 
 /// Why the queue did not accept a play, as `playback_rejected`'s `reason`
 /// states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RejectReason {
-    /// The most plays allowed already wait beyond the one running.
+enum RejectReason {
     QueueFull,
-    /// The stream has died.
     StreamDead,
-    /// The frames were made for another stream's shape.
     Shape,
+}
+
+impl From<Rejected> for RejectReason {
+    fn from(why: Rejected) -> Self {
+        match why {
+            Rejected::QueueFull => Self::QueueFull,
+            Rejected::Dead => Self::StreamDead,
+            Rejected::Shape => Self::Shape,
+        }
+    }
+}
+
+/// The playback stream plays go through, as `playback_started` names it: the
+/// PCM and what it granted. Made from the stream's [`Opened`], so that a
+/// caller that writes a play's lines holds no type of `alsa_pcm`'s.
+///
+/// **Clocks.** The grant's rate is nominal, the playback device's, on no
+/// clock this side numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    device: String,
+    granted: GrantedLine,
+    shape: Shape,
+}
+
+impl Device {
+    /// The stream's shape, as the queue that plays through it is made for.
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+}
+
+impl From<&Opened> for Device {
+    fn from(opened: &Opened) -> Self {
+        Self {
+            device: opened.device.clone(),
+            granted: GrantedLine::from(&opened.granted),
+            shape: Shape {
+                rate_hz: opened.granted.rate_hz,
+                channels: u16::try_from(opened.granted.channels)
+                    .expect("a stream opened with the channels demanded of it"),
+            },
+        }
+    }
 }
 
 /// Where an event was seen: the capture's position and the clocks.
@@ -243,14 +309,74 @@ struct PlaybackFailed {
     wall_us: u64,
 }
 
+/// The line of one thing the queue said, `event`, with the capture at `at`.
+/// `source` gives the source of a play from its owner; `device` is the
+/// stream the queue plays through, which `playback_started` names.
+///
+/// - `Started` is `playback_started`, written when the device took the
+///   play's first frames;
+/// - `Underrun` is `playback_underrun`;
+/// - `Ended` is `playback_ended`, its `how` as the `reason`;
+/// - `Evicted` is `playback_evicted`, its `why` as the `reason`;
+/// - `Died` is `playback_failed` with `stream_died`, the device's reason as
+///   the detail and the play it names, at `at`'s frame.
+///
+/// **Clocks.** `at` is read by the caller for this line: the capture's
+/// position, a frame index of the capture clock, and the host's readings. The
+/// event's counts are of the playback device's frames, not indices.
+pub fn event<'a, W: Write, O>(
+    lines: &mut Lines<W>,
+    event: Event<'a, O>,
+    source: impl Fn(&'a O) -> &'a Source,
+    device: &Device,
+    at: At,
+) {
+    match event {
+        Event::Started {
+            play,
+            owner,
+            frames,
+        } => started(lines, play, source(owner), device, frames, at),
+        Event::Underrun {
+            play,
+            frames_taken,
+            underruns,
+            ..
+        } => underrun(lines, play, frames_taken, underruns, at),
+        Event::Ended {
+            play,
+            how,
+            frames_taken,
+            underruns,
+            ..
+        } => ended(lines, play, how.into(), frames_taken, underruns, at),
+        Event::Evicted {
+            play,
+            owner,
+            why,
+            frames,
+        } => evicted(lines, play, source(owner), why.into(), frames, at),
+        Event::Died { reason, during } => failed(
+            lines,
+            FailReason::StreamDied,
+            &reason,
+            during.map(|d| InPlay {
+                play: d.play,
+                frames: d.frames_taken,
+                at_frame: at.frame,
+            }),
+            at.clocks,
+        ),
+    }
+}
+
 /// `playback_started`: play `play` of `source`, `frames` frames, on the stream
-/// `opened`. Written when the device took the play's first frames, with the
-/// clocks read directly after that write.
-pub fn started<W: Write>(
+/// `device`.
+fn started<W: Write>(
     lines: &mut Lines<W>,
     play: u64,
     source: &Source,
-    opened: &Opened,
+    device: &Device,
     frames: u64,
     at: At,
 ) {
@@ -259,8 +385,8 @@ pub fn started<W: Write>(
         &PlaybackStarted {
             play,
             source,
-            device: &opened.device,
-            granted: GrantedLine::from(&opened.granted),
+            device: &device.device,
+            granted: device.granted,
             frames,
             at_frame: at.frame,
             mono_us: at.clocks.mono_us,
@@ -271,13 +397,7 @@ pub fn started<W: Write>(
 
 /// `playback_underrun`: play `play` underran at `frames_taken` and the stream
 /// was recovered; `underruns` is the play's count, this one included.
-pub fn underrun<W: Write>(
-    lines: &mut Lines<W>,
-    play: u64,
-    frames_taken: u64,
-    underruns: u64,
-    at: At,
-) {
+fn underrun<W: Write>(lines: &mut Lines<W>, play: u64, frames_taken: u64, underruns: u64, at: At) {
     lines.emit(
         "playback_underrun",
         &PlaybackUnderrun {
@@ -293,7 +413,7 @@ pub fn underrun<W: Write>(
 
 /// `playback_ended`: play `play` is over, for `reason`, after the device took
 /// `frames` frames with `underruns` underruns.
-pub fn ended<W: Write>(
+fn ended<W: Write>(
     lines: &mut Lines<W>,
     play: u64,
     reason: EndReason,
@@ -317,7 +437,7 @@ pub fn ended<W: Write>(
 
 /// `playback_evicted`: play `play` of `source`, `frames` frames long, was
 /// accepted and dropped for `reason` before the device took a frame of it.
-pub fn evicted<W: Write>(
+fn evicted<W: Write>(
     lines: &mut Lines<W>,
     play: u64,
     source: &Source,
@@ -339,13 +459,14 @@ pub fn evicted<W: Write>(
     );
 }
 
-/// `playback_rejected`: a play of `source` was not accepted, for `reason`.
-pub fn rejected<W: Write>(lines: &mut Lines<W>, source: &Source, reason: RejectReason, at: At) {
+/// `playback_rejected`: the queue did not accept a play of `source`, for
+/// `why`, with the capture at `at`.
+pub fn rejected<W: Write>(lines: &mut Lines<W>, source: &Source, why: Rejected, at: At) {
     lines.emit(
         "playback_rejected",
         &PlaybackRejected {
             source,
-            reason,
+            reason: why.into(),
             at_frame: at.frame,
             mono_us: at.clocks.mono_us,
             wall_us: at.clocks.wall_us,
@@ -389,6 +510,73 @@ pub fn synthesised<W: Write>(lines: &mut Lines<W>, what: Synthesised<'_>, at: Cl
             rate_hz: what.rate_hz,
             channels: what.channels,
             frames: what.frames,
+            elapsed_us: what.elapsed_us,
+            mono_us: at.mono_us,
+            wall_us: at.wall_us,
+        },
+    );
+}
+
+/// Why a text was not made into frames for the stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsynthesised {
+    /// The service failed.
+    Source(Failure),
+    /// What the service gave is not frames for the stream.
+    Shape(ClipError),
+}
+
+/// What a service was asked to say and why nothing came of it, as
+/// `speech_not_synthesised` states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotSynthesised<'a> {
+    /// The text, as given.
+    pub text: &'a str,
+    /// The service's base URL.
+    pub url: &'a str,
+    /// The model, as the service names it.
+    pub model: &'a str,
+    /// The voice, as the service names it.
+    pub voice: &'a str,
+    /// Why there are no frames.
+    pub why: &'a Unsynthesised,
+    /// How long the request took: the difference of two of this host's
+    /// monotonic readings taken around it.
+    pub elapsed_us: u64,
+}
+
+#[derive(Serialize)]
+struct SpeechNotSynthesised<'a> {
+    text: &'a str,
+    url: &'a str,
+    model: &'a str,
+    voice: &'a str,
+    kind: &'static str,
+    detail: String,
+    elapsed_us: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+/// `speech_not_synthesised`: a text was not made into frames for the stream,
+/// for one play of a process that goes on, written with the clocks `at`.
+/// `kind` is the service's failure's kind (`unreachable`, `timed_out`,
+/// `refused` or `unreadable`), or `shape` where the service answered with
+/// frames that are not for the stream; `detail` says why.
+pub fn not_synthesised<W: Write>(lines: &mut Lines<W>, what: NotSynthesised<'_>, at: ClockPair) {
+    let (kind, detail) = match what.why {
+        Unsynthesised::Source(failure) => (failure.kind.name(), failure.detail.clone()),
+        Unsynthesised::Shape(error) => ("shape", error.to_string()),
+    };
+    lines.emit(
+        "speech_not_synthesised",
+        &SpeechNotSynthesised {
+            text: what.text,
+            url: what.url,
+            model: what.model,
+            voice: what.voice,
+            kind,
+            detail,
             elapsed_us: what.elapsed_us,
             mono_us: at.mono_us,
             wall_us: at.wall_us,
@@ -484,9 +672,137 @@ mod tests {
         }
     }
 
+    /// `event`'s line, each play's owner being its source.
+    fn said(lines: &mut Lines<Vec<u8>>, said: Event<'_, Source>) {
+        event(lines, said, |owner| owner, &Device::from(&opened()), AT);
+    }
+
+    fn started_by(play: u64, owner: &Source, frames: u64) -> Event<'_, Source> {
+        Event::Started {
+            play,
+            owner,
+            frames,
+        }
+    }
+
+    fn evicted_by(play: u64, owner: &Source, why: Eviction, frames: u64) -> Event<'_, Source> {
+        Event::Evicted {
+            play,
+            owner,
+            why,
+            frames,
+        }
+    }
+
+    #[test]
+    fn a_stream_that_died_is_a_failure_naming_the_play_running_at_the_capture_s_position() {
+        let owner = speech();
+        let line = one(|l| {
+            said(
+                l,
+                Event::Died {
+                    reason: "No such device",
+                    during: Some(reply_playback::During {
+                        play: 2,
+                        owner: &owner,
+                        frames_taken: 960,
+                    }),
+                },
+            )
+        });
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_failed",
+                "reason": "stream_died",
+                "detail": "No such device",
+                "play": 2,
+                "frames": 960,
+                "at_frame": 32_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+        let line = one(|l| {
+            said(
+                l,
+                Event::Died {
+                    reason: "gone",
+                    during: None,
+                },
+            )
+        });
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_failed",
+                "reason": "stream_died",
+                "detail": "gone",
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_device_has_the_shape_its_stream_was_granted() {
+        assert_eq!(
+            Device::from(&opened()).shape(),
+            Shape {
+                rate_hz: 16_000,
+                channels: 2
+            }
+        );
+    }
+
+    fn not_said(why: &Unsynthesised) -> NotSynthesised<'_> {
+        NotSynthesised {
+            text: "Hello there.",
+            url: "http://127.0.0.1:8000",
+            model: "kokoro",
+            voice: "af_heart",
+            why,
+            elapsed_us: 15_000_000,
+        }
+    }
+
+    #[test]
+    fn speech_not_synthesised_names_the_text_the_service_the_failure_and_the_time() {
+        let failure = Unsynthesised::Source(Failure {
+            kind: source_failure::FailureKind::TimedOut,
+            detail: "no answer in 15 s".to_owned(),
+        });
+        let line = one(|l| not_synthesised(l, not_said(&failure), CLOCKS));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "speech_not_synthesised",
+                "text": "Hello there.",
+                "url": "http://127.0.0.1:8000",
+                "model": "kokoro",
+                "voice": "af_heart",
+                "kind": "timed_out",
+                "detail": "no answer in 15 s",
+                "elapsed_us": 15_000_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+        let shape = Unsynthesised::Shape(ClipError::Rate {
+            clip_hz: 24_000,
+            stream_hz: 16_000,
+        });
+        let line = one(|l| not_synthesised(l, not_said(&shape), CLOCKS));
+        assert_eq!(line["kind"], "shape");
+        assert_eq!(
+            line["detail"],
+            "the frames are at 24000 Hz; the stream is at 16000 Hz"
+        );
+    }
+
     #[test]
     fn started_names_the_play_the_file_the_device_and_the_grant() {
-        let line = one(|l| started(l, 1, &file(), &opened(), 25_600, AT));
+        let line = one(|l| said(l, started_by(1, &file(), 25_600)));
         assert_eq!(
             fields(line),
             json!({
@@ -513,7 +829,7 @@ mod tests {
 
     #[test]
     fn started_for_speech_names_its_text_where_a_file_names_its_path() {
-        let line = one(|l| started(l, 3, &speech(), &opened(), 96_000, AT));
+        let line = one(|l| said(l, started_by(3, &speech(), 96_000)));
         assert_eq!(
             fields(line),
             json!({
@@ -540,11 +856,11 @@ mod tests {
     #[test]
     fn evicted_names_the_play_its_source_the_reason_and_its_length() {
         for (reason, name) in [
-            (EvictReason::Stopped, "stopped"),
-            (EvictReason::Cut, "cut"),
-            (EvictReason::StreamDied, "stream_died"),
+            (Eviction::Stopped, "stopped"),
+            (Eviction::Cut, "cut"),
+            (Eviction::Died, "stream_died"),
         ] {
-            let line = one(|l| evicted(l, 2, &speech(), reason, 96_000, AT));
+            let line = one(|l| said(l, evicted_by(2, &speech(), reason, 96_000)));
             assert_eq!(
                 fields(line),
                 json!({
@@ -560,7 +876,7 @@ mod tests {
                 })
             );
         }
-        let line = one(|l| evicted(l, 4, &file(), EvictReason::Stopped, 25_600, AT));
+        let line = one(|l| said(l, evicted_by(4, &file(), Eviction::Stopped, 25_600)));
         assert_eq!(
             fields(line),
             json!({
@@ -581,9 +897,9 @@ mod tests {
     #[test]
     fn rejected_names_its_source_and_the_reason_and_no_play() {
         for (reason, name) in [
-            (RejectReason::QueueFull, "queue_full"),
-            (RejectReason::StreamDead, "stream_dead"),
-            (RejectReason::Shape, "shape"),
+            (Rejected::QueueFull, "queue_full"),
+            (Rejected::Dead, "stream_dead"),
+            (Rejected::Shape, "shape"),
         ] {
             let line = one(|l| rejected(l, &file(), reason, AT));
             assert_eq!(
@@ -600,7 +916,7 @@ mod tests {
                 })
             );
         }
-        let line = one(|l| rejected(l, &speech(), RejectReason::QueueFull, AT));
+        let line = one(|l| rejected(l, &speech(), Rejected::QueueFull, AT));
         assert_eq!(
             fields(line),
             json!({
@@ -671,7 +987,17 @@ mod tests {
 
     #[test]
     fn an_underrun_names_the_play_its_position_and_its_count() {
-        let line = one(|l| underrun(l, 2, 6_400, 3, AT));
+        let line = one(|l| {
+            said(
+                l,
+                Event::Underrun {
+                    play: 2,
+                    owner: &file(),
+                    frames_taken: 6_400,
+                    underruns: 3,
+                },
+            )
+        });
         assert_eq!(
             fields(line),
             json!({
@@ -689,11 +1015,22 @@ mod tests {
     #[test]
     fn ended_names_the_reason_the_frames_and_the_underruns() {
         for (reason, name) in [
-            (EndReason::Played, "played"),
-            (EndReason::Cut, "cut"),
-            (EndReason::Stopped, "stopped"),
+            (Ending::Played, "played"),
+            (Ending::Cut, "cut"),
+            (Ending::Stopped, "stopped"),
         ] {
-            let line = one(|l| ended(l, 1, reason, 25_600, 0, AT));
+            let line = one(|l| {
+                said(
+                    l,
+                    Event::Ended {
+                        play: 1,
+                        owner: &file(),
+                        how: reason,
+                        frames_taken: 25_600,
+                        underruns: 0,
+                    },
+                )
+            });
             assert_eq!(
                 fields(line),
                 json!({

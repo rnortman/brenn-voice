@@ -12,6 +12,7 @@ use turn_lines::{Detail, Input, Placed, Read, Started};
 use turn_pipeline::{Pipeline, Said};
 
 use crate::Record;
+use crate::record::borrowed;
 
 /// Replay the recording `walk` reads, with the turn record `record` holds,
 /// through the turn pipeline `start` builds: the pipeline's messages, as a
@@ -179,7 +180,6 @@ where
                 discontinuities: 0,
                 next: None,
             },
-            refused: None,
         })
     })
 }
@@ -346,8 +346,6 @@ struct Replaying<F: Write, I> {
     epoch: EpochId,
     started: ReplayStarted,
     reader: RecordReader<I>,
-    /// The refusal [`Consumer::finish`] came to.
-    refused: Option<String>,
 }
 
 impl<F, I> Replaying<F, I>
@@ -369,9 +367,6 @@ where
     }
 
     /// One recorded input, with its recorded reading.
-    // TODO(reuse-replay-hand-input-copies-run-take-dispatch): one `Pipeline`
-    // method taking an `Input` in place of this match and `turn_script`'s
-    // `Run::take`.
     fn hand_input(&mut self, next: Next) -> Result<(), String> {
         let Next {
             line,
@@ -396,23 +391,9 @@ where
             said,
             ..
         } = self;
-        let sink = &mut sink(record, said);
-        match input {
-            Input::Transcript { utterance, heard } => {
-                pipeline.transcript(&utterance, heard.as_ref(), now, sink)
-            }
-            Input::BusEvent(event) => pipeline.bus_event(&event, now, sink),
-            Input::BusEnded(end) => pipeline.bus_ended(&end, now, sink),
-            Input::Subscribed { channel, answer } => {
-                pipeline.subscribed(&channel, answer, now, sink)
-            }
-            Input::Published { purpose, outcome } => {
-                pipeline.published(purpose, outcome, now, sink)
-            }
-            Input::Voice { turn, voice } => pipeline.voice(&turn, voice, now, sink),
-            Input::Time => pipeline.time(now, sink),
-        }
-        .map_err(|e| format!("line {line} of the turn record: the turn pipeline refused: {e}"))
+        pipeline
+            .take(borrowed(&input), now, &mut sink(record, said))
+            .map_err(|e| format!("line {line} of the turn record: the turn pipeline refused: {e}"))
     }
 
     /// The inputs left at the recording's end: those at or before the place
@@ -474,14 +455,8 @@ where
 
     fn spent(&mut self, _frames: u64, _spent_us: u64) {}
 
-    // TODO(errhandling-turn-replay-finish-refusal-dropped-when-walk-stops-short):
-    // where the walk stopped short, `finish_refused` is not asked, so a
-    // refusal of the pipeline's or a record line that cannot be read, met
-    // here, is stated nowhere.
-    fn finish(&mut self) {
-        if let Err(refused) = self.hand_the_rest() {
-            self.refused = Some(refused);
-        }
+    fn finish(&mut self) -> Result<(), String> {
+        self.hand_the_rest()
     }
 }
 
@@ -497,10 +472,6 @@ where
 
     fn lines_failed(&self) -> bool {
         self.record.failed()
-    }
-
-    fn finish_refused(&self) -> Option<String> {
-        self.refused.clone()
     }
 
     fn refuser(&self) -> &'static str {

@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Rings, Said, Tap};
+use aec_beams_pipeline::{Cause, Pipeline, PipelineError, Rings, Said, Tap};
 use audio_input::StreamSpec;
 use block_relay::{Consumer, Handed};
 use brenn_acoustics::array::LineArray;
@@ -17,7 +17,7 @@ use event_lines::Lines;
 use front_end_figures::{DepthMeter, IntervalDepth, SpendMeter};
 use front_end_lines::{Detail, Started};
 
-use crate::flags::FrontArgs;
+use crate::flags::{FrontArgs, pipeline_config};
 
 /// The figures' interval, in seconds of the captured stream's clock at its
 /// nominal rate: every process that runs this front end reads this one.
@@ -52,26 +52,9 @@ pub fn build(
     clock: ClockSpec,
     spec: StreamSpec<'_>,
 ) -> Result<Built, String> {
-    let array = LineArray::new(front.array_mics, front.array_spacing_frames).map_err(|e| {
-        format!(
-            "--array-mics {} --array-spacing-frames {}: {e}",
-            front.array_mics, front.array_spacing_frames
-        )
-    })?;
-    let angles = front.beam_angles_rad();
-    let config = Config {
-        captured,
-        cancelled: StreamKey(front.cancelled_stream_key),
-        beams: StreamKey(front.beams_stream_key),
-        clock,
-        canceller_partitions: front.canceller_partitions,
-        canceller_drift: front.canceller_drift,
-        array,
-        beam_angles: &angles,
-        retain_frames: front.retain_frames,
-        reference_block: front.reference_block_frames,
-        reference_floor: front.reference_floor,
-    };
+    let angles = front.pipeline.beam_angles_rad();
+    let config = pipeline_config(&front.pipeline, captured, clock, &angles)?;
+    let array = config.array;
     let pipeline = Pipeline::new(config, spec).map_err(|e| format!("the front end: {e}"))?;
     Ok(Built {
         pipeline,
@@ -120,7 +103,7 @@ impl Built {
             epoch,
             array.mics(),
             figures_interval_frames(clock),
-            announcement.front.lines,
+            announcement.front.lines.lines,
             lines,
         );
         (consumer, announcement)
@@ -153,20 +136,20 @@ impl Announcement {
             clock: self.clock,
             epoch: self.epoch,
             captured: self.captured,
-            cancelled: StreamKey(self.front.cancelled_stream_key),
-            beams: StreamKey(self.front.beams_stream_key),
-            reference_block: self.front.reference_block_frames,
-            reference_floor: self.front.reference_floor,
+            cancelled: StreamKey(self.front.pipeline.cancelled_stream_key),
+            beams: StreamKey(self.front.pipeline.beams_stream_key),
+            reference_block: self.front.pipeline.reference_block_frames,
+            reference_floor: self.front.pipeline.reference_floor,
             reference_timing: self.reference_timing,
             canceller: self.canceller,
             canceller_timing: self.canceller_timing,
             array: self.array,
-            beam_angles_deg: &self.front.beam_angles_deg,
+            beam_angles_deg: &self.front.pipeline.beam_angles_deg,
             beams_timing: self.beams_timing,
-            retain_frames: self.front.retain_frames,
+            retain_frames: self.front.pipeline.retain_frames,
             queue_blocks,
-            detail: self.front.lines,
-            lines_out: &self.front.lines_out,
+            detail: self.front.lines.lines,
+            lines_out: &self.front.lines.lines_out,
         }
     }
 }
@@ -329,8 +312,9 @@ impl<F: Write + Send + 'static> Consumer for FrontEnd<F> {
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<(), PipelineError> {
         self.finish_with(|_, _| {});
+        Ok(())
     }
 }
 
@@ -393,6 +377,8 @@ mod tests {
     use audio_input::{ChannelRole, InputBlock, SampleFormat};
     use brenn_stage::{ClockId, FrameSource, Span};
 
+    use crate::flags::{LinesArgs, PipelineArgs};
+
     use super::*;
 
     const ROLES: [ChannelRole; 3] = [
@@ -410,18 +396,22 @@ mod tests {
 
     fn args() -> FrontArgs {
         FrontArgs {
-            cancelled_stream_key: 8,
-            beams_stream_key: 9,
-            canceller_partitions: 1,
-            canceller_drift: 0.99,
-            array_mics: 2,
-            array_spacing_frames: 1.0,
-            beam_angles_deg: vec![90.0],
-            retain_frames: 1000,
-            reference_block_frames: 256,
-            reference_floor: 1e-6,
-            lines: Detail::Summary,
-            lines_out: "front.jsonl".to_owned(),
+            pipeline: PipelineArgs {
+                cancelled_stream_key: 8,
+                beams_stream_key: 9,
+                canceller_partitions: 1,
+                canceller_drift: 0.99,
+                array_mics: 2,
+                array_spacing_frames: 1.0,
+                beam_angles_deg: vec![90.0],
+                retain_frames: 1000,
+                reference_block_frames: 256,
+                reference_floor: 1e-6,
+            },
+            lines: LinesArgs {
+                lines: Detail::Summary,
+                lines_out: "front.jsonl".to_owned(),
+            },
         }
     }
 
@@ -546,7 +536,7 @@ mod tests {
 
         let (mut plain, _) = handed_two_blocks();
         events(&mut plain);
-        plain.finish();
+        plain.finish().unwrap();
         assert_eq!(events(&mut plain), after[1..]);
     }
 
@@ -562,10 +552,8 @@ mod tests {
                 .any(|e| e == "front_end_reference"),
             "summary"
         );
-        let messages = FrontArgs {
-            lines: Detail::Messages,
-            ..args()
-        };
+        let mut messages = args();
+        messages.lines.lines = Detail::Messages;
         let (mut front, _) = handed_two_blocks_with(&messages);
         let out = std::mem::replace(&mut front.lines, Lines::new("test", Vec::new()));
         let references: Vec<serde_json::Value> = String::from_utf8(out.into_inner())
@@ -589,22 +577,17 @@ mod tests {
         let refused = build(&args(), StreamKey(8), clock(), spec()).err().unwrap();
         assert!(refused.starts_with("the front end: "), "{refused}");
         let mut wide = args();
-        wide.array_spacing_frames = 0.0;
+        wide.pipeline.array_spacing_frames = 0.0;
         let refused = build(&wide, StreamKey(7), clock(), spec()).err().unwrap();
         assert!(
             refused.starts_with("--array-mics 2 --array-spacing-frames 0: "),
             "{refused}"
         );
-        for reference in [
-            FrontArgs {
-                reference_block_frames: 0,
-                ..args()
-            },
-            FrontArgs {
-                reference_floor: -1e-6,
-                ..args()
-            },
-        ] {
+        let mut no_block = args();
+        no_block.pipeline.reference_block_frames = 0;
+        let mut below_zero = args();
+        below_zero.pipeline.reference_floor = -1e-6;
+        for reference in [no_block, below_zero] {
             let refused = build(&reference, StreamKey(7), clock(), spec())
                 .err()
                 .unwrap();

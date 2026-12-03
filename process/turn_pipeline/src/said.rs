@@ -62,12 +62,12 @@ pub enum Said<'a> {
     /// The transcript gate's decision on an utterance.
     Gate(Addressed<Decision>),
     /// What the turn ledger said, every one; [`turn_ledger::Said::Say`] is
-    /// a request, answered through [`crate::Pipeline::voice`].
+    /// a request, answered by [`Input::Voice`].
     Turn(turn_ledger::Said),
     /// What the brain link said, every one.
     Link(brain_link::Said),
     /// A request: transcribe `utterance`. Answered by exactly one
-    /// [`crate::Pipeline::transcript`], in the order asked.
+    /// [`Input::Transcript`], in the order asked.
     ///
     /// `frames` holds the utterance's whole span on `utterance.body.channel`,
     /// consecutive, none missing, and is read before the sink returns.
@@ -83,11 +83,11 @@ pub enum Said<'a> {
         gain: f64,
         rate_hz: u32,
     },
-    /// A request: subscribe. Answered by one [`crate::Pipeline::subscribed`]
-    /// with the hold's channel.
+    /// A request: subscribe. Answered by one [`Input::Subscribed`] with
+    /// the hold's channel.
     Subscribe(Hold),
-    /// A request: publish. Answered by one [`crate::Pipeline::published`]
-    /// with `purpose`.
+    /// A request: publish. Answered by one [`Input::Published`] with
+    /// `purpose`.
     Publish { publish: Publish, purpose: Purpose },
     /// A settled utterance whose frames cannot be lent whole. Nothing is
     /// asked for it.
@@ -206,35 +206,35 @@ pub struct Stamp {
     pub now: Duration,
 }
 
-/// An outside input, by reference: the arguments of the operation that took
-/// it in, less the reading, which is in its [`Stamp`].
+/// An outside input, by reference: what [`crate::Pipeline::take`] is handed
+/// beside the reading, and what it says back, the reading in its [`Stamp`].
 ///
 /// **Clocks.** An address is of the capture's clock; nothing else here is on
 /// a frame clock.
 #[derive(Clone, Copy, Debug)]
 pub enum Input<'a> {
-    /// [`crate::Pipeline::transcript`].
+    /// What was heard of an utterance lent for transcription.
     Transcript {
         utterance: &'a Address,
         heard: Result<&'a Transcript, &'a Failure>,
     },
-    /// [`crate::Pipeline::bus_event`].
+    /// One event read from the bus.
     BusEvent(&'a Event),
-    /// [`crate::Pipeline::bus_ended`].
+    /// The bus attachment is over for good.
     BusEnded(&'a End),
-    /// [`crate::Pipeline::subscribed`].
+    /// The answer to a subscribe on `channel`.
     Subscribed {
         channel: &'a str,
         answer: &'a Result<Subscribed, CallFailure>,
     },
-    /// [`crate::Pipeline::published`].
+    /// The outcome of a publish asked with `purpose`.
     Published {
         purpose: &'a Purpose,
         outcome: &'a Result<(), CallFailure>,
     },
-    /// [`crate::Pipeline::voice`].
+    /// What became of something a turn asked to be said.
     Voice { turn: &'a TurnRef, voice: Voice },
-    /// [`crate::Pipeline::time`].
+    /// A reading of the host's clock.
     Time,
 }
 

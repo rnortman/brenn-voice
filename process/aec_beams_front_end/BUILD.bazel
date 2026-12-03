@@ -28,6 +28,7 @@ rust_library(
         "//io/front_end_lines",
         "//process/aec_beams_pipeline",
         "//sansio/audio_input",
+        "//sansio/flag_words",
         "//sansio/frame_log",
         "//sansio/front_end_figures",
         "//sansio/wire_frames",

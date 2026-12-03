@@ -188,6 +188,8 @@ pub fn reply(body: String) -> Event {
 }
 
 /// An outside input, owned, as [`Input`] carries it.
+// TODO(reuse-replay-hand-input-copies-run-take-dispatch): `turn_lines::Input`
+// is a second owned form with a conversion of its own from `Input`.
 #[derive(Clone, Debug)]
 pub enum Taken {
     Transcript {
@@ -233,6 +235,25 @@ impl Taken {
                 voice,
             },
             Input::Time => Taken::Time,
+        }
+    }
+
+    /// The [`Input`] it owns.
+    fn borrowed(&self) -> Input<'_> {
+        match self {
+            Taken::Transcript { utterance, heard } => Input::Transcript {
+                utterance,
+                heard: heard.as_ref(),
+            },
+            Taken::BusEvent(event) => Input::BusEvent(event),
+            Taken::BusEnded(end) => Input::BusEnded(end),
+            Taken::Subscribed { channel, answer } => Input::Subscribed { channel, answer },
+            Taken::Published { purpose, outcome } => Input::Published { purpose, outcome },
+            Taken::Voice { turn, voice } => Input::Voice {
+                turn,
+                voice: *voice,
+            },
+            Taken::Time => Input::Time,
         }
     }
 }
@@ -373,6 +394,42 @@ pub enum Call {
     NotTaken(Span),
 }
 
+/// `clip` laid into `wave`, frames of the three channels of [`spec`] from
+/// the next frame to be handed: on microphone 1 from `after` frames on, and
+/// on microphone 0 [`ACROSS`] frames later.
+pub fn say(wave: &mut VecDeque<[i16; 3]>, after: usize, clip: &[i16]) {
+    let end = after + ACROSS + clip.len();
+    if wave.len() < end {
+        wave.resize(end, [0; 3]);
+    }
+    for (i, &sample) in clip.iter().enumerate() {
+        wave[after + i][2] = sample;
+        wave[after + ACROSS + i][1] = sample;
+    }
+}
+
+/// The wake phrase laid into `wave` after [`BEFORE`] frames, as [`say`]
+/// lays it, and the command [`PAUSE`] frames after it.
+pub fn phrase_and_command(wave: &mut VecDeque<[i16; 3]>) {
+    let phrase = oww_test_data::phrase_s16();
+    say(wave, BEFORE, phrase);
+    say(
+        wave,
+        BEFORE + phrase.len() + PAUSE,
+        oww_test_data::command_s16(),
+    );
+}
+
+/// The reference of `wave` sounding a tone over its next `frames` frames.
+pub fn sound(wave: &mut VecDeque<[i16; 3]>, frames: usize) {
+    if wave.len() < frames {
+        wave.resize(frames, [0; 3]);
+    }
+    for (i, frame) in wave.iter_mut().take(frames).enumerate() {
+        frame[0] = (8_000.0 * (i as f64 * 0.05).sin()) as i16;
+    }
+}
+
 /// A second sink of a [`Run`]'s: handed each thing the pipeline says, in the
 /// order said, before the run keeps it.
 pub type Tee = Box<dyn for<'a> FnMut(&Said<'a>)>;
@@ -453,35 +510,19 @@ impl Run {
             .unwrap_or_else(|e| panic!("{e}"));
     }
 
-    /// `clip` on microphone 1 from `after` frames past `next`, and on
-    /// microphone 0 [`ACROSS`] frames later.
+    /// [`say`] on the run's wave.
     pub fn say(&mut self, after: usize, clip: &[i16]) {
-        let end = after + ACROSS + clip.len();
-        if self.wave.len() < end {
-            self.wave.resize(end, [0; 3]);
-        }
-        for (i, &sample) in clip.iter().enumerate() {
-            self.wave[after + i][2] = sample;
-            self.wave[after + ACROSS + i][1] = sample;
-        }
+        say(&mut self.wave, after, clip);
     }
 
-    /// The wake phrase after [`BEFORE`] frames and the command [`PAUSE`]
-    /// frames after it.
+    /// [`phrase_and_command`] on the run's wave.
     pub fn phrase_and_command(&mut self) {
-        let phrase = oww_test_data::phrase_s16();
-        self.say(BEFORE, phrase);
-        self.say(BEFORE + phrase.len() + PAUSE, oww_test_data::command_s16());
+        phrase_and_command(&mut self.wave);
     }
 
-    /// The reference sounding a tone over the next `frames` frames.
+    /// [`sound`] on the run's wave.
     pub fn sound(&mut self, frames: usize) {
-        if self.wave.len() < frames {
-            self.wave.resize(frames, [0; 3]);
-        }
-        for (i, frame) in self.wave.iter_mut().take(frames).enumerate() {
-            frame[0] = (8_000.0 * (i as f64 * 0.05).sin()) as i16;
-        }
+        sound(&mut self.wave, frames);
     }
 
     /// One block of [`BLOCK`] frames from `next`.
@@ -567,8 +608,8 @@ impl Run {
         self.next += BLOCK as u64;
     }
 
-    /// One outside input handed at the reading `now`, through the operation
-    /// that takes it: what that operation returned.
+    /// One outside input handed at the reading `now` through
+    /// [`Pipeline::take`]: what it returned.
     pub fn take(&mut self, input: Taken) -> Result<(), PipelineError> {
         let now = self.now;
         let Run {
@@ -577,22 +618,7 @@ impl Run {
             tee,
             ..
         } = self;
-        let sink = &mut keep(tee, said);
-        match &input {
-            Taken::Transcript { utterance, heard } => {
-                pipeline.transcript(utterance, heard.as_ref(), now, sink)
-            }
-            Taken::BusEvent(event) => pipeline.bus_event(event, now, sink),
-            Taken::BusEnded(end) => pipeline.bus_ended(end, now, sink),
-            Taken::Subscribed { channel, answer } => {
-                pipeline.subscribed(channel, answer.clone(), now, sink)
-            }
-            Taken::Published { purpose, outcome } => {
-                pipeline.published(purpose.clone(), outcome.clone(), now, sink)
-            }
-            Taken::Voice { turn, voice } => pipeline.voice(turn, *voice, now, sink),
-            Taken::Time => pipeline.time(now, sink),
-        }
+        pipeline.take(input.borrowed(), now, &mut keep(tee, said))
     }
 
     /// [`Run::take`], which must not refuse: what it said.

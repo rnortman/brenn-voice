@@ -654,6 +654,7 @@ fn a_recording_and_a_turn_record_each_in_several_files_replay_as_recorded() {
         dir.path(),
         Name::first("turn", 1, recorded_series::ID).unwrap(),
         Limits::new(16_384, 1 << 30).unwrap(),
+        |_: &Name, _| {},
     )
     .unwrap();
     live.records

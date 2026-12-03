@@ -10,7 +10,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use aec_beams_front_end::{FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse_decimal};
+use aec_beams_front_end::{FLAGS, FrontArgs, USAGE_FLAGS, USAGE_NOTES};
+use flag_words::{IDENTITY, parse_decimal};
 use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
 use wake_scoring_front_end::{
     DECIDE_FLAGS, LISTEN_FLAGS, TRANSCRIBE_FLAGS, TranscribeArgs, WakeConfig,
@@ -77,7 +78,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut paths = Vec::new();
     let mut words = args.iter();
     // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): this loop and
-    // its refusal texts repeat flex_capture's scan of the front end's flags.
+    // its refusal texts repeat flag_words' scan, with the paths besides.
     while let Some(word) = words.next() {
         if !word.to_string_lossy().starts_with("--") {
             paths.push(PathBuf::from(word));
@@ -190,8 +191,8 @@ mod tests {
         let args = parse(&words(&["--run", "3", "/rec"])).unwrap();
         assert_eq!(args.run, Some(3));
         assert_eq!(args.paths, [PathBuf::from("/rec")]);
-        assert_eq!(args.front.cancelled_stream_key, 8);
-        assert_eq!(args.front.lines_out, "/scratch/replay.jsonl");
+        assert_eq!(args.front.pipeline.cancelled_stream_key, 8);
+        assert_eq!(args.front.lines.lines_out, "/scratch/replay.jsonl");
 
         let mut first = vec![OsString::from("b.flog"), OsString::from("a.flog")];
         first.extend(front());
@@ -283,7 +284,7 @@ mod tests {
                 listening: None,
             })
         );
-        assert_eq!(args.front.cancelled_stream_key, 8);
+        assert_eq!(args.front.pipeline.cancelled_stream_key, 8);
         assert_eq!(args.paths, [PathBuf::from("/rec")]);
     }
 

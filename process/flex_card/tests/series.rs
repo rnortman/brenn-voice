@@ -1,30 +1,21 @@
-//! A capture's series through the process: the scripted stream recorded into
+//! A capture's series through the loop: the scripted stream recorded into
 //! a series in a temporary directory, the script pacing itself on the
 //! directory's writes so that no block is dropped, the directory's total read
 //! at every step, and every file left read back with the walker and the
 //! summary.
 
-use std::fmt;
-use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use audio_input::{ChannelLevel, SampleFormat};
-use block_relay::Consumer;
-use capture_lines::CaptureLines;
-use capture_recorder::{STOP_BOUND, SeriesDir};
-use event_lines::Lines;
+use audio_input::SampleFormat;
 use frame_log::capture_stream::{Limits, MIN_FILE_BYTES, SeriesName};
 use frame_log::{Step, Summary, walk};
 use serde_json::Value;
 use wire_frames::wide::StreamEndReason;
 
-use crate::front::Front;
-use crate::run::{self, Stream, open_record};
-use crate::scripted::{
-    CountedDir, CountedFile, PERIOD, Pace, RECORD_ID, SIX, Scripted, Turn, act, late, read_state,
-    scripted,
+use scripted_card::{
+    Bench, PERIOD, RECORD_ID, SIX, Scripted, no_front, read_state, record_behind, recordings,
+    scripted, stop_flag,
 };
 
 /// The smallest file and a budget of two of them: a file closes a little
@@ -35,201 +26,16 @@ fn limits() -> Limits {
     Limits::new(MIN_FILE_BYTES, 2 * MIN_FILE_BYTES).unwrap()
 }
 
-/// What a [`Watched`] directory refuses, set by the test.
-#[derive(Default)]
-struct Refusals {
-    /// A recording whose deletion is refused.
-    refuse_remove: Mutex<Option<String>>,
-    /// Creates allowed before one is refused.
-    creates_left: Mutex<Option<u32>>,
+/// A bench whose series is opened under [`limits`].
+fn bench() -> Bench {
+    Bench::with_limits(limits())
 }
 
-/// A [`CountedDir`] that refuses a deletion or a create when told to, and
-/// marks the refusal in its [`Pace`].
-struct Watched {
-    dir: CountedDir,
-    pace: Pace,
-    refusals: Arc<Refusals>,
-}
-
-impl fmt::Display for Watched {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.dir.fmt(f)
-    }
-}
-
-impl SeriesDir for Watched {
-    type File = CountedFile;
-
-    fn list(&self) -> io::Result<Vec<(String, Option<u64>)>> {
-        self.dir.list()
-    }
-
-    fn create(&mut self, name: &str) -> io::Result<CountedFile> {
-        if let Some(left) = self.refusals.creates_left.lock().unwrap().as_mut() {
-            if *left == 0 {
-                self.pace.change(|s| s.refused = true);
-                return Err(io::Error::other("scripted: no room for a new file"));
-            }
-            *left -= 1;
-        }
-        self.dir.create(name)
-    }
-
-    fn remove(&mut self, name: &str) -> io::Result<()> {
-        if self.refusals.refuse_remove.lock().unwrap().as_deref() == Some(name) {
-            self.pace.change(|s| s.refused = true);
-            return Err(io::Error::other("scripted: the file is busy"));
-        }
-        self.dir.remove(name)
-    }
-}
-
-/// The series' recordings in `dir`, by name in byte order, with their
-/// lengths: the regular files whose names parse.
-fn recordings(dir: &Path) -> Vec<(String, u64)> {
-    let mut found: Vec<(String, u64)> = std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|entry| {
-            let entry = entry.unwrap();
-            let name = entry.file_name().into_string().ok()?;
-            SeriesName::parse(&name)?;
-            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-            meta.file_type().is_file().then_some((name, meta.len()))
-        })
-        .collect();
-    found.sort();
-    found
-}
-
-/// A test's directory, watched, the limits its series is opened under, and
-/// the largest total of its recordings the script read.
-pub(crate) struct Bench {
-    tmp: tempfile::TempDir,
-    pace: Pace,
-    refusals: Arc<Refusals>,
-    peak: Arc<AtomicU64>,
-    limits: Limits,
-}
-
-impl Bench {
-    fn new() -> Self {
-        Bench::with_limits(limits())
-    }
-
-    /// A bench whose series is opened under `limits`.
-    pub(crate) fn with_limits(limits: Limits) -> Self {
-        Bench {
-            tmp: tempfile::tempdir().unwrap(),
-            pace: Pace::default(),
-            refusals: Arc::default(),
-            peak: Arc::default(),
-            limits,
-        }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        self.tmp.path()
-    }
-
-    fn watched(&self) -> Watched {
-        Watched {
-            dir: CountedDir::open(self.path(), &self.pace),
-            pace: self.pace.clone(),
-            refusals: self.refusals.clone(),
-        }
-    }
-
-    /// `n` periods, each followed by a step that waits until the writer has
-    /// written every block delivered and made any roll it owes, unless the
-    /// directory refused something or the writer has ended, and reads the
-    /// directory's total; then a timed-out wait, so a stop set by the step is
-    /// read before another block is delivered. With `stop_after_roll`, the step after the first roll
-    /// sets `stop`.
-    fn paced(
-        &self,
-        n: u64,
-        stop: &'static AtomicBool,
-        stop_after_roll: bool,
-    ) -> impl Iterator<Item = Turn> + use<> {
-        self.paced_from(0, n, stop, stop_after_roll)
-    }
-
-    /// [`Self::paced`], for the `n` blocks that follow `before` blocks
-    /// already delivered.
-    pub(crate) fn paced_from(
-        &self,
-        before: u64,
-        n: u64,
-        stop: &'static AtomicBool,
-        stop_after_roll: bool,
-    ) -> impl Iterator<Item = Turn> + use<> {
-        let (pace, peak, dir) = (self.pace.clone(), self.peak.clone(), self.path().to_owned());
-        let limits = self.limits;
-        (before + 1..=before + n).flat_map(move |delivered| {
-            let (pace, peak, dir) = (pace.clone(), peak.clone(), dir.clone());
-            [
-                late(0),
-                act(move || {
-                    pace.wait_until(|s| {
-                        s.refused
-                            || s.writer_ended
-                            || (s.written >= delivered && !limits.closes(s.newest_bytes))
-                    });
-                    let total = recordings(&dir).iter().map(|(_, len)| len).sum();
-                    peak.fetch_max(total, Ordering::SeqCst);
-                    if stop_after_roll && pace.read(|s| s.creates) >= 2 {
-                        stop.store(true, Ordering::SeqCst);
-                    }
-                }),
-                Turn::TimedOut,
-            ]
-        })
-    }
-}
-
-/// The series opened in `watched` for `stream` and the stream run into it:
-/// the exit status and the lines, those written while opening included.
+/// The series opened in `bench`'s directory for `stream` and the stream run
+/// into it: the exit status and the lines, those written while opening
+/// included.
 fn record(stream: &mut Scripted<'_>, stop: &AtomicBool, bench: &Bench) -> (u8, Vec<Value>) {
-    record_behind(stream, stop, bench, crate::scripted::no_front())
-}
-
-/// [`record`], with `front` behind the capture when given.
-pub(crate) fn record_behind<K: Consumer>(
-    stream: &mut Scripted<'_>,
-    stop: &AtomicBool,
-    bench: &Bench,
-    front: Option<Front<K>>,
-) -> (u8, Vec<Value>) {
-    let mut lines = CaptureLines::new(Lines::new("flex_capture", Vec::new()));
-    let status = match open_record(
-        bench.watched(),
-        bench.limits,
-        stream.recording(),
-        STOP_BOUND,
-        &mut lines,
-    ) {
-        Ok(record) => {
-            let mut levels = vec![ChannelLevel::default(); stream.spec().roles().len()];
-            let no_play: Option<&mut crate::play::Plays<crate::scripted::FakeOut>> = None;
-            run::run(
-                stream,
-                &mut levels,
-                stop,
-                &mut lines,
-                record,
-                no_play,
-                front,
-            )
-        }
-        Err(status) => status,
-    };
-    let lines = std::str::from_utf8(&lines.into_inner())
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    (status, lines)
+    record_behind(stream, stop, bench, no_front())
 }
 
 /// Every line's event but `capture_level`'s, which comes every ten seconds
@@ -311,14 +117,9 @@ fn span(s: &Summary) -> (u64, u64) {
     }
 }
 
-/// A stop flag for a script's steps, which outlive the test's frame.
-pub(crate) fn stop_flag() -> &'static AtomicBool {
-    Box::leak(Box::new(AtomicBool::new(false)))
-}
-
 #[test]
 fn a_run_that_rolls_and_deletes_keeps_its_budget_and_leaves_files_whose_indices_meet() {
-    let bench = Bench::new();
+    let bench = bench();
     let stop = stop_flag();
     let mut stream = scripted(
         stop,
@@ -408,7 +209,7 @@ fn a_run_that_rolls_and_deletes_keeps_its_budget_and_leaves_files_whose_indices_
 
 #[test]
 fn every_file_a_run_that_rolls_and_deletes_leaves_states_the_device_state_of_capture_started() {
-    let bench = Bench::new();
+    let bench = bench();
     let stop = stop_flag();
     let mut stream = scripted(
         stop,
@@ -458,7 +259,7 @@ fn plant_earlier_run(dir: &Path, lengths: &[usize]) {
 
 #[test]
 fn a_run_over_an_earlier_run_deletes_its_oldest_and_leaves_a_foreign_file() {
-    let bench = Bench::new();
+    let bench = bench();
     plant_earlier_run(bench.path(), &[400_000, 300_000]);
     let stop = stop_flag();
     let mut stream = scripted(
@@ -509,7 +310,7 @@ fn a_run_over_an_earlier_run_deletes_its_oldest_and_leaves_a_foreign_file() {
 
 #[test]
 fn a_deletion_that_fails_at_the_start_fails_the_capture_before_it_starts() {
-    let bench = Bench::new();
+    let bench = bench();
     plant_earlier_run(bench.path(), &[400_000, 300_000, 300_000]);
     *bench.refusals.refuse_remove.lock().unwrap() = Some(earlier(3, 1));
     let stop = stop_flag();
@@ -520,7 +321,7 @@ fn a_deletion_that_fails_at_the_start_fails_the_capture_before_it_starts() {
         bench.paced(10, stop, false),
     );
     let (status, lines) = record(&mut stream, stop, &bench);
-    assert_eq!(status, run::FAILED);
+    assert_eq!(status, flex_card::FAILED);
     // The deletion made before the refused one is on its line.
     assert_eq!(events(&lines), ["capture_pruned", "capture_failed"]);
     assert_eq!(text(&lines[0]["file"]), earlier(3, 0));
@@ -541,7 +342,7 @@ fn a_deletion_that_fails_at_the_start_fails_the_capture_before_it_starts() {
 
 #[test]
 fn a_deletion_that_fails_at_a_roll_ends_the_file_with_destination_full() {
-    let bench = Bench::new();
+    let bench = bench();
     // The run's first file is the first the budget asks to delete, at the
     // third roll.
     let first = SeriesName {
@@ -560,7 +361,7 @@ fn a_deletion_that_fails_at_a_roll_ends_the_file_with_destination_full() {
         bench.paced(1600, stop, false),
     );
     let (status, lines) = record(&mut stream, stop, &bench);
-    assert_eq!(status, run::FAILED);
+    assert_eq!(status, flex_card::FAILED);
     assert_eq!(
         events(&lines),
         [
@@ -601,7 +402,7 @@ fn a_deletion_that_fails_at_a_roll_ends_the_file_with_destination_full() {
 
 #[test]
 fn a_next_file_that_cannot_be_created_ends_the_file_with_write_failed() {
-    let bench = Bench::new();
+    let bench = bench();
     *bench.refusals.creates_left.lock().unwrap() = Some(1);
     let first = SeriesName {
         run: 1,
@@ -616,7 +417,7 @@ fn a_next_file_that_cannot_be_created_ends_the_file_with_write_failed() {
         bench.paced(1600, stop, false),
     );
     let (status, lines) = record(&mut stream, stop, &bench);
-    assert_eq!(status, run::FAILED);
+    assert_eq!(status, flex_card::FAILED);
     assert_eq!(events(&lines), ["capture_started", "capture_failed"]);
     let failed = one(&lines, "capture_failed");
     assert_eq!(failed["reason"], "roll_failed");
@@ -646,7 +447,7 @@ fn a_next_file_that_cannot_be_created_ends_the_file_with_write_failed() {
 
 #[test]
 fn a_stop_just_after_a_roll_leaves_a_last_file_with_its_head_and_an_end() {
-    let bench = Bench::new();
+    let bench = bench();
     let stop = stop_flag();
     let mut stream = scripted(
         stop,

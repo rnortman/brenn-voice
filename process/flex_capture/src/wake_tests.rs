@@ -15,9 +15,9 @@
 //!   reports, the items offered and not yet written number fewer than
 //!   `capture_recorder::queue_capacity` of the granted stream, so no offer
 //!   finds the recorder's queue full and the recorder drops nothing.
-//!   [`Scripted::pace_writer`](crate::scripted::Scripted::pace_writer)
+//!   [`Scripted::pace_writer`](scripted_card::Scripted::pace_writer)
 //!   inserts the waits, on the items a
-//!   [`CountedDir`](crate::scripted::CountedDir) counts written.
+//!   [`CountedDir`](scripted_card::CountedDir) counts written.
 //! - The consumer: a turn waits until the consumer has been handed the
 //!   blocks before it, and the last turn waits until it has been handed
 //!   every block, so the stop's bound is never reached; in a run whose
@@ -31,8 +31,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use aec_beams_front_end::FrontArgs;
 use aec_beams_front_end::replay::{EndKind, REPRODUCIBLE_EVENTS, ReplayEnd, replay_with};
+use aec_beams_front_end::{FrontArgs, LinesArgs, PipelineArgs};
 use event_lines::Lines;
 use front_end_lines::Detail;
 use openwakeword::{OwwModels, WAKE_READINESS_SAMPLES};
@@ -43,10 +43,14 @@ use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeC
 use wire_frames::wide::StreamEndReason;
 
 use crate::front::{Behind, Front};
-use crate::run::{FAILED, STOPPED};
+use crate::scripted::Wrap;
 use crate::scripted::{
-    BEAMS_KEY, CANCELLED_KEY, EPOCH_ID, FRONT_ROLES, Pace, Paced, STREAM_KEY, SharedBuf, Turn, act,
-    counted_dir_record, overrun, periods_of, run_with, scripted_at, wake_front_over,
+    BEAMS_KEY, CANCELLED_KEY, FRONT_ROLES, SharedBuf, run_with, wake_front_over,
+};
+use flex_card::{FAILED, STOPPED};
+use scripted_card::{
+    EPOCH_ID, Pace, Paced, STREAM_KEY, Turn, act, counted_dir_record, overrun, periods_of,
+    scripted_at,
 };
 
 /// The scorer's rate, and a 20 ms period at it, in frames.
@@ -64,32 +68,33 @@ const ACROSS: usize = 2;
 /// retention a scoring of one-period blocks takes.
 fn front_args() -> FrontArgs {
     FrontArgs {
-        cancelled_stream_key: CANCELLED_KEY,
-        beams_stream_key: BEAMS_KEY,
-        canceller_partitions: 1,
-        canceller_drift: 0.99,
-        array_mics: 2,
-        array_spacing_frames: 4.0,
-        beam_angles_deg: vec![60.0, 120.0],
-        retain_frames: 40_000,
-        reference_block_frames: 256,
-        reference_floor: 0.0,
-        lines: Detail::Summary,
-        lines_out: "scripted.jsonl".to_owned(),
+        pipeline: PipelineArgs {
+            cancelled_stream_key: CANCELLED_KEY,
+            beams_stream_key: BEAMS_KEY,
+            canceller_partitions: 1,
+            canceller_drift: 0.99,
+            array_mics: 2,
+            array_spacing_frames: 4.0,
+            beam_angles_deg: vec![60.0, 120.0],
+            retain_frames: 40_000,
+            reference_block_frames: 256,
+            reference_floor: 0.0,
+        },
+        lines: LinesArgs {
+            lines: Detail::Summary,
+            lines_out: "scripted.jsonl".to_owned(),
+        },
     }
 }
 
 /// [`front_args`] with a retention the listening's read-back takes when
 /// `listening` is given.
 fn front_for(listening: Option<&ListenArgs>) -> FrontArgs {
-    FrontArgs {
-        retain_frames: if listening.is_some() {
-            96_000
-        } else {
-            front_args().retain_frames
-        },
-        ..front_args()
+    let mut args = front_args();
+    if listening.is_some() {
+        args.pipeline.retain_frames = 96_000;
     }
+    args
 }
 
 /// No gain, a tail of 8 000 frames and a wait of 128 000, so a window the

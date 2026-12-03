@@ -2,12 +2,13 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use brain_bus::{Budgets, Carrier};
+use brain_bus::{Answer, Budgets, Calls, Carrier, Reader, Received};
 use brain_codec::{Answers, ContractChannels, ContractTerms, TurnRef, Utterance, Wake};
-use brain_link::{Link, Outbound, RouteChannels, Routes, Said};
-use bus::{Body, CallFailure, End, RecvFailure, Urgency};
+use brain_link::{Action, Link, Outbound, Purpose, RouteChannels, Routes, Said};
+use bus::{Body, CallFailure, End, Event, Hold, Publish, RecvFailure, Resume, Subscribed, Urgency};
 use bus_attachment::{Attachment, Params};
 use loopback_bus::{Delivery, PublishAnswer, Read, Script, Server};
 use secret_file::{Posture, Secret};
@@ -411,5 +412,232 @@ fn a_notice_publish_never_parks_the_event_pump() {
     assert!(
         !said.iter().any(|s| matches!(s, Said::NoticeFailed { .. })),
         "the wake publish is still unanswered: {said:?}"
+    );
+}
+
+fn attachment(server: &Server) -> Arc<Attachment> {
+    Arc::new(Attachment::attach(params(server.url()), &mut never).expect("an attachment"))
+}
+
+/// Calls on `attachment` whose answers arrive on the returned receiver.
+fn calls(attachment: &Arc<Attachment>, budgets: Budgets) -> (Calls, Receiver<Answer>) {
+    let (answer, answers) = mpsc::channel();
+    let calls = Calls::new(Arc::clone(attachment), budgets, move |a| {
+        answer.send(a).expect("the test holds the receiver");
+    });
+    (calls, answers)
+}
+
+fn replies_hold() -> Hold {
+    Hold {
+        channel: REPLIES.to_owned(),
+        push_depth: brain_link::REPLIES_PUSH_DEPTH,
+        retain_depth: brain_link::REPLIES_RETAIN_DEPTH,
+        resume: Resume::Cursorless,
+    }
+}
+
+fn utterance_publish() -> (Publish, Purpose) {
+    (
+        Publish {
+            channel: UTTERANCES.to_owned(),
+            text: utterance("t1").render(),
+            urgency: Urgency::High,
+        },
+        Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn("t1"),
+        },
+    )
+}
+
+#[test]
+fn calls_hand_a_subscribe_s_and_a_publish_s_answer_to_the_closure() {
+    let server = Server::start(Script {
+        publishes: vec![PublishAnswer::Ok],
+        ..Script::default()
+    });
+    let attachment = attachment(&server);
+    let (mut calls, answers) = calls(&attachment, Budgets::default());
+
+    calls.start(Action::Subscribe(replies_hold()));
+    assert_eq!(
+        answers.recv_timeout(WAIT),
+        Ok(Answer::Subscribed {
+            channel: REPLIES.to_owned(),
+            answer: Ok(Subscribed::Open {
+                replay_count: 0,
+                gap: None
+            }),
+        })
+    );
+
+    let (publish, purpose) = utterance_publish();
+    let started = Instant::now();
+    calls.start(Action::Publish {
+        publish: publish.clone(),
+        purpose: purpose.clone(),
+    });
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "the start waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        answers.recv_timeout(WAIT),
+        Ok(Answer::Published {
+            purpose,
+            outcome: Ok(()),
+        })
+    );
+    assert_eq!(
+        server.reads()[1],
+        Read::Publish {
+            channel: publish.channel,
+            text: publish.text,
+            urgency: publish.urgency,
+        }
+    );
+}
+
+#[test]
+fn dropped_calls_join_a_publish_in_flight_within_a_slice_and_hand_no_answer() {
+    let server = Server::start(Script {
+        publishes: vec![PublishAnswer::Silent],
+        ..Script::default()
+    });
+    let attachment = attachment(&server);
+    let (mut calls, answers) = calls(&attachment, Budgets::default());
+
+    let (publish, purpose) = utterance_publish();
+    calls.start(Action::Publish { publish, purpose });
+    server.wait_reads(1, WAIT);
+    let started = Instant::now();
+    drop(calls);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the drop took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(answers.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+/// A reader on `attachment` whose handings arrive on the returned receiver.
+fn reader(attachment: &Arc<Attachment>) -> (Reader, Receiver<Received>) {
+    let (hand, handed) = mpsc::channel();
+    let reader = Reader::start(Arc::clone(attachment), move |r| {
+        // A test that has returned wants nothing more.
+        let _ = hand.send(r);
+    });
+    (reader, handed)
+}
+
+/// The next handing that `wanted` holds of, every one before it collected
+/// into `seen`; panics if [`WAIT`] passes first.
+fn next_handed(
+    handed: &Receiver<Received>,
+    seen: &mut Vec<Received>,
+    wanted: impl Fn(&Received) -> bool,
+) -> Received {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("nothing wanted within {WAIT:?}; handed {seen:?}"));
+        let r = handed
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("{e}; handed {seen:?}"));
+        if wanted(&r) {
+            return r;
+        }
+        seen.push(r);
+    }
+}
+
+#[test]
+fn a_reader_hands_the_attachment_a_delivery_a_detach_and_the_attachment_again() {
+    let server = Server::start(Script::default());
+    let attachment = attachment(&server);
+    let (_reader, handed) = reader(&attachment);
+
+    let mut seen = Vec::new();
+    let first = next_handed(&handed, &mut seen, |_| true);
+    assert!(
+        matches!(&first, Received::Event(Event::Attached(facts)) if facts.protocol == 6),
+        "the first handing is the first attachment: {first:?}"
+    );
+
+    attachment
+        .subscribe(&replies_hold(), WAIT, &mut never)
+        .expect("the replies channel opens");
+    let id = server.deliver(&reply("hello", 1));
+    match next_handed(&handed, &mut seen, |r| {
+        matches!(r, Received::Event(Event::Delivery(_)))
+    }) {
+        Received::Event(Event::Delivery(delivery)) => {
+            assert_eq!(delivery.channel, REPLIES);
+            assert_eq!(delivery.body, Body::Text("hello".to_owned()));
+            assert_eq!(delivery.message_id, id);
+        }
+        other => unreachable!("a delivery was wanted: {other:?}"),
+    }
+
+    server.drop_connections();
+    next_handed(&handed, &mut seen, |r| {
+        matches!(r, Received::Event(Event::Detached { .. }))
+    });
+    next_handed(&handed, &mut seen, |r| {
+        matches!(r, Received::Event(Event::Attached(_)))
+    });
+    assert!(
+        !seen.iter().any(|r| matches!(r, Received::Ended(_))),
+        "handed {seen:?}"
+    );
+}
+
+#[test]
+fn a_reader_hands_the_end_once_when_the_server_rejects_the_credential() {
+    let server = Server::start(Script::default());
+    let attachment = attachment(&server);
+    let (reader, handed) = reader(&attachment);
+    let mut seen = Vec::new();
+    next_handed(&handed, &mut seen, |r| {
+        matches!(r, Received::Event(Event::Attached(_)))
+    });
+
+    server.reject_from_now(401);
+    server.drop_connections();
+    let end = next_handed(&handed, &mut seen, |r| matches!(r, Received::Ended(_)));
+    assert_eq!(
+        end,
+        Received::Ended(End::CredentialRejected { status: 401 })
+    );
+    // The thread returned after the end, so the drop finds it done and the
+    // closure, with its sender, is gone.
+    drop(reader);
+    assert_eq!(handed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn a_dropped_reader_returns_within_a_slice_and_hands_no_end() {
+    let server = Server::start(Script::default());
+    let attachment = attachment(&server);
+    let (reader, handed) = reader(&attachment);
+    let mut seen = Vec::new();
+    next_handed(&handed, &mut seen, |r| {
+        matches!(r, Received::Event(Event::Attached(_)))
+    });
+
+    let started = Instant::now();
+    drop(reader);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the drop took {:?}",
+        started.elapsed()
+    );
+    seen.extend(handed.try_iter());
+    assert!(
+        !seen.iter().any(|r| matches!(r, Received::Ended(_))),
+        "handed {seen:?}"
     );
 }

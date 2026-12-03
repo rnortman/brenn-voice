@@ -9,12 +9,9 @@ use std::sync::Arc;
 use alsa_pcm::{Opened, PlaybackSpec, clock_pair};
 use audio_output::FramesOut;
 use event_lines::Lines;
-use playback_lines::{
-    At, EndReason, EvictReason, FailReason, InPlay, RejectReason, Source, Synthesised,
-};
-use reply_playback::{
-    Clip, Ending, Event, Eviction, Gain, PORTED_WAITING, Rejected, ReplyPlayback, Shape,
-};
+use flex_card::{Beside, Halt};
+use playback_lines::{At, Device, Source, Synthesised};
+use reply_playback::{Clip, Event, Gain, PORTED_WAITING, ReplyPlayback, Shape};
 use synthesis::{Synthesiser, Text};
 
 use crate::cli::{PlayArgs, SayArgs};
@@ -178,7 +175,7 @@ pub struct Plays<O> {
     schedule: Schedule,
     queue: ReplyPlayback<usize>,
     out: O,
-    opened: Opened,
+    device: Device,
     /// The index in the schedule's starts of the next to be reached.
     next: usize,
 }
@@ -188,17 +185,13 @@ impl<O: FramesOut> Plays<O> {
     /// `opened` grants. A clip made for another shape is refused when its
     /// start is reached, as `playback_rejected` with `shape`.
     pub fn new(schedule: Schedule, out: O, opened: Opened) -> Self {
-        let granted = Shape {
-            rate_hz: opened.granted.rate_hz,
-            channels: u16::try_from(opened.granted.channels)
-                .expect("a stream opened with the channels demanded of it"),
-        };
+        let device = Device::from(&opened);
         Self {
             schedule,
-            queue: ReplyPlayback::new(granted, PORTED_WAITING)
+            queue: ReplyPlayback::new(device.shape(), PORTED_WAITING)
                 .expect("a stream opened at a rate and with channels"),
             out,
-            opened,
+            device,
             next: 0,
         }
     }
@@ -215,17 +208,13 @@ impl<O: FramesOut> Plays<O> {
             self.next += 1;
             let item = &self.schedule.items[index];
             if let Err(why) = self.queue.enqueue(index, item.clip.clone(), true) {
-                let reason = match why {
-                    Rejected::QueueFull => RejectReason::QueueFull,
-                    Rejected::Dead => RejectReason::StreamDead,
-                    Rejected::Shape => RejectReason::Shape,
-                };
-                playback_lines::rejected(lines, &item.source, reason, at(at_frame));
+                playback_lines::rejected(lines, &item.source, why, at(at_frame));
             }
         }
-        let mut told = Told::new(&self.schedule, &self.opened, at_frame, lines);
-        self.queue.turn(&mut self.out, &mut |event| told.say(event));
-        told.result()
+        let (queue, out) = (&mut self.queue, &mut self.out);
+        told(&self.schedule, &self.device, at_frame, lines, |said| {
+            queue.turn(out, &mut { said })
+        })
     }
 
     /// End everything held: the running play is `playback_ended` with
@@ -234,9 +223,10 @@ impl<O: FramesOut> Plays<O> {
     /// `playback_failed` with `stream_died`. A start not yet reached is not
     /// queued and nothing is written of it.
     pub fn stop<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Died> {
-        let mut told = Told::new(&self.schedule, &self.opened, at_frame, lines);
-        self.queue.stop(&mut self.out, &mut |event| told.say(event));
-        told.result()
+        let (queue, out) = (&mut self.queue, &mut self.out);
+        told(&self.schedule, &self.device, at_frame, lines, |said| {
+            queue.stop(out, &mut { said })
+        })
     }
 
     /// The stream the plays go through.
@@ -246,119 +236,45 @@ impl<O: FramesOut> Plays<O> {
     }
 }
 
-/// What the queue says, written as lines with the capture at `at_frame`.
-// TODO(quality-event-to-line-translation-lives-in-the-process): this
-// translation of the queue's events and refusals into lines, and the one in
-// `Plays::step`, belong with the lines once a second process plays through
-// the queue.
-struct Told<'a, W: Write> {
-    schedule: &'a Schedule,
-    opened: &'a Opened,
-    at_frame: u64,
-    lines: &'a mut Lines<W>,
-    died: bool,
+/// The plays beside the capture: a stream that died halts it, "stopped after
+/// playback failed".
+impl<O: FramesOut> Beside for Plays<O> {
+    fn step<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
+        Plays::step(self, at_frame, lines).map_err(halt)
+    }
+
+    fn stop<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
+        Plays::stop(self, at_frame, lines).map_err(halt)
+    }
 }
 
-impl<'a, W: Write> Told<'a, W> {
-    fn new(
-        schedule: &'a Schedule,
-        opened: &'a Opened,
-        at_frame: u64,
-        lines: &'a mut Lines<W>,
-    ) -> Self {
-        Self {
-            schedule,
-            opened,
-            at_frame,
+fn halt(_: Died) -> Halt {
+    Halt {
+        after: "playback failed".to_owned(),
+    }
+}
+
+/// What the queue says, written as lines with the capture at `at_frame`;
+/// `Err` once it has said the stream died.
+fn told<W: Write>(
+    schedule: &Schedule,
+    device: &Device,
+    at_frame: u64,
+    lines: &mut Lines<W>,
+    run: impl FnOnce(&mut dyn FnMut(Event<'_, usize>)),
+) -> Result<(), Died> {
+    let mut died = false;
+    run(&mut |said| {
+        died |= matches!(said, Event::Died { .. });
+        playback_lines::event(
             lines,
-            died: false,
-        }
-    }
-
-    fn say(&mut self, event: Event<'_, usize>) {
-        let at_frame = self.at_frame;
-        let items = &self.schedule.items;
-        let source = |owner: &usize| &items[*owner].source;
-        match event {
-            Event::Started {
-                play,
-                owner,
-                frames,
-            } => playback_lines::started(
-                self.lines,
-                play,
-                source(owner),
-                self.opened,
-                frames,
-                at(at_frame),
-            ),
-            Event::Underrun {
-                play,
-                frames_taken,
-                underruns,
-                ..
-            } => playback_lines::underrun(self.lines, play, frames_taken, underruns, at(at_frame)),
-            Event::Ended {
-                play,
-                how,
-                frames_taken,
-                underruns,
-                ..
-            } => {
-                let reason = match how {
-                    Ending::Played => EndReason::Played,
-                    Ending::Cut => EndReason::Cut,
-                    Ending::Stopped => EndReason::Stopped,
-                };
-                playback_lines::ended(
-                    self.lines,
-                    play,
-                    reason,
-                    frames_taken,
-                    underruns,
-                    at(at_frame),
-                );
-            }
-            Event::Evicted {
-                play,
-                owner,
-                why,
-                frames,
-            } => {
-                let reason = match why {
-                    Eviction::Cut => EvictReason::Cut,
-                    Eviction::Stopped => EvictReason::Stopped,
-                    Eviction::Died => EvictReason::StreamDied,
-                };
-                playback_lines::evicted(
-                    self.lines,
-                    play,
-                    source(owner),
-                    reason,
-                    frames,
-                    at(at_frame),
-                );
-            }
-            Event::Died { reason, during } => {
-                self.died = true;
-                playback_lines::failed(
-                    self.lines,
-                    FailReason::StreamDied,
-                    &reason,
-                    during.map(|d| InPlay {
-                        play: d.play,
-                        frames: d.frames_taken,
-                        at_frame,
-                    }),
-                    clock_pair(),
-                );
-            }
-        }
-    }
-
-    fn result(&self) -> Result<(), Died> {
-        if self.died { Err(Died) } else { Ok(()) }
-    }
+            said,
+            |owner| &schedule.items[*owner].source,
+            device,
+            at(at_frame),
+        );
+    });
+    if died { Err(Died) } else { Ok(()) }
 }
 
 /// The capture at `frame`, with the clocks read now.
@@ -372,10 +288,9 @@ fn at(frame: u64) -> At {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scripted::{
-        FakeOut, OutWrite, RATE, file_samples, loaded, loaded_at, plays_of, spoken,
-    };
+    use crate::scripted::{file_samples, loaded, loaded_at, plays_of, spoken};
     use audio_output::{Drained, PlaybackFault};
+    use scripted_card::{FakeOut, OutWrite, RATE};
     use serde_json::Value;
     use synthesis::{Failure, FailureKind, Speech};
 

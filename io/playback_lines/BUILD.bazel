@@ -1,5 +1,6 @@
 """Playback lines: the plays of a queue through a playback stream, as event
-lines.
+lines: each of //sansio/reply_playback's events and refusals, and a speech
+made or not made for a play.
 
 An I/O library: it writes the lines on the caller's writer. Its own library,
 apart from //io/alsa_pcm, so that a playing caller does not link serde_json.
@@ -17,6 +18,8 @@ rust_library(
         "//io/alsa_pcm",
         "//io/event_lines",
         "//io/pcm_lines",
+        "//sansio/reply_playback",
+        "//sansio/source_failure",
         "@brenn_voice_crates//:serde",
     ],
 )

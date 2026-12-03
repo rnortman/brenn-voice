@@ -48,8 +48,62 @@ fn open(dir: &Path, kind: &str, run: u32, file_bytes: u64, budget_bytes: u64) ->
         dir,
         Name::first(kind, run, RECORD).unwrap(),
         Limits::new(file_bytes, budget_bytes).unwrap(),
+        |_: &Name, _| {},
     )
     .unwrap()
+}
+
+/// The deletions a series reported, each as its file's name and length.
+type Deletions = std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>;
+
+/// [`open`], every deletion reported into the [`Deletions`] returned.
+fn open_reporting(
+    dir: &Path,
+    kind: &str,
+    run: u32,
+    file_bytes: u64,
+    budget_bytes: u64,
+) -> (LineSeries, Deletions) {
+    let deletions = Deletions::default();
+    let into = deletions.clone();
+    let series = LineSeries::open(
+        dir,
+        Name::first(kind, run, RECORD).unwrap(),
+        Limits::new(file_bytes, budget_bytes).unwrap(),
+        move |name: &Name, bytes| into.lock().unwrap().push((name.to_string(), bytes)),
+    )
+    .unwrap();
+    (series, deletions)
+}
+
+#[test]
+fn each_deletion_at_the_open_and_at_a_roll_reaches_the_caller_with_its_length() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two files of an earlier run, 8 bytes each, and a file of another kind
+    // over the budget alone, which is not the series' to delete or report.
+    fs::write(dir.path().join(name("turn", 1, 0)), "a".repeat(8)).unwrap();
+    fs::write(dir.path().join(name("turn", 1, 1)), "b".repeat(8)).unwrap();
+    fs::write(dir.path().join(name("other", 1, 0)), "c".repeat(100)).unwrap();
+
+    // At the open, 16 bytes and a whole file of 10 exceed 20: the oldest
+    // goes, and 8 and 10 fit.
+    let (mut series, deletions) = open_reporting(dir.path(), "turn", 2, 10, 20);
+    assert_eq!(*deletions.lock().unwrap(), [(name("turn", 1, 0), 8)]);
+
+    // A roll closes 10 bytes: 8, 10 and a whole file of 10 exceed 20, so the
+    // other file of run 1 goes.
+    line(&mut series, "123456789").unwrap();
+    line(&mut series, "123456789").unwrap();
+    assert_eq!(series.current().seq(), 1);
+    assert_eq!(
+        *deletions.lock().unwrap(),
+        [(name("turn", 1, 0), 8), (name("turn", 1, 1), 8)]
+    );
+    assert!(
+        files(dir.path())
+            .iter()
+            .any(|(n, _)| n == &name("other", 1, 0))
+    );
 }
 
 #[test]
@@ -287,13 +341,18 @@ fn open_refuses_an_existing_first_file_and_a_later_one_before_deleting() {
     let old = name("turn", 1, 0);
     fs::write(dir.path().join(&old), "z".repeat(100)).unwrap();
     let limits = Limits::new(10, 20).unwrap();
-    let refused = LineSeries::open(dir.path(), Name::first("turn", 1, RECORD).unwrap(), limits);
+    let refused = LineSeries::open(
+        dir.path(),
+        Name::first("turn", 1, RECORD).unwrap(),
+        limits,
+        |_: &Name, _| {},
+    );
     assert!(
         matches!(&refused, Err(SeriesError::Exists(p)) if p == &dir.path().join(&old)),
         "{refused:?}"
     );
     let later = Name::first("turn", 2, RECORD).unwrap().next().unwrap();
-    let refused = LineSeries::open(dir.path(), later, limits);
+    let refused = LineSeries::open(dir.path(), later, limits, |_: &Name, _| {});
     assert!(
         matches!(refused, Err(SeriesError::NotFirst { seq: 1, .. })),
         "{refused:?}"
@@ -315,6 +374,7 @@ fn open_refuses_a_run_not_above_every_run_of_its_kind_before_deleting() {
             dir.path(),
             Name::first("turn", run, RECORD).unwrap(),
             limits,
+            |_: &Name, _| {},
         );
         assert!(
             matches!(

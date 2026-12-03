@@ -261,8 +261,6 @@ impl Listening {
             };
             let audio = Audio::new(&transcribe.samples, transcribe.rate_hz)
                 .expect("an utterance's span is not empty and the rate is not zero");
-            // TODO(transcriber-request-in-flight): nothing is written when a
-            // request starts, only when it has ended.
             let heard = transcribe.transcriber.transcribe(audio);
             wake_lines::transcribed(
                 lines,

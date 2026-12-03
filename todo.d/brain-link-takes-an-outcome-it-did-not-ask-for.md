@@ -12,7 +12,7 @@ publish the changed pipeline never made, is not refused at that input
 either. Where the knowledge of what is in flight belongs (the link, the
 turn ledger or the pipeline between them) is not decided. Done when an
 outcome for which no publish with that purpose is outstanding is refused
-through `turn_pipeline::Pipeline::published`, saying nothing and changing
+through `turn_pipeline::Pipeline::take`, saying nothing and changing
 nothing, with a test of an utterance's outcome for a turn never published
 for, of an outcome handed back twice and of a wake's outcome never asked
 for; and when the turn replay's test under another tag holds that the

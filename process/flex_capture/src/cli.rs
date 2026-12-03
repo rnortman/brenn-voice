@@ -9,38 +9,33 @@
 //! with the deciding flags; each at most once, in any order.
 //! No subcommand and no mode flag: the process has one job.
 //!
-//! The front end's flags ([`FLAGS`]), their values and their usage text are
-//! `aec_beams_front_end`'s; `--front-end-queue-blocks`, the relay's, is this
-//! process's own. The four wake flags, the four deciding flags and the three
-//! listening flags, their values and their usage texts are
-//! `wake_scoring_front_end`'s.
+//! The words are scanned by `flag_words`. The card's and its recording's
+//! flags and the queue's, their values and their usage texts are
+//! `flex_card`'s. The front end's flags ([`FLAGS`]), their values and their
+//! usage text are `aec_beams_front_end`'s. The four wake flags, the four
+//! deciding flags and the three listening flags, their values and their
+//! usage texts are `wake_scoring_front_end`'s.
 
 use std::ffi::OsString;
 
-use aec_beams_front_end::{
-    COUNT, FLAGS, FrontArgs, IDENTITY, USAGE_FLAGS, USAGE_NOTES, parse_decimal,
+use aec_beams_front_end::{FLAGS, FrontArgs, USAGE_FLAGS, USAGE_NOTES};
+use flag_words::all_or_none;
+use flex_card::{
+    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, QUEUE_FLAG, QUEUE_USAGE_FLAGS,
+    QUEUE_USAGE_NOTES,
 };
-use audio_input::{ChannelRole, SampleFormat, SpecError, StreamSpec};
-use block_relay::MIN_QUEUE_BLOCKS;
-use frame_log::capture_stream::Limits;
 use wake_scoring_front_end::{DECIDE_FLAGS, FLAGS as WAKE_FLAGS, LISTEN_FLAGS, WakeConfig};
-use wire_frames::wire::POD_ID_MAX_BYTES;
-use xvf_routing::OpAll;
 
-/// The usage text: this process's flags, then the front end's, the queue's
-/// after the library's, then the wake scoring's, then the deciding's,
-/// then the listening's, and what holds of them.
+/// The usage text: the card's flags, then this process's, then the front
+/// end's, the queue's after the library's, then the wake scoring's, then
+/// the deciding's, then the listening's, and what holds of them.
 pub fn usage() -> String {
     format!(
-        "usage: flex_capture --card <NAME> --rate <HZ> \
-         --format <s16_le|s32_le> --roles <r0,r1,...> \
-         --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N> \
-         --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N> \
-         [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
+        "usage: flex_capture {CARD_USAGE_FLAGS} \
          [--play <WAV> [--play-at <S[,S...]>]] \
          [--say <TEXT> --say-url <URL> --say-model <MODEL> --say-voice <VOICE> \
          [--say-at <S[,S...]>]] \
-         [{USAGE_FLAGS} {QUEUE_FLAG} <N>] \
+         [{USAGE_FLAGS} {QUEUE_USAGE_FLAGS}] \
          [{wake_usage}] [{decide_usage}] [{listen_usage}]\n\
          --say's text is synthesised once, before the capture opens, by a request \
          to the OpenAI-compatible service at --say-url (plain http), at --rate; a \
@@ -49,9 +44,7 @@ pub fn usage() -> String {
          With --play or --say the playback device is opened, and starts closer \
          together than a play is long wait their turn, two at most; one more is \
          rejected. \
-         The front-end flags are given all or none. {QUEUE_FLAG} is at least \
-         {MIN_QUEUE_BLOCKS}: with one place, a front end that fell behind once \
-         would take no block again. {USAGE_NOTES} \
+         The front-end flags are given all or none. {QUEUE_USAGE_NOTES} {USAGE_NOTES} \
          The wake flags are given all or none, and only with the front-end flags. \
          {wake_notes} \
          The deciding flags are given all or none, and only with the wake flags. \
@@ -66,9 +59,6 @@ pub fn usage() -> String {
         listen_notes = wake_scoring_front_end::LISTEN_USAGE_NOTES,
     )
 }
-
-/// The relay's queue length: this process's own front-end flag.
-const QUEUE_FLAG: &str = "--front-end-queue-blocks";
 
 /// The front-end flags, given all or none: the library's in their order, then
 /// [`QUEUE_FLAG`].
@@ -88,33 +78,12 @@ const FRONT_FLAGS: [&str; FLAGS.len() + 1] = {
 pub struct FrontFlags {
     pub args: FrontArgs,
     /// The queue between the capture and the front end, in blocks; at least
-    /// [`MIN_QUEUE_BLOCKS`].
+    /// `block_relay::MIN_QUEUE_BLOCKS`.
     pub queue_blocks: usize,
     /// The wake scoring over the front end's rings, the deciding of its
     /// claims when the deciding flags are given, and the listening behind it
     /// when the listening flags are; `None` scores nothing.
     pub wake: Option<WakeConfig>,
-}
-
-/// Where and as what a capture is recorded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordArgs {
-    /// The directory the series is written in: UTF-8, so the lines name it.
-    pub dir: String,
-    /// The budget and the file size, in bytes.
-    pub limits: Limits,
-    /// The hello's `pod_id`: 1 to 32 bytes.
-    pub pod_id: String,
-    /// The commit the caller states this program was built from: 40 hex
-    /// digits, written as given.
-    pub build_commit: String,
-    /// The captured stream's key. Configuration: the same command line gives
-    /// the same key at every start, after a reboot as much as before one.
-    pub stream_key: u32,
-    /// The identity of the capture's sample clock. Configuration, as
-    /// `stream_key`; the operator's to keep distinct between boards, since
-    /// nothing here can tell two boards given one identity apart.
-    pub clock_id: u32,
 }
 
 /// What to play, and when.
@@ -147,22 +116,17 @@ pub struct SayArgs {
 /// The say group's flags: `--say` first, then the three it needs.
 const SAY_FLAGS: [&str; 4] = ["--say", "--say-url", "--say-model", "--say-voice"];
 
+/// This process's optional flags apart from the groups: what to play, when,
+/// and when to say.
+const PLAY_FLAG: &str = "--play";
+const PLAY_AT_FLAG: &str = "--play-at";
+const SAY_AT_FLAG: &str = "--say-at";
+
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
-    /// Matched case-insensitively against each card's name and long name; exactly
-    /// one card must match.
-    pub card: String,
-    pub rate_hz: u32,
-    pub format: SampleFormat,
-    /// One role per channel, in interleave order. Its length is the channel count
-    /// demanded of the device.
-    pub roles: Vec<ChannelRole>,
-    /// The routing to write to the chip's `AUDIO_MGR_OP_ALL` for the capture,
-    /// in the vendor's range; `None` writes nothing.
-    pub op_all: Option<OpAll>,
-    /// The series to record the capture in.
-    pub record: RecordArgs,
+    /// The card, its stream and its recording.
+    pub card: CardArgs,
     /// The file to play through the card; `None` plays no file.
     pub play: Option<PlayArgs>,
     /// The text to say through the card; `None` says nothing.
@@ -171,171 +135,60 @@ pub struct Args {
     pub front: Option<FrontFlags>,
 }
 
-impl Args {
-    /// The stream the command line describes. [`parse`] has refused every
-    /// command line whose stream is not one.
-    pub fn spec(&self) -> StreamSpec<'_> {
-        StreamSpec::new(self.rate_hz, self.format, &self.roles)
-            .expect("the command line was checked to be a stream")
-    }
-}
-
 /// Read the flags out of the arguments, which the caller has already stripped of
 /// the program name. `Err` says what was not understood.
 ///
 /// Each flag takes the next word as its value, which must not itself start with
 /// `--`; `--flag=value` is not a spelling this accepts.
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
-    let mut card = None;
-    let mut rate = None;
-    let mut format = None;
-    let mut roles = None;
-    let mut op_all = None;
-    let mut record_dir = None;
-    let mut budget_bytes = None;
-    let mut file_bytes = None;
-    let mut pod_id = None;
-    let mut build_commit = None;
-    let mut stream_key = None;
-    let mut clock_id = None;
-    let mut play = None;
-    let mut play_at = None;
-    let mut say: [Option<OsString>; SAY_FLAGS.len()] = Default::default();
-    let mut say_at = None;
-    let mut front: [Option<OsString>; FRONT_FLAGS.len()] = Default::default();
-    let mut wake: [Option<OsString>; WAKE_FLAGS.len()] = Default::default();
-    let mut deciding: [Option<OsString>; DECIDE_FLAGS.len()] = Default::default();
-    let mut listening: [Option<OsString>; LISTEN_FLAGS.len()] = Default::default();
-    let mut words = args.iter();
-    // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): aec_beams_replay
-    // repeats this loop's scan of the front end's flags and its refusal texts.
-    while let Some(flag) = words.next() {
-        let flag = flag
-            .to_str()
-            .ok_or_else(|| format!("{flag:?} is not a flag this understands"))?;
-        let slot: &mut Option<OsString> = match flag {
-            "--card" => &mut card,
-            "--rate" => &mut rate,
-            "--format" => &mut format,
-            "--roles" => &mut roles,
-            "--op-all" => &mut op_all,
-            "--record-dir" => &mut record_dir,
-            "--record-budget-bytes" => &mut budget_bytes,
-            "--record-file-bytes" => &mut file_bytes,
-            "--pod-id" => &mut pod_id,
-            "--build-commit" => &mut build_commit,
-            "--stream-key" => &mut stream_key,
-            "--clock-id" => &mut clock_id,
-            "--play" => &mut play,
-            "--play-at" => &mut play_at,
-            "--say" => &mut say[0],
-            "--say-url" => &mut say[1],
-            "--say-model" => &mut say[2],
-            "--say-voice" => &mut say[3],
-            "--say-at" => &mut say_at,
-            other => match (
-                FRONT_FLAGS.iter().position(|f| *f == other),
-                WAKE_FLAGS.iter().position(|f| *f == other),
-                DECIDE_FLAGS.iter().position(|f| *f == other),
-                LISTEN_FLAGS.iter().position(|f| *f == other),
-            ) {
-                (Some(at), _, _, _) => &mut front[at],
-                (None, Some(at), _, _) => &mut wake[at],
-                (None, None, Some(at), _) => &mut deciding[at],
-                (None, None, None, Some(at)) => &mut listening[at],
-                (None, None, None, None) => {
-                    return Err(format!("{other:?} is not a flag this understands"));
-                }
-            },
-        };
-        if slot.is_some() {
-            return Err(format!("{flag} is given more than once"));
-        }
-        let value = words
-            .next()
-            .filter(|v| !v.to_string_lossy().starts_with("--"))
-            .ok_or_else(|| format!("{flag} needs a value"))?;
-        *slot = Some(value.clone());
-    }
-    let wake = all_or_none(wake, &WAKE_FLAGS)?;
+    let known = [
+        &CARD_FLAGS[..],
+        &[OP_ALL_FLAG, PLAY_FLAG, PLAY_AT_FLAG, SAY_AT_FLAG],
+        &SAY_FLAGS,
+        &FRONT_FLAGS,
+        &WAKE_FLAGS,
+        &DECIDE_FLAGS,
+        &LISTEN_FLAGS,
+    ]
+    .concat();
+    let mut slots = flag_words::scan(args, &known)?;
+    let wake = all_or_none(slots.take(&WAKE_FLAGS), &WAKE_FLAGS)?;
+    let front = slots.take(&FRONT_FLAGS);
     if wake.is_some() && front.iter().all(Option::is_none) {
         return Err(format!(
             "{} is given without the front-end flags",
             WAKE_FLAGS[0]
         ));
     }
-    let deciding = wake_scoring_front_end::parse_deciding_group(deciding, wake.is_some())?;
-    let listening = wake_scoring_front_end::parse_listening_group(listening, deciding.is_some())?;
-    let required =
-        |slot: Option<OsString>, flag: &str| slot.ok_or_else(|| format!("{flag} is required"));
+    let deciding =
+        wake_scoring_front_end::parse_deciding_group(slots.take(&DECIDE_FLAGS), wake.is_some())?;
+    let listening = wake_scoring_front_end::parse_listening_group(
+        slots.take(&LISTEN_FLAGS),
+        deciding.is_some(),
+    )?;
     let text = |value: OsString, flag: &str| {
         value
             .into_string()
             .map_err(|v| format!("{flag} {v:?} is not UTF-8"))
     };
 
-    let card = text(required(card, "--card")?, "--card")?;
-    if card.is_empty() {
-        return Err("--card is empty".to_owned());
-    }
-    let rate = text(required(rate, "--rate")?, "--rate")?;
-    let rate_hz: u32 = rate
-        .parse()
-        .map_err(|_| format!("--rate {rate:?} is not a whole number of hertz"))?;
-    if alsa_pcm::period_frames(rate_hz).is_none() {
-        return Err(format!(
-            "--rate {rate_hz} gives a 20 ms period of no frames"
-        ));
-    }
-    let format = text(required(format, "--format")?, "--format")?;
-    let format: SampleFormat = format
-        .parse()
-        .map_err(|e| format!("--format {format:?}: {e}"))?;
-    let roles_text = text(required(roles, "--roles")?, "--roles")?;
-    let roles = parse_roles(&roles_text)?;
-    let op_all = match op_all {
-        Some(value) => Some(parse_op_all(&text(value, "--op-all")?)?),
-        None => None,
-    };
-    let dir = text(required(record_dir, "--record-dir")?, "--record-dir")?;
-    let budget_bytes = text(
-        required(budget_bytes, "--record-budget-bytes")?,
-        "--record-budget-bytes",
+    let card = flex_card::parse_card(
+        flag_words::all_required(slots.take(&CARD_FLAGS), &CARD_FLAGS)?,
+        slots.one(OP_ALL_FLAG),
     )?;
-    let budget_bytes: u64 = parse_decimal(&budget_bytes, "--record-budget-bytes", BYTES)?;
-    let file_bytes = text(
-        required(file_bytes, "--record-file-bytes")?,
-        "--record-file-bytes",
-    )?;
-    let file_bytes: u64 = parse_decimal(&file_bytes, "--record-file-bytes", BYTES)?;
-    let pod_id = text(required(pod_id, "--pod-id")?, "--pod-id")?;
-    let build_commit = text(required(build_commit, "--build-commit")?, "--build-commit")?;
-    let stream_key = text(required(stream_key, "--stream-key")?, "--stream-key")?;
-    let stream_key: u32 = parse_decimal(&stream_key, "--stream-key", IDENTITY)?;
-    let clock_id = text(required(clock_id, "--clock-id")?, "--clock-id")?;
-    let clock_id: u32 = parse_decimal(&clock_id, "--clock-id", IDENTITY)?;
-    let record = RecordArgs {
-        dir,
-        limits: Limits::new(file_bytes, budget_bytes).map_err(|e| {
-            format!("--record-file-bytes {file_bytes} --record-budget-bytes {budget_bytes}: {e}")
-        })?,
-        pod_id: parse_pod_id(pod_id)?,
-        build_commit: parse_build_commit(build_commit)?,
-        stream_key,
-        clock_id,
-    };
-    let play = match (play, play_at) {
+    let play = match (slots.one(PLAY_FLAG), slots.one(PLAY_AT_FLAG)) {
         (None, None) => None,
         (None, Some(_)) => return Err("--play-at is given only with --play".to_owned()),
         (Some(path), at) => Some(PlayArgs {
-            path: text(path, "--play")?,
+            path: text(path, PLAY_FLAG)?,
             at_s: match at {
                 None => vec![0],
-                Some(at) => parse_starts("--play-at", &text(at, "--play-at")?)?,
+                Some(at) => parse_starts(PLAY_AT_FLAG, &text(at, PLAY_AT_FLAG)?)?,
             },
         }),
     };
-    let say = match (all_or_none(say, &SAY_FLAGS)?, say_at) {
+    let say_at = slots.one(SAY_AT_FLAG);
+    let say = match (all_or_none(slots.take(&SAY_FLAGS), &SAY_FLAGS)?, say_at) {
         (None, None) => None,
         (None, Some(_)) => return Err("--say-at is given only with --say".to_owned()),
         (Some([said, url, model, voice]), at) => {
@@ -366,42 +219,12 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         }),
         (front, _) => front,
     };
-    let args = Args {
+    Ok(Args {
         card,
-        rate_hz,
-        format,
-        roles,
-        op_all,
-        record,
         play,
         say,
         front,
-    };
-    StreamSpec::new(args.rate_hz, args.format, &args.roles).map_err(|e| match e {
-        SpecError::RoleTwice(_) => format!("--roles {roles_text:?}: {e}"),
-        SpecError::ZeroRate | SpecError::NoRoles => {
-            format!("--rate {rate_hz} --roles {roles_text:?}: {e}")
-        }
-    })?;
-    Ok(args)
-}
-
-/// `values`, one per flag of `flags` in its order: all given, or none.
-/// `Err` names the first flag missing and the first given.
-fn all_or_none<const N: usize>(
-    values: [Option<OsString>; N],
-    flags: &[&str; N],
-) -> Result<Option<[OsString; N]>, String> {
-    let Some(given) = values.iter().position(Option::is_some) else {
-        return Ok(None);
-    };
-    if let Some(missing) = values.iter().position(Option::is_none) {
-        return Err(format!(
-            "{} is required with {}",
-            flags[missing], flags[given]
-        ));
-    }
-    Ok(Some(values.map(|v| v.expect("every flag is given"))))
+    })
 }
 
 /// The front-end flags' values, in [`FRONT_FLAGS`]' order: all or none. The
@@ -412,53 +235,11 @@ fn parse_front(
     let Some([front @ .., queue]) = all_or_none(values, &FRONT_FLAGS)? else {
         return Ok(None);
     };
-    let args = aec_beams_front_end::parse(front)?;
-    let queue = queue
-        .into_string()
-        .map_err(|v| format!("{QUEUE_FLAG} {v:?} is not UTF-8"))?;
-    // TODO(errhandling-front-end-queue-length-unbounded-allocated-after-capture-start):
-    // no upper bound; a queue too large to allocate fails only once the
-    // capture has started.
-    let queue_blocks: usize = parse_decimal(&queue, QUEUE_FLAG, COUNT)?;
-    if queue_blocks < MIN_QUEUE_BLOCKS {
-        return Err(format!(
-            "{QUEUE_FLAG} {queue_blocks} is not at least {MIN_QUEUE_BLOCKS}"
-        ));
-    }
     Ok(Some(FrontFlags {
-        args,
-        queue_blocks,
+        args: aec_beams_front_end::parse(front)?,
+        queue_blocks: flex_card::parse_queue(queue)?,
         wake: None,
     }))
-}
-
-/// What a byte count's refusal says it is not a decimal of.
-const BYTES: &str = "count of bytes";
-
-/// Not empty, and no longer than the hello's field.
-fn parse_pod_id(pod_id: String) -> Result<String, String> {
-    if pod_id.is_empty() || pod_id.len() > POD_ID_MAX_BYTES {
-        return Err(format!(
-            "--pod-id {pod_id:?} is {} bytes; it must be 1 to {POD_ID_MAX_BYTES}",
-            pod_id.len()
-        ));
-    }
-    Ok(pod_id)
-}
-
-/// A commit the header states.
-fn parse_build_commit(commit: String) -> Result<String, String> {
-    if !frame_log::is_build_commit(&commit) {
-        return Err(format!("--build-commit {commit:?} is not 40 hex digits"));
-    }
-    Ok(commit)
-}
-
-/// Twelve comma-separated decimal bytes, a routing in the vendor's range.
-fn parse_op_all(value: &str) -> Result<OpAll, String> {
-    let op_all = xvf_routing::parse_bytes(value).map_err(|e| format!("--op-all {value:?}: {e}"))?;
-    xvf_routing::validate(&op_all).map_err(|e| format!("--op-all {value:?}: {e}"))?;
-    Ok(op_all)
 }
 
 /// `flag`'s value: comma-separated whole seconds, strictly increasing.
@@ -482,20 +263,9 @@ fn parse_starts(flag: &str, value: &str) -> Result<Vec<u32>, String> {
     Ok(at_s)
 }
 
-/// Comma-separated channel roles, each a role.
-fn parse_roles(value: &str) -> Result<Vec<ChannelRole>, String> {
-    value
-        .split(',')
-        .enumerate()
-        .map(|(i, name)| {
-            name.parse()
-                .map_err(|e| format!("--roles {value:?}: channel {i}, {name:?}, is {e}"))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use aec_beams_front_end::{LinesArgs, PipelineArgs};
     use front_end_lines::Detail;
     use wake_scoring_front_end::{DecideArgs, ListenArgs, WakeArgs};
 
@@ -505,49 +275,34 @@ mod tests {
         line.split_whitespace().map(OsString::from).collect()
     }
 
-    const STREAM: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference";
-    const COMMIT: &str = "0123456789abcdef0123456789ABCDEF01234567";
-    const RECORD: &str = "--record-dir /scratch/rec --record-budget-bytes 41943040 \
-        --record-file-bytes 8388608 --pod-id bench \
-        --build-commit 0123456789abcdef0123456789ABCDEF01234567 --stream-key 7 --clock-id 3";
     const FULL: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference \
         --record-dir /scratch/rec --record-budget-bytes 41943040 \
         --record-file-bytes 8388608 --pod-id bench \
         --build-commit 0123456789abcdef0123456789ABCDEF01234567 --stream-key 7 --clock-id 3";
 
     #[test]
-    fn every_flag_in_any_order() {
+    fn the_card_s_flags_are_flex_card_s_among_this_process_s() {
+        let card = flex_card::parse_card(
+            words(FULL)
+                .into_iter()
+                .skip(1)
+                .step_by(2)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
+            None,
+        )
+        .unwrap();
         let want = Args {
-            card: "Flex".to_owned(),
-            rate_hz: 16_000,
-            format: SampleFormat::S16Le,
-            roles: vec![
-                ChannelRole::Beam { index: 0 },
-                ChannelRole::Microphone { index: 0 },
-                ChannelRole::PlaybackReference,
-            ],
-            op_all: None,
-            record: RecordArgs {
-                dir: "/scratch/rec".to_owned(),
-                limits: Limits::new(8_388_608, 41_943_040).unwrap(),
-                pod_id: "bench".to_owned(),
-                build_commit: COMMIT.to_owned(),
-                stream_key: 7,
-                clock_id: 3,
-            },
+            card,
             play: None,
             say: None,
             front: None,
         };
         assert_eq!(parse(&words(FULL)), Ok(want.clone()));
-        assert_eq!(
-            parse(&words(&format!(
-                "--roles beam0,mic0,reference --format s16_le --rate 16000 --card Flex {RECORD}"
-            ))),
-            Ok(want)
-        );
-        let s32 = parse(&words(&FULL.replace("s16_le", "s32_le"))).unwrap();
-        assert_eq!(s32.format, SampleFormat::S32Le);
+        let mut shuffled = words(FULL);
+        shuffled.rotate_left(8);
+        assert_eq!(parse(&shuffled), Ok(want));
     }
 
     #[test]
@@ -588,30 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_key_or_clock_id_is_a_decimal_u32() {
-        let max = parse(&words(
-            &FULL
-                .replace("--stream-key 7", "--stream-key 4294967295")
-                .replace("--clock-id 3", "--clock-id 0"),
-        ))
-        .unwrap();
-        assert_eq!((max.record.stream_key, max.record.clock_id), (u32::MAX, 0));
-        for (flag, value) in [("--stream-key", "7"), ("--clock-id", "3")] {
-            for bad in ["", "+7", "-1", "0x7", "7a", "4294967296"] {
-                let mut w = words(FULL);
-                let at = w.iter().position(|x| x == flag).unwrap() + 1;
-                assert_eq!(w[at], value);
-                w[at] = OsString::from(bad);
-                assert_eq!(
-                    parse(&w).unwrap_err(),
-                    format!("{flag} {bad:?} is not a decimal u32"),
-                    "{flag} {bad}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_flag_needs_a_value_that_is_not_a_flag() {
         assert_eq!(
             parse(&words("--card --rate 16000")).unwrap_err(),
@@ -632,56 +363,15 @@ mod tests {
         assert!(parse(&words(&FULL.replace(" beam0,mic0,reference", ""))).is_err());
     }
 
-    #[test]
-    fn bad_values_are_refused() {
-        for (from, to) in [
-            ("16000", "16k"),
-            ("16000", "49"),
-            ("s16_le", "s24_le"),
-            ("Flex", "--"),
-        ] {
-            assert!(parse(&words(&FULL.replace(from, to))).is_err(), "{to}");
-        }
-        assert!(parse(&words(&FULL.replace("16000", "50"))).is_ok());
-    }
-
-    #[test]
-    fn an_unknown_format_is_refused_with_the_line_s_names() {
-        let err = parse(&words(&FULL.replace("s16_le", "s24_le"))).unwrap_err();
-        assert!(err.starts_with("--format \"s24_le\""), "{err}");
-        assert!(err.contains("s16_le") && err.contains("s32_le"), "{err}");
-    }
-
-    #[test]
-    fn bad_role_names_are_refused() {
-        for roles in [
-            "mic0,,mic2",
-            ",mic0",
-            "mic0,",
-            "mic0,beam0,mic0",
-            "mic0,left",
-        ] {
-            let err = parse(&words(&FULL.replace("beam0,mic0,reference", roles))).unwrap_err();
-            assert!(err.starts_with("--roles"), "{roles}: {err}");
-        }
-        let twice = parse(&words(
-            &FULL.replace("beam0,mic0,reference", "mic0,beam0,mic0"),
-        ));
-        assert_eq!(
-            twice.unwrap_err(),
-            "--roles \"mic0,beam0,mic0\": the role mic0 is named twice"
-        );
-        let one = parse(&words(&FULL.replace("beam0,mic0,reference", "mic0"))).unwrap();
-        assert_eq!(one.roles, vec![ChannelRole::Microphone { index: 0 }]);
-    }
-
     const REFERENCE_ON_CHANNEL_0: &str = "12,0,1,0,1,2,7,3,1,1,1,3";
 
     #[test]
-    fn op_all_is_optional_and_taken_in_any_place() {
-        assert_eq!(parse(&words(FULL)).unwrap().op_all, None);
+    fn op_all_is_taken_in_any_place() {
         let last = parse(&words(&format!("{FULL} --op-all {REFERENCE_ON_CHANNEL_0}"))).unwrap();
-        assert_eq!(last.op_all, Some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]));
+        assert_eq!(
+            last.card.op_all,
+            Some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3])
+        );
         let first = parse(&words(&format!("--op-all {REFERENCE_ON_CHANNEL_0} {FULL}"))).unwrap();
         assert_eq!(first, last);
     }
@@ -700,151 +390,8 @@ mod tests {
     }
 
     #[test]
-    fn op_all_that_is_not_twelve_decimal_bytes_is_refused() {
-        for value in [
-            "12,0,1,0,1,2,7,3,1,1,1",
-            "12,0,1,0,1,2,7,3,1,1,1,3,0",
-            "12,0,1,0,1,2,7,3,1,1,1,256",
-            "12,0,1,0,1,2,7,3,1,1,1,-1",
-            "12,0,1,0,1,2,7,3,1,1,1,0x3",
-            "12,0,1,0,1,2,7,3,1,1,1,3,",
-        ] {
-            let err = parse(&words(&format!("{FULL} --op-all {value}"))).unwrap_err();
-            assert!(err.starts_with(&format!("--op-all {value:?}: ")), "{err}");
-        }
-        assert_eq!(
-            parse(&words(&format!("{FULL} --op-all 12,0,1,0,1,2,7,3,1,1,1"))).unwrap_err(),
-            "--op-all \"12,0,1,0,1,2,7,3,1,1,1\": 11 values; 12 are required"
-        );
-    }
-
-    #[test]
-    fn op_all_outside_the_vendor_s_range_is_refused() {
-        for (value, why) in [
-            ("13,0,1,0,1,2,7,3,1,1,1,3", "category 13 is above 12"),
-            ("12,0,1,0,1,2,7,6,1,1,1,3", "source 6 is above 5"),
-        ] {
-            let err = parse(&words(&format!("{FULL} --op-all {value}"))).unwrap_err();
-            assert!(
-                err.starts_with(&format!("--op-all {value:?}: invalid routing: ")),
-                "{err}"
-            );
-            assert!(err.ends_with(why), "{err}");
-        }
-    }
-
-    #[test]
     fn an_empty_command_line_is_refused() {
         assert_eq!(parse(&[]).unwrap_err(), "--card is required");
-    }
-
-    #[test]
-    fn the_record_flags_are_taken_in_any_place() {
-        let last = parse(&words(FULL)).unwrap();
-        let first = parse(&words(&format!("{RECORD} {STREAM}"))).unwrap();
-        assert_eq!(first, last);
-        let mixed = parse(&words(&format!(
-            "--clock-id 3 --pod-id bench --record-file-bytes 8388608 {STREAM} \
-             --build-commit {COMMIT} --stream-key 7 \
-             --record-dir /scratch/rec --record-budget-bytes 41943040"
-        )))
-        .unwrap();
-        assert_eq!(mixed, last);
-    }
-
-    #[test]
-    fn a_record_dir_that_is_not_utf8_is_refused() {
-        use std::os::unix::ffi::OsStringExt;
-        let mut w = words(FULL);
-        let at = w.iter().position(|x| x == "/scratch/rec").unwrap();
-        w[at] = OsString::from_vec(b"/scratch/\xff".to_vec());
-        assert_eq!(
-            parse(&w).unwrap_err(),
-            "--record-dir \"/scratch/\\xFF\" is not UTF-8"
-        );
-    }
-
-    #[test]
-    fn a_size_that_is_not_a_decimal_count_of_bytes_is_refused() {
-        for flag in ["--record-budget-bytes", "--record-file-bytes"] {
-            for bad in [
-                "",
-                "+8388608",
-                "-1",
-                "8M",
-                "8388608B",
-                "18446744073709551616",
-            ] {
-                let mut w = words(FULL);
-                let at = w.iter().position(|x| x == flag).unwrap() + 1;
-                w[at] = OsString::from(bad);
-                assert_eq!(
-                    parse(&w).unwrap_err(),
-                    format!("{flag} {bad:?} is not a decimal count of bytes"),
-                    "{flag} {bad}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_file_size_or_budget_the_limits_refuse_is_refused_with_their_reason() {
-        let small = FULL.replace("8388608", "524359");
-        let err = parse(&words(&small)).unwrap_err();
-        let limits = Limits::new(524_359, 41_943_040).unwrap_err();
-        assert_eq!(
-            err,
-            format!("--record-file-bytes 524359 --record-budget-bytes 41943040: {limits}")
-        );
-        let tight = FULL.replace("41943040", "16777215");
-        let err = parse(&words(&tight)).unwrap_err();
-        let limits = Limits::new(8_388_608, 16_777_215).unwrap_err();
-        assert_eq!(
-            err,
-            format!("--record-file-bytes 8388608 --record-budget-bytes 16777215: {limits}")
-        );
-        assert!(parse(&words(&FULL.replace("41943040", "16777216"))).is_ok());
-    }
-
-    #[test]
-    fn a_pod_id_is_1_to_32_bytes() {
-        let full = FULL;
-        let at_most = "p".repeat(POD_ID_MAX_BYTES);
-        let ok = parse(&words(&full.replace("bench", &at_most))).unwrap();
-        assert_eq!(ok.record.pod_id, at_most);
-        let err = parse(&words(&full.replace("bench", &format!("{at_most}p")))).unwrap_err();
-        assert!(err.starts_with("--pod-id"), "{err}");
-        // Words split on whitespace cannot carry an empty value; build it.
-        let mut w = words(full);
-        let at = w.iter().position(|x| x == "bench").unwrap();
-        w[at] = OsString::new();
-        assert!(parse(&w).unwrap_err().starts_with("--pod-id"));
-    }
-
-    #[test]
-    fn a_build_commit_is_exactly_40_hex_digits() {
-        let full = FULL;
-        for bad in [
-            &COMMIT[..39],
-            &format!("{COMMIT}0")[..],
-            &COMMIT.replace('A', "g"),
-        ] {
-            let err = parse(&words(&full.replace(COMMIT, bad))).unwrap_err();
-            assert_eq!(
-                err,
-                format!("--build-commit {bad:?} is not 40 hex digits"),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_spec_is_the_command_line_s_stream() {
-        let args = parse(&words(FULL)).unwrap();
-        let spec = args.spec();
-        assert_eq!(spec.rate_hz(), 16_000);
-        assert_eq!(spec.format(), SampleFormat::S16Le);
-        assert_eq!(spec.roles(), &args.roles[..]);
     }
 
     #[test]
@@ -1052,18 +599,22 @@ mod tests {
             front,
             FrontFlags {
                 args: FrontArgs {
-                    cancelled_stream_key: 8,
-                    beams_stream_key: 9,
-                    canceller_partitions: 16,
-                    canceller_drift: 0.99999,
-                    array_mics: 4,
-                    array_spacing_frames: 1.54,
-                    beam_angles_deg: vec![30.0, 90.0, 150.0],
-                    retain_frames: 16_000,
-                    reference_block_frames: 256,
-                    reference_floor: 1e-6,
-                    lines: Detail::Messages,
-                    lines_out: "/scratch/front.jsonl".to_owned(),
+                    pipeline: PipelineArgs {
+                        cancelled_stream_key: 8,
+                        beams_stream_key: 9,
+                        canceller_partitions: 16,
+                        canceller_drift: 0.99999,
+                        array_mics: 4,
+                        array_spacing_frames: 1.54,
+                        beam_angles_deg: vec![30.0, 90.0, 150.0],
+                        retain_frames: 16_000,
+                        reference_block_frames: 256,
+                        reference_floor: 1e-6,
+                    },
+                    lines: LinesArgs {
+                        lines: Detail::Messages,
+                        lines_out: "/scratch/front.jsonl".to_owned(),
+                    },
                 },
                 queue_blocks: 100,
                 wake: None,
@@ -1071,7 +622,7 @@ mod tests {
         );
         assert_eq!(parse(&words(&format!("{FRONT} {FULL}"))).unwrap(), args);
         let summary = parse(&front_with("--front-end-lines", "summary")).unwrap();
-        assert_eq!(summary.front.unwrap().args.lines, Detail::Summary);
+        assert_eq!(summary.front.unwrap().args.lines.lines, Detail::Summary);
         assert_eq!(parse(&words(FULL)).unwrap().front, None);
     }
 
@@ -1132,28 +683,13 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_length_it_cannot_read_or_below_2_is_refused() {
-        for (value, why) in [
-            ("0", "0 is not at least 2"),
-            ("1", "1 is not at least 2"),
-            ("-1", "\"-1\" is not a decimal count"),
-        ] {
-            assert_eq!(
-                parse(&front_with("--front-end-queue-blocks", value)).unwrap_err(),
-                format!("--front-end-queue-blocks {why}"),
-                "{value}"
-            );
-        }
+    fn the_queue_s_refusal_is_flex_card_s() {
+        assert_eq!(
+            parse(&front_with("--front-end-queue-blocks", "1")).unwrap_err(),
+            flex_card::parse_queue("1".into()).unwrap_err()
+        );
         let least = parse(&front_with("--front-end-queue-blocks", "2")).unwrap();
         assert_eq!(least.front.unwrap().queue_blocks, 2);
-        use std::os::unix::ffi::OsStringExt;
-        let mut w = words(&format!("{FULL} {FRONT}"));
-        let at = w.iter().position(|x| x == "100").unwrap();
-        w[at] = OsString::from_vec(b"\xff".to_vec());
-        assert_eq!(
-            parse(&w).unwrap_err(),
-            "--front-end-queue-blocks \"\\xFF\" is not UTF-8"
-        );
     }
 
     #[test]

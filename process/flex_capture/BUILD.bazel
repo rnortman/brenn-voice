@@ -21,15 +21,15 @@ their lines among the rest. Given the listening flags too, it listens on the
 granted beam after each granted address and writes what utterance capture
 says, its lines among the rest.
 
-A process: it wires //io/alsa_pcm, //sansio/audio_input, //io/capture_lines,
-//io/stop_signal, //io/xvf3800_usb, //io/xvf_route, //io/xvf_device_state,
-//sansio/xvf_routing,
-//io/route_lines, //io/capture_recorder, //io/frame_log_file,
-//sansio/frame_log, //sansio/audio_output, //sansio/wav_frames,
+A process: it wires //io/alsa_pcm, //io/capture_lines, //io/stop_signal,
+//sansio/xvf_routing, //sansio/audio_output, //sansio/wav_frames,
 //sansio/synthesis, //sansio/reply_playback, //io/http_synthesiser,
 //io/playback_lines, //io/block_relay, //process/aec_beams_front_end,
 //process/wake_scoring_front_end, //sansio/openwakeword and
-//io/front_end_lines together and owns the command line, but for the front
+//io/front_end_lines together, its session on the card (the order of
+opening the record's directory, the card, its playback device and the
+chip's routing, the capture loop, the recording header) and card flags
+//process/flex_card's, and owns the command line, but for the front
 end's ten flags, which are //process/aec_beams_front_end's, the four wake
 flags, which are //process/wake_scoring_front_end's, and what the log's
 header states. It embeds openWakeWord's three graphs, which are under
@@ -60,11 +60,9 @@ rust_binary(
         "src/main.rs",
         "src/play.rs",
         "src/recorded_tests.rs",
-        "src/recording.rs",
-        "src/run.rs",
+        "src/run_tests.rs",
         "src/runtimes_tests.rs",
         "src/scripted.rs",
-        "src/series_tests.rs",
         "src/wake_tests.rs",
     ],
     compile_data = [
@@ -83,22 +81,17 @@ rust_binary(
         "//io/alsa_pcm",
         "//io/block_relay",
         "//io/capture_lines",
-        "//io/capture_recorder",
         "//io/event_lines",
         "//io/frame_log_file",
         "//io/front_end_lines",
         "//io/http_synthesiser",
         "//io/playback_lines",
-        "//io/route_lines",
         "//io/stop_signal",
-        "//io/xvf3800_usb",
-        "//io/xvf_device_state",
-        "//io/xvf_route",
         "//process/aec_beams_front_end",
+        "//process/flex_card",
         "//process/wake_scoring_front_end",
-        "//sansio/audio_input",
         "//sansio/audio_output",
-        "//sansio/frame_log",
+        "//sansio/flag_words",
         "//sansio/openwakeword",
         "//sansio/reply_playback",
         "//sansio/synthesis",
@@ -117,10 +110,14 @@ alsa_rust_test(
     crate = ":flex_capture",
     rule = onnxruntime_rust_test,
     deps = [
+        "//io/capture_recorder",
         "//io/wake_lines",
+        "//sansio/audio_input",
+        "//sansio/frame_log",
         "//tools/loopback_http",
         "//tools/oww_test_data",
         "//tools/recorded_series",
+        "//tools/scripted_card",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",

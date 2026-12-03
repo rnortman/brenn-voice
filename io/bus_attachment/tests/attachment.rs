@@ -2,6 +2,7 @@
 
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,9 +10,9 @@ use bus::{
     Body, CallFailure, DialFailure, End, Event, Facts, Hold, Publish, RecvFailure, Refusal, Resume,
     Status, Subscribed, Urgency,
 };
-use bus_attachment::{AttachFailure, Attachment, Params};
+use bus_attachment::{AttachFailure, Attachment, Params, ParamsError};
 use loopback_bus::{Delivery, PUBLISHED_UNIX_MS, PublishAnswer, Read, SENDER, Script, Server};
-use secret_file::{Posture, Secret};
+use secret_file::{Posture, Secret, SecretError};
 
 const WAIT: Duration = Duration::from_secs(10);
 const REPLIES: &str = "brenn:voice.replies";
@@ -639,5 +640,99 @@ fn close_is_idempotent() {
     assert_eq!(
         attachment.publish(&publish("x", Urgency::High), WAIT, &mut never),
         Err(CallFailure::Ended(End::Closed))
+    );
+}
+
+/// A token file of `mode` holding `t0ken`, in `dir`.
+fn token_file(dir: &Path, mode: u32) -> PathBuf {
+    let path = dir.join("token");
+    std::fs::write(&path, "t0ken\n").expect("the token file writes");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+        .expect("the token file chmods");
+    path
+}
+
+#[test]
+fn parameters_from_good_files_hold_the_token_and_the_certificates() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let token = token_file(dir.path(), 0o600);
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").expect("the CA file writes");
+
+    let params = Params::from_files(
+        "wss://bus.example/remote/pod/ws".to_owned(),
+        &token,
+        "ident".to_owned(),
+        Some(&ca),
+        Duration::from_millis(1500),
+    )
+    .expect("parameters");
+    assert_eq!(params.url, "wss://bus.example/remote/pod/ws");
+    assert_eq!(params.token.expose(), "t0ken");
+    assert_eq!(params.ident, "ident");
+    assert_eq!(
+        params.ca_pem.as_deref(),
+        Some(&b"-----BEGIN CERTIFICATE-----\n"[..])
+    );
+    assert_eq!(params.first_attach, Duration::from_millis(1500));
+
+    let without = Params::from_files(
+        "ws://127.0.0.1:1/remote/pod/ws".to_owned(),
+        &token,
+        "ident".to_owned(),
+        None,
+        WAIT,
+    )
+    .expect("parameters");
+    assert_eq!(without.ca_pem, None);
+}
+
+#[test]
+fn parameters_refuse_a_token_file_other_accounts_can_read() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let token = token_file(dir.path(), 0o644);
+    let refused = Params::from_files(
+        "ws://127.0.0.1:1/remote/pod/ws".to_owned(),
+        &token,
+        "ident".to_owned(),
+        None,
+        WAIT,
+    )
+    .err()
+    .expect("a refusal");
+    assert!(
+        matches!(refused, ParamsError::Token(SecretError::Mode { .. })),
+        "{refused:?}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.starts_with("refusing token file") && text.contains("0644"),
+        "{text}"
+    );
+}
+
+#[test]
+fn parameters_refuse_a_certificate_file_that_is_not_there() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let token = token_file(dir.path(), 0o600);
+    let ca = dir.path().join("absent.pem");
+    let refused = Params::from_files(
+        "wss://bus.example/remote/pod/ws".to_owned(),
+        &token,
+        "ident".to_owned(),
+        Some(&ca),
+        WAIT,
+    )
+    .err()
+    .expect("a refusal");
+    assert!(
+        matches!(&refused, ParamsError::CaFile { path, .. } if *path == ca),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .starts_with(&format!("failed to read CA file {}: ", ca.display())),
+        "{refused}"
     );
 }

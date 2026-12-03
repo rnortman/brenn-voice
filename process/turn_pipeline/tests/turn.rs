@@ -374,6 +374,36 @@ fn each_outside_input_is_stamped_before_what_follows() {
     assert!(said[1].starts_with("Subscribe"), "{said:?}");
 }
 
+#[test]
+fn the_bus_s_end_is_stamped_and_said_by_the_link() {
+    let mut run = Run::new();
+    run.feed(2 * BLOCK);
+    run.now = s(4);
+    let said = run.taken(Taken::BusEnded(End::CredentialRejected { status: 401 }));
+    assert_eq!(said.len(), 2, "{said:?}");
+    let Rec::Outside { stamp, .. } = &said[0] else {
+        panic!("{said:?}")
+    };
+    let at = (2 * BLOCK) as u64;
+    assert_eq!(
+        *stamp,
+        Stamp {
+            at: Some(Address {
+                stream: CAPTURED,
+                epoch: EPOCH,
+                span: Span::new(at, at).unwrap(),
+            }),
+            now: s(4),
+        }
+    );
+    assert_eq!(
+        said[1].link(),
+        Some(&brain_link::Said::Ended(End::CredentialRejected {
+            status: 401
+        }))
+    );
+}
+
 /// A fresh run handed `recorded`'s capture calls in order and, at each
 /// stamp's index, its outside inputs with their readings. A break leaves
 /// the index where it was, so an input stamped at a break's index goes on

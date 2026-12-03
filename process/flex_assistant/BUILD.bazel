@@ -1,0 +1,119 @@
+"""flex_assistant is a voice assistant on a reSpeaker Flex. It owns the card
+as flex_capture does, through //process/flex_card's session: it records
+every channel, reads and restores the chip's routing, and states the chip's
+state in the recording's header. Behind the capture, on the relay's thread,
+it runs //process/turn_pipeline through //process/turn_front_end's live
+consumer, which writes every message the pipeline says to a turn record
+beside the recording. The pipeline's requests are answered on threads the
+capture never waits for: a transcriber and a synthesiser over HTTP, and
+brenn's bus through //io/bus_attachment. Beside the capture, on its thread,
+it plays each reply through the card's playback device and tells the
+pipeline what became of it.
+
+A process: it wires //process/flex_card, //process/turn_front_end,
+//io/bus_attachment, //io/http_transcriber, //io/http_synthesiser and
+//io/line_series together and owns the command line, every group of which
+is a library's: the card's and the queue's //process/flex_card's, the front
+end's //process/aec_beams_front_end's, the wake's, the deciding's, the
+listening's and the transcribing's //process/wake_scoring_front_end's, and
+the turn's six //process/turn_front_end's. It embeds openWakeWord's three
+graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
+README.md): the built binary carries them. It links ONNX Runtime, so it
+starts only where libonnxruntime.so.1 is found through its runfiles and a
+C++ runtime is installed. It carries no run-time library and loads the
+libasound and the C++ runtime of the machine it runs on, and the machine's
+trust store unless --bus-ca-file is given. Started with
+`bazel run //process/flex_assistant -- <args>` or from bazel-bin.
+
+Of the machine it needs what flex_capture needs: a reSpeaker Flex on its
+six-channel USB image (2886:0022), and an account that can open that
+device's usbfs node read-write. It and flex_capture cannot hold the card
+together.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_binary(
+    name = "flex_assistant",
+    srcs = [
+        "src/assist_tests.rs",
+        "src/cli.rs",
+        "src/main.rs",
+        "src/main_tests.rs",
+    ],
+    compile_data = [
+        "//sansio/openwakeword:embedding_model",
+        "//sansio/openwakeword:hey_jarvis",
+        "//sansio/openwakeword:melspectrogram",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
+        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
+        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/alsa_pcm",
+        "//io/brain_bus",
+        "//io/bus_attachment",
+        "//io/capture_lines",
+        "//io/event_lines",
+        "//io/http_synthesiser",
+        "//io/http_transcriber",
+        "//io/line_series",
+        "//io/playback_lines",
+        "//io/stop_signal",
+        "//io/turn_lines",
+        "//process/aec_beams_front_end",
+        "//process/flex_card",
+        "//process/turn_front_end",
+        "//process/turn_pipeline",
+        "//process/wake_scoring_front_end",
+        "//sansio/audio_input",
+        "//sansio/audio_output",
+        "//sansio/flag_words",
+        "//sansio/frame_log",
+        "//sansio/openai_transcription",
+        "//sansio/openwakeword",
+        "//sansio/silero_vad",
+        "//sansio/synthesis",
+        "//sansio/transcript",
+        "//sansio/xvf_routing",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+# Opens no PCM. Declared through both runtime macros, so it runs on the
+# pinned libasound and the pinned C++ runtime. The whole runs drive the
+# wiring over a scripted stream, with a bus server and the two services
+# bound on the loopback address.
+alsa_rust_test(
+    name = "flex_assistant_test",
+    size = "small",
+    crate = ":flex_assistant",
+    rule = onnxruntime_rust_test,
+    deps = [
+        "//io/frame_log_file",
+        "//sansio/bus",
+        "//tools/loopback_bus",
+        "//tools/loopback_http",
+        "//tools/oww_test_data",
+        "//tools/recorded_series",
+        "//tools/scripted_card",
+        "@brenn_voice_crates//:hound",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":flex_assistant",
+        ":flex_assistant_test",
+    ],
+)

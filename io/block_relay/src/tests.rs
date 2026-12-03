@@ -142,8 +142,9 @@ impl Consumer for Recording {
         self.got.lock().unwrap().push(Got::Spent { frames });
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<(), String> {
         self.got.lock().unwrap().push(Got::Finish);
+        Ok(())
     }
 }
 
@@ -484,12 +485,57 @@ fn a_panicking_consumer_is_reported_as_failed() {
             panic!("the consumer's own defect");
         }
         fn spent(&mut self, _: u64, _: u64) {}
-        fn finish(&mut self) {}
+        fn finish(&mut self) -> Result<(), String> {
+            Ok(())
+        }
     }
     let mut relay = Relay::start(RATE, SampleFormat::S16Le, &ROLES, 4, Panics).unwrap();
     assert_eq!(offer(&mut relay, 0), Offered::Taken);
     let finished = relay.finish(PATIENCE);
     assert_eq!(finished.end, End::Failed(LOST.to_owned()));
+}
+
+#[test]
+fn a_consumer_whose_finish_fails_ends_the_relay_failed_with_its_text() {
+    /// [`Recording`], whose `finish` fails after it is recorded.
+    struct FailsAtFinish(Recording);
+    impl Consumer for FailsAtFinish {
+        type Error = String;
+        fn handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
+            self.0.handed(handed)
+        }
+        fn spent(&mut self, frames: u64, spent_us: u64) {
+            self.0.spent(frames, spent_us);
+        }
+        fn finish(&mut self) -> Result<(), String> {
+            self.0.finish()?;
+            Err("an input left over was refused".to_owned())
+        }
+    }
+    let (consumer, mut h) = recording(None);
+    h.open();
+    let mut relay = Relay::start(
+        RATE,
+        SampleFormat::S16Le,
+        &ROLES,
+        4,
+        FailsAtFinish(consumer),
+    )
+    .unwrap();
+    let offers = [(0, Some(offer(&mut relay, 0)), None)];
+    let finished = relay.finish(PATIENCE);
+    assert_eq!(
+        finished,
+        Finished {
+            end: End::Failed("an input left over was refused".to_owned()),
+            blocks_offered: 1,
+            blocks_not_taken: 0,
+            frames_not_taken: 0,
+        }
+    );
+    let mut want = expected(&offers);
+    want.push(Got::Finish);
+    assert_eq!(h.got(), want);
 }
 
 #[test]

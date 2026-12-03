@@ -238,6 +238,21 @@ fn a_query_or_a_fragment_fails_to_build() {
 }
 
 #[test]
+fn user_information_fails_to_build_without_the_url_being_named() {
+    for url in [
+        "http://user:secret@127.0.0.1:8000",
+        "http://user@127.0.0.1:8000/v1",
+        "http://user:secret@127.0.0.1:8000?x=1",
+        "https://user:secret@127.0.0.1",
+    ] {
+        let err = Endpoint::new(url, PATH, budgets()).expect_err(url);
+        assert_eq!(err, EndpointError::Credentials, "{url}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+    Endpoint::new("http://127.0.0.1:8000/a@b", PATH, budgets()).expect("an @ in the path");
+}
+
+#[test]
 fn https_scheme_rejected_naming_deferral() {
     let err = Endpoint::new("https://127.0.0.1:8000", PATH, budgets()).expect_err("refused");
     assert!(matches!(err, EndpointError::Scheme { .. }), "{err:?}");

@@ -194,7 +194,7 @@ use wake_scoring_front_end::Transcribing;
 /// openWakeWord's three graphs, embedded: loaded only with the wake flags.
 // TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
 // and its `compile_data`/`rustc_env` stanza are also in `wake_score`,
-// `flex_capture` and `oww_test_data`.
+// `flex_capture`, `flex_assistant` and `oww_test_data`.
 const GRAPHS: OwwGraphs<'static> = OwwGraphs {
     melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
     embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
@@ -269,7 +269,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
             return EXIT_FAILED;
         }
     };
-    let front_lines = match front_end_lines::open_lines_out(&args.front.lines_out) {
+    let front_lines = match front_end_lines::open_lines_out(&args.front.lines.lines_out) {
         Ok(file) => file,
         Err(why) => {
             let _ = writeln!(err, "{PROGRAM}: {why}");

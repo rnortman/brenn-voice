@@ -226,6 +226,137 @@ fn an_unplaced_turn_states_its_token() {
     );
 }
 
+#[test]
+fn a_pruned_file_states_its_name_and_length() {
+    let file = "0000000001-0123456789abcdef0123456789abcdef-0000000000.turn.jsonl";
+    assert_eq!(
+        body(&written(|l| record_pruned(l, file, 16_384))),
+        json!({"event": "turn_record_pruned", "file": file, "bytes": 16_384})
+    );
+}
+
+#[test]
+fn a_stop_of_the_process_s_own_states_its_reason() {
+    assert_eq!(
+        body(&written(|l| assistant_stopping(l, Stopping::BusEnded))),
+        json!({"event": "assistant_stopping", "reason": "bus_ended"})
+    );
+}
+
+fn configured() -> PipelineStarted<'static> {
+    PipelineStarted {
+        stream_key: 4,
+        clock_id: 9,
+        nominal_rate_hz: 16_000,
+        turn_tag: "0123abcd",
+        pod: "flex",
+        longest_block: 512,
+        least_retain_frames: 70_000,
+        front_end_queue_blocks: 100,
+        cancelled_stream_key: 5,
+        beams_stream_key: 6,
+        canceller_partitions: 16,
+        canceller_drift: 0.5,
+        array_mics: 4,
+        array_spacing_frames: 1.5,
+        beam_angles_deg: &[30.0, 90.0],
+        retain_frames: 80_000,
+        reference_block_frames: 256,
+        reference_floor: 0.25,
+        wake_word: "hey_jarvis",
+        wake_threshold: 0.5,
+        wake_gain_db: 20.0,
+        wake_mic: 0,
+        wake_meaning: "address:assistant",
+        wake_saying_frames: 9_600,
+        wake_level_floor_db: None,
+        wake_source: 3,
+        listen_gain_db: 30.0,
+        listen_wake_tail_frames: 4_800,
+        listen_command_wait_frames: 48_000,
+        transcribe_url: "http://speech.test:8000/v1",
+        transcribe_model: "whisper",
+        gate_no_speech_max: 0.25,
+        gate_avg_logprob_min: Some(-1.5),
+        room: "kitchen",
+        response_wait_ms: 8_000,
+        continuation_wait_s: 12,
+        quiet_frames: 8_000,
+        audible_wait_ms: 3_000,
+        route_name: "assistant",
+        route_utterances: "pod.utterances",
+        route_replies: "pod.replies",
+        route_wake: Some("pod.wake"),
+        route_contract: None,
+        bus_url: "ws://127.0.0.1:9/attach",
+        bus_token_file: "/run/token",
+        bus_ident: "flex-1",
+        bus_first_attach_ms: 5_000,
+        bus_ca_file: None,
+        speech_url: "http://other:8000",
+        speech_model: "kokoro",
+        speech_voice: "af_heart",
+        reply_gain_db: -6.0,
+        notice_unsent: Some("I could not reach the brain."),
+        notice_unanswered: None,
+        notice_unfinished: None,
+        turn_record_detail: Detail::Decisions,
+        turn_record_budget_bytes: 1 << 20,
+        turn_record_file_bytes: 1 << 16,
+    }
+}
+
+#[test]
+fn the_pipeline_s_start_states_every_figure() {
+    let front = json!({
+        "event": "turn_pipeline_started",
+        "stream_key": 4, "clock_id": 9, "nominal_rate_hz": 16_000,
+        "turn_tag": "0123abcd", "pod": "flex",
+        "longest_block": 512, "least_retain_frames": 70_000,
+        "front_end_queue_blocks": 100,
+        "cancelled_stream_key": 5, "beams_stream_key": 6,
+        "canceller_partitions": 16, "canceller_drift": 0.5,
+        "array_mics": 4, "array_spacing_frames": 1.5,
+        "beam_angles_deg": [30.0, 90.0], "retain_frames": 80_000,
+        "reference_block_frames": 256, "reference_floor": 0.25,
+    });
+    let wake = json!({
+        "wake_word": "hey_jarvis", "wake_threshold": 0.5,
+        "wake_gain_db": 20.0, "wake_mic": 0,
+        "wake_meaning": "address:assistant", "wake_saying_frames": 9_600,
+        "wake_level_floor_db": null, "wake_source": 3,
+        "listen_gain_db": 30.0, "listen_wake_tail_frames": 4_800,
+        "listen_command_wait_frames": 48_000,
+        "transcribe_url": "http://speech.test:8000/v1",
+        "transcribe_model": "whisper",
+    });
+    let turn = json!({
+        "gate_no_speech_max": 0.25, "gate_avg_logprob_min": -1.5,
+        "room": "kitchen", "response_wait_ms": 8_000,
+        "continuation_wait_s": 12, "quiet_frames": 8_000,
+        "audible_wait_ms": 3_000,
+        "route_name": "assistant", "route_utterances": "pod.utterances",
+        "route_replies": "pod.replies", "route_wake": "pod.wake",
+        "route_contract": null,
+    });
+    let services = json!({
+        "bus_url": "ws://127.0.0.1:9/attach", "bus_token_file": "/run/token",
+        "bus_ident": "flex-1", "bus_first_attach_ms": 5_000,
+        "bus_ca_file": null,
+        "speech_url": "http://other:8000", "speech_model": "kokoro",
+        "speech_voice": "af_heart", "reply_gain_db": -6.0,
+        "notice_unsent": "I could not reach the brain.",
+        "notice_unanswered": null, "notice_unfinished": null,
+        "turn_record_detail": "decisions",
+        "turn_record_budget_bytes": 1_048_576,
+        "turn_record_file_bytes": 65_536,
+    });
+    assert_eq!(
+        body(&written(|l| pipeline_started(l, &configured()))),
+        with(with(with(front, wake), turn), services)
+    );
+}
+
 fn header(earlier_epochs: u64, detail: Detail) -> Started {
     Started {
         record_id: "0123456789abcdef0123456789abcdef".to_owned(),

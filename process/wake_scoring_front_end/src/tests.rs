@@ -5,8 +5,8 @@
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use aec_beams_front_end::FrontArgs;
 use aec_beams_front_end::replay::Replayed;
+use aec_beams_front_end::{FrontArgs, LinesArgs, PipelineArgs};
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
@@ -95,19 +95,30 @@ fn deciding(level_floor_db: Option<f64>) -> DecideArgs {
 
 fn front(retain_frames: usize) -> FrontArgs {
     FrontArgs {
-        cancelled_stream_key: 8,
-        beams_stream_key: 9,
-        canceller_partitions: 1,
-        canceller_drift: 0.99,
-        array_mics: 2,
-        array_spacing_frames: 1.0,
-        beam_angles_deg: vec![60.0, 120.0],
-        retain_frames,
-        reference_block_frames: 256,
-        reference_floor: 0.0,
-        lines: Detail::Summary,
-        lines_out: "front.jsonl".to_owned(),
+        pipeline: PipelineArgs {
+            cancelled_stream_key: 8,
+            beams_stream_key: 9,
+            canceller_partitions: 1,
+            canceller_drift: 0.99,
+            array_mics: 2,
+            array_spacing_frames: 1.0,
+            beam_angles_deg: vec![60.0, 120.0],
+            retain_frames,
+            reference_block_frames: 256,
+            reference_floor: 0.0,
+        },
+        lines: LinesArgs {
+            lines: Detail::Summary,
+            lines_out: "front.jsonl".to_owned(),
+        },
     }
+}
+
+/// [`front`] with the line array's spacing at four frames.
+fn spaced(retain_frames: usize) -> FrontArgs {
+    let mut front = front(retain_frames);
+    front.pipeline.array_spacing_frames = 4.0;
+    front
 }
 
 fn wake() -> WakeArgs {
@@ -205,7 +216,7 @@ fn a_retention_that_takes_no_block_is_refused_naming_both_terms() {
 #[test]
 fn a_front_end_the_pipeline_refuses_is_its_usage_text() {
     let mut odd = front(64_000);
-    odd.beams_stream_key = CAPTURED.0;
+    odd.pipeline.beams_stream_key = CAPTURED.0;
     let refused = build_at(&odd, &wake(), models(), 16_000).err().unwrap();
     assert!(refused.starts_with("the front end: "), "{refused}");
 }
@@ -476,10 +487,7 @@ const PHRASE_BLOCK: usize = 640;
 /// Two microphones four frames apart, beams at 60 and 120 degrees, and a
 /// retention that takes [`PHRASE_BLOCK`].
 fn phrase_front() -> FrontArgs {
-    FrontArgs {
-        array_spacing_frames: 4.0,
-        ..front(40_000)
-    }
+    spaced(40_000)
 }
 
 /// The test phrase from the first beam's angle, with the silence around it,
@@ -1042,10 +1050,7 @@ fn listen_lines(
     frames: usize,
     lost: Option<(usize, u64)>,
 ) -> Vec<Value> {
-    let front = FrontArgs {
-        array_spacing_frames: 4.0,
-        ..front(LISTEN_RETAIN)
-    };
+    let front = spaced(LISTEN_RETAIN);
     let out = Shared::default();
     let mut consumer = build_listening(&front, Some(&deciding(None)), listen)
         .unwrap_or_else(|e| panic!("{e}"))
@@ -1470,10 +1475,7 @@ fn transcribed_lines(
     run: &Run,
     answer: Result<Transcript, Failure>,
 ) -> (Vec<Value>, Vec<(usize, u32)>) {
-    let front = FrontArgs {
-        array_spacing_frames: 4.0,
-        ..front(run.retain_frames)
-    };
+    let front = spaced(run.retain_frames);
     let calls = Calls::default();
     let out = Shared::default();
     let mut consumer = build_transcribing(
@@ -1511,7 +1513,7 @@ fn transcribed_lines(
             .handed(block(at as u64 + skipped, &bytes))
             .unwrap_or_else(|e| panic!("{e}"));
     }
-    consumer.finish();
+    consumer.finish().unwrap_or_else(|e| panic!("{e}"));
     (out.lines(), calls.taken())
 }
 
@@ -1654,10 +1656,7 @@ fn a_pause_inside_the_command_is_one_call_for_the_longer_utterance() {
 
 #[test]
 fn an_utterance_the_retention_does_not_hold_is_unread_and_the_run_goes_on() {
-    let front = FrontArgs {
-        array_spacing_frames: 4.0,
-        ..front(LISTEN_RETAIN)
-    };
+    let front = spaced(LISTEN_RETAIN);
     let retain = build_listening(&front, Some(&deciding(None)), &listening(128_000))
         .unwrap()
         .least_retain_frames(PHRASE_BLOCK as u64) as usize;

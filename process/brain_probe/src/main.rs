@@ -66,7 +66,6 @@ use brain_link::{Link, Outbound, Said};
 use bus::{CallFailure, Publish, RecvFailure};
 use bus_attachment::{AttachFailure, Attachment, Params};
 use event_lines::Lines;
-use secret_file::{Posture, Secret};
 use serde::Serialize;
 
 const EXIT_OK: u8 = 0;
@@ -138,22 +137,14 @@ fn attach(
     common: &cli::Common,
     interrupted: &mut dyn FnMut() -> bool,
 ) -> Result<Attachment, String> {
-    let token = Secret::read(&common.token_file, "token file", Posture::OwnerOnly)
-        .map_err(|e| e.to_string())?;
-    let ca_pem = match &common.ca_file {
-        None => None,
-        Some(path) => Some(
-            std::fs::read(path)
-                .map_err(|e| format!("failed to read CA file {}: {e}", path.display()))?,
-        ),
-    };
-    let params = Params {
-        url: common.url.clone(),
-        token,
-        ident: common.ident.clone(),
-        ca_pem,
-        first_attach: common.first_attach,
-    };
+    let params = Params::from_files(
+        common.url.clone(),
+        &common.token_file,
+        common.ident.clone(),
+        common.ca_file.as_deref(),
+        common.first_attach,
+    )
+    .map_err(|e| e.to_string())?;
     Attachment::attach(params, interrupted).map_err(|failure| match failure {
         AttachFailure::Interrupted => STOPPED.to_owned(),
         other => format!("attaching to {}: {other}", common.url),

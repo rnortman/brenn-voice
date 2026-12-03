@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifty-four libraries and five processes:
+Fifty-six libraries and six processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -156,6 +156,13 @@ Fifty-four libraries and five processes:
   bound, over any transport: no transfer begins once a stop flag is set or a
   two-second budget has passed, and the outcome, read, cut short or failed,
   is stated as the frame log header records it.
+- `//sansio/flag_words`, a sans-I/O library: a process's command line
+  scanned for the flags it knows, each taking the next word as its value,
+  into one slot per flag, with the refusals of a word that is not a flag it
+  knows, a flag given twice, a flag with no value and a flag required and
+  not given, in the same words for every process that uses it; a group
+  given in part refused, and a value read as text, a decimal or a finite
+  number. `//process/flex_capture` scans through it.
 - `//sansio/wire_frames`, a sans-I/O library: the frames a recording holds
   and their encoding, the device–host connection frames and the wide frame
   that carries a capture.
@@ -234,7 +241,9 @@ Fifty-four libraries and five processes:
 - `//io/playback_lines`, an I/O library: the plays of a queue through a
   playback stream as event lines, each naming its source, a file or speech,
   and placed by the capture's position: each start, underrun and end, each
-  play evicted or rejected, a failure, and each text synthesised.
+  play evicted or rejected, a failure, and each text synthesised or not.
+  It turns each of `//sansio/reply_playback`'s events and refusals into its
+  line, so every process that plays through the queue writes the same.
 - `//io/front_end_lines`, an I/O library: what a front end did as event
   lines: its configuration, the playback reference's level and activity
   block by block, the canceller's observations, depth and time over
@@ -277,20 +286,21 @@ Fifty-four libraries and five processes:
   files of one kind, `<run>-<record_id>-<seq>.<kind>.jsonl`, rolled between
   lines and held under a required byte budget by deleting the oldest files
   of that kind first, earlier runs' included, and touching no other file, so
-  a series can share a recording's directory; and one run's files selected
-  and read back line by line, a torn last line left out. One writer per
-  directory and kind is the caller's to keep.
+  a series can share a recording's directory, each file it deletes handed to
+  its caller with its length; and one run's files selected and read back
+  line by line, a torn last line left out. One writer per directory and kind
+  is the caller's to keep.
 - `//io/block_relay`, an I/O library: hands a capture's blocks and gaps to a
   consumer on a thread of its own and never waits for it. A block the bounded
   queue cannot take, or that would overtake an event still waiting, is not
   taken, and the consumer is handed a loss of exactly its frames in its place;
-  a consumer that fails or never returns ends the relay and is reported, and
-  the capture goes on.
+  a consumer that fails, at a block or at its finish, or never returns ends
+  the relay and is reported, and the capture goes on.
 - `//io/http_post`, an I/O library: one endpoint of a service over plain
   HTTP. It posts bytes and reads the reply under a cap, within a budget to
   connect and a budget in all, and maps every way that fails onto a
-  source's failure. It links no TLS stack, so it takes `http` URLs only, and
-  uses no proxy.
+  source's failure. It links no TLS stack, so it takes `http` URLs only,
+  refuses a URL that holds user information, and uses no proxy.
 - `//io/http_transcriber`, an I/O library: a transcriber over plain HTTP. It
   posts an utterance's audio to an OpenAI-compatible
   `/v1/audio/transcriptions`, as speaches serves it, through
@@ -306,11 +316,16 @@ Fifty-four libraries and five processes:
   remote, over brenn's blocking client, with TLS on rustls. It holds the
   attachment up and reconnects, subscribes and unsubscribes, publishes text,
   and hands over deliveries, every attachment and detachment, and where it
-  stands. It raises no operator alert: brenn's blocking client has no call
-  for one.
+  stands. Its parameters are read from a token file, refused if other
+  accounts can read it, and an optional certificate file. It raises no
+  operator alert: brenn's blocking client has no call for one.
 - `//io/brain_bus`, an I/O library: the brain link carried over an
   attachment. Each call the link asks for runs on a thread of its own, so a
-  slow answer holds up no read; its caller pumps it.
+  slow answer holds up no read; its caller pumps it. For a caller that holds
+  the link elsewhere, its two halves stand alone: `Calls`, each call on a
+  thread of its own with its answer handed to the caller's closure, and
+  `Reader`, one thread handing every event and then the end to the caller's
+  closure.
 - `//io/brain_lines`, an I/O library: what the brain link says, as event
   lines.
 - `//io/turn_lines`, an I/O library: the turn's record as event lines. Its
@@ -321,7 +336,11 @@ Fifty-four libraries and five processes:
   It also writes the lines for the turn pipeline's requests to transcribe,
   subscribe and publish, an utterance not lent and a listen not placed, and
   one line for each message of the turn ledger, replies and the utterance
-  bodies published whole. A
+  bodies published whole; and, for the process's own lines, a file of the
+  record deleted to keep its budget and a live pipeline's whole
+  configuration, `turn_pipeline_started`, with the token file's path and
+  never the token, and `assistant_stopping`, a process stopping its
+  capture of its own accord, with why. A
   request to transcribe is recorded as the utterance's address, never its
   samples.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
@@ -403,6 +422,22 @@ Fifty-four libraries and five processes:
   flags. Its account
   must be able to open the Flex's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
+- `//process/flex_assistant`, a process: a voice assistant on a reSpeaker
+  Flex. It owns the card through `//process/flex_card`'s session, as
+  `flex_capture` does, and records every channel; behind the capture it
+  runs `//process/turn_pipeline` through `//process/turn_front_end`'s
+  `Live`, which writes the turn's record beside the recording, and its
+  workers answer the pipeline's requests on threads the capture never waits
+  for: a transcriber and a synthesiser over HTTP and brenn's bus. Beside the
+  capture it plays each reply through the card. Every flag group is
+  required, each a library's; a command line not understood, or a
+  configuration the pipeline refuses, is exit status 2 before anything is
+  opened, and a bus that will not attach within `--bus-first-attach-ms` is
+  exit status 1 before the card is looked for. A pipeline that ends, a
+  playback stream that dies and a bus attachment over for good each stop
+  the capture with exit status 1, the last after `assistant_stopping`. It
+  and `flex_capture` cannot hold the card together. It embeds openWakeWord's
+  graphs and links ONNX Runtime, as `flex_capture` does.
 - `//process/frame_log_summary`, a process: prints what one frame log holds
   as one JSON line, or with `--recording [--run <N>] <dir | log...>` what one
   recording holds, read across its files.
@@ -506,9 +541,29 @@ Fifty-four libraries and five processes:
   claims, come out under stream, epoch and span. What it says of one channel
   does not depend on how the frames are cut into calls. It names nothing
   under `io/`, reads no clock and allocates.
+- `//process/flex_card`, glue around a device as a library: what every
+  process that owns a reSpeaker Flex shares. Today the card's four flags and
+  its recording's seven, required, the optional routing, their usage text
+  and their values read as the card's arguments, and the relay's queue
+  flag; the recording's header, written under the caller's program name;
+  and the capture loop, `run`, which records every block, writes the
+  capture's lines, runs a process's step beside the capture on its thread
+  (`Beside`, whose halt stops the capture) and its consumer behind it on a
+  block relay (`Front`, whose end the capture goes on past or stops at, as
+  the process says); and `session`, the whole order from the record's
+  directory, the boot identity, the epoch, the card, its playback device
+  when asked for and the chip's routing and state, to the recording's
+  series, the loop and the routing put back, which hands the process the
+  epoch, the timebase, the recording's identity and run, the directory, the
+  grant and the playback device once the series is open, and runs what the
+  process builds from them. It links `//io/alsa_pcm`.
+  `//process/flex_capture` takes its card flags from it and runs its whole
+  session on the card through it.
 - `//process/aec_beams_front_end`, glue as a library: what every process
   that runs `//process/aec_beams_pipeline` shares. The front end's
-  command-line flags, their parse and their usage text; the pipeline built
+  command-line flags, their parse and their usage text, the pipeline's ten
+  and the lines' two also apart, and the pipeline's configuration from the
+  ten as a value; the pipeline built
   from them over a captured stream whose key and clock its caller states;
   and the consumer, a `//io/block_relay` consumer, that hands the pipeline
   blocks, gaps and losses in the one epoch it is told and writes what the
@@ -574,9 +629,10 @@ Fifty-four libraries and five processes:
   behind it, and calls the wake policy, the arbiter, utterance capture with
   the speech scorer, the transcript gate, `//sansio/turn_ledger` and
   `//sansio/brain_link` in one fixed order, routing what each says to the
-  next. It takes the capture's blocks, gaps and epochs, and from outside a
-  transcript, the bus's events, a subscribe's answer, a publish's outcome,
-  what became of a thing said and the time, each said back with its stamp
+  next. It takes the capture's blocks, gaps and epochs, and from outside,
+  through one method, a transcript, the bus's events, a subscribe's answer,
+  a publish's outcome, what became of a thing said and the time, each said
+  back with its stamp
   (the capture's position and the reading) before what follows from it, so
   that the blocks and the stamped inputs handed again in the order said say
   the same. Its
@@ -585,8 +641,13 @@ Fifty-four libraries and five processes:
   call. Its retention is checked when it is built against the endpointing
   rule's `hold_frames`, and an utterance whose frames cannot be read whole
   is said unread. It names nothing under `io/`, reads no clock, and
-  allocates. No process runs it yet.
-- `//process/turn_front_end`, glue as a library: the turn's record.
+  allocates. `//process/flex_assistant` runs it.
+- `//process/turn_front_end`, glue as a library: the turn's configuration
+  and its record. Six groups of flags no other package has, the transcript
+  gate's, the turn's, the route's, the bus's, the speech's and the turn
+  record's, with the front end's and the wake scoring's make `Settings`;
+  `build` makes the pipeline from them, one word and one route, each
+  refusal naming its flag, and `pipeline_started` writes them as one line.
   `Record` writes a header and then every message `//process/turn_pipeline`
   says as its event line, in the order said, through the line functions of
   the front end's, the scoring's, the wake, brain and turn line libraries.
@@ -600,7 +661,24 @@ Fifty-four libraries and five processes:
   record of its own, which a faithful replay makes equal to the live one.
   It starts only at a run's start and in a pipeline's first epoch, and a
   record that goes on past its recording ends it refused. No process runs
-  it yet. It names nothing that opens a device or a file.
+  it yet. `Live` is the relay's consumer that runs the pipeline behind a
+  live capture: it starts the record, then before each capture call hands
+  every outside input waiting in its inbox with a fresh reading, and sends
+  each request the pipeline says to its worker after writing it. `serve`
+  starts the workers: one thread that transcribes and one that synthesises,
+  each in the order asked, the bus's reader and its calls, every answer and
+  bus event into the inbox and every clip or failed synthesis down a channel
+  of its own for a reply player. A notice with no text, or a text of nothing
+  but white space, is answered lost with nothing asked. `Replies` is the
+  reply player, stepped on the capture's thread without waiting: it writes
+  each clip or failed synthesis, keeps the clips until the playback queue
+  takes them, so a long answer plays whole, turns the queue against the
+  stream, writes each play's lines and tells each turn what became of what
+  it asked to be said. It names nothing that opens a device; it reads the
+  bus's token and certificate files when asked for the attachment's
+  parameters, and speaks to the bus through an attachment its caller made.
+  It links `//io/alsa_pcm` through `//io/playback_lines`, so a process
+  built on it loads its machine's libasound.
 
 `//process/flex_capture` runs the front end, and the wake scoring behind
 it, when given their flags, and `//process/aec_beams_replay` runs them over
@@ -612,6 +690,87 @@ what `flex_capture` recorded.
 `//sansio/xvf3800_ctrl` form the constrained tier, libraries fit to run on a microcontroller, and the
 build fails if one of them depends on anything but another member or
 brenn-acoustics' stage protocol crate.
+
+## Running the assistant
+
+`//process/flex_assistant` is started with
+`bazel run //process/flex_assistant -- <args>` or from `bazel-bin`. Every
+group of flags below is required, none has a default, and each flag is
+given once, in any order; `--help` is not understood, and any command line
+it does not understand prints the usage, which names every flag.
+
+| Group | Flags | Whose |
+|---|---|---|
+| card and recording | `--card` `--rate` `--format` `--roles` `--record-dir` `--record-budget-bytes` `--record-file-bytes` `--pod-id` `--build-commit` `--stream-key` `--clock-id` `[--op-all]` | `//process/flex_card` |
+| relay | `--front-end-queue-blocks` | `//process/flex_card` |
+| front end | `--cancelled-stream-key` `--beams-stream-key` `--canceller-partitions` `--canceller-drift` `--array-mics` `--array-spacing-frames` `--beam-angles-deg` `--retain-frames` `--reference-block-frames` `--reference-floor` | `//process/aec_beams_front_end` |
+| wake | `--wake-word` `--wake-threshold` `--wake-gain-db` `--wake-mic` | `//process/wake_scoring_front_end` |
+| deciding | `--wake-meaning` `--wake-saying-frames` `--wake-level-floor-db` `--wake-source` | `//process/wake_scoring_front_end` |
+| listening | `--listen-gain-db` `--listen-wake-tail-frames` `--listen-command-wait-frames` | `//process/wake_scoring_front_end` |
+| transcribing | `--transcribe-url` `--transcribe-model` | `//process/wake_scoring_front_end` |
+| gate | `--gate-no-speech-max` `--gate-avg-logprob-min` | `//process/turn_front_end` |
+| turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` | `//process/turn_front_end` |
+| route | `--route-name` `--route-utterances` `--route-replies` `[--route-wake]` `[--route-contract]` | `//process/turn_front_end` |
+| bus | `--bus-url` `--bus-token-file` `--bus-ident` `--bus-first-attach-ms` `[--bus-ca-file]` | `//process/turn_front_end` |
+| speech | `--speech-url` `--speech-model` `--speech-voice` `--reply-gain-db` `[--notice-unsent]` `[--notice-unanswered]` `[--notice-unfinished]` | `//process/turn_front_end` |
+| turn record | `--turn-record-detail` `--turn-record-budget-bytes` `--turn-record-file-bytes` | `//process/turn_front_end` |
+
+Bracketed flags are optional. `--wake-meaning address:ROUTE` names the
+route `--route-name` names. A URL that holds user information is refused;
+the bus token is read from its file, which only its owner may read.
+`--retain-frames` below what the pipeline needs is refused with the least it
+takes.
+
+`flex_assistant` does not set the card's playback mixer, its two
+`PCM Playback Volume` controls, and nothing else in this repository does. A
+reply's level in the room is therefore `--reply-gain-db` under whatever
+setting that mixer holds, and choosing the setting is left to whoever runs
+the process. Above 0 dB the gain saturates any sample it pushes past full
+scale, with no limiter (tracked as `reply-gain-no-limiter`), so how far
+above 0 dB the flag can go is the headroom the speech service's audio
+leaves below full scale. What was measured, of one reSpeaker Flex in one
+room, taking "above the room" as the level over a reply's span, the room
+included, at least 3 dB above the room's level just before it on each of
+the four microphone channels, which a reply about as loud as the room
+meets: with the mixer as the card was found, at 40 of the control's 0 to 60
+(−20 dB), a reply at `--reply-gain-db 0` was not above a room that read
+about −78 dBFS at the card's microphones. With the mixer at 43 (−17 dB) and
+`--reply-gain-db 0`, in a room about 2 dB quieter, the reply was above it
+in 5 of five replies. Those runs do not tell the mixer's 3 dB from the
+room's 2, so the setting a reply needs depends on the room it plays in.
+
+What it writes, and where:
+
+- stdout, one JSON line each: the capture's lines and the routing's, as
+  `flex_capture` writes them; `turn_pipeline_started`, every figure the
+  pipeline was built from and the relay's queue length;
+  `front_end_failed` and `front_end_stopped`; the
+  playback's lines, `speech_synthesised`, `speech_not_synthesised`,
+  `playback_started`, `playback_ended` and the rest; `turn_record_pruned`
+  for each turn-record file deleted to keep its budget; and
+  `assistant_stopping`.
+- `--record-dir`: the recording of every captured channel, under
+  `--record-budget-bytes`, as `flex_capture` records it; and beside it the
+  turn record, `<run>-<record_id>-<seq>.turn.jsonl`, every message of the
+  pipeline under `--turn-record-detail` (`decisions`, or `everything`, which
+  adds the front end's and the scorers' lines), under
+  `--turn-record-budget-bytes`. A directory that already holds a turn record
+  of this or a later run is refused before the capture starts.
+- stderr, prose: a command line not understood, a bus that would not attach,
+  a state the chip would not give, a routing not put back.
+
+Exit statuses:
+
+| Status | When |
+|---|---|
+| 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean and the routing put back |
+| 1 | the capture failed or its recording ended (`capture_failed`); the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `--bus-first-attach-ms`, before the card is looked for |
+| 2 | a command line not understood, or a configuration the pipeline or a client refuses, before anything is opened |
+
+A bus that is merely detached is not an end: the attachment reconnects, and
+a turn meanwhile is answered with the `--notice-unsent` text if one is
+given. The assistant and `flex_capture` cannot hold the card together: the
+second to start fails to open the card or the record directory.
 
 ## Building
 

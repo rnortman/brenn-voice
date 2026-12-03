@@ -276,11 +276,6 @@ pub trait Replayed: Consumer {
     fn started<W: Write>(&self, out: &mut Lines<W>);
     /// A write to its own lines has failed.
     fn lines_failed(&self) -> bool;
-    /// Asked after [`Consumer::finish`] where the walk reached the
-    /// recording's end and its last file's tail is not corrupt: `Some` with
-    /// the text of a refusal the consumer came to at its finish, which ends
-    /// the replay [`EndKind::Refused`].
-    fn finish_refused(&self) -> Option<String>;
     /// What a refusal of the consumer's is stated as coming from: a
     /// refusal's detail is this, " refused: " and the refusal's text.
     fn refuser(&self) -> &'static str;
@@ -304,8 +299,8 @@ impl<F: Write + Send + 'static> Consumer for Announced<F> {
         self.front.spent(frames, spent_us);
     }
 
-    fn finish(&mut self) {
-        self.front.finish();
+    fn finish(&mut self) -> Result<(), PipelineError> {
+        self.front.finish()
     }
 }
 
@@ -318,10 +313,6 @@ impl<F: Write + Send + 'static> Replayed for Announced<F> {
 
     fn lines_failed(&self) -> bool {
         self.front.lines_failed()
-    }
-
-    fn finish_refused(&self) -> Option<String> {
-        None
     }
 
     fn refuser(&self) -> &'static str {
@@ -364,9 +355,9 @@ where
 /// [`ReplayEnd::Unbuildable`] with its text and nothing written; write the
 /// opening lines; hand every step as the mapping says; finish the consumer
 /// unless it refused; where the walk reached the recording's end and its
-/// last file's tail is not corrupt, ask [`Replayed::finish_refused`], a
-/// `Some` ending the replay [`EndKind::Refused`] with that text and the
-/// walk's tail kept; write `replay_ended`. A refusal by the consumer, in
+/// last file's tail is not corrupt, a refusal of [`Consumer::finish`] ends
+/// the replay [`EndKind::Refused`] with its text and the walk's tail kept,
+/// and elsewhere it is not stated; write `replay_ended`. A refusal by the consumer, in
 /// `handed` or at its finish, is stated as [`Replayed::refuser`],
 /// " refused: " and its text. No `front_end_time`
 /// line is written: the live host's time is not the replay's. The [`Ended`]
@@ -483,14 +474,18 @@ where
             break;
         }
     }
+    // TODO(errhandling-turn-replay-finish-refusal-dropped-when-walk-stops-short):
+    // where the walk stopped short (a read that failed, a series refused, a
+    // corrupt tail), a refusal the consumer comes to at its finish is stated
+    // nowhere.
     let (end, detail, tail) = match stop {
         Some((EndKind::Refused, detail)) => (EndKind::Refused, Some(detail), None),
         Some((kind, detail)) => {
-            consumer.finish();
+            let _ = consumer.finish();
             (kind, Some(detail), None)
         }
         None => {
-            consumer.finish();
+            let finished = consumer.finish();
             let tail = walk
                 .tail()
                 .expect("a walk that ends without an error has a tail");
@@ -499,12 +494,12 @@ where
                 SeriesEnd::Tail(t) if matches!(t.verdict, Verdict::Corrupt(_)) => {
                     (EndKind::RecordingEnd, Some(tail.reason()))
                 }
-                SeriesEnd::Tail(_) => match consumer.finish_refused() {
-                    Some(refused) => (
+                SeriesEnd::Tail(_) => match finished {
+                    Err(refused) => (
                         EndKind::Refused,
                         Some(format!("{} refused: {refused}", consumer.refuser())),
                     ),
-                    None => (EndKind::RecordingEnd, None),
+                    Ok(()) => (EndKind::RecordingEnd, None),
                 },
             };
             (end, detail, Some(Box::new(tail.clone())))

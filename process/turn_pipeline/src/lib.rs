@@ -13,7 +13,8 @@
 //!
 //! It is fed what a capture produces, as the front end is ([`Pipeline::block`],
 //! [`Pipeline::gap`], [`Pipeline::not_taken`], [`Pipeline::epoch_began`]),
-//! and the inputs from outside the stages, each answering a request it made
+//! and, through [`Pipeline::take`], the inputs from outside the stages, each
+//! answering a request it made
 //! or a reading of the host's clock: a transcript, a bus event or end, a
 //! subscribe's answer, a publish's outcome, what became of a thing said, and
 //! the time. Every outside input is said back as [`Said::Outside`] with its
@@ -446,11 +447,55 @@ impl Pipeline {
         self.front_call(said, |front, tap| front.not_taken(span, tap))
     }
 
-    /// What was heard of `utterance`, the address of the oldest
-    /// [`Said::Transcribe`] not yet answered: the gate decides, and its
-    /// decision goes to the ledger with the transcript's text. Refuses,
-    /// saying nothing, a transcript for another address.
-    pub fn transcript(
+    /// One outside input, taken at the reading `now`, said back as
+    /// [`Said::Outside`] with its [`Stamp`] before anything that follows from
+    /// it:
+    ///
+    /// - [`Input::Transcript`]: what was heard of `utterance`, the address of
+    ///   the oldest [`Said::Transcribe`] not yet answered. The gate decides,
+    ///   and its decision goes to the ledger with the transcript's text.
+    ///   Refuses, saying nothing, a transcript for another address.
+    /// - [`Input::BusEvent`]: one event read from the bus, to the link.
+    /// - [`Input::BusEnded`]: the bus attachment is over for good, to the
+    ///   link.
+    /// - [`Input::Subscribed`]: the answer to a [`Said::Subscribe`] on
+    ///   `channel`, to the link.
+    /// - [`Input::Published`]: the outcome of a [`Said::Publish`] asked with
+    ///   `purpose`, to the link. Refuses, saying nothing and changing
+    ///   nothing, a purpose the link could not have asked with.
+    /// - [`Input::Voice`]: what became of something a turn asked to be said,
+    ///   to the ledger. Refuses, saying nothing, a play's fate the ledger
+    ///   refuses.
+    /// - [`Input::Time`]: the host's clock read `now`, to the link and the
+    ///   ledger. Says nothing when neither says anything.
+    ///
+    /// **Clocks.** `now` is a reading of the host's monotonic clock from the
+    /// caller's origin, as on every operation that takes one; the input is
+    /// stamped with it and with where the capture stream stands, as it is
+    /// taken. An utterance's address is of the capture's clock.
+    pub fn take(
+        &mut self,
+        input: Input<'_>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        match input {
+            Input::Transcript { utterance, heard } => self.transcript(utterance, heard, now, said),
+            Input::BusEvent(event) => self.bus_event(event, now, said),
+            Input::BusEnded(end) => self.bus_ended(end, now, said),
+            Input::Subscribed { channel, answer } => {
+                self.subscribed(channel, answer.clone(), now, said)
+            }
+            Input::Published { purpose, outcome } => {
+                self.published(purpose.clone(), outcome.clone(), now, said)
+            }
+            Input::Voice { turn, voice } => self.voice(turn, voice, now, said),
+            Input::Time => self.time(now, said),
+        }
+    }
+
+    /// [`Input::Transcript`], as [`Pipeline::take`] states it.
+    fn transcript(
         &mut self,
         utterance: &Address,
         heard: Result<&Transcript, &Failure>,
@@ -476,8 +521,8 @@ impl Pipeline {
         self.fault(done)
     }
 
-    /// One event read from the bus, to the link.
-    pub fn bus_event(
+    /// [`Input::BusEvent`].
+    fn bus_event(
         &mut self,
         event: &Event,
         now: Duration,
@@ -495,8 +540,8 @@ impl Pipeline {
         self.fault(done)
     }
 
-    /// The bus attachment is over for good, to the link.
-    pub fn bus_ended(
+    /// [`Input::BusEnded`].
+    fn bus_ended(
         &mut self,
         end: &End,
         now: Duration,
@@ -514,8 +559,8 @@ impl Pipeline {
         self.fault(done)
     }
 
-    /// The answer to a [`Said::Subscribe`] on `channel`, to the link.
-    pub fn subscribed(
+    /// [`Input::Subscribed`].
+    fn subscribed(
         &mut self,
         channel: &str,
         answer: Result<Subscribed, CallFailure>,
@@ -537,10 +582,8 @@ impl Pipeline {
         self.fault(done)
     }
 
-    /// The outcome of a [`Said::Publish`] asked with `purpose`, to the link.
-    /// Refuses, saying nothing and changing nothing, a purpose the link could
-    /// not have asked with.
-    pub fn published(
+    /// [`Input::Published`].
+    fn published(
         &mut self,
         purpose: Purpose,
         outcome: Result<(), CallFailure>,
@@ -563,9 +606,8 @@ impl Pipeline {
         self.fault(done)
     }
 
-    /// What became of something a turn asked to be said, to the ledger.
-    /// Refuses, saying nothing, a play's fate the ledger refuses.
-    pub fn voice(
+    /// [`Input::Voice`].
+    fn voice(
         &mut self,
         turn: &TurnRef,
         voice: Voice,
@@ -586,9 +628,8 @@ impl Pipeline {
         self.fault(done)
     }
 
-    /// The host's clock read `now`, to the link and the ledger. Says nothing
-    /// when neither says anything.
-    pub fn time(&mut self, now: Duration, said: &mut impl Sink) -> Result<(), PipelineError> {
+    /// [`Input::Time`].
+    fn time(&mut self, now: Duration, said: &mut impl Sink) -> Result<(), PipelineError> {
         self.check_usable()?;
         let ((), asked) = self
             .turn

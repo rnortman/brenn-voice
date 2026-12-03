@@ -1,35 +1,55 @@
 """turn_front_end: the glue every process that runs //process/turn_pipeline
-shares. The writer of the turn's record: every message the pipeline says as
+shares. The turn's own flags and the pipeline built from them with the
+front end's and the wake scoring's, and the line that states them. The
+writer of the turn's record: every message the pipeline says as
 its event line, through the line functions of //process/aec_beams_front_end,
 //process/wake_scoring_front_end, //io/wake_lines, //io/brain_lines and
 //io/turn_lines, under a record's header. The turn replay: a recording read
 back with its turn record through a fresh pipeline, each recorded outside
-input handed at the place it was taken.
+input handed at the place it was taken. The live consumer that runs the
+pipeline behind a capture, and the workers that answer its requests on
+threads of their own: a transcriber, a synthesiser, the bus's reader and
+calls. The reply player, which plays their clips through a playback
+stream's queue and tells each turn what became of them.
 
-Glue, as a library: it names libraries under io/ for the lines, and none
-that opens a device or a file; the lines' writer, the recording's walk and
-the record's lines are its caller's. It links
-ONNX Runtime through the pipeline, so every test that links it is an
-onnxruntime_rust_test.
+Glue, as a library: it names libraries under io/ for the lines, the record's
+limits, the bus's parameters and its calls, and none that opens a device;
+the lines' writer, the recording's walk, the record's lines, the bus
+attachment and the playback stream are its caller's. It links ONNX Runtime
+through the pipeline, and //io/alsa_pcm through //io/playback_lines, which
+takes the host's readings and a stream's grant in alsa_pcm's terms; it
+opens no PCM. So every test that links it is an alsa_rust_test with
+rule = onnxruntime_rust_test, on both pinned runtimes, and a process built
+on it loads its machine's libasound.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
 load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
 
 rust_library(
     name = "turn_front_end",
     srcs = [
+        "src/build.rs",
+        "src/flags.rs",
         "src/lib.rs",
+        "src/live.rs",
         "src/record.rs",
         "src/replay.rs",
+        "src/replies.rs",
+        "src/serve.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
         "//io/block_relay",
+        "//io/brain_bus",
         "//io/brain_lines",
+        "//io/bus_attachment",
         "//io/event_lines",
         "//io/front_end_lines",
+        "//io/line_series",
+        "//io/playback_lines",
         "//io/turn_lines",
         "//io/wake_lines",
         "//process/aec_beams_front_end",
@@ -37,18 +57,118 @@ rust_library(
         "//process/turn_pipeline",
         "//process/wake_scoring_front_end",
         "//process/wake_scoring_pipeline",
+        "//sansio/audio_input",
+        "//sansio/audio_output",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/flag_words",
         "//sansio/frame_log",
+        "//sansio/reply_playback",
+        "//sansio/synthesis",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
+        "//sansio/turn_ledger",
+        "//sansio/wake_arbiter",
         "//sansio/wake_policy",
         "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde",
     ],
 )
 
-onnxruntime_rust_test(
+alsa_rust_test(
+    name = "turn_front_end_test",
+    size = "small",
+    crate = ":turn_front_end",
+    rule = onnxruntime_rust_test,
+)
+
+alsa_rust_test(
+    name = "build_test",
+    size = "small",
+    srcs = ["tests/build.rs"],
+    edition = "2024",
+    rule = onnxruntime_rust_test,
+    deps = [
+        ":turn_front_end",
+        "//io/event_lines",
+        "//io/line_series",
+        "//process/aec_beams_front_end",
+        "//process/turn_pipeline",
+        "//process/wake_scoring_front_end",
+        "//sansio/brain_link",
+        "//sansio/reply_playback",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
+        "//sansio/turn_ledger",
+        "//tools/turn_script",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+alsa_rust_test(
+    name = "live_test",
+    size = "small",
+    srcs = ["tests/live.rs"],
+    edition = "2024",
+    rule = onnxruntime_rust_test,
+    deps = [
+        ":turn_front_end",
+        "//io/block_relay",
+        "//io/brain_bus",
+        "//io/bus_attachment",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/playback_lines",
+        "//io/secret_file",
+        "//io/turn_lines",
+        "//process/aec_beams_front_end",
+        "//process/turn_pipeline",
+        "//sansio/audio_input",
+        "//sansio/brain_codec",
+        "//sansio/bus",
+        "//sansio/reply_playback",
+        "//sansio/synthesis",
+        "//sansio/transcript",
+        "//sansio/turn_ledger",
+        "//sansio/wire_frames",
+        "//tools/loopback_bus",
+        "//tools/recorded_series",
+        "//tools/turn_script",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+alsa_rust_test(
+    name = "replies_test",
+    size = "small",
+    srcs = ["tests/replies.rs"],
+    edition = "2024",
+    rule = onnxruntime_rust_test,
+    deps = [
+        ":turn_front_end",
+        "//io/alsa_pcm",
+        "//io/event_lines",
+        "//io/playback_lines",
+        "//io/turn_lines",
+        "//sansio/audio_input",
+        "//sansio/brain_codec",
+        "//sansio/reply_playback",
+        "//sansio/synthesis",
+        "//sansio/turn_ledger",
+        "//tools/scripted_card",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+alsa_rust_test(
     name = "record_test",
     size = "small",
     srcs = ["tests/record.rs"],
     edition = "2024",
+    rule = onnxruntime_rust_test,
     deps = [
         ":turn_front_end",
         "//io/brain_lines",
@@ -75,11 +195,12 @@ onnxruntime_rust_test(
     ],
 )
 
-onnxruntime_rust_test(
+alsa_rust_test(
     name = "replay_test",
     size = "small",
     srcs = ["tests/replay.rs"],
     edition = "2024",
+    rule = onnxruntime_rust_test,
     deps = [
         ":turn_front_end",
         "//io/event_lines",
@@ -105,8 +226,12 @@ rustfmt_test(
     name = "rustfmt_test",
     size = "small",
     targets = [
+        ":build_test",
+        ":live_test",
         ":record_test",
         ":replay_test",
+        ":replies_test",
         ":turn_front_end",
+        ":turn_front_end_test",
     ],
 )

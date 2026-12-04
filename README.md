@@ -200,7 +200,19 @@ Fifty-six libraries and six processes:
   the contract document that tells the brain what to send back; it reads a
   reply into speech and the marks lifted out of it (what turn it answers, a
   continuation, a request to listen, cues, volume, and anything unknown),
-  never failing. A turn is named by a short token.
+  never failing. A turn is named by a short token. The contract's volume
+  section states whether the caller's utterances carry a measured level;
+  one that measures none tells the brain that the room is not measured.
+- `//sansio/reply_volume`, a sans-I/O library: the volume state of one pod.
+  It holds the operator's bounds, the standing volume and the automatic
+  policy, refuses a start outside them, applies a reply's volume mark whole
+  or not at all and says what it did, resolves the gain of one play from the
+  standing volume, the play's own override and the room's level where one is
+  given, with the reason the automatic term is what it is, and reports the
+  state an utterance carries. It allocates nothing in any operation. The
+  turn pipeline holds one: each reply's mark goes to it, each thing said is
+  asked for at the gain it resolves, with no level of the room, since
+  nothing measures one, and each utterance carries its state.
 - `//sansio/brain_link`, a sans-I/O library: the brain link's own knowledge
   for a table of routes, each its channels: the replies channel it holds and
   asks for again when it is not held, the contract document it publishes at
@@ -223,6 +235,10 @@ Fifty-six libraries and six processes:
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
   caller.
+- `//io/alsa_mixer`, an I/O library: the playback elements of one sound
+  card's simple mixer, found by name, checked against their range before
+  any write, set with their playback switches on, and read back through a
+  mixer opened anew. It names no type of the `alsa` crate in its interface.
 - `//io/xvf3800_usb`, an I/O library: reads the XVF3800 over USB control
   transfers, with no USB library.
 - `//io/xvf_route`, an I/O library: finds the Flex's chip behind a sound card
@@ -241,8 +257,9 @@ Fifty-six libraries and six processes:
 - `//io/playback_lines`, an I/O library: the plays of a queue through a
   playback stream as event lines, each naming its source, a file or speech,
   and placed by the capture's position: each start, underrun and end, each
-  play evicted or rejected, a failure, and each text synthesised or not.
-  It turns each of `//sansio/reply_playback`'s events and refusals into its
+  play evicted or rejected, a failure, and each text synthesised or not,
+  a text synthesised with the gain its clip was made at and the count of
+  samples that gain saturated. It turns each of `//sansio/reply_playback`'s events and refusals into its
   line, so every process that plays through the queue writes the same.
 - `//io/front_end_lines`, an I/O library: what a front end did as event
   lines: its configuration, the playback reference's level and activity
@@ -543,7 +560,8 @@ Fifty-six libraries and six processes:
   under `io/`, reads no clock and allocates.
 - `//process/flex_card`, glue around a device as a library: what every
   process that owns a reSpeaker Flex shares. Today the card's four flags and
-  its recording's seven, required, the optional routing, their usage text
+  its recording's seven, required, the optional routing and playback
+  mixer, their usage text
   and their values read as the card's arguments, and the relay's queue
   flag; the recording's header, written under the caller's program name;
   and the capture loop, `run`, which records every block, writes the
@@ -551,12 +569,13 @@ Fifty-six libraries and six processes:
   (`Beside`, whose halt stops the capture) and its consumer behind it on a
   block relay (`Front`, whose end the capture goes on past or stops at, as
   the process says); and `session`, the whole order from the record's
-  directory, the boot identity, the epoch, the card, its playback device
-  when asked for and the chip's routing and state, to the recording's
+  directory, the boot identity, the epoch, the card, its playback mixer
+  when given, its playback device when asked for and the chip's routing and
+  state, to the recording's
   series, the loop and the routing put back, which hands the process the
   epoch, the timebase, the recording's identity and run, the directory, the
   grant and the playback device once the series is open, and runs what the
-  process builds from them. It links `//io/alsa_pcm`.
+  process builds from them. It links `//io/alsa_pcm` and `//io/alsa_mixer`.
   `//process/flex_capture` takes its card flags from it and runs its whole
   session on the card through it.
 - `//process/aec_beams_front_end`, glue as a library: what every process
@@ -701,7 +720,7 @@ it does not understand prints the usage, which names every flag.
 
 | Group | Flags | Whose |
 |---|---|---|
-| card and recording | `--card` `--rate` `--format` `--roles` `--record-dir` `--record-budget-bytes` `--record-file-bytes` `--pod-id` `--build-commit` `--stream-key` `--clock-id` `[--op-all]` | `//process/flex_card` |
+| card and recording | `--card` `--rate` `--format` `--roles` `--record-dir` `--record-budget-bytes` `--record-file-bytes` `--pod-id` `--build-commit` `--stream-key` `--clock-id` `--playback-mixer` `[--op-all]` | `//process/flex_card` |
 | relay | `--front-end-queue-blocks` | `//process/flex_card` |
 | front end | `--cancelled-stream-key` `--beams-stream-key` `--canceller-partitions` `--canceller-drift` `--array-mics` `--array-spacing-frames` `--beam-angles-deg` `--retain-frames` `--reference-block-frames` `--reference-floor` | `//process/aec_beams_front_end` |
 | wake | `--wake-word` `--wake-threshold` `--wake-gain-db` `--wake-mic` | `//process/wake_scoring_front_end` |
@@ -712,7 +731,8 @@ it does not understand prints the usage, which names every flag.
 | turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` | `//process/turn_front_end` |
 | route | `--route-name` `--route-utterances` `--route-replies` `[--route-wake]` `[--route-contract]` | `//process/turn_front_end` |
 | bus | `--bus-url` `--bus-token-file` `--bus-ident` `--bus-first-attach-ms` `[--bus-ca-file]` | `//process/turn_front_end` |
-| speech | `--speech-url` `--speech-model` `--speech-voice` `--reply-gain-db` `[--notice-unsent]` `[--notice-unanswered]` `[--notice-unfinished]` | `//process/turn_front_end` |
+| speech | `--speech-url` `--speech-model` `--speech-voice` `[--notice-unsent]` `[--notice-unanswered]` `[--notice-unfinished]` | `//process/turn_front_end` |
+| volume | `--volume-db` `--volume-min-db` `--volume-max-db` `--volume-auto` `--volume-auto-source` `--volume-k-ambient` `--volume-ambient-ref-dbfs` `--volume-auto-min-db` `--volume-auto-max-db` | `//process/turn_front_end` |
 | turn record | `--turn-record-detail` `--turn-record-budget-bytes` `--turn-record-file-bytes` | `//process/turn_front_end` |
 
 Bracketed flags are optional. `--wake-meaning address:ROUTE` names the
@@ -721,23 +741,42 @@ the bus token is read from its file, which only its owner may read.
 `--retain-frames` below what the pipeline needs is refused with the least it
 takes.
 
-`flex_assistant` does not set the card's playback mixer, its two
-`PCM Playback Volume` controls, and nothing else in this repository does. A
-reply's level in the room is therefore `--reply-gain-db` under whatever
-setting that mixer holds, and choosing the setting is left to whoever runs
-the process. Above 0 dB the gain saturates any sample it pushes past full
+`flex_assistant` sets the card's playback mixer: `--playback-mixer`, which
+it requires, gives one figure for each of the card's `PCM` playback
+elements in index order (on the Flex two, its two `PCM Playback Volume`
+controls), each the element's own integer and not decibels. The process
+writes each figure to every channel of its element and puts every
+`PCM Playback Switch` on, after the capture is opened and before the
+playback device or the chip is touched; it reads them back through a mixer
+opened anew and writes `playback_mixer_set`, naming what it found and what
+it set. A count of figures other than the card's elements, a figure outside
+an element's range, or an element with no playback volume is refused before
+anything is written, as `playback_failed` with reason `mixer`, and the
+process exits 1. The mixer is not put back at exit. `flex_capture` takes
+the same flag, optionally. The mixer moves the echo reference's level as
+well as the reply's, since the chip takes its reference after both
+controls. A reply's level in the room is the gain the volume state resolved
+for it, `--volume-db` until a reply's `<volume/>` marker changes it, under
+that mixer setting. `--volume-auto on` is refused: nothing measures
+the room's level, and every gain is resolved with none (`no_level` on
+`turn_gain`). Above 0 dB the gain saturates any sample it pushes past full
 scale, with no limiter (tracked as `reply-gain-no-limiter`), so how far
-above 0 dB the flag can go is the headroom the speech service's audio
-leaves below full scale. What was measured, of one reSpeaker Flex in one
+above 0 dB a gain can go is the headroom the speech service's audio
+leaves below full scale; each reply's `speech_synthesised` line states the
+gain its clip was made at, `gain_db`, and how many samples it saturated,
+`clipped_samples`. What was measured, of one reSpeaker Flex in one
 room, taking "above the room" as the level over a reply's span, the room
 included, at least 3 dB above the room's level just before it on each of
 the four microphone channels, which a reply about as loud as the room
-meets: with the mixer as the card was found, at 40 of the control's 0 to 60
-(−20 dB), a reply at `--reply-gain-db 0` was not above a room that read
-about −78 dBFS at the card's microphones. With the mixer at 43 (−17 dB) and
-`--reply-gain-db 0`, in a room about 2 dB quieter, the reply was above it
-in 5 of five replies. Those runs do not tell the mixer's 3 dB from the
-room's 2, so the setting a reply needs depends on the room it plays in.
+meets: at `--volume-db 0`, with the two elements at one figure, the lowest
+setting at which a reply was above the room in five replies of five was
+`--playback-mixer 47,47`, in a room that read about −72 to −73 dBFS at the
+card's microphones; the replies read about −68 dBFS there, and the echo
+reference about −48 dBFS over each reply. From `40,40` to `46,46` a reply
+was not above that room. Each element moves the echo reference by about
+1 dB a unit and the two add: from `40,40`, six units off the first element
+lowered the reference by 6.0 dB, and six off the second as well lowered it
+by 6.0 dB more. The setting a reply needs depends on the room it plays in.
 
 What it writes, and where:
 
@@ -764,7 +803,7 @@ Exit statuses:
 | Status | When |
 |---|---|
 | 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean and the routing put back |
-| 1 | the capture failed or its recording ended (`capture_failed`); the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `--bus-first-attach-ms`, before the card is looked for |
+| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `--bus-first-attach-ms`, before the card is looked for |
 | 2 | a command line not understood, or a configuration the pipeline or a client refuses, before anything is opened |
 
 A bus that is merely detached is not an end: the attachment reconnects, and

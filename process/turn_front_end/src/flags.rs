@@ -1,6 +1,6 @@
-//! The turn's own command-line flags, in six groups no other package has:
-//! the transcript gate's, the turn's, the route's, the bus's, the speech's
-//! and the turn record's. For each group: its names in the order a usage
+//! The turn's own command-line flags, in seven groups no other package has:
+//! the transcript gate's, the turn's, the route's, the bus's, the speech's,
+//! the volume's and the turn record's. For each group: its names in the order a usage
 //! states them, its usage text, and a parse of its values into an args
 //! struct. A group with optional flags lists them apart and takes each as
 //! found or not.
@@ -10,7 +10,7 @@
 //! value per required flag in its group's order, and one per optional flag
 //! as found. With the front end's ten flags of `aec_beams_front_end` and the
 //! wake's, the deciding's, the listening's and the transcribing's of
-//! `wake_scoring_front_end`, the six make [`Settings`], the configuration of
+//! `wake_scoring_front_end`, the seven make [`Settings`], the configuration of
 //! a live turn pipeline and the services around it.
 //!
 //! **Clocks.** `--quiet-frames` is frames of the captured stream's clock;
@@ -22,11 +22,11 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use aec_beams_front_end::{PipelineArgs, holds_user_information};
+use brain_codec::LevelAdmission;
 use brain_link::RouteChannels;
 use bus_attachment::{Params, ParamsError};
 use flag_words::{COUNT, parse_decimal, parse_finite, texts};
 use line_series::Limits;
-use reply_playback::Gain;
 use turn_lines::Detail;
 use wake_scoring_front_end::{DecideArgs, ListenArgs, TranscribeArgs, WakeArgs};
 
@@ -80,12 +80,7 @@ pub const BUS_USAGE_FLAGS: &str = "--bus-url <URL> --bus-token-file <PATH> \
 
 /// The speech's required flags, in the order [`SPEECH_USAGE_FLAGS`] states
 /// them and [`parse_speech`] takes their values.
-pub const SPEECH_FLAGS: [&str; 4] = [
-    "--speech-url",
-    "--speech-model",
-    "--speech-voice",
-    "--reply-gain-db",
-];
+pub const SPEECH_FLAGS: [&str; 3] = ["--speech-url", "--speech-model", "--speech-voice"];
 
 /// The speech's optional flags, the three notices' texts, after the
 /// required ones.
@@ -97,8 +92,28 @@ pub const SPEECH_OPTIONAL_FLAGS: [&str; 3] = [
 
 /// The speech's flags with the shapes of their values.
 pub const SPEECH_USAGE_FLAGS: &str = "--speech-url <URL> --speech-model <MODEL> \
-    --speech-voice <VOICE> --reply-gain-db <DB> [--notice-unsent <TEXT>] \
+    --speech-voice <VOICE> [--notice-unsent <TEXT>] \
     [--notice-unanswered <TEXT>] [--notice-unfinished <TEXT>]";
+
+/// The volume's flags, in the order [`VOLUME_USAGE_FLAGS`] states them and
+/// [`parse_volume`] takes their values.
+pub const VOLUME_FLAGS: [&str; 9] = [
+    "--volume-db",
+    "--volume-min-db",
+    "--volume-max-db",
+    "--volume-auto",
+    "--volume-auto-source",
+    "--volume-k-ambient",
+    "--volume-ambient-ref-dbfs",
+    "--volume-auto-min-db",
+    "--volume-auto-max-db",
+];
+
+/// The volume's flags with the shapes of their values.
+pub const VOLUME_USAGE_FLAGS: &str = "--volume-db <DB> --volume-min-db <DB> \
+    --volume-max-db <DB> --volume-auto <on|off> --volume-auto-source <raw_mic|any> \
+    --volume-k-ambient <F> --volume-ambient-ref-dbfs <DBFS> --volume-auto-min-db <DB> \
+    --volume-auto-max-db <DB>";
 
 /// The turn record's flags, in the order [`RECORD_USAGE_FLAGS`] states them
 /// and [`parse_record`] takes their values.
@@ -114,7 +129,7 @@ pub const RECORD_USAGE_FLAGS: &str = "--turn-record-detail <decisions|everything
 
 /// What a usage text says of the six groups for any process that takes
 /// them.
-pub const USAGE_NOTES: &str = "Every flag of the six turn groups not in \
+pub const USAGE_NOTES: &str = "Every flag of the seven turn groups not in \
     brackets is required, and none has a default. --gate-no-speech-max is the \
     no_speech_prob above which a transcript is declined; --gate-avg-logprob-min \
     is none, or the avg_logprob below which one is. --room is put in every \
@@ -127,8 +142,13 @@ pub const USAGE_NOTES: &str = "Every flag of the six turn groups not in \
     be readable by its owner alone; \
     --bus-ca-file is PEM, and without it the machine's trust store is read. \
     --bus-first-attach-ms bounds the first attachment. --speech-url is an \
-    OpenAI-compatible speech service, http only; --reply-gain-db is applied \
-    to every reply. A notice with no text is not said. \
+    OpenAI-compatible speech service, http only. A notice with no text is not \
+    said. --volume-db is the standing volume each reply plays at, in dB from \
+    the voice's natural level, until a reply's <volume/> marker changes it, \
+    inside --volume-min-db to --volume-max-db; the other volume flags start \
+    the automatic adjustment the brain may tune, whose reference \
+    --volume-ambient-ref-dbfs lies in -100 to 0. --volume-auto on is refused: \
+    nothing measures the room's level. \
     --turn-record-detail decisions leaves out what a replay regenerates from \
     the audio; the record's files are each at most --turn-record-file-bytes, \
     and the oldest are deleted past --turn-record-budget-bytes, at least \
@@ -194,15 +214,13 @@ pub struct Notices {
     pub unfinished: Option<String>,
 }
 
-/// The speech service, the replies' gain and the notices. The service's
-/// client refuses what it cannot take when its caller builds it.
-#[derive(Debug, Clone, PartialEq)]
+/// The speech service and the notices. The service's client refuses what it
+/// cannot take when its caller builds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechArgs {
     pub url: String,
     pub model: String,
     pub voice: String,
-    /// Applied to every reply. On no clock.
-    pub reply_gain: Gain,
     pub notices: Notices,
 }
 
@@ -227,6 +245,8 @@ pub struct Settings {
     pub route: RouteArgs,
     pub bus: BusArgs,
     pub speech: SpeechArgs,
+    /// The volume state at start, as `reply_volume` accepts it. On no clock.
+    pub volume: reply_volume::Config,
     pub record: RecordArgs,
 }
 
@@ -334,16 +354,15 @@ pub fn parse_bus(
     })
 }
 
-/// The speech's four values, in [`SPEECH_FLAGS`]' order, and the three
+/// The speech's three values, in [`SPEECH_FLAGS`]' order, and the three
 /// notices as found, in [`SPEECH_OPTIONAL_FLAGS`]' order, read. `Err` says
 /// which value was not understood and why: a URL whose authority holds user
-/// information, a gain that is not a finite number of decibels, or a notice
-/// of nothing but white space.
+/// information, or a notice of nothing but white space.
 pub fn parse_speech(
     values: [OsString; SPEECH_FLAGS.len()],
     optional: [Option<OsString>; SPEECH_OPTIONAL_FLAGS.len()],
 ) -> Result<SpeechArgs, String> {
-    let [url, model, voice, gain] = texts(SPEECH_FLAGS, values)?;
+    let [url, model, voice] = texts(SPEECH_FLAGS, values)?;
     if holds_user_information(&url) {
         return Err("--speech-url holds user information, which is not taken".to_owned());
     }
@@ -353,23 +372,78 @@ pub fn parse_speech(
             return Err(format!("{flag} has nothing but white space to say"));
         }
     }
-    let reply_gain = gain
-        .parse::<f32>()
-        .ok()
-        .and_then(Gain::from_db)
-        .ok_or_else(|| format!("--reply-gain-db {gain:?} is not a finite number of decibels"))?;
     let [unsent, unanswered, unfinished] = notices;
     Ok(SpeechArgs {
         url,
         model,
         voice,
-        reply_gain,
         notices: Notices {
             unsent,
             unanswered,
             unfinished,
         },
     })
+}
+
+/// The volume's nine values, in [`VOLUME_FLAGS`]' order, read into the
+/// volume state's configuration. `Err` says which value was not understood
+/// and why: a figure that is not a finite number, an `--volume-auto` that is
+/// not `on` or `off`, `on` itself, since nothing measures the room's level,
+/// a source that is not `raw_mic` or `any`, or a configuration the volume
+/// state refuses.
+pub fn parse_volume(
+    values: [OsString; VOLUME_FLAGS.len()],
+) -> Result<reply_volume::Config, String> {
+    let [
+        held,
+        min,
+        max,
+        auto,
+        source,
+        k_ambient,
+        ambient_ref,
+        auto_min,
+        auto_max,
+    ] = texts(VOLUME_FLAGS, values)?;
+    let enabled = match auto.as_str() {
+        "off" => false,
+        // TODO(room-level-for-volume): nothing measures the room's level, so
+        // an automatic adjustment asked for at start could never act.
+        "on" => {
+            return Err(
+                "--volume-auto on is refused: nothing measures the room's level, \
+                 so the automatic adjustment would never act"
+                    .to_owned(),
+            );
+        }
+        _ => return Err(format!("--volume-auto {auto:?} is not on or off")),
+    };
+    let level_source = match source.as_str() {
+        "raw_mic" => LevelAdmission::RawMic,
+        "any" => LevelAdmission::Any,
+        _ => {
+            return Err(format!(
+                "--volume-auto-source {source:?} is not raw_mic or any"
+            ));
+        }
+    };
+    let config = reply_volume::Config {
+        bounds: reply_volume::Bounds {
+            min_db: parse_finite(&min, "--volume-min-db")?,
+            max_db: parse_finite(&max, "--volume-max-db")?,
+        },
+        held_db: parse_finite(&held, "--volume-db")?,
+        auto: reply_volume::AutoPolicy {
+            enabled,
+            level_source,
+            k_ambient: parse_finite(&k_ambient, "--volume-k-ambient")?,
+            ambient_ref_dbfs: parse_finite(&ambient_ref, "--volume-ambient-ref-dbfs")?,
+            min_db: parse_finite(&auto_min, "--volume-auto-min-db")?,
+            max_db: parse_finite(&auto_max, "--volume-auto-max-db")?,
+        },
+    };
+    reply_volume::Volume::new(config).map_err(|refused| format!("the volume flags: {refused}"))?;
+    Ok(config)
 }
 
 /// The turn record's three values, in [`RECORD_FLAGS`]' order, read. `Err`
@@ -454,6 +528,7 @@ mod tests {
                 &[&SPEECH_FLAGS[..], &SPEECH_OPTIONAL_FLAGS[..]].concat()[..],
                 SPEECH_USAGE_FLAGS,
             ),
+            (&VOLUME_FLAGS[..], VOLUME_USAGE_FLAGS),
             (&RECORD_FLAGS[..], RECORD_USAGE_FLAGS),
         ] {
             let mut from = 0;
@@ -598,12 +673,11 @@ mod tests {
         .unwrap();
     }
 
-    const SPEECH: [&str; 4] = ["http://127.0.0.1:8000", "kokoro", "af_heart", "-6"];
+    const SPEECH: [&str; 3] = ["http://127.0.0.1:8000", "kokoro", "af_heart"];
 
     #[test]
-    fn the_speech_s_gain_is_finite_and_a_notice_says_something() {
+    fn a_notice_says_something() {
         let speech = parse_speech(os(SPEECH), some([Some("Not sent."), None, None])).unwrap();
-        assert_eq!(speech.reply_gain, Gain::from_db(-6.0).unwrap());
         assert_eq!(
             speech.notices,
             Notices {
@@ -611,14 +685,6 @@ mod tests {
                 unanswered: None,
                 unfinished: None,
             }
-        );
-        assert_eq!(
-            parse_speech(
-                with(SPEECH_FLAGS, SPEECH, "--reply-gain-db", "inf"),
-                some([None; 3])
-            )
-            .unwrap_err(),
-            "--reply-gain-db \"inf\" is not a finite number of decibels"
         );
         assert_eq!(
             parse_speech(os(SPEECH), some([None, None, Some(" \t")])).unwrap_err(),
@@ -647,6 +713,91 @@ mod tests {
             some([None; 3]),
         )
         .unwrap();
+    }
+
+    const VOLUME: [&str; 9] = ["-6", "-30", "6", "off", "raw_mic", "0.5", "-50", "-6", "6"];
+
+    #[test]
+    fn the_volume_reads_into_the_state_s_configuration() {
+        assert_eq!(
+            parse_volume(os(VOLUME)).unwrap(),
+            reply_volume::Config {
+                bounds: reply_volume::Bounds {
+                    min_db: -30.0,
+                    max_db: 6.0,
+                },
+                held_db: -6.0,
+                auto: reply_volume::AutoPolicy {
+                    enabled: false,
+                    level_source: LevelAdmission::RawMic,
+                    k_ambient: 0.5,
+                    ambient_ref_dbfs: -50.0,
+                    min_db: -6.0,
+                    max_db: 6.0,
+                },
+            }
+        );
+        let any = parse_volume(with(VOLUME_FLAGS, VOLUME, "--volume-auto-source", "any")).unwrap();
+        assert_eq!(any.auto.level_source, LevelAdmission::Any);
+        for flag in [
+            "--volume-db",
+            "--volume-min-db",
+            "--volume-max-db",
+            "--volume-k-ambient",
+            "--volume-ambient-ref-dbfs",
+            "--volume-auto-min-db",
+            "--volume-auto-max-db",
+        ] {
+            for value in ["loud", "inf", "NaN"] {
+                assert_eq!(
+                    parse_volume(with(VOLUME_FLAGS, VOLUME, flag, value)).unwrap_err(),
+                    format!("{flag} {value:?} is not a finite number")
+                );
+            }
+        }
+        for (flag, value, why) in [
+            (
+                "--volume-auto",
+                "on",
+                "--volume-auto on is refused: nothing measures the room's level, so the \
+                 automatic adjustment would never act",
+            ),
+            (
+                "--volume-auto",
+                "yes",
+                "--volume-auto \"yes\" is not on or off",
+            ),
+            (
+                "--volume-auto-source",
+                "beam",
+                "--volume-auto-source \"beam\" is not raw_mic or any",
+            ),
+            (
+                "--volume-db",
+                "7",
+                "the volume flags: the standing volume lies outside the volume's bounds",
+            ),
+            (
+                "--volume-min-db",
+                "10",
+                "the volume flags: the volume's min_db is above its max_db",
+            ),
+            (
+                "--volume-auto-min-db",
+                "7",
+                "the volume flags: the automatic adjustment's min_db is above its max_db",
+            ),
+            (
+                "--volume-ambient-ref-dbfs",
+                "3",
+                "the volume flags: the ambient reference lies outside -100 to 0 dBFS",
+            ),
+        ] {
+            assert_eq!(
+                parse_volume(with(VOLUME_FLAGS, VOLUME, flag, value)).unwrap_err(),
+                why
+            );
+        }
     }
 
     #[test]

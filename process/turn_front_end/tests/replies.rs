@@ -44,7 +44,6 @@ fn speech() -> SpeechArgs {
         url: "http://127.0.0.1:8000".to_owned(),
         model: "kokoro".to_owned(),
         voice: "af_heart".to_owned(),
-        reply_gain: Gain::UNITY,
         notices: Notices {
             unsent: None,
             unanswered: None,
@@ -165,6 +164,8 @@ fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played
     assert_eq!(synthesised["voice"], "af_heart");
     assert_eq!(synthesised["frames"], 100);
     assert_eq!(synthesised["elapsed_us"], 250_000);
+    assert_eq!(synthesised["gain_db"], 0.0);
+    assert_eq!(synthesised["clipped_samples"], 0);
     assert_eq!(synthesised["mono_us"], 1);
     assert_eq!(lines[1]["source"], "speech");
     assert_eq!(lines[1]["text"], "It is noon.");
@@ -181,6 +182,32 @@ fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played
             ("t-1".to_owned(), Voice::Played)
         ]
     );
+}
+
+#[test]
+fn a_clip_made_at_a_saturating_gain_states_the_gain_and_its_count() {
+    let mut rig = rig(FakeOut::default());
+    // Ten frames near full scale and thirty quiet ones: at +6 dB the first
+    // ten frames' samples saturate and the rest do not.
+    let mut samples = vec![20_000i16; 10 * OUT_CHANNELS];
+    samples.extend(vec![100i16; 30 * OUT_CHANNELS]);
+    let gain = Gain::from_db(6.0).unwrap();
+    rig.spoken
+        .send(Spoken::Ready {
+            turn: turn("t-9"),
+            text: "Loud.".to_owned(),
+            interruptible: true,
+            clip: Clip::for_stream(Arc::from(samples), STREAM, STREAM, gain).unwrap(),
+            made: STREAM,
+            frames: 40,
+            took: Duration::from_millis(5),
+        })
+        .unwrap();
+    rig.step(0, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(lines[0]["event"], "speech_synthesised");
+    assert_eq!(lines[0]["gain_db"], 6.0);
+    assert_eq!(lines[0]["clipped_samples"], 10 * OUT_CHANNELS);
 }
 
 #[test]

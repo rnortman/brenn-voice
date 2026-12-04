@@ -87,6 +87,9 @@ fn event(rec: &Rec) -> String {
             turn_ledger::Said::Dropped { .. } => "turn_reply_dropped",
         }
         .into(),
+        Rec::Volume(reply_volume::Said::Set { .. }) => "turn_volume_set".into(),
+        Rec::Volume(reply_volume::Said::Refused { .. }) => "turn_volume_refused".into(),
+        Rec::Say { .. } => "turn_gain".into(),
         Rec::Link(l) => brain_lines::line(l).0.into(),
         Rec::Transcribe { .. } => "transcribe_asked".into(),
         Rec::Subscribe(_) => "subscribe_asked".into(),

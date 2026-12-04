@@ -8,6 +8,7 @@ use block_relay::{Consumer, Handed};
 use brain_link::Action;
 use brenn_stage::EpochId;
 use event_lines::Lines;
+use reply_playback::Gain;
 use turn_lines::Started;
 use turn_pipeline::{Pipeline, PipelineError, Said};
 use wake_scoring_pipeline::channel_to_s16;
@@ -169,11 +170,18 @@ fn sink<'r, F: Write>(
                 asks.call(Action::Publish { publish, purpose });
                 Ok(())
             }
-            Said::Turn(turn_ledger::Said::Say {
+            Said::Say {
                 turn,
                 what,
                 interruptible,
-            }) => asks.say(turn, what, interruptible),
+                gain,
+            } => asks.say(
+                turn,
+                what,
+                interruptible,
+                Gain::from_db(gain.applied_db())
+                    .expect("a resolved gain lies inside finite bounds"),
+            ),
             _ => Ok(()),
         };
         if let Err(e) = sent {

@@ -26,6 +26,8 @@ use wake_scoring_pipeline::Clipped;
 /// | `Gate` | `transcript_gate` | written |
 /// | `Link` | the `brenn_*` lines | written |
 /// | `Turn` | `turn_nudge` … `turn_reply_dropped` | written |
+/// | `Volume` | `turn_volume_set`, `turn_volume_refused` | written |
+/// | `Say` | `turn_gain` | written |
 /// | `Transcribe` | `transcribe_asked` | written |
 /// | `Subscribe` | `subscribe_asked` | written |
 /// | `Publish` | `publish_asked` | written |
@@ -111,6 +113,8 @@ impl<F: Write> Record<F> {
             Said::Capture { epoch, said } => wake_lines::listened(lines, *epoch, said),
             Said::Gate(d) => wake_lines::transcript_gate(lines, d),
             Said::Turn(s) => turn_lines::ledger(lines, s),
+            Said::Volume(s) => turn_lines::volume(lines, s),
+            Said::Say { turn, gain, .. } => turn_lines::gain(lines, turn, gain),
             Said::Link(s) => brain_lines::emit(lines, s),
             Said::Transcribe {
                 utterance,

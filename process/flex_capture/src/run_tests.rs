@@ -465,6 +465,7 @@ mod tests {
             format: SampleFormat::S16Le,
             roles: NULL_FRONT_ROLES.to_vec(),
             op_all: None,
+            playback_mixer: None,
             record: RecordArgs {
                 dir: MEM_DIR.to_owned(),
                 limits: unreached(),

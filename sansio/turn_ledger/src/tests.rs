@@ -94,6 +94,7 @@ fn say(turn: &str, what: What) -> Said {
         turn: token(turn),
         what,
         interruptible: true,
+        db: None,
     }
 }
 
@@ -159,9 +160,14 @@ impl Bench {
     /// Dispatches an utterance heard at `start` with `words`, at `now`.
     fn dispatch(&mut self, start: u64, words: &str, now: Duration) {
         self.ledger
-            .decided(&heard(start), dispatch(), Some(words), now, &mut |s| {
-                self.out.push(s)
-            })
+            .decided(
+                &heard(start),
+                dispatch(),
+                Some(words),
+                None,
+                now,
+                &mut |s| self.out.push(s),
+            )
             .unwrap();
     }
 
@@ -385,12 +391,15 @@ fn a_decline_does_nothing_and_a_dispatch_with_no_text_is_refused() {
     let mut out = Vec::new();
     let ledger = &mut bench.ledger;
     ledger
-        .decided(&heard(40_000), decline, None, secs(2), &mut |s| out.push(s))
+        .decided(&heard(40_000), decline, None, None, secs(2), &mut |s| {
+            out.push(s)
+        })
         .unwrap();
     for words in [None, Some(""), Some(" \n\t")] {
         assert_eq!(
-            ledger.decided(&heard(40_000), dispatch(), words, secs(2), &mut |s| out
-                .push(s)),
+            ledger.decided(&heard(40_000), dispatch(), words, None, secs(2), &mut |s| {
+                out.push(s)
+            }),
             Err(Misuse::NoText)
         );
     }
@@ -1199,4 +1208,128 @@ fn a_clone_taken_mid_turn_continues_as_the_original() {
         "r7-1",
         Some(address(REFERENCE, REFERENCE_EPOCH, 0, 512))
     )));
+}
+
+/// The `db` of each `Say` the ledger says, in order.
+fn says_db(said: &[Said]) -> Vec<Option<f32>> {
+    said.iter()
+        .filter_map(|s| match s {
+            Said::Say { db, .. } => Some(*db),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_say_carries_the_replys_db_as_asked_and_none_otherwise() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.said();
+    bench.reply(r#"<continued/><volume db="-40"/>One."#, secs(1));
+    bench.reply(r#"<continued/><volume hold="-6"/>Two."#, secs(2));
+    bench.reply("<continued/>Three.", secs(3));
+    let said = bench.said();
+    assert_eq!(said[1], {
+        let Said::Say { turn, what, .. } = text("r7-1", "One.") else {
+            unreachable!()
+        };
+        Said::Say {
+            turn,
+            what,
+            interruptible: true,
+            db: Some(-40.0),
+        }
+    });
+    assert_eq!(says_db(&said), vec![Some(-40.0), None, None]);
+    // The continuation that never comes asks for a notice, with no `db`.
+    bench.time(secs(30));
+    let said = bench.said();
+    assert!(said.contains(&say("r7-1", What::Notice(Notice::Unfinished))));
+    assert_eq!(says_db(&said), vec![None]);
+}
+
+fn volume_state(held_db: f32) -> VolumeState {
+    VolumeState {
+        held_db,
+        auto: false,
+        level_source: brain_codec::LevelAdmission::RawMic,
+        k_ambient: 0.5,
+        ambient_ref_dbfs: -50.0,
+        auto_min_db: -6.0,
+        auto_max_db: 6.0,
+        min_db: -30.0,
+        max_db: 6.0,
+    }
+}
+
+#[test]
+fn a_dispatch_renders_the_volume_state_given_and_none_without() {
+    let mut out = Vec::new();
+    let mut ledger = Ledger::new(config()).unwrap();
+    ledger
+        .decided(
+            &heard(0),
+            dispatch(),
+            Some("hi"),
+            Some(volume_state(-6.0)),
+            secs(0),
+            &mut |s| out.push(s),
+        )
+        .unwrap();
+    ledger
+        .decided(
+            &heard(40_000),
+            dispatch(),
+            Some("again"),
+            None,
+            secs(1),
+            &mut |s| out.push(s),
+        )
+        .unwrap();
+    let bodies: Vec<String> = out
+        .iter()
+        .filter_map(|s| match s {
+            Said::Dispatch { body, .. } => Some(body.render()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            r#"{"type":"utterance","utterance":"r7-1","pod":"kitchen-pod","room":"kitchen","text":"hi","volume":{"held_db":-6.0,"auto":false,"level_source":"raw_mic","k_ambient":0.5,"ambient_ref_dbfs":-50.0,"auto_min_db":-6.0,"auto_max_db":6.0,"min_db":-30.0,"max_db":6.0}}"#.to_owned(),
+            r#"{"type":"utterance","utterance":"r7-2","pod":"kitchen-pod","room":"kitchen","text":"again"}"#.to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn a_volume_state_that_is_not_finite_is_refused_and_opens_no_turn() {
+    let mut out = Vec::new();
+    let mut ledger = Ledger::new(config()).unwrap();
+    for held_db in [f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            ledger.decided(
+                &heard(0),
+                dispatch(),
+                Some("hi"),
+                Some(volume_state(held_db)),
+                secs(0),
+                &mut |s| out.push(s),
+            ),
+            Err(Misuse::VolumeNotFinite)
+        );
+    }
+    assert!(out.is_empty());
+    assert_eq!(ledger.open(), None);
+    ledger
+        .decided(&heard(0), dispatch(), Some("hi"), None, secs(0), &mut |s| {
+            out.push(s)
+        })
+        .unwrap();
+    // Nothing was minted by the refusals.
+    assert_eq!(ledger.open(), Some(&token("r7-1")));
+    assert_eq!(
+        Misuse::VolumeNotFinite.to_string(),
+        "a volume state holds a number that is not finite"
+    );
 }

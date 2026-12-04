@@ -668,7 +668,19 @@ fn help_cues() -> ContractTerms {
         poses: vec!["neutral".into(), "peek".into()],
         motions: vec!["bench/nod".into()],
         continued_wait_s: 30,
-        volume: Some(ContractVolume::new(-30.0, 6.0, false, 0.3, -50.0, -6.0, 6.0).unwrap()),
+        volume: Some(
+            ContractVolume::new(
+                -30.0,
+                6.0,
+                false,
+                0.3,
+                -50.0,
+                -6.0,
+                6.0,
+                ContractLevels::Carried,
+            )
+            .unwrap(),
+        ),
     }
 }
 
@@ -765,7 +777,19 @@ fn the_volume_section_states_the_configured_bounds_and_defaults() {
     let help = contract(
         &help_channels(),
         &ContractTerms {
-            volume: Some(ContractVolume::new(-24.0, 3.0, true, 0.5, -40.0, -9.0, 6.0).unwrap()),
+            volume: Some(
+                ContractVolume::new(
+                    -24.0,
+                    3.0,
+                    true,
+                    0.5,
+                    -40.0,
+                    -9.0,
+                    6.0,
+                    ContractLevels::Carried,
+                )
+                .unwrap(),
+            ),
             ..help_cues()
         },
     );
@@ -791,6 +815,85 @@ fn the_volume_section_states_the_configured_bounds_and_defaults() {
         "earlier messages of the same reply keep the volume they were sent",
     ] {
         assert!(help.contains(rule), "help text is missing {rule:?}");
+    }
+}
+
+const LEVEL_PARAGRAPH: &str = "Every utterance also carries a `level` object";
+const NOT_MEASURED: &str =
+    "This pod does not measure the room: no utterance carries a `level` object";
+
+fn help_with_levels(levels: ContractLevels) -> String {
+    contract(
+        &help_channels(),
+        &ContractTerms {
+            volume: Some(
+                ContractVolume::new(-24.0, 3.0, true, 0.5, -40.0, -9.0, 6.0, levels).unwrap(),
+            ),
+            ..help_cues()
+        },
+    )
+}
+
+#[test]
+fn a_caller_that_measures_no_level_says_so_in_place_of_the_level_paragraph() {
+    let help = help_with_levels(ContractLevels::Absent);
+    assert!(help.contains(NOT_MEASURED), "{help}");
+    assert!(
+        help.contains("the automatic adjustment changes nothing, whether it is on or off."),
+        "{help}"
+    );
+    assert!(!help.contains(LEVEL_PARAGRAPH), "{help}");
+    assert!(
+        !help.contains("silent and nobody was addressing it"),
+        "{help}"
+    );
+}
+
+#[test]
+fn a_caller_that_carries_levels_has_the_level_paragraph_and_not_the_sentence() {
+    let help = help_with_levels(ContractLevels::Carried);
+    assert!(help.contains(LEVEL_PARAGRAPH), "{help}");
+    assert!(!help.contains(NOT_MEASURED), "{help}");
+}
+
+#[test]
+fn the_markers_and_the_volume_object_are_stated_whether_levels_are_carried_or_not() {
+    for levels in [ContractLevels::Carried, ContractLevels::Absent] {
+        let help = help_with_levels(levels);
+        for needle in [
+            "# Volume",
+            "<volume db=\"N\"/>",
+            "<volume hold=\"N\"/>",
+            "<volume auto=\"on\"/>",
+            "<volume k_ambient=\"A\" ambient_ref=\"B\"/>",
+            "<volume min=\"L\" max=\"H\"/>",
+            "Starts on.",
+            "Defaults: A 0.5, B -40.",
+            "Every utterance carries a `volume` object",
+            "Read it rather than assuming your last marker took effect.",
+        ] {
+            assert!(help.contains(needle), "{levels:?}: missing {needle:?}");
+        }
+    }
+}
+
+#[test]
+fn a_contract_with_no_volume_states_nothing_of_volume_or_levels() {
+    let help = contract(
+        &help_channels(),
+        &ContractTerms {
+            volume: None,
+            ..help_cues()
+        },
+    );
+    for needle in [
+        "# Volume",
+        "<volume",
+        "`volume` object",
+        LEVEL_PARAGRAPH,
+        NOT_MEASURED,
+    ] {
+        assert!(!help.contains(needle), "{needle:?} in {help}");
     }
 }
 
@@ -924,7 +1027,16 @@ fn a_non_finite_number_is_refused() {
             })
         );
         assert_eq!(
-            ContractVolume::new(-24.0, 3.0, true, bad, -40.0, -9.0, 6.0),
+            ContractVolume::new(
+                -24.0,
+                3.0,
+                true,
+                bad,
+                -40.0,
+                -9.0,
+                6.0,
+                ContractLevels::Carried
+            ),
             Err(Invalid::NonFinite { field: "k_ambient" })
         );
     }

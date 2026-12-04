@@ -30,13 +30,20 @@
 //!   `reason` (`queue_full`, `stream_dead` or `shape`); no `play`, since a
 //!   rejected play was never numbered.
 //! - `playback_failed`: no play, or no more plays. `reason` is `file`,
-//!   `synthesis`, `open`, `params` or `stream_died`; `detail` the error's
-//!   text; and, once a play has started, that play's `play`, `frames` and
-//!   `at_frame`.
+//!   `synthesis`, `open`, `params`, `stream_died` or `mixer`; `detail` the
+//!   error's text; and, once a play has started, that play's `play`, `frames`
+//!   and `at_frame`.
+//! - `playback_mixer_set`: the card's playback mixer was set. `name` is the
+//!   elements' name, and `elements` each element in index order: its `index`,
+//!   what was `found` before the write and what was `set`, as read back, each
+//!   with its `volume` (`min`, `max` and each channel's value in `values`,
+//!   or `null` for none) and its `switch` (each channel's, or `null` for
+//!   none).
 //! - `speech_synthesised`: a text was made into frames for the stream:
 //!   `text`, the service's `url`, `model` and `voice`, the frames' nominal
-//!   `rate_hz`, their `channels` and `frames`, and `elapsed_us`, how long the
-//!   request took.
+//!   `rate_hz`, their `channels` and `frames`, `elapsed_us`, how long the
+//!   request took, the clip's `gain_db`, and `clipped_samples`, how many of
+//!   the speech's samples that gain saturated.
 //! - `speech_not_synthesised`: a text was not made into frames for one play,
 //!   and the process goes on: `text`, the service's `url`, `model` and
 //!   `voice`, `kind` (the service's failure's kind, or `shape` for frames
@@ -57,11 +64,13 @@
 //! `frames` is its length. A `speech_synthesised` line is about frames on no
 //! clock: `rate_hz` is their nominal rate, and `elapsed_us` is the difference
 //! of two of this host's monotonic readings taken around the request, as it
-//! is on a `speech_not_synthesised` line, which is about no frames.
+//! is on a `speech_not_synthesised` line, which is about no frames. A
+//! `playback_mixer_set` line is about no frames either.
 
 use std::fmt;
 use std::io::Write;
 
+use alsa_mixer::{Found, Set};
 use alsa_pcm::{ClockPair, Opened, PlaybackOpenError};
 use event_lines::Lines;
 use pcm_lines::GrantedLine;
@@ -95,6 +104,10 @@ pub enum FailReason {
     Params,
     /// The stream failed past recovery.
     StreamDied,
+    /// The card's playback mixer was not set: refused before any write, a
+    /// write refused, or a value read back that is not the one written;
+    /// `detail` names what was found.
+    Mixer,
 }
 
 impl FailReason {
@@ -291,6 +304,8 @@ struct SpeechSynthesised<'a> {
     channels: u16,
     frames: u64,
     elapsed_us: u64,
+    gain_db: f32,
+    clipped_samples: u32,
     mono_us: u64,
     wall_us: u64,
 }
@@ -476,7 +491,7 @@ pub fn rejected<W: Write>(lines: &mut Lines<W>, source: &Source, why: Rejected, 
 
 /// What a service was asked to say and what it said, as `speech_synthesised`
 /// states it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Synthesised<'a> {
     /// The text, as given.
     pub text: &'a str,
@@ -495,6 +510,11 @@ pub struct Synthesised<'a> {
     /// How long the request took: the difference of two of this host's
     /// monotonic readings taken around it.
     pub elapsed_us: u64,
+    /// The gain the clip was made at, decibels.
+    pub gain_db: f32,
+    /// How many of the speech's samples that gain saturated, each counted
+    /// once whether it lands on one channel of the stream or two.
+    pub clipped_samples: u32,
 }
 
 /// `speech_synthesised`: `what` was made into frames for the stream, written
@@ -511,6 +531,8 @@ pub fn synthesised<W: Write>(lines: &mut Lines<W>, what: Synthesised<'_>, at: Cl
             channels: what.channels,
             frames: what.frames,
             elapsed_us: what.elapsed_us,
+            gain_db: what.gain_db,
+            clipped_samples: what.clipped_samples,
             mono_us: at.mono_us,
             wall_us: at.wall_us,
         },
@@ -578,6 +600,68 @@ pub fn not_synthesised<W: Write>(lines: &mut Lines<W>, what: NotSynthesised<'_>,
             kind,
             detail,
             elapsed_us: what.elapsed_us,
+            mono_us: at.mono_us,
+            wall_us: at.wall_us,
+        },
+    );
+}
+
+#[derive(Serialize)]
+struct MixerVolume<'a> {
+    min: i64,
+    max: i64,
+    values: &'a [i64],
+}
+
+#[derive(Serialize)]
+struct MixerElement<'a> {
+    volume: Option<MixerVolume<'a>>,
+    switch: Option<&'a [bool]>,
+}
+
+impl<'a> From<&'a Found> for MixerElement<'a> {
+    fn from(found: &'a Found) -> Self {
+        Self {
+            volume: found.volume.as_ref().map(|v| MixerVolume {
+                min: v.min,
+                max: v.max,
+                values: &v.values,
+            }),
+            switch: found.switch.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct MixerSetElement<'a> {
+    index: u32,
+    found: MixerElement<'a>,
+    set: MixerElement<'a>,
+}
+
+#[derive(Serialize)]
+struct PlaybackMixerSet<'a> {
+    name: &'a str,
+    elements: Vec<MixerSetElement<'a>>,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+/// `playback_mixer_set`: the card's playback elements named `name` were set
+/// as `set` says, in its order, written with the clocks `at`.
+pub fn mixer_set<W: Write>(lines: &mut Lines<W>, name: &str, set: &[Set], at: ClockPair) {
+    lines.emit(
+        "playback_mixer_set",
+        &PlaybackMixerSet {
+            name,
+            elements: set
+                .iter()
+                .map(|s| MixerSetElement {
+                    index: s.found.index,
+                    found: MixerElement::from(&s.found),
+                    set: MixerElement::from(&s.set),
+                })
+                .collect(),
             mono_us: at.mono_us,
             wall_us: at.wall_us,
         },
@@ -942,6 +1026,8 @@ mod tests {
             channels: 1,
             frames: 21_845,
             elapsed_us: 60_000,
+            gain_db: -6.0,
+            clipped_samples: 12,
         };
         let line = one(|l| synthesised(l, what, CLOCKS));
         assert_eq!(
@@ -956,6 +1042,8 @@ mod tests {
                 "channels": 1,
                 "frames": 21_845,
                 "elapsed_us": 60_000,
+                "gain_db": -6.0,
+                "clipped_samples": 12,
                 "mono_us": 1_000,
                 "wall_us": 2_000,
             })
@@ -1145,8 +1233,95 @@ mod tests {
             (FailReason::Open, "open"),
             (FailReason::Params, "params"),
             (FailReason::StreamDied, "stream_died"),
+            (FailReason::Mixer, "mixer"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), name);
         }
+    }
+
+    fn pcm(index: u32, values: &[i64], switch: Option<Vec<bool>>) -> Found {
+        Found {
+            index,
+            volume: Some(alsa_mixer::Volume {
+                min: 0,
+                max: 60,
+                values: values.to_vec(),
+            }),
+            switch,
+        }
+    }
+
+    #[test]
+    fn mixer_set_names_each_element_with_what_was_found_and_what_was_set() {
+        let set = [
+            Set {
+                found: pcm(0, &[40, 40], Some(vec![true, false])),
+                set: pcm(0, &[50, 50], Some(vec![true, true])),
+            },
+            Set {
+                found: pcm(1, &[40], None),
+                set: pcm(1, &[60], None),
+            },
+        ];
+        let line = one(|l| mixer_set(l, "PCM", &set, CLOCKS));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_mixer_set",
+                "name": "PCM",
+                "elements": [
+                    {
+                        "index": 0,
+                        "found": {
+                            "volume": {"min": 0, "max": 60, "values": [40, 40]},
+                            "switch": [true, false],
+                        },
+                        "set": {
+                            "volume": {"min": 0, "max": 60, "values": [50, 50]},
+                            "switch": [true, true],
+                        },
+                    },
+                    {
+                        "index": 1,
+                        "found": {
+                            "volume": {"min": 0, "max": 60, "values": [40]},
+                            "switch": null,
+                        },
+                        "set": {
+                            "volume": {"min": 0, "max": 60, "values": [60]},
+                            "switch": null,
+                        },
+                    },
+                ],
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_mixer_not_set_is_a_failure_naming_what_was_found() {
+        let error = alsa_mixer::MixerError::Refused {
+            name: "PCM".to_owned(),
+            why: alsa_mixer::Refusal::Count {
+                figures: 1,
+                elements: 2,
+            },
+            found: vec![
+                pcm(0, &[40, 40], Some(vec![true, true])),
+                pcm(1, &[40], None),
+            ],
+        };
+        let line = one(|l| failed(l, FailReason::Mixer, &error, None, CLOCKS));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_failed",
+                "reason": "mixer",
+                "detail": error.to_string(),
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
     }
 }

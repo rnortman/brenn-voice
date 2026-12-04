@@ -1,5 +1,5 @@
 use super::*;
-use brain_codec::Reply;
+use brain_codec::{Reply, VolumeMark};
 use brenn_stage::{ClockId, StreamKey};
 use bus::{Body, Delivery, Facts, Gap, Refusal, Resume, Urgency};
 use serde_json::{Value, json};
@@ -296,7 +296,15 @@ fn configured() -> PipelineStarted<'static> {
         speech_url: "http://other:8000",
         speech_model: "kokoro",
         speech_voice: "af_heart",
-        reply_gain_db: -6.0,
+        volume_db: -6.0,
+        volume_min_db: -30.0,
+        volume_max_db: 6.0,
+        volume_auto: false,
+        volume_auto_source: LevelAdmission::RawMic,
+        volume_k_ambient: 0.5,
+        volume_ambient_ref_dbfs: -50.0,
+        volume_auto_min_db: -6.0,
+        volume_auto_max_db: 6.0,
         notice_unsent: Some("I could not reach the brain."),
         notice_unanswered: None,
         notice_unfinished: None,
@@ -344,7 +352,11 @@ fn the_pipeline_s_start_states_every_figure() {
         "bus_ident": "flex-1", "bus_first_attach_ms": 5_000,
         "bus_ca_file": null,
         "speech_url": "http://other:8000", "speech_model": "kokoro",
-        "speech_voice": "af_heart", "reply_gain_db": -6.0,
+        "speech_voice": "af_heart",
+        "volume_db": -6.0, "volume_min_db": -30.0, "volume_max_db": 6.0,
+        "volume_auto": false, "volume_auto_source": "raw_mic",
+        "volume_k_ambient": 0.5, "volume_ambient_ref_dbfs": -50.0,
+        "volume_auto_min_db": -6.0, "volume_auto_max_db": 6.0,
         "notice_unsent": "I could not reach the brain.",
         "notice_unanswered": null, "notice_unfinished": null,
         "turn_record_detail": "decisions",
@@ -1041,6 +1053,7 @@ fn a_say_states_its_text_or_notice() {
             turn: turn("run7-1"),
             what: What::Text(" hi \"you\"\n".to_owned()),
             interruptible: true,
+            db: Some(-12.5),
         }),
         json!({
             "event": "turn_say",
@@ -1048,6 +1061,7 @@ fn a_say_states_its_text_or_notice() {
             "what": "text",
             "text": " hi \"you\"\n",
             "interruptible": true,
+            "db": -12.5,
         })
     );
     for (notice, name) in [
@@ -1060,6 +1074,7 @@ fn a_say_states_its_text_or_notice() {
                 turn: turn("run7-2"),
                 what: What::Notice(notice),
                 interruptible: false,
+                db: None,
             }),
             json!({
                 "event": "turn_say",
@@ -1067,9 +1082,180 @@ fn a_say_states_its_text_or_notice() {
                 "what": "notice",
                 "notice": name,
                 "interruptible": false,
+                "db": null,
             })
         );
     }
+}
+
+fn volume_state() -> VolumeState {
+    VolumeState {
+        held_db: -9.0,
+        auto: true,
+        level_source: LevelAdmission::Any,
+        k_ambient: 0.25,
+        ambient_ref_dbfs: -55.0,
+        auto_min_db: -3.0,
+        auto_max_db: 4.0,
+        min_db: -30.0,
+        max_db: 6.0,
+    }
+}
+
+#[test]
+fn a_mark_set_or_refused_states_what_was_asked_and_the_state_or_why() {
+    let asked = VolumeMark {
+        db: Some(-2.0),
+        hold_db: Some(-9.0),
+        auto: Some(true),
+        k_ambient: None,
+        ambient_ref_dbfs: None,
+        auto_min_db: Some(-3.0),
+        auto_max_db: None,
+    };
+    let asked_fields = json!({
+        "db": -2.0, "hold_db": -9.0, "auto": true, "k_ambient": null,
+        "ambient_ref_dbfs": null, "auto_min_db": -3.0, "auto_max_db": null,
+    });
+    assert_eq!(
+        body(&written(|l| volume(
+            l,
+            &reply_volume::Said::Set {
+                asked,
+                state: volume_state(),
+            }
+        ))),
+        json!({
+            "event": "turn_volume_set",
+            "asked": asked_fields,
+            "state": {
+                "held_db": -9.0, "auto": true, "level_source": "any",
+                "k_ambient": 0.25, "ambient_ref_dbfs": -55.0,
+                "auto_min_db": -3.0, "auto_max_db": 4.0,
+                "min_db": -30.0, "max_db": 6.0,
+            },
+        })
+    );
+    for (why, name) in [
+        (reply_volume::Refusal::NonFinite, "non_finite"),
+        (reply_volume::Refusal::MinAboveMax, "min_above_max"),
+    ] {
+        assert_eq!(
+            body(&written(|l| volume(
+                l,
+                &reply_volume::Said::Refused { asked, why }
+            ))),
+            json!({
+                "event": "turn_volume_refused",
+                "asked": asked_fields,
+                "why": name,
+            })
+        );
+    }
+}
+
+/// A volume state of the given bounds and standing volume, the automatic
+/// adjustment off unless `auto`, admitting any level.
+fn volume_config(held_db: f32, auto: bool) -> reply_volume::Config {
+    reply_volume::Config {
+        bounds: reply_volume::Bounds {
+            min_db: -30.0,
+            max_db: 6.0,
+        },
+        held_db,
+        auto: reply_volume::AutoPolicy {
+            enabled: auto,
+            level_source: LevelAdmission::Any,
+            k_ambient: 0.5,
+            ambient_ref_dbfs: -50.0,
+            min_db: -6.0,
+            max_db: 6.0,
+        },
+    }
+}
+
+#[test]
+fn a_gain_states_how_it_was_resolved() {
+    let off = reply_volume::Volume::new(volume_config(-4.0, false)).unwrap();
+    assert_eq!(
+        body(&written(|l| gain(
+            l,
+            &turn("run7-1"),
+            &off.resolve(None, None)
+        ))),
+        json!({
+            "event": "turn_gain",
+            "turn": "run7-1",
+            "held_db": -4.0, "auto_db": 0.0, "auto": "off",
+            "ambient_weight": null, "override_db": null, "applied_db": -4.0,
+        })
+    );
+    assert_eq!(
+        body(&written(|l| gain(
+            l,
+            &turn("run7-1"),
+            &off.resolve(Some(-40.0), None)
+        ))),
+        json!({
+            "event": "turn_gain",
+            "turn": "run7-1",
+            "held_db": -4.0, "auto_db": 0.0, "auto": "overridden",
+            "ambient_weight": null, "override_db": -40.0, "applied_db": -30.0,
+        })
+    );
+    let on = reply_volume::Volume::new(volume_config(-4.0, true)).unwrap();
+    let level = |age_ms, source| brain_codec::Level {
+        speech_dbfs: None,
+        ambient: Some(brain_codec::Ambient {
+            dbfs: -46.0,
+            blocks: 10,
+            age_ms,
+            carried: false,
+        }),
+        source,
+        room: brain_codec::RoomSurvey::default(),
+    };
+    let raw = brain_codec::LevelSource::RawMic;
+    for (resolution, auto, auto_db, weight, applied) in [
+        (on.resolve(None, None), "no_level", 0.0, None, -4.0),
+        (
+            on.resolve(None, Some(&level(1_000, raw))),
+            "applied",
+            2.0,
+            Some(1.0),
+            -2.0,
+        ),
+        (
+            on.resolve(None, Some(&level(400_000, raw))),
+            "stale",
+            0.0,
+            Some(0.0),
+            -4.0,
+        ),
+    ] {
+        assert_eq!(
+            body(&written(|l| gain(l, &turn("run7-2"), &resolution))),
+            json!({
+                "event": "turn_gain",
+                "turn": "run7-2",
+                "held_db": -4.0, "auto_db": auto_db, "auto": auto,
+                "ambient_weight": weight, "override_db": null, "applied_db": applied,
+            })
+        );
+    }
+    let raw_only = reply_volume::Volume::new(reply_volume::Config {
+        auto: reply_volume::AutoPolicy {
+            level_source: LevelAdmission::RawMic,
+            ..volume_config(-4.0, true).auto
+        },
+        ..volume_config(-4.0, true)
+    })
+    .unwrap();
+    let rejected = raw_only.resolve(None, Some(&level(1_000, brain_codec::LevelSource::Beam)));
+    assert_eq!(
+        body(&written(|l| gain(l, &turn("run7-2"), &rejected)))["auto"],
+        json!("source_rejected")
+    );
 }
 
 #[test]

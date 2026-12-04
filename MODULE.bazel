@@ -10,10 +10,11 @@ test, gitleaks and the two gate tools' crate hubs. Every toolchain, tool and cra
 by checksum; AGENTS.md states what a build and its tests take from the machine.
 
 A module that depends on this one brings its own C toolchain, whose sysroot
-holds libasound if it links //io/alsa_pcm, states its own overrides for
-brenn_acoustics and for brenn, and restates brenn's git_override for fltk,
-which is in no registry: an override of any kind takes effect only in the root
-module. It does so whichever library it uses.
+holds libasound if it links a library that names the alsa crate (AGENTS.md
+lists them), states its own overrides for brenn_acoustics and for brenn, and
+restates brenn's git_override for fltk, which is in no registry: an override
+of any kind takes effect only in the root module. It does so whichever
+library it uses.
 """
 
 module(name = "brenn_voice")

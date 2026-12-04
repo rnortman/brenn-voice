@@ -1,10 +1,11 @@
 //! The command line: every group required, since the process is all of
 //! them. The card's and its recording's eleven flags, the optional
-//! `--op-all` and the relay's queue flag are `flex_card`'s; the front end's
+//! `--op-all`, `--playback-mixer`, which this process requires, and the
+//! relay's queue flag are `flex_card`'s; the front end's
 //! ten are `aec_beams_front_end`'s; the wake's, the deciding's, the
 //! listening's and the transcribing's are `wake_scoring_front_end`'s; the
-//! gate's, the turn's, the route's, the bus's, the speech's and the turn
-//! record's are `turn_front_end`'s. Each flag at most once, in any order,
+//! gate's, the turn's, the route's, the bus's, the speech's, the volume's
+//! and the turn record's are `turn_front_end`'s. Each flag at most once, in any order,
 //! scanned by `flag_words`. No subcommand and no mode flag.
 
 use std::ffi::OsString;
@@ -12,13 +13,14 @@ use std::ffi::OsString;
 use aec_beams_front_end::{PIPELINE_FLAGS, PIPELINE_USAGE_FLAGS};
 use flag_words::all_required;
 use flex_card::{
-    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, QUEUE_FLAG, QUEUE_USAGE_FLAGS,
-    QUEUE_USAGE_NOTES,
+    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, PLAYBACK_MIXER_FLAG,
+    PLAYBACK_MIXER_USAGE_NOTES, QUEUE_FLAG, QUEUE_USAGE_FLAGS, QUEUE_USAGE_NOTES,
 };
 use turn_front_end::{
     BUS_FLAGS, BUS_OPTIONAL_FLAGS, BUS_USAGE_FLAGS, GATE_FLAGS, GATE_USAGE_FLAGS, RECORD_FLAGS,
     RECORD_USAGE_FLAGS, ROUTE_FLAGS, ROUTE_OPTIONAL_FLAGS, ROUTE_USAGE_FLAGS, SPEECH_FLAGS,
     SPEECH_OPTIONAL_FLAGS, SPEECH_USAGE_FLAGS, Settings, TURN_FLAGS, TURN_USAGE_FLAGS,
+    VOLUME_FLAGS, VOLUME_USAGE_FLAGS,
 };
 use wake_scoring_front_end::{
     DECIDE_FLAGS, DECIDE_USAGE_FLAGS, FLAGS as WAKE_FLAGS, LISTEN_FLAGS, LISTEN_USAGE_FLAGS,
@@ -26,7 +28,7 @@ use wake_scoring_front_end::{
 };
 
 /// The usage text: the card's flags and the queue's, the front end's, the
-/// wake's, the deciding's, the listening's, the transcribing's, then the six
+/// wake's, the deciding's, the listening's, the transcribing's, then the seven
 /// turn groups, and what holds of them.
 pub fn usage() -> String {
     format!(
@@ -34,8 +36,9 @@ pub fn usage() -> String {
          {PIPELINE_USAGE_FLAGS} {WAKE_USAGE_FLAGS} {DECIDE_USAGE_FLAGS} \
          {LISTEN_USAGE_FLAGS} {TRANSCRIBE_USAGE_FLAGS} {GATE_USAGE_FLAGS} \
          {TURN_USAGE_FLAGS} {ROUTE_USAGE_FLAGS} {BUS_USAGE_FLAGS} \
-         {SPEECH_USAGE_FLAGS} {RECORD_USAGE_FLAGS}\n\
-         Every group is required. {QUEUE_USAGE_NOTES} {front_notes} {wake_notes} \
+         {SPEECH_USAGE_FLAGS} {VOLUME_USAGE_FLAGS} {RECORD_USAGE_FLAGS}\n\
+         Every group is required, and so is {PLAYBACK_MIXER_FLAG}. \
+         {PLAYBACK_MIXER_USAGE_NOTES} {QUEUE_USAGE_NOTES} {front_notes} {wake_notes} \
          {decide_notes} {listen_notes} {transcribe_notes} {turn_notes}",
         front_notes = aec_beams_front_end::USAGE_NOTES,
         wake_notes = wake_scoring_front_end::USAGE_NOTES,
@@ -70,7 +73,7 @@ pub struct Args {
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let known = [
         &CARD_FLAGS[..],
-        &[OP_ALL_FLAG, QUEUE_FLAG],
+        &[OP_ALL_FLAG, PLAYBACK_MIXER_FLAG, QUEUE_FLAG],
         &PIPELINE_FLAGS,
         &WAKE_FLAGS,
         &DECIDE_FLAGS,
@@ -84,14 +87,14 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         &BUS_OPTIONAL_FLAGS,
         &SPEECH_FLAGS,
         &SPEECH_OPTIONAL_FLAGS,
+        &VOLUME_FLAGS,
         &RECORD_FLAGS,
     ]
     .concat();
     let mut slots = flag_words::scan(args, &known)?;
-    let card = flex_card::parse_card(
-        all_required(slots.take(&CARD_FLAGS), &CARD_FLAGS)?,
-        slots.one(OP_ALL_FLAG),
-    )?;
+    let card_values = all_required(slots.take(&CARD_FLAGS), &CARD_FLAGS)?;
+    let playback_mixer = flag_words::required(slots.one(PLAYBACK_MIXER_FLAG), PLAYBACK_MIXER_FLAG)?;
+    let card = flex_card::parse_card(card_values, slots.one(OP_ALL_FLAG), Some(playback_mixer))?;
     let queue_blocks =
         flex_card::parse_queue(flag_words::required(slots.one(QUEUE_FLAG), QUEUE_FLAG)?)?;
     let settings = Settings {
@@ -126,6 +129,10 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             all_required(slots.take(&SPEECH_FLAGS), &SPEECH_FLAGS)?,
             slots.take(&SPEECH_OPTIONAL_FLAGS),
         )?,
+        volume: turn_front_end::parse_volume(all_required(
+            slots.take(&VOLUME_FLAGS),
+            &VOLUME_FLAGS,
+        )?)?,
         record: turn_front_end::parse_record(all_required(
             slots.take(&RECORD_FLAGS),
             &RECORD_FLAGS,
@@ -159,6 +166,7 @@ pub(crate) mod tests {
             ("--build-commit", "0123456789abcdef0123456789abcdef01234567"),
             ("--stream-key", "7"),
             ("--clock-id", "3"),
+            ("--playback-mixer", "50,50"),
             ("--front-end-queue-blocks", "64"),
             ("--cancelled-stream-key", "8"),
             ("--beams-stream-key", "9"),
@@ -200,7 +208,15 @@ pub(crate) mod tests {
             ("--speech-url", "http://127.0.0.1:9"),
             ("--speech-model", "kokoro"),
             ("--speech-voice", "af_heart"),
-            ("--reply-gain-db", "-6"),
+            ("--volume-db", "-6"),
+            ("--volume-min-db", "-30"),
+            ("--volume-max-db", "6"),
+            ("--volume-auto", "off"),
+            ("--volume-auto-source", "raw_mic"),
+            ("--volume-k-ambient", "0.5"),
+            ("--volume-ambient-ref-dbfs", "-50"),
+            ("--volume-auto-min-db", "-6"),
+            ("--volume-auto-max-db", "6"),
             ("--turn-record-detail", "decisions"),
             ("--turn-record-budget-bytes", "16777216"),
             ("--turn-record-file-bytes", "4194304"),
@@ -240,6 +256,7 @@ pub(crate) mod tests {
         assert_eq!(args.card.card, "no such card");
         assert_eq!(args.card.record.stream_key, 7);
         assert_eq!(args.card.op_all, None);
+        assert_eq!(args.card.playback_mixer, Some(vec![50, 50]));
         assert_eq!(args.queue_blocks, 64);
         let s = &args.settings;
         assert_eq!(s.front.retain_frames, 1_200_000);
@@ -254,6 +271,8 @@ pub(crate) mod tests {
         assert_eq!(s.bus.ca_file, None);
         assert_eq!(s.speech.voice, "af_heart");
         assert_eq!(s.speech.notices.unsent, None);
+        assert_eq!(s.volume.held_db, -6.0);
+        assert!(!s.volume.auto.enabled);
         assert_eq!(s.record.limits.file_bytes(), 4_194_304);
     }
 
@@ -283,9 +302,9 @@ pub(crate) mod tests {
 
     #[test]
     fn each_required_flag_of_each_group_is_required() {
-        let groups: [&[&str]; 13] = [
+        let groups: [&[&str]; 14] = [
             &CARD_FLAGS,
-            &[QUEUE_FLAG],
+            &[PLAYBACK_MIXER_FLAG, QUEUE_FLAG],
             &PIPELINE_FLAGS,
             &WAKE_FLAGS,
             &DECIDE_FLAGS,
@@ -296,6 +315,7 @@ pub(crate) mod tests {
             &ROUTE_FLAGS,
             &BUS_FLAGS,
             &SPEECH_FLAGS,
+            &VOLUME_FLAGS,
             &RECORD_FLAGS,
         ];
         for flag in groups.into_iter().flatten() {
@@ -329,6 +349,7 @@ pub(crate) mod tests {
     fn a_value_a_group_refuses_is_refused_naming_its_flag() {
         for (flag, value) in [
             ("--rate", "fast"),
+            ("--playback-mixer", "loud"),
             ("--front-end-queue-blocks", "1"),
             ("--canceller-drift", "x"),
             ("--wake-threshold", "2"),
@@ -339,7 +360,8 @@ pub(crate) mod tests {
             ("--response-wait-ms", "x"),
             ("--bus-url", "ws://user:secret@127.0.0.1:9/bus"),
             ("--speech-url", "http://user:secret@127.0.0.1:9"),
-            ("--reply-gain-db", "loud"),
+            ("--volume-db", "loud"),
+            ("--volume-auto", "on"),
             ("--turn-record-detail", "some"),
         ] {
             let why = parse(&with(&line(), flag, value)).unwrap_err();
@@ -353,7 +375,7 @@ pub(crate) mod tests {
         let usage = usage();
         for flag in [
             &CARD_FLAGS[..],
-            &[OP_ALL_FLAG, QUEUE_FLAG],
+            &[OP_ALL_FLAG, PLAYBACK_MIXER_FLAG, QUEUE_FLAG],
             &PIPELINE_FLAGS,
             &WAKE_FLAGS,
             &DECIDE_FLAGS,
@@ -367,6 +389,7 @@ pub(crate) mod tests {
             &BUS_OPTIONAL_FLAGS,
             &SPEECH_FLAGS,
             &SPEECH_OPTIONAL_FLAGS,
+            &VOLUME_FLAGS,
             &RECORD_FLAGS,
         ]
         .concat()
@@ -374,5 +397,12 @@ pub(crate) mod tests {
             assert!(usage.contains(flag), "{flag}");
         }
         assert!(usage.starts_with("usage: flex_assistant "));
+        assert!(
+            usage.contains(&format!(
+                "Every group is required, and so is --playback-mixer. \
+                 {PLAYBACK_MIXER_USAGE_NOTES} "
+            )),
+            "{usage}"
+        );
     }
 }

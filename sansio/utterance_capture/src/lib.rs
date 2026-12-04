@@ -802,6 +802,9 @@ impl Capture {
             return Ok(());
         }
 
+        // TODO(listen-window-misses-one-breath-request): windows of a request
+        // spoken in one breath with the wake word have closed here, the speech
+        // probability never having held the onset; why is not established.
         if window.endpointer.idle() && span.end() >= window.deadline {
             window.close(Closing::NothingHeard, said);
             self.window = None;

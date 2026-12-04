@@ -8,11 +8,12 @@ use brain_codec::TurnRef;
 use brain_link::{Purpose, UnaskedPurpose};
 use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink};
 use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
+use reply_volume::Resolution;
 use silero_vad::SileroError;
 use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
 use transcript_gate::Decision;
-use turn_ledger::{Misuse, Voice};
+use turn_ledger::{Misuse, Voice, What};
 use utterance_capture::{CaptureError, Utterance};
 use wake_arbiter::Ruling;
 use wake_policy::PolicyError;
@@ -61,9 +62,23 @@ pub enum Said<'a> {
     },
     /// The transcript gate's decision on an utterance.
     Gate(Addressed<Decision>),
-    /// What the turn ledger said, every one; [`turn_ledger::Said::Say`] is
-    /// a request, answered by [`Input::Voice`].
+    /// What the turn ledger said, every one, for the record; the request its
+    /// [`turn_ledger::Said::Say`] makes is [`Said::Say`], said after it.
     Turn(turn_ledger::Said),
+    /// What the volume state said of a `<volume/>` mark in a reply taken for
+    /// a turn, said after the reply's [`turn_ledger::Said::Segment`] and
+    /// before its speech's [`Said::Say`].
+    Volume(reply_volume::Said),
+    /// A request: say `what`, owned by `turn`, at `gain`, the volume state's
+    /// resolution of the gain of this one play. Answered through
+    /// [`Input::Voice`] by exactly one of [`Voice::Played`], [`Voice::Cut`]
+    /// and [`Voice::Lost`], as the ledger's `Say` it answers for states.
+    Say {
+        turn: TurnRef,
+        what: What,
+        interruptible: bool,
+        gain: Resolution,
+    },
     /// What the brain link said, every one.
     Link(brain_link::Said),
     /// A request: transcribe `utterance`. Answered by exactly one
@@ -132,6 +147,19 @@ impl fmt::Debug for Said<'_> {
                 .finish(),
             Self::Gate(s) => f.debug_tuple("Gate").field(s).finish(),
             Self::Turn(s) => f.debug_tuple("Turn").field(s).finish(),
+            Self::Volume(s) => f.debug_tuple("Volume").field(s).finish(),
+            Self::Say {
+                turn,
+                what,
+                interruptible,
+                gain,
+            } => f
+                .debug_struct("Say")
+                .field("turn", turn)
+                .field("what", what)
+                .field("interruptible", interruptible)
+                .field("gain", gain)
+                .finish(),
             Self::Link(s) => f.debug_tuple("Link").field(s).finish(),
             Self::Transcribe {
                 utterance,
@@ -256,6 +284,8 @@ pub enum BuildError {
     Gate(transcript_gate::InvalidRule),
     /// The turn ledger refused its configuration.
     Ledger(turn_ledger::InvalidConfig),
+    /// The volume state refused its configuration.
+    Volume(reply_volume::InvalidConfig),
     /// The capture's clock is not at the scorers' rate.
     Rate { hz: u32, scorers_hz: u32 },
     /// `listen_gain`'s factor is not finite and above zero.
@@ -284,6 +314,7 @@ impl fmt::Display for BuildError {
             Self::Capture(e) => write!(f, "utterance capture: {e:?}"),
             Self::Gate(e) => write!(f, "the transcript gate: {e:?}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
+            Self::Volume(e) => write!(f, "the volume state: {e}"),
             Self::Rate { hz, scorers_hz } => write!(
                 f,
                 "the capture's clock is at {hz} Hz and the scorers take {scorers_hz} Hz"

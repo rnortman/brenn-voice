@@ -31,6 +31,9 @@
 //!   token.
 //! - What the turn ledger says, one line for each of its messages, `turn_nudge`
 //!   to `turn_reply_dropped`, by [`ledger`].
+//! - What the volume state says of a mark, `turn_volume_set` or
+//!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
+//!   asked to be said, `turn_gain`, by [`gain`].
 //!
 //! Written beside the record, on the lines of the process that keeps it:
 //!
@@ -60,12 +63,13 @@
 use std::io::Write;
 use std::time::Duration;
 
-use brain_codec::TurnRef;
-use brain_lines::{EndFields, ReplyFields};
+use brain_codec::{LevelAdmission, TurnRef, VolumeState};
+use brain_lines::{EndFields, ReplyFields, VolumeMarkFields};
 use brain_link::Purpose;
 use brenn_stage::{Address, Addressed, ClockId, EpochId, Span, StreamKey};
 use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
 use event_lines::{AddressLine, Lines};
+use reply_volume::{AutoStatus, Refusal, Resolution};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use transcript::{Failure, Transcript};
@@ -511,6 +515,106 @@ pub fn unplaced<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
     lines.emit("turn_unplaced", &UnplacedLine { turn });
 }
 
+#[derive(Serialize)]
+struct VolumeSetLine<'a> {
+    asked: VolumeMarkFields,
+    state: &'a VolumeState,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusalName {
+    NonFinite,
+    MinAboveMax,
+}
+
+#[derive(Serialize)]
+struct VolumeRefusedLine {
+    asked: VolumeMarkFields,
+    why: RefusalName,
+}
+
+/// What the volume state said of a mark, as its line:
+///
+/// - `turn_volume_set`: `asked`, the mark's attributes (`db`, `hold_db`,
+///   `auto`, `k_ambient`, `ambient_ref_dbfs`, `auto_min_db`, `auto_max_db`,
+///   each `null` where not given), and `state`, the state after it, as an
+///   utterance body's `volume` object.
+/// - `turn_volume_refused`: `asked`, and `why`: `non_finite` or
+///   `min_above_max`.
+///
+/// On no clock.
+pub fn volume<W: Write>(lines: &mut Lines<W>, said: &reply_volume::Said) {
+    match said {
+        reply_volume::Said::Set { asked, state } => lines.emit(
+            "turn_volume_set",
+            &VolumeSetLine {
+                asked: VolumeMarkFields::of(asked),
+                state,
+            },
+        ),
+        reply_volume::Said::Refused { asked, why } => lines.emit(
+            "turn_volume_refused",
+            &VolumeRefusedLine {
+                asked: VolumeMarkFields::of(asked),
+                why: match why {
+                    Refusal::NonFinite => RefusalName::NonFinite,
+                    Refusal::MinAboveMax => RefusalName::MinAboveMax,
+                },
+            },
+        ),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AutoName {
+    Applied,
+    Off,
+    NoLevel,
+    Stale,
+    SourceRejected,
+    Overridden,
+}
+
+#[derive(Serialize)]
+struct GainLine<'a> {
+    turn: &'a TurnRef,
+    held_db: f32,
+    auto_db: f32,
+    auto: AutoName,
+    ambient_weight: Option<f32>,
+    override_db: Option<f32>,
+    applied_db: f32,
+}
+
+/// `turn_gain`: the gain resolved for one thing `turn` asked to be said, the
+/// one its `turn_say` just before states: `held_db`, `auto_db`, `auto`
+/// (`applied`, `off`, `no_level`, `stale`, `source_rejected` or
+/// `overridden`), `ambient_weight` and `override_db` (each `null` where there
+/// is none), and `applied_db`. On no clock.
+pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, gain: &Resolution) {
+    lines.emit(
+        "turn_gain",
+        &GainLine {
+            turn,
+            held_db: gain.held_db,
+            auto_db: gain.auto_db,
+            auto: match gain.auto {
+                AutoStatus::Applied => AutoName::Applied,
+                AutoStatus::Off => AutoName::Off,
+                AutoStatus::NoLevel => AutoName::NoLevel,
+                AutoStatus::Stale => AutoName::Stale,
+                AutoStatus::SourceRejected => AutoName::SourceRejected,
+                AutoStatus::Overridden => AutoName::Overridden,
+            },
+            ambient_weight: gain.ambient_weight,
+            override_db: gain.override_db,
+            applied_db: gain.applied_db(),
+        },
+    );
+}
+
 /// What `turn_pipeline_started` states: a live turn pipeline's whole
 /// configuration as its process was given it, the figures the run adds, and
 /// the least retention the pipeline was built to take. Each figure's field
@@ -579,7 +683,16 @@ pub struct PipelineStarted<'a> {
     pub speech_url: &'a str,
     pub speech_model: &'a str,
     pub speech_voice: &'a str,
-    pub reply_gain_db: f32,
+    pub volume_db: f32,
+    pub volume_min_db: f32,
+    pub volume_max_db: f32,
+    pub volume_auto: bool,
+    /// `raw_mic` or `any`.
+    pub volume_auto_source: LevelAdmission,
+    pub volume_k_ambient: f32,
+    pub volume_ambient_ref_dbfs: f32,
+    pub volume_auto_min_db: f32,
+    pub volume_auto_max_db: f32,
     pub notice_unsent: Option<&'a str>,
     pub notice_unanswered: Option<&'a str>,
     pub notice_unfinished: Option<&'a str>,
@@ -658,6 +771,7 @@ struct SayLine<'a> {
     #[serde(flatten)]
     what: WhatLine<'a>,
     interruptible: bool,
+    db: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -755,7 +869,8 @@ struct DroppedLine<'a> {
 /// - `turn_transcribe`: the utterance's address and body.
 /// - `turn_dispatch`: `route`, and `body`, the utterance body published.
 /// - `turn_say`: `turn`, `what` as `text` with `text` or `notice` with
-///   `notice` (`unsent`, `unanswered` or `unfinished`), and `interruptible`.
+///   `notice` (`unsent`, `unanswered` or `unfinished`), `interruptible`, and
+///   `db`, the gain the reply asked for this speech alone, or `null`.
 /// - `turn_listen`: `turn`, the stream's `stream_key`, `channel`,
 ///   `direction`, `route`, and `after`, the audible span's address as an
 ///   object, or `null`.
@@ -790,6 +905,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
             turn,
             what,
             interruptible,
+            db,
         } => lines.emit(
             "turn_say",
             &SayLine {
@@ -805,6 +921,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                     },
                 },
                 interruptible: *interruptible,
+                db: *db,
             },
         ),
         Said::Listen {

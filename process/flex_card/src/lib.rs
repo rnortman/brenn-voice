@@ -3,8 +3,8 @@
 //! between the capture and what runs behind it; the recording's header; and
 //! the capture loop, [`run`], with what a process runs beside it on the
 //! capture's thread ([`Beside`]) and behind it on the relay's ([`Front`]);
-//! and [`session`], the whole order from the record's directory to the
-//! routing put back, which hands the process what it needs to build those
+//! and [`session`], the whole order from the record's directory, through the
+//! card's playback mixer set, to the routing put back, which hands the process what it needs to build those
 //! two once the card is open.
 //!
 //! **Clocks.** The card's rate is the capture clock's nominal rate; the
@@ -23,8 +23,9 @@ mod run;
 mod session;
 
 pub use flags::{
-    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, QUEUE_FLAG, QUEUE_USAGE_FLAGS,
-    QUEUE_USAGE_NOTES, RecordArgs, parse_card, parse_queue,
+    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, PLAYBACK_MIXER_FLAG,
+    PLAYBACK_MIXER_USAGE_NOTES, QUEUE_FLAG, QUEUE_USAGE_FLAGS, QUEUE_USAGE_NOTES, RecordArgs,
+    parse_card, parse_queue,
 };
 pub use recording::recording;
 pub use run::{

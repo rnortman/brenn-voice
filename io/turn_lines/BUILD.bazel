@@ -27,6 +27,7 @@ rust_library(
         "//sansio/brain_link",
         "//sansio/bus",
         "//sansio/frame_log",
+        "//sansio/reply_volume",
         "//sansio/transcript",
         "//sansio/transcript_gate",
         "//sansio/turn_ledger",

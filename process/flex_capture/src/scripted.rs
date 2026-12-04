@@ -139,6 +139,7 @@ fn built_front(
         format,
         roles: roles.to_vec(),
         op_all: None,
+        playback_mixer: None,
         record: RecordArgs {
             dir: MEM_DIR.to_owned(),
             limits: unreached(),

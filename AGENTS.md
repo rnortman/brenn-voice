@@ -110,7 +110,8 @@ it is a step towards.
   ported, in `enumerate_cards`, `open_pcm`, `PcmParams`, `Granted`, `granted`,
   `describe_supported`, `RecoveryBudget` and `PcmError`. Its capture path,
   `Capture` and what it returns, and its playback path, `Playback` and what it
-  returns, name none. No other library exposes them.
+  returns, name none. No other library exposes them: `//io/alsa_mixer`
+  names the `alsa` crate and exposes none of its types.
 - brenn's types are part of no library's interface. `//io/bus_attachment`
   and `//tools/loopback_bus` are the only packages that name a `@brenn//`
   label.
@@ -162,7 +163,9 @@ runs `cargo`.
   test this gate runs. A test that opens a PCM and links ONNX Runtime is
   declared `alsa_rust_test(..., rule = onnxruntime_rust_test)`: the ALSA macro
   adds its library and configuration and hands the call to the ONNX Runtime
-  macro, which adds the C++ runtime.
+  macro, which adds the C++ runtime. A test of a library that links
+  libasound is declared with `alsa_rust_test` whether or not it opens a PCM;
+  `//io/alsa_mixer`' tests open no mixer.
 - Services: a test that needs a service is not a test this gate runs. A test
   of a client speaks to a server the test binds on the loopback address, and
   names no other host.
@@ -224,7 +227,8 @@ runs `cargo`.
   crate hub, ONNX Runtime, the tests' ALSA and C++ runtimes, brenn-acoustics
   and brenn are ordinary dependencies and everything else is a dev
   dependency. A dependant brings its own C toolchain, whose sysroot holds
-  libasound if it links `//io/alsa_pcm`. It states its own overrides for
+  libasound if it links a library that names the `alsa` crate, today
+  `//io/alsa_pcm` and `//io/alsa_mixer`. It states its own overrides for
   brenn-acoustics and for brenn, and restates brenn's `git_override` for
   `fltk`, which is in no registry, since an override of any kind takes effect
   only in the root module; it does so whichever library it uses. It

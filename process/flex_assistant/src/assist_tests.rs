@@ -80,10 +80,16 @@ const TRANSCRIPT: &str = r#"{"text":"what time is it"}"#;
 const REPLY: &str = "It is noon.";
 const REPLY_FRAMES: usize = 1_600;
 const REPLY_SAMPLE: i16 = 10_000;
-/// `--reply-gain-db`, and what [`REPLY_SAMPLE`] comes to under it, with the
-/// rounding the gain may do.
-const REPLY_GAIN_DB: &str = "-6";
+/// `--volume-db`, the standing volume a reply with no `<volume/>` marker
+/// plays at, and what [`REPLY_SAMPLE`] comes to under it, with the rounding
+/// the gain may do. The line's bounds hold it and its automatic adjustment
+/// is off.
+const VOLUME_DB: &str = "-6";
 const REPLY_PLAYED: std::ops::RangeInclusive<i16> = 5_000..=5_025;
+/// A `<volume/>` marker asking one message's gain, and what
+/// [`REPLY_SAMPLE`] comes to under it.
+const MARKED: &str = r#"<volume db="-12"/>"#;
+const MARKED_PLAYED: std::ops::RangeInclusive<i16> = 2_500..=2_525;
 
 /// How a run ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -241,7 +247,8 @@ fn line(
         ("--listen-command-wait-frames", "128000"),
         ("--transcribe-url", transcribe_url),
         ("--speech-url", speech_url),
-        ("--reply-gain-db", REPLY_GAIN_DB),
+        ("--volume-db", VOLUME_DB),
+        ("--volume-auto", "off"),
         ("--bus-first-attach-ms", "5000"),
         ("--turn-record-detail", "decisions"),
     ] {
@@ -273,10 +280,12 @@ fn first<'a>(record: &'a [Value], event: &str) -> Option<&'a Value> {
 }
 
 /// What the test does at each turn of the silence after the command: once
-/// the utterance is sent, publish the reply to its turn; once the turn has
-/// ended, end the run as `ending` says; past [`DEADLINE`], stop the run.
+/// the utterance is sent, publish the reply to its turn, `mark` before its
+/// text; once the turn has ended, end the run as `ending` says; past
+/// [`DEADLINE`], stop the run.
 struct Watch {
     bus: Arc<BusServer>,
+    mark: &'static str,
     record: Shared,
     stop: &'static AtomicBool,
     ending: Ending,
@@ -300,7 +309,7 @@ impl Watch {
             let turn = started["turn"].as_str().unwrap();
             self.bus.deliver(&Delivery {
                 channel: "ephemeral:pod.replies".to_owned(),
-                body: Body::Text(format!("<reply to=\"{turn}\"/>{REPLY}")),
+                body: Body::Text(format!("<reply to=\"{turn}\"/>{}{REPLY}", self.mark)),
                 label: "reply".to_owned(),
                 seq: 1,
                 dropped: 0,
@@ -322,8 +331,13 @@ impl Watch {
 }
 
 /// One run of the process's wiring over the scripted stream, ending as
-/// `ending` says, its turn record under `limits`.
+/// `ending` says, its turn record under `limits`, its reply unmarked.
 fn whole_run(ending: Ending, limits: Record) -> Ran {
+    marked_run(ending, limits, "")
+}
+
+/// [`whole_run`] with `mark` before the reply's text.
+fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
     let dir = tempfile::tempdir().unwrap();
     let (_token_dir, token) = token_file();
     let bus = Arc::new(BusServer::start(Script::default()));
@@ -363,6 +377,7 @@ fn whole_run(ending: Ending, limits: Record) -> Ran {
     let written = copy.clone();
     let watch = Rc::new(RefCell::new(Watch {
         bus: Arc::clone(&bus),
+        mark,
         record: copy.clone(),
         stop,
         ending,
@@ -596,6 +611,31 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
     let stopped = of(&ran.out, "front_end_stopped");
     assert_eq!(stopped.len(), 1, "{:#?}", ran.out);
     assert_eq!(stopped[0]["end"], "stopped", "{}", stopped[0]);
+
+    assert_replays(&ran);
+}
+
+#[test]
+fn a_replys_volume_marker_reaches_the_played_samples_and_its_record_replays() {
+    let ran = marked_run(Ending::Stop, Record::Kept, MARKED);
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+
+    let gains = of(&ran.record, "turn_gain");
+    assert_eq!(gains.len(), 1, "{:#?}", ran.record);
+    assert_eq!(gains[0]["auto"], "overridden", "{}", gains[0]);
+    assert_eq!(gains[0]["applied_db"], -12.0, "{}", gains[0]);
+
+    // The reply's frames, on both channels, at the gain the marker asked.
+    assert_eq!(ran.played.len(), REPLY_FRAMES * 2);
+    assert!(
+        ran.played.iter().all(|s| MARKED_PLAYED.contains(s)),
+        "{:?}",
+        &ran.played[..8]
+    );
+    let synthesised = of(&ran.out, "speech_synthesised");
+    assert_eq!(synthesised.len(), 1, "{:#?}", ran.out);
+    assert_eq!(synthesised[0]["gain_db"], -12.0, "{}", synthesised[0]);
+    assert_eq!(synthesised[0]["clipped_samples"], 0, "{}", synthesised[0]);
 
     assert_replays(&ran);
 }

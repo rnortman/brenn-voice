@@ -61,7 +61,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use brain_codec::{Answers, Reply, TurnRef};
+use brain_codec::{Answers, Reply, TurnRef, VolumeState};
 use brenn_acoustics::activity::Block;
 use brenn_stage::{Address, Addressed, Span, StreamKey};
 use transcript_gate::{Decision, Provenance, Verdict};
@@ -153,6 +153,8 @@ pub enum Misuse {
     /// A play reported over for the open turn when everything it asked to be
     /// said is already settled.
     Unasked,
+    /// A dispatch handed a volume state holding a number that is not finite.
+    VolumeNotFinite,
 }
 
 impl fmt::Display for Misuse {
@@ -161,6 +163,7 @@ impl fmt::Display for Misuse {
             Misuse::NotHeld => "the address names no utterance held",
             Misuse::NoText => "a dispatch has no text",
             Misuse::Unasked => "more plays settled than the turn asked for",
+            Misuse::VolumeNotFinite => "a volume state holds a number that is not finite",
         })
     }
 }
@@ -263,10 +266,15 @@ pub enum Said {
     /// For the synthesiser and reply playback: say `what`, owned by `turn`.
     /// Answered through [`Ledger::voice`] by exactly one of
     /// [`Voice::Played`], [`Voice::Cut`] and [`Voice::Lost`].
+    ///
+    /// `db` is the gain the reply asked for this speech alone, its
+    /// `<volume/>` mark's `db`, as asked and unbounded; `None` where the
+    /// reply asked for none and for every notice.
     Say {
         turn: TurnRef,
         what: What,
         interruptible: bool,
+        db: Option<f32>,
     },
     /// For utterance capture: listen again on channel `channel` of `stream`,
     /// the stream, channel and direction the turn's utterance was heard on,
@@ -479,8 +487,11 @@ impl Ledger {
     /// horizon, no window and, if it was still waiting, no answer), then
     /// [`Said::Started`] and [`Said::Dispatch`] of an utterance body for the
     /// utterance's route, and the turn waits for its first reply until `now`
-    /// plus [`Config::response_wait`]. [`Misuse::NoText`] for a dispatch
-    /// whose text is absent or trims to nothing.
+    /// plus [`Config::response_wait`]. The body carries `volume` as its
+    /// volume state, and no `volume` field when it is `None`.
+    /// [`Misuse::NoText`] for a dispatch whose text is absent or trims to
+    /// nothing; [`Misuse::VolumeNotFinite`] for one whose `volume` holds a
+    /// number that is not finite.
     ///
     /// Decisions are taken to arrive in the order capture said their
     /// utterances, at most one for each: a dispatch is the person's latest
@@ -492,6 +503,7 @@ impl Ledger {
         utterance: &Addressed<Utterance>,
         decision: Decision,
         text: Option<&str>,
+        volume: Option<VolumeState>,
         now: Duration,
         said: &mut impl FnMut(Said),
     ) -> Result<(), Misuse> {
@@ -516,6 +528,13 @@ impl Ledger {
             brain_codec::Invalid::EmptyText => Misuse::NoText,
             other => unreachable!("an utterance body refuses only empty text: {other}"),
         })?;
+        let body = match volume {
+            Some(volume) => body.with_volume(volume).map_err(|invalid| match invalid {
+                brain_codec::Invalid::NonFinite { .. } => Misuse::VolumeNotFinite,
+                other => unreachable!("a volume state refuses only a non-finite number: {other}"),
+            })?,
+            None => body,
+        };
         self.time(now, said);
         self.minted += 1;
         if let Some(old) = self.open.take() {
@@ -601,6 +620,7 @@ impl Ledger {
         };
         let index = segments + 1;
         let speech = (!reply.speech.trim().is_empty()).then(|| reply.speech.clone());
+        let db = reply.volume().and_then(|mark| mark.db);
         let continued = reply.continued();
         let listen = reply.listen();
         said(Said::Segment {
@@ -615,6 +635,7 @@ impl Ledger {
                 turn: turn.token.clone(),
                 what: What::Text(speech),
                 interruptible: true,
+                db,
             });
         }
         if !continued {
@@ -773,6 +794,7 @@ impl Ledger {
                 turn: turn.token.clone(),
                 what: What::Notice(notice),
                 interruptible: true,
+                db: None,
             });
         }
         self.settle(now, said);

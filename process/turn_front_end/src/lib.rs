@@ -1,5 +1,5 @@
 //! The glue every process that runs `turn_pipeline` shares: the turn's own
-//! command-line flags, in six groups that with the front end's and the wake
+//! command-line flags, in seven groups that with the front end's and the wake
 //! scoring's make [`Settings`], and [`build`], the pipeline they configure,
 //! with [`pipeline_started`], the line that states them; [`Record`], the
 //! writer of the turn's record, which writes every message the pipeline says
@@ -66,8 +66,9 @@ pub use flags::{
     BUS_FLAGS, BUS_OPTIONAL_FLAGS, BUS_USAGE_FLAGS, BusArgs, GATE_FLAGS, GATE_USAGE_FLAGS, Notices,
     RECORD_FLAGS, RECORD_USAGE_FLAGS, ROUTE_FLAGS, ROUTE_OPTIONAL_FLAGS, ROUTE_USAGE_FLAGS,
     RecordArgs, RouteArgs, SPEECH_FLAGS, SPEECH_OPTIONAL_FLAGS, SPEECH_USAGE_FLAGS, Settings,
-    SpeechArgs, TURN_FLAGS, TURN_USAGE_FLAGS, TurnArgs, USAGE_NOTES, parse_bus, parse_gate,
-    parse_record, parse_route, parse_speech, parse_turn,
+    SpeechArgs, TURN_FLAGS, TURN_USAGE_FLAGS, TurnArgs, USAGE_NOTES, VOLUME_FLAGS,
+    VOLUME_USAGE_FLAGS, parse_bus, parse_gate, parse_record, parse_route, parse_speech, parse_turn,
+    parse_volume,
 };
 pub use live::Live;
 pub use record::Record;

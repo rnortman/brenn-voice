@@ -13,9 +13,10 @@ use std::time::Duration;
 use aec_beams_pipeline::{Cause, PipelineError as FrontError, Said as FrontSaid};
 use audio_input::{Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brain_codec::TurnRef;
-use brain_link::Purpose;
+use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_stage::{Address, Addressed, EpochId, FrameSource, Span, StreamKey};
 use bus::{CallFailure, End, Event, Facts, Subscribed};
+use reply_volume::{AutoStatus, Resolution};
 use silero_vad::SileroModel;
 use transcript::{Failure, FailureKind};
 use transcript_gate::{Decision, Provenance, Reason, Verdict};
@@ -1137,4 +1138,270 @@ fn each_configuration_new_refuses_names_what_it_refused() {
     let least = least(&c);
     c.front.retain_frames = least as usize;
     expect(c, |e| matches!(e, BuildError::Pending { capacity: 64, .. }));
+}
+/// Each gain resolved for a thing said in `said`, in order.
+fn gains(said: &[Rec]) -> Vec<(f32, AutoStatus)> {
+    said.iter()
+        .filter_map(Rec::say)
+        .map(|(_, gain)| (gain.applied_db(), gain.auto))
+        .collect()
+}
+
+/// The reply `body` read for the open turn, after the reply marker.
+fn replied(run: &mut Run, body: &str) -> Vec<Rec> {
+    let turn = run.turn();
+    let from = run.said.len();
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/>{body}"
+    ))));
+    run.said.split_off(from)
+}
+
+/// The utterance bodies the ledger dispatched in `said`, rendered.
+fn bodies(said: &[Rec]) -> Vec<String> {
+    said.iter()
+        .filter_map(|r| match r.turn() {
+            Some(turn_ledger::Said::Dispatch { body, .. }) => Some(body.render()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_hold_governs_its_own_message_and_the_next_utterance_reports_it() {
+    let run = dispatched();
+    let started = bodies(&run.said);
+    assert_eq!(started.len(), 1);
+    assert!(
+        started[0].contains(r#""volume":{"held_db":-3.0,"auto":false,"#),
+        "{started:?}"
+    );
+
+    let mut run = answered(r#"<volume hold="-6" auto="on"/><listen/>Anything else?"#);
+    let set = first(&run.said, 0, |r| r.volume().is_some());
+    let say = first(&run.said, set, |r| r.say().is_some());
+    assert!(matches!(
+        run.said[set].volume(),
+        Some(reply_volume::Said::Set { state, .. }) if state.held_db == -6.0 && state.auto
+    ));
+    // The ledger's own `Say` is passed on for the record before the request.
+    assert!(matches!(
+        run.said[say - 1].turn(),
+        Some(turn_ledger::Said::Say { db: None, .. })
+    ));
+    let (what, gain) = run.said[say].say().unwrap();
+    assert_eq!(*what, What::Text("Anything else?".to_owned()));
+    // On, with nothing that measures the room: no level, the standing volume.
+    assert_eq!((gain.applied_db(), gain.auto), (-6.0, AutoStatus::NoLevel));
+    assert_eq!((gain.held_db, gain.auto_db), (-6.0, 0.0));
+
+    run.sound(3_200);
+    run.feed(3_200);
+    run.voice(Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Listen { .. })));
+    run.say(4_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    let from = run.said.len();
+    run.transcript("and the date");
+    let next = bodies(&run.said[from..]);
+    assert_eq!(next.len(), 1);
+    assert!(
+        next[0].contains(r#""volume":{"held_db":-6.0,"auto":true,"#),
+        "{next:?}"
+    );
+}
+
+#[test]
+fn a_db_governs_one_message_and_a_later_hold_leaves_earlier_gains_as_resolved() {
+    let mut run = dispatched();
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn,
+        },
+        outcome: Ok(()),
+    });
+    let one = replied(&mut run, "<continued/>One.");
+    let two = replied(&mut run, r#"<continued/><volume db="-12"/>Two."#);
+    let three = replied(&mut run, "<continued/>Three.");
+    let four = replied(&mut run, r#"<continued/><volume hold="-9"/>Four."#);
+    let five = replied(&mut run, "Five.");
+    assert_eq!(gains(&one), vec![(-3.0, AutoStatus::Off)]);
+    assert_eq!(gains(&two), vec![(-12.0, AutoStatus::Overridden)]);
+    assert_eq!(
+        two.iter()
+            .filter_map(Rec::say)
+            .next()
+            .unwrap()
+            .1
+            .override_db,
+        Some(-12.0)
+    );
+    // A mark with only `db` changes no state and says nothing of it.
+    assert!(two.iter().all(|r| r.volume().is_none()));
+    assert_eq!(gains(&three), vec![(-3.0, AutoStatus::Off)]);
+    assert_eq!(gains(&four), vec![(-9.0, AutoStatus::Off)]);
+    assert_eq!(gains(&five), vec![(-9.0, AutoStatus::Off)]);
+    // The requests already made keep the gains they were made with.
+    let all: Vec<Rec> = [one, two, three, four, five]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        gains(&all),
+        vec![
+            (-3.0, AutoStatus::Off),
+            (-12.0, AutoStatus::Overridden),
+            (-3.0, AutoStatus::Off),
+            (-9.0, AutoStatus::Off),
+            (-9.0, AutoStatus::Off),
+        ]
+    );
+    // An override beyond the bounds is clamped into them.
+    let mut run = answered(r#"<volume db="40"/>Loud."#);
+    assert_eq!(gains(&run.said), vec![(6.0, AutoStatus::Overridden)]);
+    run.voice(Voice::Played);
+}
+
+#[test]
+fn a_refused_mark_is_said_and_its_speech_is_still_asked_for() {
+    let run = answered(r#"<volume hold="-20" min="5" max="-5"/>Hi."#);
+    let volumes: Vec<&reply_volume::Said> = run.said.iter().filter_map(Rec::volume).collect();
+    assert!(
+        matches!(
+            volumes[..],
+            [reply_volume::Said::Refused {
+                why: reply_volume::Refusal::MinAboveMax,
+                ..
+            }]
+        ),
+        "{volumes:?}"
+    );
+    assert_eq!(gains(&run.said), vec![(-3.0, AutoStatus::Off)]);
+}
+
+#[test]
+fn a_dropped_replys_mark_changes_nothing() {
+    let mut run = dispatched();
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    let from = run.said.len();
+    run.taken(Taken::BusEvent(reply(
+        r#"<reply to="elsewhere-9"/><volume hold="-20"/>Not yours."#.to_owned(),
+    )));
+    let dropped = &run.said[from..];
+    assert!(
+        dropped
+            .iter()
+            .any(|r| matches!(r.turn(), Some(turn_ledger::Said::Dropped { .. })))
+    );
+    assert!(
+        dropped
+            .iter()
+            .all(|r| r.volume().is_none() && r.say().is_none())
+    );
+    let taken = replied(&mut run, "Yours.");
+    assert_eq!(gains(&taken), vec![(-3.0, AutoStatus::Off)]);
+}
+
+#[test]
+fn a_notice_resolves_at_the_standing_volume() {
+    let mut run = dispatched();
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn,
+        },
+        outcome: Ok(()),
+    });
+    run.now = RESPONSE_WAIT;
+    let said = run.taken(Taken::Time);
+    let asked: Vec<(&What, &Resolution)> = said.iter().filter_map(Rec::say).collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(*asked[0].0, What::Notice(Notice::Unanswered));
+    assert_eq!(
+        (
+            asked[0].1.applied_db(),
+            asked[0].1.auto,
+            asked[0].1.override_db
+        ),
+        (-3.0, AutoStatus::Off, None)
+    );
+}
+
+#[test]
+fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() {
+    let mut c = config();
+    c.routes = Routes::new(vec![(
+        ROUTE.to_owned(),
+        RouteChannels {
+            utterances: UTTERANCES.to_owned(),
+            replies: REPLIES.to_owned(),
+            wake: Some(WAKE.to_owned()),
+            contract: Some("brenn:pod.contract".to_owned()),
+        },
+    )])
+    .unwrap();
+    let mut run = Run::with(c);
+    let said = run.taken(Taken::BusEvent(Event::Attached(Facts {
+        session: "s-1".to_owned(),
+        protocol: 6,
+        max_body_bytes: 65_536,
+        alert_granted: false,
+    })));
+    let text = said
+        .iter()
+        .find_map(|r| match r {
+            Rec::Publish {
+                publish,
+                purpose: Purpose::Contract { .. },
+            } => Some(publish.text.clone()),
+            _ => None,
+        })
+        .expect("the contract is published on attaching");
+    assert!(text.contains("# Volume"), "{text}");
+    assert!(text.contains("The operator allows\n-30 to 6 dB"), "{text}");
+    assert!(text.contains("Starts off."), "{text}");
+    assert!(text.contains("Defaults: A 0.5, B -50."), "{text}");
+    assert!(text.contains("Defaults: -6 and 6."), "{text}");
+    assert!(
+        text.contains("This pod does not measure the room"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Every utterance also carries a `level` object"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_volume_the_state_refuses_is_refused_at_build() {
+    let mut c = config();
+    c.volume.held_db = 7.0;
+    let got = refusal(c);
+    assert!(
+        matches!(
+            got,
+            BuildError::Volume(reply_volume::InvalidConfig::HeldOutside)
+        ),
+        "{got:?}"
+    );
+    assert_eq!(
+        got.to_string(),
+        "the volume state: the standing volume lies outside the volume's bounds"
+    );
+    let mut c = config();
+    c.volume.auto.ambient_ref_dbfs = 3.0;
+    assert!(matches!(
+        refusal(c),
+        BuildError::Volume(reply_volume::InvalidConfig::AmbientRef)
+    ));
 }

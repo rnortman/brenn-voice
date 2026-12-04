@@ -15,17 +15,18 @@ use std::time::Duration;
 
 use aec_beams_pipeline::Said as FrontSaid;
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
-use brain_codec::TurnRef;
+use brain_codec::{LevelAdmission, TurnRef};
 use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_acoustics::array::LineArray;
 use brenn_stage::{Address, Addressed, ClockId, ClockSpec, EpochId, Span, StreamKey};
 use bus::{Body, CallFailure, Delivery, End, Event, Hold, Publish, Subscribed};
 use openwakeword::{OWW_TIMING, WAKE_HEARD_SAMPLES};
+use reply_volume::Resolution;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
 use transcript_gate::Decision;
-use turn_ledger::Voice;
+use turn_ledger::{Voice, What};
 use turn_pipeline::{
     Config, Input, Models, Pipeline, PipelineError, Said, Stamp, Unreadable, Word,
 };
@@ -130,9 +131,28 @@ pub fn configured(retain_frames: usize) -> Config<'static> {
             quiet_frames: QUIET_FRAMES,
             audible_wait: AUDIBLE_WAIT,
         },
+        volume: VOLUME,
         routes: routes(),
     }
 }
+
+/// The volume state every run starts from: a standing volume of −3 dB
+/// inside bounds of −30 to 6 dB, the automatic adjustment off.
+pub const VOLUME: reply_volume::Config = reply_volume::Config {
+    bounds: reply_volume::Bounds {
+        min_db: -30.0,
+        max_db: 6.0,
+    },
+    held_db: -3.0,
+    auto: reply_volume::AutoPolicy {
+        enabled: false,
+        level_source: LevelAdmission::RawMic,
+        k_ambient: 0.5,
+        ambient_ref_dbfs: -50.0,
+        min_db: -6.0,
+        max_db: 6.0,
+    },
+};
 
 /// The least retention of `config`, summed here from its parts: the front
 /// end's lags, the longest block, the reach back of the scoring and an
@@ -279,6 +299,13 @@ pub enum Rec {
     },
     Gate(Addressed<Decision>),
     Turn(turn_ledger::Said),
+    Volume(reply_volume::Said),
+    Say {
+        turn: TurnRef,
+        what: What,
+        interruptible: bool,
+        gain: Resolution,
+    },
     Link(brain_link::Said),
     Transcribe {
         utterance: Addressed<Utterance>,
@@ -325,6 +352,18 @@ impl Rec {
             Said::Capture { epoch, said } => Rec::Capture { epoch, said },
             Said::Gate(d) => Rec::Gate(d),
             Said::Turn(s) => Rec::Turn(s),
+            Said::Volume(s) => Rec::Volume(s),
+            Said::Say {
+                turn,
+                what,
+                interruptible,
+                gain,
+            } => Rec::Say {
+                turn,
+                what,
+                interruptible,
+                gain,
+            },
             Said::Link(s) => Rec::Link(s),
             Said::Transcribe {
                 utterance,
@@ -370,6 +409,21 @@ impl Rec {
     pub fn turn(&self) -> Option<&turn_ledger::Said> {
         match self {
             Rec::Turn(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn volume(&self) -> Option<&reply_volume::Said> {
+        match self {
+            Rec::Volume(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The request to say something: what, and the gain resolved for it.
+    pub fn say(&self) -> Option<(&What, &Resolution)> {
+        match self {
+            Rec::Say { what, gain, .. } => Some((what, gain)),
             _ => None,
         }
     }

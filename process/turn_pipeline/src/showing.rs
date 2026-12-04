@@ -12,6 +12,7 @@ use brenn_stage::{
     Address, Addressed, ClockEpochs, EpochId, FrameSource, Message, MessageSink, Span,
     StreamClocks, StreamKey,
 };
+use reply_volume::Volume;
 use silero_vad::SILERO_TIMING;
 use transcript::{Failure, Transcript};
 use turn_ledger::Ledger;
@@ -94,8 +95,8 @@ impl LinkOuts {
 }
 
 /// Everything after the policy: the listening, the utterances waiting to be
-/// lent, the gate, the ledger, the link, and the table of clocks with each
-/// clock's epoch beside it.
+/// lent, the gate, the ledger, the volume state, the link, and the table of
+/// clocks with each clock's epoch beside it.
 ///
 /// **Clocks.** The table holds the capture's stream, which is also the
 /// reference's, and the beams'. `shown` is the span the beams' ring held at
@@ -109,6 +110,8 @@ pub(crate) struct Turn {
     pub(crate) lending: Lending,
     pub(crate) gate: transcript_gate::Rule,
     pub(crate) ledger: Ledger,
+    /// The volume state, for the pipeline's life, across epochs.
+    pub(crate) volume: Volume,
     pub(crate) link: Link,
     pub(crate) pod: String,
     pub(crate) clocks: StreamClocks<STREAMS>,
@@ -204,7 +207,11 @@ impl Turn {
 
     /// What the ledger said: passed on, then routed. A nudge and a dispatch
     /// go to the link, a transcript asked makes the utterance one waiting to
-    /// be lent with the floor as it stands, and a listen request is placed.
+    /// be lent with the floor as it stands, a listen request is placed, a
+    /// segment's `<volume/>` mark goes to the volume state, and a thing asked
+    /// to be said is asked again as [`Said::Say`] with the gain the volume
+    /// state resolved for it. A segment comes before its own `Say`, so a
+    /// standing change in a reply governs that reply's speech.
     fn turn_said(
         &mut self,
         out: Vec<turn_ledger::Said>,
@@ -237,6 +244,27 @@ impl Turn {
                     route,
                     after,
                 } => self.place(turn, stream, channel, direction, &route, after, said)?,
+                turn_ledger::Said::Segment { reply, .. } => {
+                    if let Some(mark) = reply.volume() {
+                        self.volume.mark(mark, &mut |v| said.emit(Said::Volume(v)));
+                    }
+                }
+                turn_ledger::Said::Say {
+                    turn,
+                    what,
+                    interruptible,
+                    db,
+                } => {
+                    // TODO(room-level-for-volume): nothing measures the
+                    // room's level, so every gain is resolved with none.
+                    let gain = self.volume.resolve(db, None);
+                    said.emit(Said::Say {
+                        turn,
+                        what,
+                        interruptible,
+                        gain,
+                    });
+                }
                 _ => {}
             }
         }
@@ -350,6 +378,7 @@ impl Turn {
                 &utterance,
                 decision.body,
                 heard.ok().map(|t| t.text.as_str()),
+                Some(self.volume.state()),
                 now,
                 &mut |s| out.push(s),
             )

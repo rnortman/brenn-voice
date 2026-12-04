@@ -36,10 +36,10 @@
 //! - `brenn_contract_published`, `brenn_contract_publish_failed`: the
 //!   contract document's publish was accepted, or failed with `detail`.
 //!
-//! [`FactsFields`], [`EndFields`], [`GapFields`] and [`ReplyFields`] are the
-//! forms these lines give an attachment's facts, its end, a subscription's
-//! gap and a reply, for any other line that states one; the first three are
-//! read back too.
+//! [`FactsFields`], [`EndFields`], [`GapFields`], [`ReplyFields`] and
+//! [`VolumeMarkFields`] are the forms these lines give an attachment's facts,
+//! its end, a subscription's gap, a reply and a `<volume/>` mark, for any
+//! other line that states one; the first three are read back too.
 //!
 //! Every line that concerns a route names it, and every line that concerns a
 //! channel names the channel. A `detail` is the failure's own text. No line
@@ -51,7 +51,7 @@
 
 use std::io::Write;
 
-use brain_codec::{Answers, CueKind, Mark, Reply, TurnRef};
+use brain_codec::{Answers, CueKind, Mark, Reply, TurnRef, VolumeMark};
 use brain_link::{DropReason, Notice, Said};
 use bus::{End, Facts, Gap};
 use event_lines::Lines;
@@ -292,6 +292,45 @@ impl<'a> Marks<'a> {
     }
 }
 
+/// A `<volume/>` mark's attributes, each `null` where it was not given. For
+/// any line that states what a volume mark asked.
+///
+/// **Clocks.** On no clock: every number is decibels except
+/// `ambient_ref_dbfs`, which is dBFS.
+#[derive(Debug, Serialize)]
+pub struct VolumeMarkFields {
+    db: Option<f32>,
+    hold_db: Option<f32>,
+    auto: Option<bool>,
+    k_ambient: Option<f32>,
+    ambient_ref_dbfs: Option<f32>,
+    auto_min_db: Option<f32>,
+    auto_max_db: Option<f32>,
+}
+
+impl VolumeMarkFields {
+    pub fn of(mark: &VolumeMark) -> Self {
+        let VolumeMark {
+            db,
+            hold_db,
+            auto,
+            k_ambient,
+            ambient_ref_dbfs,
+            auto_min_db,
+            auto_max_db,
+        } = *mark;
+        VolumeMarkFields {
+            db,
+            hold_db,
+            auto,
+            k_ambient,
+            ambient_ref_dbfs,
+            auto_min_db,
+            auto_max_db,
+        }
+    }
+}
+
 /// One mark of a reply, at its byte offset into the speech.
 #[derive(Debug, Serialize)]
 struct MarkLine<'a> {
@@ -313,15 +352,7 @@ enum MarkFields<'a> {
         name: &'a str,
         speed: Option<f64>,
     },
-    Volume {
-        db: Option<f32>,
-        hold_db: Option<f32>,
-        auto: Option<bool>,
-        k_ambient: Option<f32>,
-        ambient_ref_dbfs: Option<f32>,
-        auto_min_db: Option<f32>,
-        auto_max_db: Option<f32>,
-    },
+    Volume(VolumeMarkFields),
     Unknown {
         raw: &'a str,
     },
@@ -476,15 +507,7 @@ fn mark_fields(mark: &Mark) -> MarkFields<'_> {
             name: &cue.name,
             speed: cue.speed,
         },
-        Mark::Volume(volume) => MarkFields::Volume {
-            db: volume.db,
-            hold_db: volume.hold_db,
-            auto: volume.auto,
-            k_ambient: volume.k_ambient,
-            ambient_ref_dbfs: volume.ambient_ref_dbfs,
-            auto_min_db: volume.auto_min_db,
-            auto_max_db: volume.auto_max_db,
-        },
+        Mark::Volume(volume) => MarkFields::Volume(VolumeMarkFields::of(volume)),
         Mark::Unknown { raw } => MarkFields::Unknown { raw },
     }
 }

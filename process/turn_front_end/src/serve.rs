@@ -23,7 +23,7 @@ use crate::Notices;
 
 /// What the workers are built over: the two services' clients, the bus
 /// attachment and its calls' budgets, the notices' texts, and the playback
-/// stream every reply is made into clips for at one gain.
+/// stream every reply is made into clips for, each at the gain asked with it.
 ///
 /// **Clocks.** The budgets are durations on the host's monotonic clock;
 /// `stream`'s rate is the playback device's nominal rate, on no clock this
@@ -35,7 +35,6 @@ pub struct Services {
     pub budgets: Budgets,
     pub notices: Notices,
     pub stream: Shape,
-    pub gain: Gain,
 }
 
 /// What [`serve`] gives its caller.
@@ -87,15 +86,23 @@ impl Asks {
             .map_err(|_| "the transcriber's thread has ended".to_owned())
     }
 
-    /// Say `what` for `turn`: its clip or failure goes down the spoken
-    /// channel, or its `Lost` into the inbox, after every one asked before
-    /// it. `Err` where the synthesiser's thread has ended. Does not wait.
-    pub fn say(&self, turn: TurnRef, what: What, interruptible: bool) -> Result<(), String> {
+    /// Say `what` for `turn` at `gain`: its clip, made at `gain`, or its
+    /// failure goes down the spoken channel, or its `Lost` into the inbox,
+    /// after every one asked before it. `Err` where the synthesiser's thread
+    /// has ended. Does not wait.
+    pub fn say(
+        &self,
+        turn: TurnRef,
+        what: What,
+        interruptible: bool,
+        gain: Gain,
+    ) -> Result<(), String> {
         self.say
             .send(Say {
                 turn,
                 what,
                 interruptible,
+                gain,
             })
             .map_err(|_| "the synthesiser's thread has ended".to_owned())
     }
@@ -118,6 +125,7 @@ struct Say {
     turn: TurnRef,
     what: What,
     interruptible: bool,
+    gain: Gain,
 }
 
 /// What became of one thing a turn asked to be said that reached the
@@ -132,7 +140,7 @@ pub enum Spoken {
         turn: TurnRef,
         text: String,
         interruptible: bool,
-        /// The frames for the stream, at the replies' gain.
+        /// The frames for the stream, at the gain asked with it.
         clip: Clip,
         /// What the service gave: its shape and its number of frames.
         made: Shape,
@@ -179,7 +187,7 @@ impl Workers {
 ///   is its configured text; with none, or a text that trims to nothing, it
 ///   sends `Input::Voice` with [`Voice::Lost`] into the inbox and asks the
 ///   service nothing. Otherwise it asks the service and sends a clip at the
-///   replies' gain, or the failure, down the spoken channel.
+///   gain asked with the `Say`, or the failure, down the spoken channel.
 /// - The reader sends `Input::BusEvent` for each event and then
 ///   `Input::BusEnded`, raising [`Workers::bus_ended`] after it.
 /// - Each call sends `Input::Subscribed` or `Input::Published`.
@@ -199,7 +207,6 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
         budgets,
         notices,
         stream,
-        gain,
     } = services;
     let (inbox_tx, inbox) = mpsc::channel();
     let (spoken_tx, spoken) = mpsc::channel();
@@ -217,7 +224,6 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
         synthesiser,
         notices,
         stream,
-        gain,
         clock,
         spoken: spoken_tx,
         inbox: inbox_tx.clone(),
@@ -287,7 +293,6 @@ struct Synthesising<C> {
     synthesiser: Box<dyn Synthesiser + Send>,
     notices: Notices,
     stream: Shape,
-    gain: Gain,
     clock: C,
     spoken: Sender<Spoken>,
     inbox: Sender<Input>,
@@ -308,6 +313,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
             turn,
             what,
             interruptible,
+            gain,
         } = say;
         let text = match what {
             What::Text(text) => Some(text),
@@ -340,12 +346,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                     channels: speech.channels(),
                 };
                 let frames = speech.frames();
-                match Clip::for_stream(
-                    Arc::from(speech.into_samples()),
-                    made,
-                    self.stream,
-                    self.gain,
-                ) {
+                match Clip::for_stream(Arc::from(speech.into_samples()), made, self.stream, gain) {
                     Ok(clip) => Spoken::Ready {
                         turn,
                         text,

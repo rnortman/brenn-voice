@@ -18,9 +18,21 @@ pub struct ContractChannels {
     pub wake: Option<String>,
 }
 
-/// The volume facts the contract document states: the operator's bounds and
-/// the automatic policy a pod starts from. Every number is decibels except
-/// the ambient reference, which is dBFS.
+/// Whether the caller measures a level for its utterances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractLevels {
+    /// Its utterances carry a `level` object where a measurement was taken,
+    /// and its volume state is given that level.
+    Carried,
+    /// Nothing measures one: no utterance carries a `level` object and the
+    /// volume state is given none.
+    Absent,
+}
+
+/// The volume facts the contract document states: the operator's bounds, the
+/// automatic policy a pod starts from, and whether its utterances carry a
+/// measured level. Every number is decibels except the ambient reference,
+/// which is dBFS.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContractVolume {
     min_db: f32,
@@ -30,11 +42,13 @@ pub struct ContractVolume {
     ambient_ref_dbfs: f32,
     auto_min_db: f32,
     auto_max_db: f32,
+    levels: ContractLevels,
 }
 
 impl ContractVolume {
     /// The facts, or [`Invalid::NonFinite`] naming the first number that is
     /// not finite.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         min_db: f32,
         max_db: f32,
@@ -43,6 +57,7 @@ impl ContractVolume {
         ambient_ref_dbfs: f32,
         auto_min_db: f32,
         auto_max_db: f32,
+        levels: ContractLevels,
     ) -> Result<Self, Invalid> {
         finite("min_db", min_db)?;
         finite("max_db", max_db)?;
@@ -58,6 +73,7 @@ impl ContractVolume {
             ambient_ref_dbfs,
             auto_min_db,
             auto_max_db,
+            levels,
         })
     }
 }
@@ -139,8 +155,13 @@ Motions you may name: {motions}.
 }
 
 /// The `# Volume` section: the marker, its attributes, the bounds and
-/// defaults, and where the live state is reported.
+/// defaults, where the live state is reported, and what the `level` object
+/// carries or that there is none.
 fn volume_section(v: &ContractVolume) -> String {
+    let levels = match v.levels {
+        ContractLevels::Carried => LEVEL_CARRIED,
+        ContractLevels::Absent => LEVEL_ABSENT,
+    };
     format!(
         "\
 # Volume
@@ -175,6 +196,21 @@ Every utterance carries a `volume` object with the pod's current state:
 `ambient_ref_dbfs`, `auto_min_db`, `auto_max_db`, and the operator's `min_db`
 and `max_db`. Read it rather than assuming your last marker took effect.
 
+{levels}
+",
+        min = v.min_db,
+        max = v.max_db,
+        auto_state = if v.auto { "on" } else { "off" },
+        k_ambient = v.k_ambient,
+        ambient_ref = v.ambient_ref_dbfs,
+        auto_min = v.auto_min_db,
+        auto_max = v.auto_max_db,
+    )
+}
+
+/// The volume section's paragraph for a caller whose utterances carry a
+/// `level` object.
+const LEVEL_CARRIED: &str = "\
 Every utterance also carries a `level` object saying how loudly you were
 addressed and how loud the room was: `speech_dbfs` (how loudly you were
 addressed, in dB below full scale: the wake phrase for an utterance that
@@ -193,17 +229,14 @@ because the microphone was dead; when `ambient` is null, it is why. It is
 absent when no measurement was taken. The automatic adjustment reads
 `ambient`; with `level_source` `raw_mic` it ignores a `beam` reading, and a
 reading five minutes old or more no longer counts.
+";
 
-",
-        min = v.min_db,
-        max = v.max_db,
-        auto_state = if v.auto { "on" } else { "off" },
-        k_ambient = v.k_ambient,
-        ambient_ref = v.ambient_ref_dbfs,
-        auto_min = v.auto_min_db,
-        auto_max = v.auto_max_db,
-    )
-}
+/// The sentence that stands in the volume section in place of
+/// [`LEVEL_CARRIED`] for a caller that measures no level.
+const LEVEL_ABSENT: &str = "\
+This pod does not measure the room: no utterance carries a `level` object, and
+the automatic adjustment changes nothing, whether it is on or off.
+";
 
 /// A vocabulary line's names, or `(none)` when there are none: the reader is
 /// told the list is empty rather than left to guess that a missing line means

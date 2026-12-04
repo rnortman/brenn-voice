@@ -27,8 +27,11 @@
 //! so every refusal of the configuration is found before anything is
 //! opened; the bus's token and certificate files are read and the bus
 //! attached, waiting at most `--bus-first-attach-ms`. Then the card's
-//! session, as `flex_card` runs it, with the card's playback device opened
-//! at two channels and `--rate`: once the recording's series is open the
+//! session, as `flex_card` runs it, with the card's playback mixer set to
+//! `--playback-mixer` and read back (`playback_mixer_set`, or
+//! `playback_failed` with reason `mixer`) and the card's playback device
+//! opened after it at two channels and `--rate`; the mixer is not put back
+//! at exit. Once the recording's series is open the
 //! pipeline is built again under the run's tag, the first eight digits of
 //! the recording's `record_id`; the turn record is opened in the
 //! recording's directory, `<run>-<record_id>-<seq>.turn.jsonl` under
@@ -45,7 +48,10 @@
 //! each bus call likewise. On the capture's thread, after each turn: the
 //! bus's end checked, the turn record's deletions written as
 //! `turn_record_pruned`, then one step of the reply player, which plays
-//! each synthesised reply at `--reply-gain-db` through the card. Lines on
+//! each synthesised reply through the card at the gain the volume state
+//! resolved for it: the standing volume, `--volume-db` at start, or the
+//! reply's own `<volume db>`, inside `--volume-min-db` to `--volume-max-db`,
+//! each stated on the record's `turn_gain`. Lines on
 //! stdout: the capture's, the routing's, the playback's, `front_end_failed`
 //! and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`
 //! and `assistant_stopping`. Prose on stderr: a command line not understood,
@@ -452,7 +458,6 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
             budgets: brain_bus::Budgets::default(),
             notices: settings.speech.notices.clone(),
             stream: device.shape(),
-            gain: settings.speech.reply_gain,
         },
         now,
     );

@@ -131,6 +131,7 @@ pub fn recording_read_as(
         format: g.format,
         roles: roles.to_vec(),
         op_all: None,
+        playback_mixer: None,
         record: RecordArgs {
             dir: MEM_DIR.to_owned(),
             limits: unreached(),

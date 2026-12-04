@@ -81,6 +81,7 @@ fn a_command_line_it_does_not_understand_exits_2_before_anything_is_opened() {
     for flag in [
         "--card",
         "--record-dir",
+        "--playback-mixer",
         "--front-end-queue-blocks",
         "--retain-frames",
         "--wake-word",

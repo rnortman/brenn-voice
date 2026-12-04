@@ -81,6 +81,7 @@ pub fn build(
             quiet_frames: turn.quiet_frames,
             audible_wait: turn.audible_wait,
         },
+        volume: settings.volume,
         routes,
     };
     Pipeline::new(config, spec, models).map_err(|e| refusal(&e))
@@ -178,6 +179,7 @@ pub fn pipeline_started<W: Write>(
         route,
         bus,
         speech,
+        volume,
         record,
     } = settings;
     let meaning = match &deciding.meaning {
@@ -238,7 +240,15 @@ pub fn pipeline_started<W: Write>(
             speech_url: &speech.url,
             speech_model: &speech.model,
             speech_voice: &speech.voice,
-            reply_gain_db: speech.reply_gain.db(),
+            volume_db: volume.held_db,
+            volume_min_db: volume.bounds.min_db,
+            volume_max_db: volume.bounds.max_db,
+            volume_auto: volume.auto.enabled,
+            volume_auto_source: volume.auto.level_source,
+            volume_k_ambient: volume.auto.k_ambient,
+            volume_ambient_ref_dbfs: volume.auto.ambient_ref_dbfs,
+            volume_auto_min_db: volume.auto.min_db,
+            volume_auto_max_db: volume.auto.max_db,
             notice_unsent: speech.notices.unsent.as_deref(),
             notice_unanswered: speech.notices.unanswered.as_deref(),
             notice_unfinished: speech.notices.unfinished.as_deref(),

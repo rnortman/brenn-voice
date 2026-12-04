@@ -186,8 +186,6 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                     frames,
                     took,
                 } => {
-                    // TODO(reply-gain-saturation-unreported): the clip's count of saturated
-                    // samples is on no line.
                     playback_lines::synthesised(
                         lines,
                         Synthesised {
@@ -199,6 +197,8 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                             channels: made.channels,
                             frames,
                             elapsed_us: micros(took),
+                            gain_db: clip.gain().db(),
+                            clipped_samples: clip.clipped_samples(),
                         },
                         (self.clocks)(),
                     );

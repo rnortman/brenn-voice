@@ -68,10 +68,10 @@ fn synthesis_clock() -> Clock {
     Box::new(|| SYNTHESIS_NOW.with(Cell::get))
 }
 
-/// The replies' gain every worker here is served with: not unity, so a clip
-/// made at another gain is told apart.
+/// The gain a reply with no `<volume/>` marker is made at: `turn_script`'s
+/// standing volume, not unity, so a clip made at another gain is told apart.
 fn reply_gain() -> Gain {
-    Gain::from_db(-6.0).unwrap()
+    Gain::from_db(turn_script::VOLUME.held_db).unwrap()
 }
 
 /// A writer into `out` that fails every write once `broken` is raised.
@@ -193,7 +193,6 @@ fn served(
             budgets: brain_bus::Budgets::default(),
             notices,
             stream: STREAM,
-            gain: reply_gain(),
         },
         synthesis_clock(),
     )
@@ -474,9 +473,9 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
     );
 
     // A reply handed into the inbox is said; the say is in the record while
-    // the synthesiser holds it.
+    // the synthesiser holds it. Its first message asks a gain of its own.
     rig.input(Input::BusEvent(turn_script::reply(format!(
-        "<reply to=\"{turn}\"/>It is noon."
+        "<reply to=\"{turn}\"/><continued/><volume db=\"-12\"/>It is noon."
     ))));
     let say = rig.until("turn_say");
     assert_eq!(say["turn"], turn.as_str());
@@ -497,7 +496,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
             assert_eq!(text, "It is noon.");
             assert!(interruptible);
             assert_eq!(clip.frames(), 320);
-            assert_eq!(clip.gain(), reply_gain());
+            assert_eq!(clip.gain(), Gain::from_db(-12.0).unwrap());
             assert_eq!(took, SYNTHESIS_TAKES);
             assert_eq!(
                 made,
@@ -507,6 +506,28 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
                 }
             );
             assert_eq!(frames, 320);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The reply's next message asks none and is made at the standing volume.
+    rig.input(Input::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>That is all."
+    ))));
+    while of(&rig.lines(), "turn_say").len() < 2 {
+        rig.block().unwrap();
+    }
+    let gains: Vec<f64> = of(&rig.lines(), "turn_gain")
+        .iter()
+        .map(|l| l["applied_db"].as_f64().unwrap())
+        .collect();
+    assert_eq!(gains, [-12.0, f64::from(turn_script::VOLUME.held_db)]);
+    assert_eq!(synthesiser_saw.recv_timeout(WAIT).unwrap(), "That is all.");
+    release_synthesiser.send(()).unwrap();
+    match rig.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Ready { text, clip, .. } => {
+            assert_eq!(text, "That is all.");
+            assert_eq!(clip.gain(), reply_gain());
         }
         other => panic!("{other:?}"),
     }
@@ -668,11 +689,11 @@ fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_aske
     let (_server, served, saw) = synthesising(speech, notices);
     served
         .asks
-        .say(turn(), What::Notice(Notice::Unanswered), true)
+        .say(turn(), What::Notice(Notice::Unanswered), true, reply_gain())
         .unwrap();
     served
         .asks
-        .say(turn(), What::Notice(Notice::Unsent), false)
+        .say(turn(), What::Notice(Notice::Unsent), false, reply_gain())
         .unwrap();
     assert!(matches!(
         &answers(&served.inbox, 1)[..],
@@ -704,7 +725,7 @@ fn a_text_that_trims_to_nothing_is_lost_with_nothing_asked() {
     let (_server, served, saw) = synthesising(speech, Notices::default());
     served
         .asks
-        .say(turn(), What::Text(" \n ".to_owned()), true)
+        .say(turn(), What::Text(" \n ".to_owned()), true, reply_gain())
         .unwrap();
     assert!(matches!(
         &answers(&served.inbox, 1)[..],
@@ -721,7 +742,7 @@ fn a_failed_synthesis_and_speech_not_for_the_stream_are_failures_with_their_turn
     let (_server, served, _saw) = synthesising(Answer::Fails, Notices::default());
     served
         .asks
-        .say(turn(), What::Text("Hello.".to_owned()), true)
+        .say(turn(), What::Text("Hello.".to_owned()), true, reply_gain())
         .unwrap();
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Failed {
@@ -754,7 +775,7 @@ fn a_failed_synthesis_and_speech_not_for_the_stream_are_failures_with_their_turn
     let (_server, served, _saw) = synthesising(other_rate, Notices::default());
     served
         .asks
-        .say(turn(), What::Text("Hello.".to_owned()), true)
+        .say(turn(), What::Text("Hello.".to_owned()), true, reply_gain())
         .unwrap();
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Failed { why, took, .. } => {
@@ -840,10 +861,11 @@ struct LiveRun {
 /// The whole turn of `turn_script` through `Live` and the workers, with the
 /// bus server on the loopback address, a transcriber that hears the command
 /// and a synthesiser that speaks: wake, utterance, transcript, dispatch, the
-/// publish's outcome, a reply, a say, the play's fates as a reply player
-/// sends them, the turn's end, and the bus's end handed by `finish`. Every
-/// item handed is written to a recording beside the record of `detail`.
-fn live_turn(detail: Detail, losses: Losses) -> LiveRun {
+/// publish's outcome, a reply whose message is `message`, a say, the play's
+/// fates as a reply player sends them, the turn's end, and the bus's end
+/// handed by `finish`. Every item handed is written to a recording beside
+/// the record of `detail`.
+fn live_turn(detail: Detail, losses: Losses, message: &str) -> LiveRun {
     let server = Server::start(Script::default());
     let (asked, _saw) = mpsc::channel();
     let served = served(
@@ -868,7 +890,7 @@ fn live_turn(detail: Detail, losses: Losses) -> LiveRun {
     rig.until("brenn_utterance_sent");
 
     rig.input(Input::BusEvent(turn_script::reply(format!(
-        "<reply to=\"{turn}\"/>It is noon."
+        "<reply to=\"{turn}\"/>{message}"
     ))));
     if losses == Losses::BetweenInputs {
         rig.gap(320).unwrap();
@@ -960,7 +982,7 @@ fn first_where(record: &[Value], is: impl Fn(&Value) -> bool) -> usize {
 #[test]
 fn a_whole_turn_through_live_replays_as_recorded_under_each_detail() {
     for detail in [Detail::Decisions, Detail::Everything] {
-        let run = live_turn(detail, Losses::None);
+        let run = live_turn(detail, Losses::None, "It is noon.");
         let reached = events(&run.record);
         for want in [
             "transcribe_asked",
@@ -999,7 +1021,7 @@ fn a_whole_turn_through_live_replays_as_recorded_under_each_detail() {
 #[test]
 fn a_whole_turn_through_live_with_a_loss_between_two_inputs_replays_as_recorded() {
     for detail in [Detail::Decisions, Detail::Everything] {
-        let run = live_turn(detail, Losses::BetweenInputs);
+        let run = live_turn(detail, Losses::BetweenInputs, "It is noon.");
         let record = &run.record;
         let discontinuity = |cause: &'static str| {
             move |l: &Value| {
@@ -1031,6 +1053,26 @@ fn a_whole_turn_through_live_with_a_loss_between_two_inputs_replays_as_recorded(
         assert_eq!(record[overrun]["frames"], 320, "{detail:?}");
         assert_eq!(record[not_taken]["frames"], BLOCK as u64, "{detail:?}");
         assert!(events(record).contains(&"turn_ended"), "{detail:?}");
+        assert_replays(&run, detail);
+    }
+}
+
+#[test]
+fn a_whole_turn_whose_reply_marks_the_volume_replays_its_gain_and_its_state() {
+    for detail in [Detail::Decisions, Detail::Everything] {
+        let run = live_turn(
+            detail,
+            Losses::None,
+            r#"<volume hold="-9" db="-12"/>It is noon."#,
+        );
+        let set = of(&run.record, "turn_volume_set");
+        assert_eq!(set.len(), 1, "{detail:?}");
+        assert_eq!(set[0]["state"]["held_db"], -9.0, "{detail:?}: {}", set[0]);
+        let gain = of(&run.record, "turn_gain");
+        assert_eq!(gain.len(), 1, "{detail:?}");
+        assert_eq!(gain[0]["auto"], "overridden", "{detail:?}: {}", gain[0]);
+        assert_eq!(gain[0]["applied_db"], -12.0, "{detail:?}: {}", gain[0]);
+        assert_eq!(gain[0]["held_db"], -9.0, "{detail:?}: {}", gain[0]);
         assert_replays(&run, detail);
     }
 }

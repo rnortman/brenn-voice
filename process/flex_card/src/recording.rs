@@ -117,6 +117,7 @@ pub(crate) mod tests {
                 ChannelRole::Microphone { index: 0 },
             ],
             op_all: op_all.then_some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]),
+            playback_mixer: None,
             record: record(),
         }
     }

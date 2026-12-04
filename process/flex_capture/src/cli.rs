@@ -1,5 +1,5 @@
 //! The command line: eleven flags required, four of the stream and seven of
-//! its recording, one optional, two that play a file, the second only with
+//! its recording, two of the card optional, two that play a file, the second only with
 //! the first, four that say a text, all or none, and one that places its
 //! plays, only with them, those that run the front end, all or none, four
 //! that score the wake word behind it, all or none and only with the front
@@ -21,8 +21,8 @@ use std::ffi::OsString;
 use aec_beams_front_end::{FLAGS, FrontArgs, USAGE_FLAGS, USAGE_NOTES};
 use flag_words::all_or_none;
 use flex_card::{
-    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, QUEUE_FLAG, QUEUE_USAGE_FLAGS,
-    QUEUE_USAGE_NOTES,
+    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, PLAYBACK_MIXER_FLAG,
+    PLAYBACK_MIXER_USAGE_NOTES, QUEUE_FLAG, QUEUE_USAGE_FLAGS, QUEUE_USAGE_NOTES,
 };
 use wake_scoring_front_end::{DECIDE_FLAGS, FLAGS as WAKE_FLAGS, LISTEN_FLAGS, WakeConfig};
 
@@ -44,6 +44,8 @@ pub fn usage() -> String {
          With --play or --say the playback device is opened, and starts closer \
          together than a play is long wait their turn, two at most; one more is \
          rejected. \
+         {PLAYBACK_MIXER_USAGE_NOTES} Without {PLAYBACK_MIXER_FLAG} the mixer is \
+         neither read nor written. \
          The front-end flags are given all or none. {QUEUE_USAGE_NOTES} {USAGE_NOTES} \
          The wake flags are given all or none, and only with the front-end flags. \
          {wake_notes} \
@@ -143,7 +145,13 @@ pub struct Args {
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let known = [
         &CARD_FLAGS[..],
-        &[OP_ALL_FLAG, PLAY_FLAG, PLAY_AT_FLAG, SAY_AT_FLAG],
+        &[
+            OP_ALL_FLAG,
+            PLAYBACK_MIXER_FLAG,
+            PLAY_FLAG,
+            PLAY_AT_FLAG,
+            SAY_AT_FLAG,
+        ],
         &SAY_FLAGS,
         &FRONT_FLAGS,
         &WAKE_FLAGS,
@@ -175,6 +183,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let card = flex_card::parse_card(
         flag_words::all_required(slots.take(&CARD_FLAGS), &CARD_FLAGS)?,
         slots.one(OP_ALL_FLAG),
+        slots.one(PLAYBACK_MIXER_FLAG),
     )?;
     let play = match (slots.one(PLAY_FLAG), slots.one(PLAY_AT_FLAG)) {
         (None, None) => None,
@@ -291,6 +300,7 @@ mod tests {
                 .try_into()
                 .unwrap(),
             None,
+            None,
         )
         .unwrap();
         let want = Args {
@@ -387,6 +397,31 @@ mod tests {
             parse(&words(&format!("{FULL} --op-all"))).unwrap_err(),
             "--op-all needs a value"
         );
+    }
+
+    #[test]
+    fn playback_mixer_is_taken_with_or_without_and_in_any_place() {
+        assert_eq!(parse(&words(FULL)).unwrap().card.playback_mixer, None);
+        let last = parse(&words(&format!("{FULL} --playback-mixer 50,60"))).unwrap();
+        assert_eq!(last.card.playback_mixer, Some(vec![50, 60]));
+        let first = parse(&words(&format!("--playback-mixer 50,60 {FULL}"))).unwrap();
+        assert_eq!(first, last);
+        assert_eq!(
+            parse(&words(&format!(
+                "{FULL} --playback-mixer 50 --playback-mixer 60"
+            )))
+            .unwrap_err(),
+            "--playback-mixer is given more than once"
+        );
+        assert_eq!(
+            parse(&words(&format!("{FULL} --playback-mixer 50,x"))).unwrap_err(),
+            "--playback-mixer \"50,x\": figure 1, \"x\", is not a decimal integer"
+        );
+        assert!(usage().contains("[--playback-mixer <v0,v1,...>]"));
+        assert!(usage().contains(&format!(
+            "{PLAYBACK_MIXER_USAGE_NOTES} Without --playback-mixer the mixer is neither read \
+             nor written."
+        )));
     }
 
     #[test]

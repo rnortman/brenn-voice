@@ -1,6 +1,6 @@
 """Playback lines: the plays of a queue through a playback stream, as event
-lines: each of //sansio/reply_playback's events and refusals, and a speech
-made or not made for a play.
+lines: each of //sansio/reply_playback's events and refusals, a speech made
+or not made for a play, and the card's playback mixer as set.
 
 An I/O library: it writes the lines on the caller's writer. Its own library,
 apart from //io/alsa_pcm, so that a playing caller does not link serde_json.
@@ -15,6 +15,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//io/alsa_mixer",
         "//io/alsa_pcm",
         "//io/event_lines",
         "//io/pcm_lines",
@@ -24,7 +25,8 @@ rust_library(
     ],
 )
 
-# Links //io/alsa_pcm, so it runs on the pinned ALSA library; it opens no PCM.
+# Links //io/alsa_pcm and //io/alsa_mixer, so it runs on the pinned ALSA
+# library; it opens no PCM and no mixer.
 alsa_rust_test(
     name = "playback_lines_test",
     size = "small",

@@ -121,6 +121,8 @@ pub fn synthesise<S: Synthesiser, W: Write>(
             channels,
             frames,
             elapsed_us: after.mono_us.saturating_sub(before.mono_us),
+            gain_db: clip.gain().db(),
+            clipped_samples: clip.clipped_samples(),
         },
         clock_pair(),
     );

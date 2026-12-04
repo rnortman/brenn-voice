@@ -1,12 +1,14 @@
 //! A whole session on the card: the record's directory, the boot identity,
-//! the epoch, the card and its playback device, the chip's routing and
+//! the epoch, the card, its playback mixer and its playback device, the
+//! chip's routing and
 //! state, the recording's series, the loop, and the routing put back.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use alsa_pcm::{Capture, ClockPair, Opened, Playback, PlaybackSpec, SYS, clock_pair};
+use alsa_mixer::{Asked, MixerError};
+use alsa_pcm::{Capture, CardInfo, ClockPair, Opened, Playback, PlaybackSpec, SYS, clock_pair};
 use audio_input::ChannelLevel;
 use block_relay::Consumer;
 use brenn_stage::EpochId;
@@ -73,10 +75,15 @@ pub struct Running<B, K, A> {
 /// directory opened, a directory refused being `capture_failed` with its
 /// reason; the host's boot identity read under `session.proc_root`, one that
 /// cannot be read being `capture_failed`, reason `open`; the epoch minted and
-/// first seen; the card's capture opened, and its playback device when
-/// `session.playback` asks, one refused being `playback_failed`; the card's
-/// USB device found and the chip's routing checked, or written as `--op-all`
-/// gives it, `routing_refused` where either cannot be done; the chip's state
+/// first seen; the card's capture opened; the card's USB device found and
+/// confirmed as the Flex, `routing_refused` with reason `not_flex`
+/// otherwise, so nothing is written to a card that is not the Flex; with
+/// `--playback-mixer`, the card's `PCM` playback elements set and read back,
+/// `playback_mixer_set`, or `playback_failed` with reason `mixer` before the
+/// playback device or the chip is touched; its playback device opened when
+/// `session.playback` asks, one refused being `playback_failed`; the chip's
+/// routing checked, or written as `--op-all` gives it, `routing_refused`
+/// where either cannot be done; the chip's state
 /// read once, a read that failed or was cut short told on stderr; the
 /// recording's header assembled and its series opened; then `open`, handed
 /// what the session knows, and [`run`] with what it returns. An `Err` from
@@ -128,6 +135,15 @@ where
         .card
         .clone()
         .expect("a capture opened by card name records its card");
+    let device = match xvf_route::flex_device(&card, Path::new(SYS)) {
+        Ok(device) => device,
+        Err(why) => return refused(lines, RefuseReason::NotFlex, &why),
+    };
+    if let Some(figures) = &args.playback_mixer
+        && let Err(status) = mixer_set(&card, figures, lines)
+    {
+        return status;
+    }
     let playback = match session.playback {
         None => None,
         Some(spec) => match Playback::open_device(&card.hw_device(), spec) {
@@ -137,10 +153,6 @@ where
                 return FAILED;
             }
         },
-    };
-    let device = match xvf_route::flex_device(&card, Path::new(SYS)) {
-        Ok(device) => device,
-        Err(why) => return refused(lines, RefuseReason::NotFlex, &why),
     };
     let held = Held {
         session,
@@ -182,6 +194,40 @@ where
         status
     } else {
         FAILED
+    }
+}
+
+/// The name of the card's playback elements `--playback-mixer` sets: on the
+/// Flex, the two `PCM Playback Volume` controls with their switches.
+pub(crate) const PLAYBACK_ELEMENT: &str = "PCM";
+
+/// The card's [`PLAYBACK_ELEMENT`] elements set to `figures`, in index order,
+/// and every playback switch of theirs on: `playback_mixer_set` on `lines`,
+/// or `playback_failed`, reason `mixer`, and `Err` with [`FAILED`].
+fn mixer_set<W: Write>(
+    card: &CardInfo,
+    figures: &[i64],
+    lines: &mut CaptureLines<W>,
+) -> Result<(), u8> {
+    let asked = Asked {
+        name: PLAYBACK_ELEMENT,
+        figures,
+    };
+    let set = u32::try_from(card.index)
+        .map_err(|_| MixerError::Open {
+            device: format!("hw:{}", card.index),
+            detail: "the card's index is negative".to_owned(),
+        })
+        .and_then(|index| alsa_mixer::set(index, &asked));
+    match set {
+        Ok(set) => {
+            playback_lines::mixer_set(lines.lines(), PLAYBACK_ELEMENT, &set, clock_pair());
+            Ok(())
+        }
+        Err(e) => {
+            playback_lines::failed(lines.lines(), PlaybackFail::Mixer, &e, None, clock_pair());
+            Err(FAILED)
+        }
     }
 }
 

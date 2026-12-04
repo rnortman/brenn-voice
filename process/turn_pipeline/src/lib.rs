@@ -1,6 +1,7 @@
 //! The turn pipeline: the front end, the wake scoring, the wake policy, the
 //! arbiter, utterance capture with the speech scorer, the transcript gate,
-//! the turn ledger and the brain link, called in one fixed order.
+//! the turn ledger, the volume state and the brain link, called in one fixed
+//! order.
 //!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
 //! holds the stages' states, calls them in a fixed order, routes what each
@@ -56,13 +57,14 @@ use std::time::Duration;
 
 use aec_beams_pipeline::PipelineError as FrontError;
 use audio_input::{Gap, InputBlock, StreamSpec};
-use brain_codec::{ContractTerms, TurnRef};
+use brain_codec::{ContractLevels, ContractTerms, TurnRef};
 use brain_link::{Link, Purpose, Routes};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
 use bus::{CallFailure, End, Event, Subscribed};
 use openwakeword::{
     OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
 };
+use reply_volume::Volume;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use transcript::{Failure, Transcript};
 use turn_ledger::{Ledger, Voice};
@@ -130,6 +132,9 @@ pub struct Config<'a> {
     /// The turn ledger's configuration; `continuation_wait` in whole
     /// seconds.
     pub ledger: turn_ledger::Config,
+    /// The volume state at start. The pipeline hands it no level of the
+    /// room, and its contract says that the room is not measured.
+    pub volume: reply_volume::Config,
     /// The brain link's routes.
     pub routes: Routes,
 }
@@ -185,7 +190,8 @@ impl Pipeline {
     /// stated.
     ///
     /// Refuses, before anything is held: whatever the front end, the wake
-    /// scoring, the policy, capture, the gate or the ledger refuses of its
+    /// scoring, the policy, capture, the gate, the ledger or the volume state
+    /// refuses of its
     /// own part, the scoring's including a `mic` not below the array's
     /// microphones and a `wake_gain` whose factor is not finite and above
     /// zero; a capture clock not at the scorers' 16 kHz; a `listen_gain`
@@ -216,6 +222,13 @@ impl Pipeline {
         let rule = utterance_capture::Rule::new(config.capture).map_err(BuildError::Capture)?;
         let gate = transcript_gate::Rule::new(config.gate).map_err(BuildError::Gate)?;
         let ledger = Ledger::new(config.ledger.clone()).map_err(BuildError::Ledger)?;
+        let volume = Volume::new(config.volume).map_err(BuildError::Volume)?;
+        // TODO(room-level-for-volume): nothing measures the room's level, so
+        // the contract states that no utterance carries one.
+        let contract_volume = config
+            .volume
+            .contract(ContractLevels::Absent)
+            .map_err(BuildError::Volume)?;
         let words: Vec<OwnedWord> = config
             .words
             .iter()
@@ -322,7 +335,7 @@ impl Pipeline {
                 poses: Vec::new(),
                 motions: Vec::new(),
                 continued_wait_s: continuation_wait.as_secs(),
-                volume: None,
+                volume: Some(contract_volume),
             },
         );
         Ok(Pipeline {
@@ -341,6 +354,7 @@ impl Pipeline {
                 gate,
                 pod: config.ledger.pod.clone(),
                 ledger,
+                volume,
                 link,
                 clocks,
                 epochs: ClockEpochs::new(),

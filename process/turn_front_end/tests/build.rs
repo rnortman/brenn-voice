@@ -12,7 +12,7 @@ use transcript::{Confidence, Transcript};
 use transcript_gate::Verdict;
 use turn_front_end::{
     Run, Settings, build, parse_bus, parse_gate, parse_record, parse_route, parse_speech,
-    parse_turn, pipeline_started,
+    parse_turn, parse_volume, pipeline_started,
 };
 use turn_pipeline::Pipeline;
 use turn_script::{BEAMS, CAPTURED, CLOCK, EPOCH, ROUTE, Rec, Taken, models, spec};
@@ -72,9 +72,13 @@ fn settings(retain_frames: usize) -> Settings {
         )
         .unwrap(),
         speech: parse_speech(
-            os(["http://127.0.0.1:8/", "kokoro", "af_heart", "-6"]),
+            os(["http://127.0.0.1:8/", "kokoro", "af_heart"]),
             [Some("Not sent.".into()), None, None],
         )
+        .unwrap(),
+        volume: parse_volume(os([
+            "-3", "-30", "6", "off", "raw_mic", "0.5", "-50", "-6", "6",
+        ]))
         .unwrap(),
         record: parse_record(os(["decisions", "1048576", "65536"])).unwrap(),
     }
@@ -235,7 +239,15 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("bus_url", json!("ws://127.0.0.1:9/attach")),
         ("bus_token_file", json!("/run/token")),
         ("bus_first_attach_ms", json!(5_000)),
-        ("reply_gain_db", json!(-6.0)),
+        ("volume_db", json!(-3.0)),
+        ("volume_min_db", json!(-30.0)),
+        ("volume_max_db", json!(6.0)),
+        ("volume_auto", json!(false)),
+        ("volume_auto_source", json!("raw_mic")),
+        ("volume_k_ambient", json!(0.5)),
+        ("volume_ambient_ref_dbfs", json!(-50.0)),
+        ("volume_auto_min_db", json!(-6.0)),
+        ("volume_auto_max_db", json!(6.0)),
         ("notice_unsent", json!("Not sent.")),
         ("notice_unanswered", Value::Null),
         ("turn_record_detail", json!("decisions")),

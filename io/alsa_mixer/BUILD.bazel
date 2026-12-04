@@ -1,0 +1,40 @@
+"""ALSA mixer: the playback elements of one sound card's simple mixer, found
+by name, checked against their range, set, and read back through a mixer
+opened anew.
+
+An I/O library. No type of the alsa crate is part of its interface. It links
+libasound from the C toolchain's sysroot and carries no run-time library: a
+process built on it loads the libasound of the machine it runs on. Its tests
+run on the pinned library and configuration that alsa_rust_test supplies and
+open no mixer.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_library(
+    name = "alsa_mixer",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_voice_crates//:alsa"],
+)
+
+# Links libasound, so it runs on the pinned ALSA library; it opens no mixer.
+alsa_rust_test(
+    name = "alsa_mixer_test",
+    size = "small",
+    crate = ":alsa_mixer",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":alsa_mixer",
+        ":alsa_mixer_test",
+    ],
+)

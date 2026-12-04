@@ -5,8 +5,8 @@
 //! Which words are flags and which are values, and whether every required
 //! flag was given, is the caller's command line's: [`parse_card`] is handed
 //! one value per flag of [`CARD_FLAGS`] in its order and the optional
-//! [`OP_ALL_FLAG`]'s value if given, and [`parse_queue`] the value of
-//! [`QUEUE_FLAG`].
+//! [`OP_ALL_FLAG`]'s and [`PLAYBACK_MIXER_FLAG`]'s values if given, and
+//! [`parse_queue`] the value of [`QUEUE_FLAG`].
 
 use std::ffi::OsString;
 use std::num::NonZeroU32;
@@ -39,14 +39,26 @@ pub const CARD_FLAGS: [&str; 11] = [
 /// The routing to write to the chip for the capture: optional.
 pub const OP_ALL_FLAG: &str = "--op-all";
 
+/// The figure for each of the card's `PCM` playback elements, in index
+/// order: optional.
+pub const PLAYBACK_MIXER_FLAG: &str = "--playback-mixer";
+
 /// The card's and its recording's flags with the shapes of their values, in
-/// [`CARD_FLAGS`]' order, then [`OP_ALL_FLAG`] in brackets, as a usage text
-/// states them.
+/// [`CARD_FLAGS`]' order, then [`OP_ALL_FLAG`] and [`PLAYBACK_MIXER_FLAG`]
+/// in brackets, as a usage text states them.
 pub const CARD_USAGE_FLAGS: &str = "--card <NAME> --rate <HZ> \
     --format <s16_le|s32_le> --roles <r0,r1,...> \
     --record-dir <DIR> --record-budget-bytes <N> --record-file-bytes <N> \
     --pod-id <ID> --build-commit <COMMIT> --stream-key <N> --clock-id <N> \
-    [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>]";
+    [--op-all <c0,s0,c1,s1,c2,s2,c3,s3,c4,s4,c5,s5>] \
+    [--playback-mixer <v0,v1,...>]";
+
+/// What a usage text says of [`PLAYBACK_MIXER_FLAG`]'s value and of what is
+/// done with it, whether the flag is required or optional.
+pub const PLAYBACK_MIXER_USAGE_NOTES: &str = "--playback-mixer is one figure \
+    for each of the card's PCM playback elements, in index order, each the \
+    element's own integer; the elements are set, and every playback switch of \
+    theirs put on, before the playback device opens.";
 
 /// The relay's queue length between the capture and what runs behind it.
 pub const QUEUE_FLAG: &str = "--front-end-queue-blocks";
@@ -101,6 +113,10 @@ pub struct CardArgs {
     /// The routing to write to the chip's `AUDIO_MGR_OP_ALL` for the capture,
     /// in the vendor's range; `None` writes nothing.
     pub op_all: Option<OpAll>,
+    /// The figure to write to each of the card's `PCM` playback elements, in
+    /// index order, each the element's own integer and not a level in
+    /// decibels; `None` reads and writes nothing.
+    pub playback_mixer: Option<Vec<i64>>,
     /// The series to record the capture in.
     pub record: RecordArgs,
 }
@@ -138,13 +154,15 @@ impl CardArgs {
 }
 
 /// The card's and its recording's values, one per flag of [`CARD_FLAGS`] in
-/// its order, and [`OP_ALL_FLAG`]'s if given. `Err` names the flag at fault:
-/// the first value that is not UTF-8, then the first refused, in
-/// [`CARD_FLAGS`]' order with `--op-all` after `--roles`; a stream the rate,
-/// the format and the roles do not make last.
+/// its order, and [`OP_ALL_FLAG`]'s and [`PLAYBACK_MIXER_FLAG`]'s if given.
+/// `Err` names the flag at fault: the first value that is not UTF-8, then the
+/// first refused, in [`CARD_FLAGS`]' order with `--op-all` and
+/// `--playback-mixer` after `--roles`; a stream the rate, the format and the
+/// roles do not make last.
 pub fn parse_card(
     values: [OsString; CARD_FLAGS.len()],
     op_all: Option<OsString>,
+    playback_mixer: Option<OsString>,
 ) -> Result<CardArgs, String> {
     let [
         card,
@@ -181,6 +199,13 @@ pub fn parse_card(
         }
         None => None,
     };
+    let playback_mixer = match playback_mixer {
+        Some(value) => {
+            let [value] = texts([PLAYBACK_MIXER_FLAG], [value])?;
+            Some(parse_playback_mixer(&value)?)
+        }
+        None => None,
+    };
     let budget_bytes: u64 = parse_decimal(&budget_bytes, "--record-budget-bytes", BYTES)?;
     let file_bytes: u64 = parse_decimal(&file_bytes, "--record-file-bytes", BYTES)?;
     let stream_key: u32 = parse_decimal(&stream_key, "--stream-key", IDENTITY)?;
@@ -201,6 +226,7 @@ pub fn parse_card(
         format,
         roles,
         op_all,
+        playback_mixer,
         record,
     };
     StreamSpec::new(args.rate_hz, args.format, &args.roles).map_err(|e| match e {
@@ -257,6 +283,28 @@ fn parse_op_all(value: &str) -> Result<OpAll, String> {
     Ok(op_all)
 }
 
+/// Comma-separated decimal integers, at least one. Whether each is in its
+/// element's range is the card's to say, when the mixer is read.
+fn parse_playback_mixer(value: &str) -> Result<Vec<i64>, String> {
+    value
+        .split(',')
+        .enumerate()
+        .map(|(i, figure)| {
+            let digits = figure.strip_prefix('-').unwrap_or(figure);
+            let parsed = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                figure.parse::<i64>().ok()
+            } else {
+                None
+            };
+            parsed.ok_or_else(|| {
+                format!(
+                    "{PLAYBACK_MIXER_FLAG} {value:?}: figure {i}, {figure:?}, is not a decimal integer"
+                )
+            })
+        })
+        .collect()
+}
+
 /// Comma-separated channel roles, each a role.
 fn parse_roles(value: &str) -> Result<Vec<ChannelRole>, String> {
     value
@@ -282,9 +330,14 @@ mod tests {
     fn parse(args: &[OsString]) -> Result<CardArgs, String> {
         let mut flags = CARD_FLAGS.to_vec();
         flags.push(OP_ALL_FLAG);
+        flags.push(PLAYBACK_MIXER_FLAG);
         let mut slots = flag_words::scan(args, &flags)?;
         let values = flag_words::all_required(slots.take(&CARD_FLAGS), &CARD_FLAGS)?;
-        parse_card(values, slots.one(OP_ALL_FLAG))
+        parse_card(
+            values,
+            slots.one(OP_ALL_FLAG),
+            slots.one(PLAYBACK_MIXER_FLAG),
+        )
     }
 
     const STREAM: &str = "--card Flex --rate 16000 --format s16_le --roles beam0,mic0,reference";
@@ -309,6 +362,7 @@ mod tests {
                 ChannelRole::PlaybackReference,
             ],
             op_all: None,
+            playback_mixer: None,
             record: RecordArgs {
                 dir: "/scratch/rec".to_owned(),
                 limits: Limits::new(8_388_608, 41_943_040).unwrap(),
@@ -459,6 +513,48 @@ mod tests {
     }
 
     #[test]
+    fn playback_mixer_is_optional_and_taken_in_any_place() {
+        assert_eq!(parse(&words(FULL)).unwrap().playback_mixer, None);
+        let last = parse(&words(&format!("{FULL} --playback-mixer 50,60"))).unwrap();
+        assert_eq!(last.playback_mixer, Some(vec![50, 60]));
+        let first = parse(&words(&format!("--playback-mixer 50,60 {FULL}"))).unwrap();
+        assert_eq!(first, last);
+        let one = parse(&words(&format!("{FULL} --playback-mixer -3"))).unwrap();
+        assert_eq!(one.playback_mixer, Some(vec![-3]));
+    }
+
+    #[test]
+    fn playback_mixer_that_is_not_decimal_integers_is_refused() {
+        for (value, i, figure) in [
+            ("50,", 1, ""),
+            (",50", 0, ""),
+            ("50,,60", 1, ""),
+            ("50,loud", 1, "loud"),
+            ("+50", 0, "+50"),
+            ("0x3", 0, "0x3"),
+            ("-", 0, "-"),
+            ("5.0", 0, "5.0"),
+            ("9223372036854775808", 0, "9223372036854775808"),
+        ] {
+            assert_eq!(
+                parse(&words(&format!("{FULL} --playback-mixer {value}"))).unwrap_err(),
+                format!(
+                    "--playback-mixer {value:?}: figure {i}, {figure:?}, is not a decimal integer"
+                ),
+                "{value}"
+            );
+        }
+        // Words split on whitespace cannot carry an empty value; build it.
+        let mut w = words(&format!("{FULL} --playback-mixer 0"));
+        let at = w.len() - 1;
+        w[at] = OsString::new();
+        assert_eq!(
+            parse(&w).unwrap_err(),
+            "--playback-mixer \"\": figure 0, \"\", is not a decimal integer"
+        );
+    }
+
+    #[test]
     fn the_record_flags_are_taken_in_any_place() {
         let last = parse(&words(FULL)).unwrap();
         let first = parse(&words(&format!("{RECORD} {STREAM}"))).unwrap();
@@ -591,7 +687,10 @@ mod tests {
     #[test]
     fn the_usage_states_each_flag_in_order_and_the_queue_s_least() {
         let mut from = 0;
-        for flag in CARD_FLAGS.iter().chain([&OP_ALL_FLAG]) {
+        for flag in CARD_FLAGS
+            .iter()
+            .chain([&OP_ALL_FLAG, &PLAYBACK_MIXER_FLAG])
+        {
             let at = CARD_USAGE_FLAGS[from..]
                 .find(&format!("{flag} <"))
                 .unwrap_or_else(|| panic!("{flag} in order in the usage"));
@@ -603,5 +702,14 @@ mod tests {
             QUEUE_USAGE_NOTES
                 .starts_with(&format!("{QUEUE_FLAG} is at least {MIN_QUEUE_BLOCKS}: "))
         );
+    }
+
+    #[test]
+    fn the_mixer_s_usage_names_the_flag_and_the_element_the_session_sets() {
+        assert!(PLAYBACK_MIXER_USAGE_NOTES.starts_with(&format!("{PLAYBACK_MIXER_FLAG} is ")));
+        assert!(PLAYBACK_MIXER_USAGE_NOTES.contains(&format!(
+            "the card's {} playback elements",
+            crate::session::PLAYBACK_ELEMENT
+        )));
     }
 }

@@ -1,0 +1,38 @@
+"""The volume state of one pod: the operator's bounds, the standing volume and
+the automatic policy, what a reply's volume mark changes of them, the gain of
+one play, and the state an utterance reports.
+
+A sans-I/O library: no I/O, no clock read and no allocation in any operation.
+It names the brain codec's types at its boundary, and the codec allocates, so
+it is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "reply_volume",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/brain_codec",
+    ],
+)
+
+rust_test(
+    name = "reply_volume_test",
+    size = "small",
+    crate = ":reply_volume",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":reply_volume",
+        ":reply_volume_test",
+    ],
+)

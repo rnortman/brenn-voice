@@ -32,7 +32,7 @@ mod contract;
 mod outbound;
 mod reply;
 
-pub use contract::{ContractChannels, ContractTerms, ContractVolume, contract};
+pub use contract::{ContractChannels, ContractLevels, ContractTerms, ContractVolume, contract};
 pub use outbound::{
     Ambient, Interrupted, Interruption, Level, LevelAdmission, LevelSource, RoomSurvey, Utterance,
     VolumeState, Wake, heard_prefix,

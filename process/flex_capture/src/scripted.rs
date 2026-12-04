@@ -121,7 +121,7 @@ pub fn wake_front_over(
 }
 
 /// The front end `front` configures, with the wake scoring and the deciding
-/// `wake`'s flags configure on its models behind it when given, built over
+/// `wake`'s settings configure on its models behind it when given, built over
 /// a scripted stream as this process builds it and started in the epoch
 /// [`EPOCH_ID`].
 fn built_front(
@@ -162,7 +162,7 @@ fn built_front(
     )
 }
 
-/// The front-end flags of [`front`], with `detail`'s lines.
+/// The front-end settings of [`front`], with `detail`'s lines.
 pub fn front_args(detail: front_end_lines::Detail) -> FrontArgs {
     FrontArgs {
         pipeline: PipelineArgs {

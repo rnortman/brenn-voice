@@ -9,6 +9,4 @@
   counted in a summary's `front_end_losses`; the walk ends `corrupt` (or
   `torn`) instead.
 - `front_end_lines::Started::queue_blocks` is optional. `flex_capture` still
-  always sets it, so its line is unchanged. Its usage text now lists
-  `--front-end-queue-blocks` after the ten front-end flags; the flags
-  themselves behave as before.
+  always sets it, from `relay.queue_blocks`, so its line is unchanged.

@@ -10,14 +10,17 @@ budget by deleting the oldest first. Given a WAV file, it plays
 it through the card it captures from, at the times it is told, and reports
 each play as event lines. Given a text and a text-to-speech service, it
 synthesises the text once before the capture opens and plays it the same
-way; the file's plays and the text's share one queue. Given the front-end flags, it runs the echo
+way; the file's plays and the text's share one queue. Its settings are a
+statement, read through //io/settings_file from the file --settings names;
+settings.example.toml beside it is a whole one. Given the front end's
+sections, it runs the echo
 canceller and the beams behind the capture on a thread the capture never
 waits for, its per-frame lines going to a file of their own. Given the wake
-flags too, it scores the beams and one microphone for the wake word on the
+sections too, it scores the beams and one microphone for the wake word on the
 same thread, through //process/wake_scoring_front_end, its lines among the
-front end's. Given the deciding flags as well, it decides the beams' claims
+front end's. Given [deciding] as well, it decides the beams' claims
 into wake requests and rules on each with the arbiter for its one source,
-their lines among the rest. Given the listening flags too, it listens on the
+their lines among the rest. Given [listening] too, it listens on the
 granted beam after each granted address and writes what utterance capture
 says, its lines among the rest.
 
@@ -28,15 +31,15 @@ A process: it wires //io/alsa_pcm, //io/capture_lines, //io/stop_signal,
 //process/wake_scoring_front_end, //sansio/openwakeword and
 //io/front_end_lines together, its session on the card (the order of
 opening the record's directory, the card, its playback device and the
-chip's routing, the capture loop, the recording header) and card flags
-//process/flex_card's, and owns the command line, but for the front
-end's ten flags, which are //process/aec_beams_front_end's, the four wake
-flags, which are //process/wake_scoring_front_end's, and what the log's
+chip's routing, the capture loop, the recording header) and card sections
+//process/flex_card's, and owns the command line and the statement, but for the front
+end's sections, which are //process/aec_beams_front_end's, the wake
+sections, which are //process/wake_scoring_front_end's, and what the log's
 header states. It embeds openWakeWord's three graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
 carries them. It links ONNX Runtime, so it starts only where
 libonnxruntime.so.1 is found through its runfiles and a C++ runtime is
-installed, with or without the wake flags. It carries no run-time library
+installed, with or without the wake sections. It carries no run-time library
 and loads the libasound and the C++ runtime of the machine it runs on.
 Started with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
 
@@ -86,6 +89,7 @@ rust_binary(
         "//io/front_end_lines",
         "//io/http_synthesiser",
         "//io/playback_lines",
+        "//io/settings_file",
         "//io/stop_signal",
         "//process/aec_beams_front_end",
         "//process/flex_card",
@@ -94,6 +98,7 @@ rust_binary(
         "//sansio/flag_words",
         "//sansio/openwakeword",
         "//sansio/reply_playback",
+        "//sansio/settings",
         "//sansio/synthesis",
         "//sansio/wav_frames",
         "//sansio/wire_frames",
@@ -107,6 +112,7 @@ rust_binary(
 alsa_rust_test(
     name = "flex_capture_test",
     size = "small",
+    compile_data = ["settings.example.toml"],
     crate = ":flex_capture",
     rule = onnxruntime_rust_test,
     deps = [
@@ -118,6 +124,7 @@ alsa_rust_test(
         "//tools/oww_test_data",
         "//tools/recorded_series",
         "//tools/scripted_card",
+        "//tools/statement_text",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",

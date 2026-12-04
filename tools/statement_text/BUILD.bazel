@@ -1,0 +1,34 @@
+"""Edits of a settings statement's text, shared by the tests that start from
+one statement and change one thing in it: a key restated or left out, a line
+added under a header, a section cut; and the statement written to a file of
+its own with the `--settings <FILE>` line that names it.
+
+Test-only: a test target takes it in its deps.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "statement_text",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rust_test(
+    name = "statement_text_test",
+    size = "small",
+    crate = ":statement_text",
+    edition = "2024",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":statement_text",
+        ":statement_text_test",
+    ],
+)

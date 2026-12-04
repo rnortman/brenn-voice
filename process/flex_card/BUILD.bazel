@@ -1,7 +1,6 @@
 """flex_card: the glue every process that owns a reSpeaker Flex shares. The
-card's and its recording's command-line flags, their usage text and their
-values read into the card's arguments, and the relay's queue flag; the
-recording's header; the capture loop, which records every block, writes
+card's and its recording's sections of a settings statement, read into the
+card's arguments, and the relay's queue section; the recording's header; the capture loop, which records every block, writes
 the capture's lines, and runs a process's step beside it and its consumer
 behind it on a block relay; and the session, which opens the record's
 directory and the card, sets the card's playback mixer, opens its playback
@@ -19,11 +18,11 @@ load("//third_party/alsa:defs.bzl", "alsa_rust_test")
 rust_library(
     name = "flex_card",
     srcs = [
-        "src/flags.rs",
         "src/lib.rs",
         "src/recording.rs",
         "src/run.rs",
         "src/session.rs",
+        "src/settings.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -41,8 +40,8 @@ rust_library(
         "//io/xvf_device_state",
         "//io/xvf_route",
         "//sansio/audio_input",
-        "//sansio/flag_words",
         "//sansio/frame_log",
+        "//sansio/settings",
         "//sansio/wire_frames",
         "//sansio/xvf_routing",
         "@brenn_acoustics//brenn_stage",
@@ -56,6 +55,7 @@ alsa_rust_test(
     crate = ":flex_card",
     deps = [
         "//tools/recorded_series",
+        "//tools/statement_text",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",
     ],

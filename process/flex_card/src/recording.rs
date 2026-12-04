@@ -13,13 +13,13 @@ use crate::CardArgs;
 /// The capture `args` asks for, written by the program `program`, of `card`
 /// opened as `opened` on the USB device `usb` whose state was read as
 /// `reading`, recorded as `args.record` asks as `record_id` (32 lowercase hex
-/// digits), its frames where `timebase` puts them. The selector is `--card`
+/// digits), its frames where `timebase` puts them. The selector is `card.name`
 /// verbatim; the USB id is `usb`'s, and the location and the device state are
 /// the reading's; the layout is the roles by name; the device control is
 /// performed when a routing is written. `Err` is the detail of a card the
 /// header cannot state.
 ///
-/// **Clocks.** The frames are on the clock `timebase` names, `--clock-id` at
+/// **Clocks.** The frames are on the clock `timebase` names, `recording.clock_id` at
 /// the granted rate, in its epoch; nothing here reads a clock.
 #[allow(clippy::too_many_arguments)]
 pub fn recording(

@@ -177,7 +177,7 @@ fn a_wake_microphone_not_in_the_array_is_refused() {
     let refused = build_at(&front(64_000), &beyond, models(), 16_000)
         .err()
         .unwrap();
-    assert_eq!(refused, "--wake-mic 2 is not below --array-mics 2");
+    assert_eq!(refused, "wake.mic 2 is not below front_end.array_mics 2");
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn a_retention_that_takes_no_block_is_refused_naming_both_terms() {
         assert_eq!(
             refused,
             format!(
-                "--retain-frames {retain} takes no block with the wake flags: it must be at \
+                "front_end.retain_frames {retain} takes no block with [wake]: it must be at \
                  least the stages' lags ({lags} frames) plus WAKE_HEARD_SAMPLES (31840) plus \
                  the frames of the longest block handed"
             )
@@ -233,8 +233,9 @@ fn a_block_over_the_bound_is_refused_before_anything_changes() {
         Err(error @ WakeError::BlockTooLong { .. }) => assert_eq!(
             error.to_string(),
             format!(
-                "a block of {} frames is longer than --retain-frames {retain} lets the wake \
-                 scoring read; a block of that length needs --retain-frames {} or more",
+                "a block of {} frames is longer than front_end.retain_frames {retain} lets the \
+                 wake scoring read; a block of that length needs front_end.retain_frames {} or \
+                 more",
                 longest + 1,
                 retain + 1
             )
@@ -764,7 +765,7 @@ fn a_deciding_that_could_leave_more_claims_pending_than_the_policy_holds_is_refu
     assert_eq!(
         refused,
         format!(
-            "--wake-saying-frames {} with 2 beams and --retain-frames 64000 could leave 66 \
+            "deciding.saying_frames {} with 2 beams and front_end.retain_frames 64000 could leave 66 \
              claims pending, more than the wake policy's 64",
             most + 1
         )
@@ -849,7 +850,7 @@ fn the_pending_bound_with_the_listening_advances_by_the_block_it_leaves() {
     assert_eq!(
         refused,
         format!(
-            "--wake-saying-frames {} with 2 beams and --retain-frames {} could leave 66 claims \
+            "deciding.saying_frames {} with 2 beams and front_end.retain_frames {} could leave 66 claims \
              pending, more than the wake policy's 64",
             decide.saying_frames,
             retain + 1
@@ -862,10 +863,7 @@ fn the_listening_without_the_deciding_or_with_a_command_is_refused() {
     let refused = build_listening(&front(160_000), None, &listening(128_000))
         .err()
         .unwrap();
-    assert_eq!(
-        refused,
-        "the listening flags are given without the deciding flags"
-    );
+    assert_eq!(refused, "[listening] is given without [deciding]");
     let mut command = deciding(None);
     command.meaning = MeaningArg::Command;
     let refused = build_listening(&front(160_000), Some(&command), &listening(128_000))
@@ -873,7 +871,7 @@ fn the_listening_without_the_deciding_or_with_a_command_is_refused() {
         .unwrap();
     assert_eq!(
         refused,
-        "the listening flags with --wake-meaning command: no window could open"
+        "[listening] with word[0].meaning \"command\": no window could open"
     );
 }
 
@@ -884,7 +882,7 @@ fn a_route_or_a_rule_capture_refuses_is_the_listening_s_usage_text() {
     let refused = build_listening(&front(160_000), Some(&long), &listening(128_000))
         .err()
         .unwrap();
-    assert_eq!(refused, "--wake-meaning: a route of 65 bytes, more than 64");
+    assert_eq!(refused, "word[0].route: a route of 65 bytes, more than 64");
     let no_tail = ListenArgs {
         wake_tail_frames: 0,
         ..listening(128_000)
@@ -900,15 +898,15 @@ fn a_listening_gain_whose_factor_is_not_finite_and_above_zero_is_refused() {
     for (gain_db, refused) in [
         (
             f64::NAN,
-            "--listen-gain-db NaN: a factor of NaN is not finite and above zero",
+            "listening.gain_db NaN: a factor of NaN is not finite and above zero",
         ),
         (
             1e4,
-            "--listen-gain-db 10000: a factor of inf is not finite and above zero",
+            "listening.gain_db 10000: a factor of inf is not finite and above zero",
         ),
         (
             f64::NEG_INFINITY,
-            "--listen-gain-db -inf: a factor of 0 is not finite and above zero",
+            "listening.gain_db -inf: a factor of 0 is not finite and above zero",
         ),
     ] {
         let listen = ListenArgs {
@@ -934,9 +932,9 @@ fn a_saying_no_retention_holds_is_the_retention_s_refusal() {
     assert_eq!(
         refused,
         format!(
-            "--retain-frames 160000 takes no block with the listening flags: it must be at \
+            "front_end.retain_frames 160000 takes no block with [listening]: it must be at \
              least the stages' lags ({} frames) plus the listening's reach back ({} \
-             frames: --wake-saying-frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
+             frames: deciding.saying_frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
              wake_back_frames and the speech scorer's context) plus the frames of the longest \
              block handed",
             lags(),
@@ -960,9 +958,9 @@ fn a_retention_that_takes_no_block_with_the_listening_is_refused_naming_its_reac
     assert_eq!(
         refused,
         format!(
-            "--retain-frames {least} takes no block with the listening flags: it must be at \
+            "front_end.retain_frames {least} takes no block with [listening]: it must be at \
              least the stages' lags ({lags} frames) plus the listening's reach back ({reach} \
-             frames: --wake-saying-frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
+             frames: deciding.saying_frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
              wake_back_frames and the speech scorer's context) plus the frames of the longest \
              block handed"
         )
@@ -1267,8 +1265,8 @@ fn a_ring_past_the_frame_to_read_names_the_least_retention_that_holds_it() {
     assert_eq!(
         error.to_string(),
         format!(
-            "the listening had to read frame {READ_FROM}, which --retain-frames 1000 no \
-             longer holds; it needed --retain-frames {least} or more"
+            "the listening had to read frame {READ_FROM}, which front_end.retain_frames 1000 \
+             no longer holds; it needed front_end.retain_frames {least} or more"
         )
     );
 }
@@ -1864,10 +1862,7 @@ fn the_transcribing_without_the_listening_is_refused() {
     )
     .err()
     .unwrap();
-    assert_eq!(
-        refused,
-        "the transcribing flags are given without the listening flags"
-    );
+    assert_eq!(refused, "[transcription] is given without [listening]");
 }
 
 #[test]

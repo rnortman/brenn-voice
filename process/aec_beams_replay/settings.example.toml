@@ -1,0 +1,92 @@
+# A whole statement of aec_beams_replay's settings, given as
+# `aec_beams_replay --settings <FILE> [--run <N>] <dir | log...>`. Every key
+# of a stated section is required unless its comment says it is optional,
+# and none has a default. A section or a key the process does not read is
+# refused, naming it: the card's, the recording's and the relay's sections
+# of a live run are among them. A count is a whole number; a figure may be
+# written as a whole number or a decimal one. A relative path is relative
+# to the process's working directory.
+#
+# [front_end] and [front_end_lines] are required. The wake sections are
+# optional and stated in a chain: [wake] and one [[word]] together;
+# [deciding] only with them; [listening] only with [deciding];
+# [transcription] only with [listening]. With [transcription] the replay
+# makes requests of the service it names, and is as repeatable as that
+# service.
+
+[front_end]
+# The cancelled microphones' stream key and the beams', configuration like
+# the captured stream's; neither may be the recorded stream's key.
+cancelled_stream_key = 8
+beams_stream_key = 9
+# The echo canceller's partitions and its drift.
+canceller_partitions = 1
+canceller_drift = 0.99
+# The line array: its microphones, and their spacing in frames of the
+# recorded capture's clock.
+array_mics = 2
+array_spacing_frames = 4.0
+# One beam per angle, in degrees, each in [0, 180].
+beam_angles_deg = [60, 120]
+# Each ring's capacity, in frames. Below what the pipeline needs, it is
+# refused with the least it takes; the wake sections and the listening ask
+# for more.
+retain_frames = 160000
+# The block, in frames, over which the playback reference's level is said.
+reference_block_frames = 256
+# The mean square, at the samples' scale of [-1, 1), above which a block of
+# the reference is active.
+reference_floor = 0
+
+[front_end_lines]
+# "summary" or "messages": with "summary" no observation is written.
+detail = "summary"
+# The file the front end's per-frame lines are written to.
+out = "front.jsonl"
+
+[wake]
+# The gain every scored sample is given on its way to 16 bits, in dB.
+gain_db = 0
+# The array microphone the single-microphone detector scores, below
+# front_end.array_mics.
+mic = 0
+
+[[word]]
+# A label for the wake head the process embeds, written on every wake line;
+# it selects nothing. One word is scored.
+name = "hey_jarvis"
+# What a person says for the word, as text. A replay reads it and does not
+# use it.
+phrase = "hey jarvis"
+# The detection threshold, inside (0, 1).
+threshold = 0.5
+# "command", or "address" with `route` naming the route the word addresses.
+meaning = "address"
+route = "assistant"
+# "none", or the decibels against full scale of the mean square below which
+# a claim is dropped.
+level_floor_db = "none"
+
+[deciding]
+# Claims of the word whose spans end within this many frames of the first
+# are one saying; above zero.
+saying_frames = 6400
+# The replay's source, a whole number.
+source = 1
+
+[listening]
+# The gain every sample is given on its way to 16 bits for the speech
+# scorer, in dB.
+gain_db = 0
+# A run of speech ending within this many frames of the wake's end is the
+# wake word alone; above zero.
+wake_tail_frames = 8000
+# How long a granted address waits for speech to begin, in frames; above
+# zero.
+command_wait_frames = 128000
+
+[transcription]
+# The speech-to-text service's base URL, http only, with no user
+# information, and the model as the service names it.
+url = "http://127.0.0.1:9"
+model = "small"

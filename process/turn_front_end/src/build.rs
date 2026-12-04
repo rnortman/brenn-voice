@@ -15,7 +15,7 @@ use wake_arbiter::SourceId;
 use wake_policy::Meaning;
 use wake_scoring_front_end::MeaningArg;
 
-use crate::flags::Settings;
+use crate::settings::Settings;
 
 /// What a run adds to its [`Settings`]: the longest block its capture hands,
 /// the pod's name and the turn ledger's tag.
@@ -35,9 +35,9 @@ pub struct Run<'a> {
 /// `clock` and `captured` are the captured stream's, configuration or a
 /// record's statement, never minted here; every frame count of `settings`
 /// and `run` is of that clock. `Err` is a usage error's text: the pipeline's
-/// own refusal, naming the flag where one flag is at fault, and for a
+/// own refusal, naming the key where one key is at fault, and for a
 /// retention under the least the least that would do; or a route the link's
-/// table refuses, naming the route's flag.
+/// table refuses, naming the route's key.
 pub fn build(
     settings: &Settings,
     captured: StreamKey,
@@ -65,7 +65,7 @@ pub fn build(
         word: &settings.wake.word,
         phrase: &turn.wake_phrase,
     }])
-    .map_err(|e| format!("--wake-phrase: {e}"))?;
+    .map_err(|e| format!("word[0].phrase: {e}"))?;
     let config = Config {
         front,
         longest_block: run.longest_block,
@@ -96,7 +96,7 @@ pub fn build(
 }
 
 /// The own-playback figures of `mode`: the tail is a fixed figure, frames
-/// of the captured stream's clock at a nominal 16 kHz, and not a flag.
+/// of the captured stream's clock at a nominal 16 kHz, and not a setting.
 fn own_playback_figures(mode: own_playback::Mode) -> own_playback::Figures {
     own_playback::Figures {
         mode,
@@ -104,66 +104,67 @@ fn own_playback_figures(mode: own_playback::Mode) -> own_playback::Figures {
     }
 }
 
-/// `error` as a usage error's text, naming the flag at fault where there is
-/// one.
+/// `error` as a usage error's text, naming the key at fault where there is
+/// one, by its path in the statement.
 fn refusal(error: &BuildError) -> String {
-    let flag = match error {
-        BuildError::Gate(InvalidRule::NoSpeechMax(_)) => "--gate-no-speech-max",
-        BuildError::Gate(InvalidRule::AvgLogprobMin(_)) => "--gate-avg-logprob-min",
+    let key = match error {
+        BuildError::Gate(InvalidRule::NoSpeechMax(_)) => "gate.no_speech_max",
+        BuildError::Gate(InvalidRule::AvgLogprobMin(_)) => "gate.avg_logprob_min",
         BuildError::Ledger(InvalidConfig::Wait { field }) => match *field {
-            "response_wait" => "--response-wait-ms",
-            "continuation_wait" => "--continuation-wait-s",
-            "audible_wait" => "--audible-wait-ms",
-            "interruption_wait" => "--interruption-wait-s",
+            "response_wait" => "turn.response_wait_ms",
+            "continuation_wait" => "turn.continuation_wait_s",
+            "audible_wait" => "turn.audible_wait_ms",
+            "interruption_wait" => "turn.interruption_wait_s",
             _ => return error.to_string(),
         },
-        BuildError::Ledger(InvalidConfig::QuietFrames) => "--quiet-frames",
-        BuildError::Rate { .. } => "--rate",
-        BuildError::ListenGain { .. } => "--listen-gain-db",
-        BuildError::RouteName { .. } | BuildError::UnknownRoute { .. } => "--wake-meaning",
-        BuildError::ContinuationWait { .. } => "--continuation-wait-s",
-        BuildError::ReferenceBlock { .. } => "--reference-block-frames",
+        BuildError::Ledger(InvalidConfig::QuietFrames) => "turn.quiet_frames",
+        BuildError::Rate { .. } => "card.rate_hz",
+        BuildError::ListenGain { .. } => "listening.gain_db",
+        BuildError::RouteName { .. } | BuildError::UnknownRoute { .. } => "word[0].route",
+        BuildError::ContinuationWait { .. } => "turn.continuation_wait_s",
+        BuildError::ReferenceBlock { .. } => "front_end.reference_block_frames",
         BuildError::Retention {
             retain_frames,
             least,
         } => {
             return format!(
-                "--retain-frames {retain_frames} is below the least that would do, {least}"
+                "front_end.retain_frames {retain_frames} is below the least that would do, {least}"
             );
         }
         _ => return error.to_string(),
     };
-    format!("{flag}: {error}")
+    format!("{key}: {error}")
 }
 
-/// `error` as a usage error's text, naming the route's flags at fault. A
-/// channel field this does not know is named as the route's.
+/// `error` as a usage error's text, naming the route's keys at fault. A
+/// refusal of no one key, or of a channel field this does not know, is
+/// named as the table's.
 fn route_refusal(error: &InvalidRoutes) -> String {
-    let flags = match error {
-        InvalidRoutes::EmptyName => Some("--route-name".to_owned()),
-        InvalidRoutes::Channel { field, .. } => channel_flag(field).map(str::to_owned),
+    let keys = match error {
+        InvalidRoutes::EmptyName => Some("route[0].name".to_owned()),
+        InvalidRoutes::Channel { field, .. } => channel_key(field).map(str::to_owned),
         InvalidRoutes::ChannelTwice {
             first_field,
             second_field,
             ..
-        } => channel_flag(first_field)
-            .zip(channel_flag(second_field))
+        } => channel_key(first_field)
+            .zip(channel_key(second_field))
             .map(|(first, second)| format!("{first} and {second}")),
         _ => None,
     };
-    match flags {
-        Some(flags) => format!("{flags}: {error}"),
-        None => format!("the route: {error}"),
+    match keys {
+        Some(keys) => format!("{keys}: {error}"),
+        None => format!("[[route]]: {error}"),
     }
 }
 
-/// The flag of a route's channel, by the field `brain_link` names it.
-fn channel_flag(field: &str) -> Option<&'static str> {
+/// The key of a route's channel, by the field `brain_link` names it.
+fn channel_key(field: &str) -> Option<&'static str> {
     Some(match field {
-        "utterances" => "--route-utterances",
-        "replies" => "--route-replies",
-        "wake" => "--route-wake",
-        "contract" => "--route-contract",
+        "utterances" => "route[0].utterances",
+        "replies" => "route[0].replies",
+        "wake" => "route[0].wake",
+        "contract" => "route[0].contract",
         _ => return None,
     })
 }
@@ -173,11 +174,9 @@ fn channel_flag(field: &str) -> Option<&'static str> {
 /// the least retention of the pipeline built from them, and `queue_blocks`,
 /// the length in blocks of the queue the pipeline is handed blocks through.
 /// The token file's path is written and never the token. The three URLs are
-/// written as `settings` holds them: [`crate::parse_bus`],
-/// [`crate::parse_speech`] and
-/// [`wake_scoring_front_end::parse_transcribing`] refuse one whose authority
-/// holds user information, and nothing here checks a `settings` built
-/// otherwise.
+/// written as `settings` holds them: [`Settings::read`] refuses one whose
+/// authority holds user information, and nothing here checks a `settings`
+/// built otherwise.
 pub fn pipeline_started<W: Write>(
     lines: &mut Lines<W>,
     settings: &Settings,

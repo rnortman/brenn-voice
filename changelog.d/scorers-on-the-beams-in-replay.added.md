@@ -1,6 +1,6 @@
 - Replays can now score the wake word on every beam and on one captured
-  microphone. Give `aec_beams_replay` the four wake flags (`--wake-word`,
-  `--wake-threshold`, `--wake-gain-db`, `--wake-mic`) and it writes, among
+  microphone. Give `aec_beams_replay` the wake sections (`[wake]` and one
+  `[[word]]`) and it writes, among
   the front end's lines, the scoring configuration, each chunk's score, a
   wake claim for each beam that fires, a crossing when the reference
   microphone passes the threshold (it never claims), clipping under the gain,
@@ -8,7 +8,7 @@
   stream, epoch and span.
 - `//process/wake_scoring_pipeline`: `Scoring`, the glue that runs
   openWakeWord scorers over the beams and one microphone, reusable by a live
-  process. `//process/wake_scoring_front_end` carries the four wake flags and
+  process. `//process/wake_scoring_front_end` carries the wake settings and
   `WakeFrontEnd`, the front end with scoring inside each call.
 - `//sansio/wake_claim`: `WakeClaim`, one scorer's claim that a word was heard
   on one channel: score, the channel's level over the claim's span, its

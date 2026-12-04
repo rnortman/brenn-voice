@@ -2,10 +2,9 @@
   address is granted, `//process/flex_capture` and
   `//process/aec_beams_replay` open a listen window on the granted beam,
   score it for speech, and report the utterance heard (or that nothing was
-  heard) among their other output lines. Three new flags control it:
-  `--listen-gain-db`, `--listen-wake-tail-frames` and
-  `--listen-command-wait-frames`; give all three or none, and only together
-  with the wake-deciding flags.
+  heard) among their other output lines. A `[listening]` section controls
+  it, `gain_db`, `wake_tail_frames` and `command_wait_frames`, taken only
+  together with `[deciding]`.
 - New library `//sansio/utterance_capture`: a stage that opens a listen
   window on a granted address or on a request to listen again, decides where
   speech starts and ends using the same rule as the legacy listener, and

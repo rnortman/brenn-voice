@@ -1,5 +1,5 @@
-- `//process/flex_assistant` refuses to start without `--own-playback`.
-- The turn pipeline now refuses a `--reference-block-frames` above the wake
+- `//process/flex_assistant` refuses to start without `own_playback.mode`.
+- The turn pipeline now refuses a `front_end.reference_block_frames` above the wake
   scorer's lag plus the beams' lag plus one (1 299 frames with four
   microphones), keeps that much more audio less one frame, and reads a
   listening window no further than the playback reference has reached.

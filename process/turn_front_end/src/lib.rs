@@ -1,7 +1,8 @@
 //! The glue every process that runs `turn_pipeline` shares: the turn's own
-//! command-line flags, in seven groups that with the front end's and the wake
-//! scoring's make [`Settings`], and [`build`], the pipeline they configure,
-//! with [`pipeline_started`], the line that states them; [`Record`], the
+//! eight sections of a settings statement, which with the front end's and
+//! the wake scoring's [`Settings::read`] reads into [`Settings`]; [`build`],
+//! the pipeline they configure, with [`pipeline_started`], the line that
+//! states them; [`Record`], the
 //! writer of the turn's record, which writes every message the pipeline says
 //! as its event line under the record's header; and [`replay`], which reads
 //! a recording back with its turn record through a fresh pipeline, handing
@@ -55,24 +56,17 @@
 //! here reads a clock.
 
 mod build;
-mod flags;
 mod live;
 mod record;
 mod replay;
 mod replies;
 mod serve;
+mod settings;
 
 pub use build::{Run, build, pipeline_started};
-pub use flags::{
-    BUS_FLAGS, BUS_OPTIONAL_FLAGS, BUS_USAGE_FLAGS, BusArgs, GATE_FLAGS, GATE_USAGE_FLAGS, Notices,
-    RECORD_FLAGS, RECORD_USAGE_FLAGS, ROUTE_FLAGS, ROUTE_OPTIONAL_FLAGS, ROUTE_USAGE_FLAGS,
-    RecordArgs, RouteArgs, SPEECH_FLAGS, SPEECH_OPTIONAL_FLAGS, SPEECH_USAGE_FLAGS, Settings,
-    SpeechArgs, TURN_FLAGS, TURN_USAGE_FLAGS, TurnArgs, USAGE_NOTES, VOLUME_FLAGS,
-    VOLUME_USAGE_FLAGS, parse_bus, parse_gate, parse_record, parse_route, parse_speech, parse_turn,
-    parse_volume,
-};
 pub use live::Live;
 pub use record::Record;
 pub use replay::replay;
 pub use replies::{Died, Replies};
 pub use serve::{Asks, Served, Services, Spoken, Workers, serve};
+pub use settings::{BusArgs, Notices, RecordArgs, RouteArgs, Settings, SpeechArgs, TurnArgs};

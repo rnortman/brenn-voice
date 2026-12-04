@@ -90,8 +90,8 @@ use frame_log::{
 use serde::{Serialize, Serializer};
 use wire_frames::wide::LossCause;
 
-use crate::flags::FrontArgs;
 use crate::front::{Announcement, FrontEnd, build};
+use crate::settings::FrontArgs;
 
 /// The events of the front end's per-frame lines a replay reproduces: a
 /// replay's lines of these events are compared with a live run's, each
@@ -111,7 +111,7 @@ pub enum ReplayEnd {
     /// or no `timebase`, no hello or `Describe`, or channels that are not
     /// roles. The text says which.
     NotStarted(String),
-    /// The pipeline refused the front end the flags configure over the
+    /// The pipeline refused the front end the settings configure over the
     /// recorded stream; the text is a usage error's, and nothing was
     /// written.
     Unbuildable(String),

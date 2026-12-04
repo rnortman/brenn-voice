@@ -1,6 +1,6 @@
 - Replays now transcribe what was said after the wake word.
-  `aec_beams_replay` takes `--transcribe-url` and `--transcribe-model` with
-  its listening flags. Each settled utterance goes to the speech-to-text
+  `aec_beams_replay` takes a `[transcription]` section, `url` and `model`,
+  with its `[listening]`. Each settled utterance goes to the speech-to-text
   service they name, for example speaches or another OpenAI-compatible
   server. The replay then reports the transcript and the transcript gate's
   verdict. The gate decides whether the utterance becomes a turn. Only plain

@@ -1,5 +1,6 @@
 //! The glue every process that runs `aec_beams_pipeline` shares: the front
-//! end's command-line flags, the pipeline built from them over a captured
+//! end's sections of a settings statement, the pipeline built from them over
+//! a captured
 //! stream, and the consumer that hands the pipeline blocks, gaps and losses
 //! and turns what it says into interval figures and the front end's lines.
 //!
@@ -9,7 +10,7 @@
 //!
 //! Its [`replay`] module reads a recording back through the front end: the
 //! mapping from a recording's steps to the consumer's inputs, and
-//! [`replay::replay`], which is a replaying process after its command line.
+//! [`replay::replay`], which is a replaying process after its settings are read.
 //! [`replay::replay_with`] drives any [`replay::Replayed`] consumer made over
 //! the recorded stream the same way.
 //!
@@ -24,16 +25,15 @@
 //! [`FrontArgs`] are configuration, stable across starts; its frame counts
 //! are of the captured stream's clock at its nominal rate.
 
-mod flags;
 mod front;
 pub mod replay;
 #[cfg(test)]
 mod replay_tests;
+mod settings;
 
-pub use flags::{
-    FLAGS, FrontArgs, LINES_FLAGS, LINES_USAGE_FLAGS, LinesArgs, PIPELINE_FLAGS,
-    PIPELINE_USAGE_FLAGS, PipelineArgs, USAGE_FLAGS, USAGE_NOTES, holds_user_information, parse,
-    parse_lines, parse_pipeline, pipeline_config,
+pub use self::settings::{
+    FrontArgs, LinesArgs, PipelineArgs, holds_user_information, pipeline_config, read, read_lines,
+    read_pipeline,
 };
 pub use front::{
     Announcement, Built, FIGURES_INTERVAL_SECONDS, Follow, FrontEnd, build,

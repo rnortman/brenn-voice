@@ -43,15 +43,17 @@ use scripted_card::{
     stop_flag,
 };
 use serde_json::Value;
+use settings::quoted;
+use statement_text::{restated, written};
 
 use super::*;
-use crate::cli::tests::{whole, with};
+use crate::cli::tests::whole;
 
 /// The capture's rate, and one period at it, in frames.
 const RATE: u32 = 16_000;
 const PERIOD: u32 = 320;
 
-/// The scripted stream's channels, as `--roles` names them.
+/// The scripted stream's channels, as `card.roles` names them.
 static ROLES: [ChannelRole; 3] = [
     ChannelRole::PlaybackReference,
     ChannelRole::Microphone { index: 0 },
@@ -80,7 +82,7 @@ const TRANSCRIPT: &str = r#"{"text":"what time is it"}"#;
 const REPLY: &str = "It is noon.";
 const REPLY_FRAMES: usize = 1_600;
 const REPLY_SAMPLE: i16 = 10_000;
-/// `--volume-db`, the standing volume a reply with no `<volume/>` marker
+/// `volume.db`, the standing volume a reply with no `<volume/>` marker
 /// plays at, and what [`REPLY_SAMPLE`] comes to under it, with the rounding
 /// the gain may do. The line's bounds hold it and its automatic adjustment
 /// is off.
@@ -107,7 +109,7 @@ enum Ending {
 /// The turn record's limits in a run, and where the test reads it back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Record {
-    /// The command line's limits, which the run stays under; read back from
+    /// The statement's limits, which the run stays under; read back from
     /// the directory.
     Kept,
     /// One byte a file and a budget of two: each line is a file of its own,
@@ -220,47 +222,52 @@ struct Ran {
     run: u32,
 }
 
-/// The whole command line of a run recording into `dir`, attaching to
+/// The whole statement of a run recording into `dir`, attaching to
 /// `bus_url` with the token at `token`, with the services at
 /// `transcribe_url` and `speech_url`: the card is the scripted stream's,
 /// the front end two microphones four frames apart with beams at 60 and
 /// 120 degrees, the wake word scored on microphone 0, the listening at no
 /// gain, the record under `decisions`, and the retention `retain`.
-fn line(
+fn statement(
     dir: &Path,
     bus_url: &str,
     token: &Path,
     transcribe_url: &str,
     speech_url: &str,
     retain: &str,
-) -> Vec<OsString> {
-    let mut line = whole(dir.to_str().unwrap(), bus_url, token.to_str().unwrap());
-    for (flag, value) in [
-        ("--roles", "reference,mic0,mic1"),
-        ("--array-mics", "2"),
-        ("--array-spacing-frames", "4"),
-        ("--beam-angles-deg", "60,120"),
-        ("--retain-frames", retain),
-        ("--wake-saying-frames", "6400"),
-        ("--listen-gain-db", "0"),
-        ("--listen-wake-tail-frames", "8000"),
-        ("--listen-command-wait-frames", "128000"),
-        ("--transcribe-url", transcribe_url),
-        ("--speech-url", speech_url),
-        ("--volume-db", VOLUME_DB),
-        ("--volume-auto", "off"),
-        ("--bus-first-attach-ms", "5000"),
-        ("--turn-record-detail", "decisions"),
+) -> String {
+    let mut text = whole(dir.to_str().unwrap(), bus_url, token.to_str().unwrap());
+    for (header, key, value) in [
+        ("[card]", "roles", r#"["reference", "mic0", "mic1"]"#),
+        ("[front_end]", "array_mics", "2"),
+        ("[front_end]", "array_spacing_frames", "4"),
+        ("[front_end]", "beam_angles_deg", "[60, 120]"),
+        ("[front_end]", "retain_frames", retain),
+        ("[deciding]", "saying_frames", "6400"),
+        ("[listening]", "gain_db", "0"),
+        ("[listening]", "wake_tail_frames", "8000"),
+        ("[listening]", "command_wait_frames", "128000"),
+        ("[transcription]", "url", &quoted(transcribe_url)),
+        ("[speech]", "url", &quoted(speech_url)),
+        ("[volume]", "db", VOLUME_DB),
+        ("[volume]", "auto", "false"),
+        ("[bus]", "first_attach_ms", "5000"),
+        ("[turn_record]", "detail", "\"decisions\""),
     ] {
-        line = with(&line, flag, value);
+        text = restated(&text, header, key, value);
     }
-    line
+    text
 }
 
-/// The least retention the pipeline `line` configures takes, as the
+/// What the process reads out of `text`.
+fn parsed_args(text: &str) -> Args {
+    cli::parse(&written(text).line).unwrap()
+}
+
+/// The least retention the pipeline `text` configures takes, as the
 /// pipeline names it.
-fn least_retain(line: &[OsString]) -> String {
-    let args = cli::parse(line).unwrap();
+fn least_retain(text: &str) -> String {
+    let args = parsed_args(text);
     let card = &args.card;
     let pipeline = turn_front_end::build(
         &args.settings,
@@ -346,8 +353,8 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
         "audio/wav",
         wav(REPLY_SAMPLE, REPLY_FRAMES),
     ));
-    let line_at = |retain: &str| {
-        let line = line(
+    let statement_at = |retain: &str| {
+        let text = statement(
             dir.path(),
             bus.url(),
             &token,
@@ -356,15 +363,16 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
             retain,
         );
         match limits {
-            Record::Kept => line,
-            Record::Rolled => with(
-                &with(&line, "--turn-record-file-bytes", "1"),
-                "--turn-record-budget-bytes",
+            Record::Kept => text,
+            Record::Rolled => restated(
+                &restated(&text, "[turn_record]", "file_bytes", "1"),
+                "[turn_record]",
+                "budget_bytes",
                 "2",
             ),
         }
     };
-    let args = cli::parse(&line_at(&least_retain(&line_at("1200000")))).unwrap();
+    let args = parsed_args(&statement_at(&least_retain(&statement_at("1200000"))));
 
     let clients = Clients::new(&args).unwrap();
     let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
@@ -738,15 +746,15 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
     let dir = tempfile::tempdir().unwrap();
     let (_token_dir, token) = token_file();
     let bus = BusServer::start(Script::default());
-    let line = whole(
+    let text = whole(
         dir.path().to_str().unwrap(),
         bus.url(),
         token.to_str().unwrap(),
     );
-    let line = with(&line, "--bus-first-attach-ms", "5000");
-    let line = with(&line, "--turn-record-file-bytes", "1");
-    let line = with(&line, "--turn-record-budget-bytes", "2");
-    let args = cli::parse(&line).unwrap();
+    let text = restated(&text, "[bus]", "first_attach_ms", "5000");
+    let text = restated(&text, "[turn_record]", "file_bytes", "1");
+    let text = restated(&text, "[turn_record]", "budget_bytes", "2");
+    let args = parsed_args(&text);
     let attachment = attach(&args.settings, &AtomicBool::new(false)).unwrap();
     let (deleting, pruned) = mpsc::channel();
 

@@ -5,24 +5,35 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aec_beams_front_end::FLAGS;
 use aec_beams_front_end::replay::REPRODUCIBLE_EVENTS;
 use frame_log::capture_stream::SeriesName;
 use frame_log::{FrameLogReader, HostMicros, write_header, write_record};
 use recorded_series::{BLOCK, Capture, ID, ROLES, STREAM_KEY, name, of, parsed, without_ts};
 use serde_json::Value;
-use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
+use settings::quoted;
+use statement_text::{Written, restated, without};
 use wire_frames::wide::LossCause;
 
 use super::*;
 
-/// The front end's values, in [`FLAGS`]' order, but the lines file's.
-pub(crate) const FRONT: [&str; FLAGS.len() - 1] = [
-    "8", "9", "1", "0.99", "2", "1.0", "90", "1000", "256", "0", "messages",
-];
+/// The front end's sections and nothing else; [`command`] states where the
+/// lines go.
+pub(crate) const FRONT: &str = "[front_end]
+cancelled_stream_key = 8
+beams_stream_key = 9
+canceller_partitions = 1
+canceller_drift = 0.99
+array_mics = 2
+array_spacing_frames = 1.0
+beam_angles_deg = [90]
+retain_frames = 1000
+reference_block_frames = 256
+reference_floor = 0
 
-/// Where [`FRONT`] holds `--front-end-lines`' value.
-const LINES_AT: usize = FLAGS.len() - 2;
+[front_end_lines]
+detail = \"messages\"
+out = \"\"
+";
 
 pub(crate) type Files = Vec<(String, Vec<u8>)>;
 
@@ -51,33 +62,21 @@ impl Ran {
     }
 }
 
-/// The front end's flags with `front`'s values and the lines going to
-/// `lines_out`, the wake flags with `wake`'s values when given, then `rest`.
+/// `--settings` naming `statement` with the lines going to `lines_out`, then
+/// `rest`.
 pub(crate) fn command(
-    front: &[&str; FLAGS.len() - 1],
-    wake: Option<&[&str; WAKE_FLAGS.len()]>,
+    statement: &str,
     lines_out: &Path,
     rest: &[&dyn AsRef<std::ffi::OsStr>],
-) -> Vec<OsString> {
-    let values = front
-        .iter()
-        .map(OsString::from)
-        .chain([lines_out.as_os_str().to_owned()]);
-    let mut args: Vec<OsString> = FLAGS
-        .iter()
-        .zip(values)
-        .flat_map(|(f, v)| [OsString::from(f), v])
-        .collect();
-    if let Some(wake) = wake {
-        args.extend(
-            WAKE_FLAGS
-                .iter()
-                .zip(wake)
-                .flat_map(|(f, v)| [OsString::from(f), OsString::from(v)]),
-        );
-    }
-    args.extend(rest.iter().map(|a| a.as_ref().to_owned()));
-    args
+) -> Written {
+    let out = lines_out.to_str().expect("a UTF-8 scratch path");
+    statement_text::written(&restated(
+        statement,
+        "[front_end_lines]",
+        "out",
+        &quoted(out),
+    ))
+    .with(rest.iter().map(|a| a.as_ref().to_owned()))
 }
 
 pub(crate) fn run_args(args: &[OsString], lines_out: &Path) -> Ran {
@@ -98,21 +97,17 @@ fn replay_of(rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
 }
 
 fn replay_at(detail: &str, rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
-    let mut front = FRONT;
-    front[LINES_AT] = detail;
-    replay_given(&front, None, rest)
+    replay_given(
+        &restated(FRONT, "[front_end_lines]", "detail", &quoted(detail)),
+        rest,
+    )
 }
 
-/// Replay `rest` with [`command`]'s `front` and `wake`, the lines in a fresh
-/// file.
-pub(crate) fn replay_given(
-    front: &[&str; FLAGS.len() - 1],
-    wake: Option<&[&str; WAKE_FLAGS.len()]>,
-    rest: &[&dyn AsRef<std::ffi::OsStr>],
-) -> Ran {
+/// Replay `rest` with `statement`, the lines in a fresh file.
+pub(crate) fn replay_given(statement: &str, rest: &[&dyn AsRef<std::ffi::OsStr>]) -> Ran {
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    run_args(&command(front, wake, &lines_out, rest), &lines_out)
+    run_args(&command(statement, &lines_out, rest).line, &lines_out)
 }
 
 /// The lines a replay can reproduce, without `ts_ms`.
@@ -504,10 +499,17 @@ fn a_front_end_the_pipeline_refuses_is_a_usage_error_and_writes_nothing() {
     let dir = written(&c.end());
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    let mut args = command(&FRONT, None, &lines_out, &[&dir.path()]);
     // The cancelled stream under the recorded stream's key.
-    args[1] = OsString::from(STREAM_KEY.to_string());
-    let r = run_args(&args, &lines_out);
+    let statement = restated(
+        FRONT,
+        "[front_end]",
+        "cancelled_stream_key",
+        &STREAM_KEY.to_string(),
+    );
+    let r = run_args(
+        &command(&statement, &lines_out, &[&dir.path()]).line,
+        &lines_out,
+    );
     assert_eq!(r.code, 2);
     assert!(r.out.is_empty());
     assert_eq!(r.front(), &[] as &[Value]);
@@ -572,7 +574,7 @@ fn a_corrupt_record_and_a_failed_write_are_both_stated() {
     let lines_out = scratch.path().join("front.jsonl");
     let mut err = Vec::new();
     let code = main_with(
-        &command(&FRONT, None, &lines_out, &[&dir.path()]),
+        &command(FRONT, &lines_out, &[&dir.path()]).line,
         Fails,
         &mut err,
     );
@@ -606,7 +608,7 @@ fn a_stdout_that_fails_only_at_replay_ended_exits_1() {
     let lines_out = scratch.path().join("front.jsonl");
     let mut err = Vec::new();
     let code = main_with(
-        &command(&FRONT, None, &lines_out, &[&dir.path()]),
+        &command(FRONT, &lines_out, &[&dir.path()]).line,
         FailsAtTheEnd,
         &mut err,
     );
@@ -669,22 +671,60 @@ fn the_front_end_started_line_is_the_live_one_without_a_queue() {
 }
 
 #[test]
-fn a_command_line_it_does_not_understand_exits_2_with_usage() {
+fn a_statement_it_does_not_understand_exits_2_with_usage() {
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    let mut args = command(&FRONT, None, &lines_out, &[&"/rec"]);
-    args.drain(4..6);
-    let r = run_args(&args, &lines_out);
+    let statement = without(FRONT, "[front_end]", "canceller_partitions");
+    let r = run_args(
+        &command(&statement, &lines_out, &[&"/rec"]).line,
+        &lines_out,
+    );
     assert_eq!(r.code, 2);
     assert!(r.out.is_empty());
     assert!(r.front.is_none());
     assert_eq!(
         r.err,
         format!(
-            "aec_beams_replay: --canceller-partitions is required\n{}\n",
+            "aec_beams_replay: front_end.canceller_partitions is required\n{}\n",
             cli::usage()
         )
     );
+}
+
+#[test]
+fn a_settings_file_that_is_absent_exits_2_with_its_path() {
+    let r = run_args(
+        &[
+            OsString::from("--settings"),
+            OsString::from("/nonexistent/settings.toml"),
+            OsString::from("/rec"),
+        ],
+        Path::new("/nonexistent/front.jsonl"),
+    );
+    assert_eq!(r.code, 2);
+    assert!(r.out.is_empty());
+    assert!(
+        r.err
+            .starts_with("aec_beams_replay: /nonexistent/settings.toml: "),
+        "{}",
+        r.err
+    );
+    assert!(r.err.ends_with(&format!("{}\n", cli::usage())), "{}", r.err);
+}
+
+#[test]
+fn the_example_statement_is_read_and_replays() {
+    let dir = written(&series_a());
+    let scratch = tempfile::tempdir().unwrap();
+    let lines_out = scratch.path().join("front.jsonl");
+    let statement = cli::tests::EXAMPLE;
+    let r = run_args(
+        &command(statement, &lines_out, &[&dir.path()]).line,
+        &lines_out,
+    );
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.ended()["end"], "recording_end");
+    assert_eq!(r.out_of("transcribing_started").len(), 1);
 }
 
 #[test]
@@ -697,10 +737,7 @@ fn a_file_that_will_not_open_and_a_lines_file_that_will_not_open_exit_1() {
 
     let dir = written(&series_a());
     let lines_out = dir.path().join("absent").join("front.jsonl");
-    let r = run_args(
-        &command(&FRONT, None, &lines_out, &[&dir.path()]),
-        &lines_out,
-    );
+    let r = run_args(&command(FRONT, &lines_out, &[&dir.path()]).line, &lines_out);
     assert_eq!(r.code, 1);
     assert!(r.out.is_empty());
     assert!(

@@ -132,6 +132,21 @@ crate.spec(
     version = "3",
 )
 
+# The settings statement of //sansio/settings: a document parsed into a table
+# and nothing more. The crate's Table and Value are behind its serde feature;
+# no writer.
+crate.spec(
+    default_features = False,
+    features = [
+        "parse",
+        "serde",
+        "std",
+    ],
+    package = "toml",
+    repositories = ["brenn_voice_crates"],
+    version = "1",
+)
+
 # The websocket acceptor of //tools/loopback_bus. Default features only: the
 # handshake, and no TLS crate.
 crate.spec(

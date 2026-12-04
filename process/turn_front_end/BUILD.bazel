@@ -1,6 +1,7 @@
 """turn_front_end: the glue every process that runs //process/turn_pipeline
-shares. The turn's own flags and the pipeline built from them with the
-front end's and the wake scoring's, and the line that states them. The
+shares. The turn's own sections of a settings statement, read with the
+front end's and the wake scoring's, the pipeline built from them, and the
+line that states them. The
 writer of the turn's record: every message the pipeline says as
 its event line, through the line functions of //process/aec_beams_front_end,
 //process/wake_scoring_front_end, //io/wake_lines, //io/brain_lines and
@@ -31,13 +32,13 @@ rust_library(
     name = "turn_front_end",
     srcs = [
         "src/build.rs",
-        "src/flags.rs",
         "src/lib.rs",
         "src/live.rs",
         "src/record.rs",
         "src/replay.rs",
         "src/replies.rs",
         "src/serve.rs",
+        "src/settings.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -62,11 +63,11 @@ rust_library(
         "//sansio/barge",
         "//sansio/brain_codec",
         "//sansio/brain_link",
-        "//sansio/flag_words",
         "//sansio/frame_log",
         "//sansio/own_playback",
         "//sansio/reply_playback",
         "//sansio/reply_volume",
+        "//sansio/settings",
         "//sansio/synthesis",
         "//sansio/transcript",
         "//sansio/transcript_gate",
@@ -83,6 +84,7 @@ alsa_rust_test(
     size = "small",
     crate = ":turn_front_end",
     rule = onnxruntime_rust_test,
+    deps = ["//tools/statement_text"],
 )
 
 alsa_rust_test(
@@ -98,11 +100,9 @@ alsa_rust_test(
         "//process/aec_beams_front_end",
         "//process/turn_pipeline",
         "//process/wake_scoring_front_end",
-        "//sansio/brain_link",
-        "//sansio/reply_playback",
+        "//sansio/settings",
         "//sansio/transcript",
         "//sansio/transcript_gate",
-        "//sansio/turn_ledger",
         "//tools/turn_script",
         "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde_json",

@@ -1,6 +1,6 @@
 - The assistant now decides what to do with sound it hears while its own
-  reply is playing, set by a new required flag,
-  `--own-playback <wake|mute>`, on `//process/flex_assistant`. Under `wake`,
+  reply is playing, set by a new required setting of
+  `//process/flex_assistant`, `own_playback.mode`, `"wake"` or `"mute"`. Under `wake`,
   saying the wake word over a reply cuts the reply. Under `mute`, the device
   ignores wake words and speech while it is playing and for 0.4 s after, so
   nothing said over a reply interrupts it; a command that a reply starts

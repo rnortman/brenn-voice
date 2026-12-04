@@ -10,16 +10,13 @@
 //! The refusals are four, in the words every process using this states them:
 //! a word that is not a known flag "is not a flag this understands", a flag
 //! twice "is given more than once", a flag with no value after it "needs a
-//! value", and, from [`required`] and [`all_required`] over a slot, a flag
-//! the caller needs and was not given "is required". [`all_or_none`] refuses
-//! a group given in part: "is required with" the first flag given. What the
-//! values mean is the caller's.
+//! value", and, from [`required`] over a slot, a flag the caller needs and
+//! was not given "is required". [`all_or_none`] refuses a group given in
+//! part: "is required with" the first flag given. What the values mean is
+//! the caller's.
 //!
-//! A value is read as text, a decimal or a finite number by [`texts`],
-//! [`parse_decimal`] and [`parse_finite`], each refusing in the words every
-//! process using them states: "is not UTF-8", "is not a decimal" with
-//! [`COUNT`] or [`IDENTITY`] or what else the caller names, "is not a finite
-//! number".
+//! A value is read as a decimal by [`parse_decimal`], refusing as "is not a
+//! decimal" with [`IDENTITY`] or what else the caller names.
 //!
 //! **Clocks.** None: words and flags are on no clock.
 
@@ -100,18 +97,6 @@ pub fn required(slot: Option<OsString>, flag: &str) -> Result<OsString, String> 
     slot.ok_or_else(|| format!("{flag} is required"))
 }
 
-/// Every value of `slots`, one per flag of `flags` in its order. `Err` names
-/// the first flag not given.
-pub fn all_required<const N: usize>(
-    slots: [Option<OsString>; N],
-    flags: &[&str; N],
-) -> Result<[OsString; N], String> {
-    if let Some(missing) = slots.iter().position(Option::is_none) {
-        return Err(format!("{} is required", flags[missing]));
-    }
-    Ok(slots.map(|v| v.expect("every flag is given")))
-}
-
 /// `slots`, one per flag of `flags` in its order: `None` when none is given,
 /// else every one. `Err` names the first flag missing and the first given.
 pub fn all_or_none<const N: usize>(
@@ -130,26 +115,6 @@ pub fn all_or_none<const N: usize>(
     Ok(Some(slots.map(|v| v.expect("every flag is given"))))
 }
 
-/// `values` as text, in `flags`' order. `Err` names the first value that is
-/// not UTF-8 by its flag.
-pub fn texts<const N: usize>(
-    flags: [&str; N],
-    values: [OsString; N],
-) -> Result<[String; N], String> {
-    let mut texts = Vec::with_capacity(N);
-    for (value, flag) in values.into_iter().zip(flags) {
-        texts.push(
-            value
-                .into_string()
-                .map_err(|v| format!("{flag} {v:?} is not UTF-8"))?,
-        );
-    }
-    Ok(texts.try_into().expect("one text per flag"))
-}
-
-/// What a count's refusal by [`parse_decimal`] says it is not a decimal of.
-pub const COUNT: &str = "count";
-
 /// What an identity's refusal by [`parse_decimal`] says it is not a decimal
 /// of.
 pub const IDENTITY: &str = "u32";
@@ -162,16 +127,6 @@ pub fn parse_decimal<T: FromStr>(value: &str, flag: &str, what: &str) -> Result<
         return Err(refused());
     }
     value.parse().map_err(|_| refused())
-}
-
-/// A finite number in Rust's decimal notation; refused as not a finite
-/// number, naming `flag`.
-pub fn parse_finite(value: &str, flag: &str) -> Result<f32, String> {
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("{flag} {value:?} is not a finite number"))
 }
 
 #[cfg(test)]
@@ -260,19 +215,6 @@ mod tests {
             Ok(OsString::from("Flex"))
         );
         assert_eq!(required(None, "--card").unwrap_err(), "--card is required");
-        let [card, rate, roles] = values("--card Flex --roles mic0").unwrap();
-        assert_eq!(
-            all_required([card.clone(), rate, roles.clone()], &FLAGS).unwrap_err(),
-            "--rate is required"
-        );
-        assert_eq!(
-            all_required([card, given("16000"), roles], &FLAGS),
-            Ok(["Flex", "16000", "mic0"].map(OsString::from))
-        );
-        assert_eq!(
-            all_required([None, None, None], &FLAGS).unwrap_err(),
-            "--card is required"
-        );
     }
 
     #[test]
@@ -293,14 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn a_value_is_text_by_its_flag() {
-        assert_eq!(
-            texts(["--card", "--rate"], ["Flex", "16000"].map(OsString::from)),
-            Ok(["Flex".to_owned(), "16000".to_owned()])
-        );
-    }
-
-    #[test]
     fn a_decimal_is_digits_only_and_fits() {
         assert_eq!(
             parse_decimal::<u32>("4294967295", "--n", IDENTITY),
@@ -313,21 +247,9 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_decimal::<u64>("x", "--n", COUNT).unwrap_err(),
+            parse_decimal::<u64>("x", "--n", "count").unwrap_err(),
             "--n \"x\" is not a decimal count"
         );
-    }
-
-    #[test]
-    fn a_finite_number_is_one_rust_reads_and_not_infinite_or_nan() {
-        assert_eq!(parse_finite("-0.5", "--x"), Ok(-0.5));
-        assert_eq!(parse_finite("1e3", "--x"), Ok(1000.0));
-        for bad in ["", "inf", "NaN", "1e39", "one"] {
-            assert_eq!(
-                parse_finite(bad, "--x").unwrap_err(),
-                format!("--x {bad:?} is not a finite number")
-            );
-        }
     }
 
     #[test]

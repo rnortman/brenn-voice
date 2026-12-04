@@ -12,18 +12,19 @@ pipeline what became of it.
 
 A process: it wires //process/flex_card, //process/turn_front_end,
 //io/bus_attachment, //io/http_transcriber, //io/http_synthesiser and
-//io/line_series together and owns the command line, every group of which
-is a library's: the card's and the queue's //process/flex_card's, the front
-end's //process/aec_beams_front_end's, the wake's, the deciding's, the
-listening's and the transcribing's //process/wake_scoring_front_end's, and
-the turn's six //process/turn_front_end's. It embeds openWakeWord's three
+//io/line_series together and owns its configuration: --settings names a
+statement read through //io/settings_file, every section of which is a
+library's: the card's, the recording's and the relay's
+//process/flex_card's, the front end's //process/aec_beams_front_end's, the
+wake scoring's //process/wake_scoring_front_end's, and the turn's eight
+//process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's three
 graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
 README.md): the built binary carries them. It links ONNX Runtime, so it
 starts only where libonnxruntime.so.1 is found through its runfiles and a
 C++ runtime is installed. It carries no run-time library and loads the
 libasound and the C++ runtime of the machine it runs on, and the machine's
-trust store unless --bus-ca-file is given. Started with
-`bazel run //process/flex_assistant -- <args>` or from bazel-bin.
+trust store unless bus.ca_file is stated. Started with
+`bazel run //process/flex_assistant -- --settings <FILE>` or from bazel-bin.
 
 Of the machine it needs what flex_capture needs: a reSpeaker Flex on its
 six-channel USB image (2886:0022), and an account that can open that
@@ -65,6 +66,7 @@ rust_binary(
         "//io/http_transcriber",
         "//io/line_series",
         "//io/playback_lines",
+        "//io/settings_file",
         "//io/stop_signal",
         "//io/turn_lines",
         "//process/aec_beams_front_end",
@@ -78,6 +80,7 @@ rust_binary(
         "//sansio/frame_log",
         "//sansio/openai_transcription",
         "//sansio/openwakeword",
+        "//sansio/settings",
         "//sansio/silero_vad",
         "//sansio/synthesis",
         "//sansio/transcript",
@@ -93,6 +96,7 @@ rust_binary(
 alsa_rust_test(
     name = "flex_assistant_test",
     size = "small",
+    compile_data = ["settings.example.toml"],
     crate = ":flex_assistant",
     rule = onnxruntime_rust_test,
     deps = [
@@ -104,6 +108,7 @@ alsa_rust_test(
         "//tools/oww_test_data",
         "//tools/recorded_series",
         "//tools/scripted_card",
+        "//tools/statement_text",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",

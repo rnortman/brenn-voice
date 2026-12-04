@@ -1,10 +1,9 @@
 - `flex_capture` now always records, and records into a directory as a series
-  of files held under a byte budget instead of into one file. `--out` is
-  gone; `--record-dir <DIR>`, `--record-budget-bytes <N>`,
-  `--record-file-bytes <N>`, `--pod-id <ID>` and `--build-commit <COMMIT>` are
-  all required. The two sizes are plain decimal byte counts, no suffixes; a
-  file size under 524,360 bytes, or a budget under two file sizes, is refused
-  on the command line (exit 2). The directory must already exist, be
+  of files held under a byte budget instead of into one file. Its
+  `[recording]` settings, `dir`, `budget_bytes`, `file_bytes`, `pod_id` and
+  `build_commit`, are all required. The two sizes are whole numbers of bytes;
+  a file size under 524,360 bytes, or a budget under two file sizes, is
+  refused at start (exit 2). The directory must already exist, be
   writable, and not be in use by another recorder; otherwise the capture
   fails before the card is opened (`capture_failed` `destination`, exit 1).
 - A recording is a series of whole frame logs named

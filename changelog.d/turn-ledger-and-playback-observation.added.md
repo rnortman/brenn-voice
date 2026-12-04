@@ -1,7 +1,7 @@
 - The front end now reports when the playback reference (the captured copy
   of what the speaker plays) holds audio: for each block of the reference,
   its mean square and whether that is above a floor, addressed to the
-  capture's stream, epoch and span. With `--front-end-lines messages` each
+  capture's stream, epoch and span. With `front_end_lines.detail = "messages"` each
   block is a `front_end_reference` line, and `front_end_started` states the
   block, the floor and the stage's lag under `reference`. A live run and its
   replay write the same reference lines.

@@ -1,6 +1,6 @@
 - The first process, `//process/flex_capture`: captures every channel of one
-  ALSA card (a reSpeaker Flex on the bench), named on its command line with
-  the rate, sample format and each channel's role, and reports on stdout, one
+  ALSA card (a reSpeaker Flex on the bench), named in its `[card]` settings
+  with the rate, sample format and each channel's role, and reports on stdout, one
   JSON line per event, the stream's start, any lost audio, late reads, each
   channel's level every ten seconds, and its stop or failure, until SIGINT or
   SIGTERM. Exit status 0 after a clean stop, 1 after a failure, 2 for a

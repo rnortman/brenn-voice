@@ -20,12 +20,12 @@ use recorded_series::{
 use serde_json::Value;
 use wire_frames::wide::LossCause;
 
-use crate::flags::{FrontArgs, LinesArgs, PipelineArgs};
 use crate::front::{Announcement, Follow, FrontEnd, build};
 use crate::replay::{
     EndKind, Ended, REPRODUCIBLE_EVENTS, ReplayEnd, Replayed as ReplayedConsumer, replay,
     replay_with,
 };
+use crate::settings::{FrontArgs, LinesArgs, PipelineArgs};
 
 fn args() -> FrontArgs {
     FrontArgs {

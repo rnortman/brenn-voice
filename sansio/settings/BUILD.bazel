@@ -1,0 +1,36 @@
+"""Settings: a statement of a run's settings, a TOML document whose sections
+are each handed once to the reader that understands them, each key read by
+name into one kind of value, with the refusals every reader states in the
+same words, and every key and section nobody took refused.
+
+A sans-I/O library: it reads the text it is handed and nothing else. It is
+on no clock.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "settings",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_voice_crates//:toml"],
+)
+
+rust_test(
+    name = "settings_test",
+    size = "small",
+    crate = ":settings",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":settings",
+        ":settings_test",
+    ],
+)

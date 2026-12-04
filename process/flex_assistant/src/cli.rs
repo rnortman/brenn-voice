@@ -1,60 +1,31 @@
-//! The command line: every group required, since the process is all of
-//! them. The card's and its recording's eleven flags, the optional
-//! `--op-all`, `--playback-mixer`, which this process requires, and the
-//! relay's queue flag are `flex_card`'s; the front end's
-//! ten are `aec_beams_front_end`'s; the wake's, the deciding's, the
-//! listening's and the transcribing's are `wake_scoring_front_end`'s; the
-//! gate's, the turn's, the route's, the bus's, the speech's, the volume's
-//! and the turn record's are `turn_front_end`'s. Each flag at most once, in any order,
-//! scanned by `flag_words`. No subcommand and no mode flag.
+//! The command line, `--settings <FILE>` and nothing else, scanned by
+//! `flag_words`; and the statement it names, read whole. The card's
+//! `[card]` and `[recording]`, with `card.playback_mixer`, which this process
+//! requires, and the relay's `[relay]` are `flex_card`'s; every section of a
+//! live turn pipeline is read by `turn_front_end`'s [`Settings::read`]. Any
+//! other section is refused. No subcommand and no mode flag.
 
 use std::ffi::OsString;
+use std::path::Path;
 
-use aec_beams_front_end::{PIPELINE_FLAGS, PIPELINE_USAGE_FLAGS};
-use flag_words::all_required;
-use flex_card::{
-    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, PLAYBACK_MIXER_FLAG,
-    PLAYBACK_MIXER_USAGE_NOTES, QUEUE_FLAG, QUEUE_USAGE_FLAGS, QUEUE_USAGE_NOTES,
-};
-use turn_front_end::{
-    BUS_FLAGS, BUS_OPTIONAL_FLAGS, BUS_USAGE_FLAGS, GATE_FLAGS, GATE_USAGE_FLAGS, RECORD_FLAGS,
-    RECORD_USAGE_FLAGS, ROUTE_FLAGS, ROUTE_OPTIONAL_FLAGS, ROUTE_USAGE_FLAGS, SPEECH_FLAGS,
-    SPEECH_OPTIONAL_FLAGS, SPEECH_USAGE_FLAGS, Settings, TURN_FLAGS, TURN_USAGE_FLAGS,
-    VOLUME_FLAGS, VOLUME_USAGE_FLAGS,
-};
-use wake_scoring_front_end::{
-    DECIDE_FLAGS, DECIDE_USAGE_FLAGS, FLAGS as WAKE_FLAGS, LISTEN_FLAGS, LISTEN_USAGE_FLAGS,
-    TRANSCRIBE_FLAGS, TRANSCRIBE_USAGE_FLAGS, USAGE_FLAGS as WAKE_USAGE_FLAGS,
-};
+use flex_card::CardArgs;
+use settings::Statement;
+use turn_front_end::Settings;
 
-/// The usage text: the card's flags and the queue's, the front end's, the
-/// wake's, the deciding's, the listening's, the transcribing's, then the seven
-/// turn groups, and what holds of them.
+/// The one flag.
+const SETTINGS_FLAG: &str = "--settings";
+
+/// The usage text: one line.
 pub fn usage() -> String {
-    format!(
-        "usage: flex_assistant {CARD_USAGE_FLAGS} {QUEUE_USAGE_FLAGS} \
-         {PIPELINE_USAGE_FLAGS} {WAKE_USAGE_FLAGS} {DECIDE_USAGE_FLAGS} \
-         {LISTEN_USAGE_FLAGS} {TRANSCRIBE_USAGE_FLAGS} {GATE_USAGE_FLAGS} \
-         {TURN_USAGE_FLAGS} {ROUTE_USAGE_FLAGS} {BUS_USAGE_FLAGS} \
-         {SPEECH_USAGE_FLAGS} {VOLUME_USAGE_FLAGS} {RECORD_USAGE_FLAGS}\n\
-         Every group is required, and so is {PLAYBACK_MIXER_FLAG}. \
-         {PLAYBACK_MIXER_USAGE_NOTES} {QUEUE_USAGE_NOTES} {front_notes} {wake_notes} \
-         {decide_notes} {listen_notes} {transcribe_notes} {turn_notes}",
-        front_notes = aec_beams_front_end::USAGE_NOTES,
-        wake_notes = wake_scoring_front_end::USAGE_NOTES,
-        decide_notes = wake_scoring_front_end::DECIDE_USAGE_NOTES,
-        listen_notes = wake_scoring_front_end::LISTEN_USAGE_NOTES,
-        transcribe_notes = wake_scoring_front_end::TRANSCRIBE_USAGE_NOTES,
-        turn_notes = turn_front_end::USAGE_NOTES,
-    )
+    format!("usage: flex_assistant {SETTINGS_FLAG} <FILE>")
 }
 
-/// What the command line asked for.
+/// What the statement asked for.
 ///
-/// **Clocks.** As each group states its own: the card's rate is the capture
-/// clock's nominal rate, and every frame count of `settings` is of that
-/// clock; the waits are durations on the host's monotonic clock; the queue's
-/// length is a count of blocks.
+/// **Clocks.** As each section states its own: the card's rate is the
+/// capture clock's nominal rate, and every frame count of `settings` is of
+/// that clock; the waits are durations on the host's monotonic clock; the
+/// queue's length is a count of blocks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     /// The card, its stream and its recording.
@@ -65,79 +36,27 @@ pub struct Args {
     pub settings: Settings,
 }
 
-/// Read the flags out of the arguments, which the caller has already
-/// stripped of the program name. `Err` says what was not understood: a word
-/// that is not a flag of this process, a flag given twice or without a
-/// value, the first flag of a group missing, or a value a group's parse
-/// refuses.
+/// The statement the arguments name, read, the arguments already stripped
+/// of the program name. `Err` says what was not understood: a word that is
+/// not `--settings`, the flag given twice, without a value or not at all, a
+/// file that cannot be read or is not a statement, a section missing or
+/// not read here, or a key a section's reader refuses.
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
-    let known = [
-        &CARD_FLAGS[..],
-        &[OP_ALL_FLAG, PLAYBACK_MIXER_FLAG, QUEUE_FLAG],
-        &PIPELINE_FLAGS,
-        &WAKE_FLAGS,
-        &DECIDE_FLAGS,
-        &LISTEN_FLAGS,
-        &TRANSCRIBE_FLAGS,
-        &GATE_FLAGS,
-        &TURN_FLAGS,
-        &ROUTE_FLAGS,
-        &ROUTE_OPTIONAL_FLAGS,
-        &BUS_FLAGS,
-        &BUS_OPTIONAL_FLAGS,
-        &SPEECH_FLAGS,
-        &SPEECH_OPTIONAL_FLAGS,
-        &VOLUME_FLAGS,
-        &RECORD_FLAGS,
-    ]
-    .concat();
-    let mut slots = flag_words::scan(args, &known)?;
-    let card_values = all_required(slots.take(&CARD_FLAGS), &CARD_FLAGS)?;
-    let playback_mixer = flag_words::required(slots.one(PLAYBACK_MIXER_FLAG), PLAYBACK_MIXER_FLAG)?;
-    let card = flex_card::parse_card(card_values, slots.one(OP_ALL_FLAG), Some(playback_mixer))?;
-    let queue_blocks =
-        flex_card::parse_queue(flag_words::required(slots.one(QUEUE_FLAG), QUEUE_FLAG)?)?;
-    let settings = Settings {
-        front: aec_beams_front_end::parse_pipeline(all_required(
-            slots.take(&PIPELINE_FLAGS),
-            &PIPELINE_FLAGS,
-        )?)?,
-        wake: wake_scoring_front_end::parse(all_required(slots.take(&WAKE_FLAGS), &WAKE_FLAGS)?)?,
-        deciding: wake_scoring_front_end::parse_deciding(all_required(
-            slots.take(&DECIDE_FLAGS),
-            &DECIDE_FLAGS,
-        )?)?,
-        listening: wake_scoring_front_end::parse_listening(all_required(
-            slots.take(&LISTEN_FLAGS),
-            &LISTEN_FLAGS,
-        )?)?,
-        transcribing: wake_scoring_front_end::parse_transcribing(all_required(
-            slots.take(&TRANSCRIBE_FLAGS),
-            &TRANSCRIBE_FLAGS,
-        )?)?,
-        gate: turn_front_end::parse_gate(all_required(slots.take(&GATE_FLAGS), &GATE_FLAGS)?)?,
-        turn: turn_front_end::parse_turn(all_required(slots.take(&TURN_FLAGS), &TURN_FLAGS)?)?,
-        route: turn_front_end::parse_route(
-            all_required(slots.take(&ROUTE_FLAGS), &ROUTE_FLAGS)?,
-            slots.take(&ROUTE_OPTIONAL_FLAGS),
-        )?,
-        bus: turn_front_end::parse_bus(
-            all_required(slots.take(&BUS_FLAGS), &BUS_FLAGS)?,
-            slots.take(&BUS_OPTIONAL_FLAGS),
-        )?,
-        speech: turn_front_end::parse_speech(
-            all_required(slots.take(&SPEECH_FLAGS), &SPEECH_FLAGS)?,
-            slots.take(&SPEECH_OPTIONAL_FLAGS),
-        )?,
-        volume: turn_front_end::parse_volume(all_required(
-            slots.take(&VOLUME_FLAGS),
-            &VOLUME_FLAGS,
-        )?)?,
-        record: turn_front_end::parse_record(all_required(
-            slots.take(&RECORD_FLAGS),
-            &RECORD_FLAGS,
-        )?)?,
-    };
+    let mut slots = flag_words::scan(args, &[SETTINGS_FLAG])?;
+    let path = flag_words::required(slots.one(SETTINGS_FLAG), SETTINGS_FLAG)?;
+    read(settings_file::load(Path::new(&path))?)
+}
+
+/// Every section of `statement` this process runs, read, and then any other
+/// refused.
+fn read(mut statement: Statement) -> Result<Args, String> {
+    let card = flex_card::read_card(&mut statement)?;
+    if card.playback_mixer.is_none() {
+        return Err("card.playback_mixer is required".to_owned());
+    }
+    let queue_blocks = flex_card::read_queue(&mut statement)?;
+    let settings = Settings::read(&mut statement)?;
+    statement.finish()?;
     Ok(Args {
         card,
         queue_blocks,
@@ -147,115 +66,33 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use settings::quoted;
+    use statement_text::{added, cut, restated, without, written};
+
     use super::*;
 
-    /// A whole command line: every group, each flag with a value the
-    /// pipeline built from it takes, on a card no machine has, recording
-    /// into `record_dir`, attaching to `bus_url` with the token in
-    /// `token_file`.
-    pub(crate) fn whole(record_dir: &str, bus_url: &str, token_file: &str) -> Vec<OsString> {
-        [
-            ("--card", "no such card"),
-            ("--rate", "16000"),
-            ("--format", "s16_le"),
-            ("--roles", "reference,beam1,mic0,mic1,mic2,mic3"),
-            ("--record-dir", record_dir),
-            ("--record-budget-bytes", "41943040"),
-            ("--record-file-bytes", "8388608"),
-            ("--pod-id", "flex-bench"),
-            ("--build-commit", "0123456789abcdef0123456789abcdef01234567"),
-            ("--stream-key", "7"),
-            ("--clock-id", "3"),
-            ("--playback-mixer", "50,50"),
-            ("--front-end-queue-blocks", "64"),
-            ("--cancelled-stream-key", "8"),
-            ("--beams-stream-key", "9"),
-            ("--canceller-partitions", "8"),
-            ("--canceller-drift", "0.99"),
-            ("--array-mics", "4"),
-            ("--array-spacing-frames", "1.5"),
-            ("--beam-angles-deg", "0,45,90,135,180"),
-            ("--retain-frames", "1200000"),
-            ("--reference-block-frames", "256"),
-            ("--reference-floor", "0.0001"),
-            ("--wake-word", "hey_jarvis"),
-            ("--wake-threshold", "0.5"),
-            ("--wake-gain-db", "0"),
-            ("--wake-mic", "0"),
-            ("--wake-meaning", "address:brain"),
-            ("--wake-saying-frames", "8000"),
-            ("--wake-level-floor-db", "none"),
-            ("--wake-source", "1"),
-            ("--listen-gain-db", "30"),
-            ("--listen-wake-tail-frames", "4800"),
-            ("--listen-command-wait-frames", "48000"),
-            ("--transcribe-url", "http://127.0.0.1:9"),
-            ("--transcribe-model", "whisper"),
-            ("--gate-no-speech-max", "0.5"),
-            ("--gate-avg-logprob-min", "none"),
-            ("--room", "bench"),
-            ("--response-wait-ms", "10000"),
-            ("--continuation-wait-s", "30"),
-            ("--quiet-frames", "8000"),
-            ("--audible-wait-ms", "5000"),
-            ("--interruption-wait-s", "60"),
-            ("--wake-phrase", "hey jarvis"),
-            ("--own-playback", "mute"),
-            ("--route-name", "brain"),
-            ("--route-utterances", "ephemeral:pod.utterances"),
-            ("--route-replies", "ephemeral:pod.replies"),
-            ("--bus-url", bus_url),
-            ("--bus-token-file", token_file),
-            ("--bus-ident", "flex-bench"),
-            ("--bus-first-attach-ms", "300"),
-            ("--speech-url", "http://127.0.0.1:9"),
-            ("--speech-model", "kokoro"),
-            ("--speech-voice", "af_heart"),
-            ("--volume-db", "-6"),
-            ("--volume-min-db", "-30"),
-            ("--volume-max-db", "6"),
-            ("--volume-auto", "off"),
-            ("--volume-auto-source", "raw_mic"),
-            ("--volume-k-ambient", "0.5"),
-            ("--volume-ambient-ref-dbfs", "-50"),
-            ("--volume-auto-min-db", "-6"),
-            ("--volume-auto-max-db", "6"),
-            ("--turn-record-detail", "decisions"),
-            ("--turn-record-budget-bytes", "16777216"),
-            ("--turn-record-file-bytes", "4194304"),
-        ]
-        .into_iter()
-        .flat_map(|(flag, value)| [OsString::from(flag), OsString::from(value)])
-        .collect()
+    /// The example statement, as committed beside the process.
+    pub(crate) const EXAMPLE: &str = include_str!("../settings.example.toml");
+
+    /// [`EXAMPLE`] recording into `record_dir`, attaching to `bus_url` with
+    /// the token in `token_file`.
+    pub(crate) fn whole(record_dir: &str, bus_url: &str, token_file: &str) -> String {
+        let text = restated(EXAMPLE, "[recording]", "dir", &quoted(record_dir));
+        let text = restated(&text, "[bus]", "url", &quoted(bus_url));
+        restated(&text, "[bus]", "token_file", &quoted(token_file))
     }
 
-    fn line() -> Vec<OsString> {
+    fn read_text(text: &str) -> Result<Args, String> {
+        parse(&written(text).line)
+    }
+
+    fn statement() -> String {
         whole("/scratch/rec", "ws://127.0.0.1:9/bus", "/scratch/token")
     }
 
-    /// `words` without `flag` and its value.
-    pub(crate) fn without(words: &[OsString], flag: &str) -> Vec<OsString> {
-        let at = words
-            .iter()
-            .position(|w| w == flag)
-            .unwrap_or_else(|| panic!("{flag} is in the line"));
-        [&words[..at], &words[at + 2..]].concat()
-    }
-
-    /// `words` with `flag`'s value replaced by `value`.
-    pub(crate) fn with(words: &[OsString], flag: &str, value: &str) -> Vec<OsString> {
-        let mut words = words.to_vec();
-        let at = words
-            .iter()
-            .position(|w| w == flag)
-            .unwrap_or_else(|| panic!("{flag} is in the line"));
-        words[at + 1] = value.into();
-        words
-    }
-
     #[test]
-    fn a_whole_line_fills_every_group_from_its_own_parse() {
-        let args = parse(&line()).unwrap();
+    fn a_whole_statement_fills_every_section_from_its_own_reader() {
+        let args = read_text(&statement()).unwrap();
         assert_eq!(args.card.card, "no such card");
         assert_eq!(args.card.record.stream_key, 7);
         assert_eq!(args.card.op_all, None);
@@ -281,19 +118,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_optional_flags_are_taken_in_any_place() {
-        let mut words = vec![
-            OsString::from("--notice-unsent"),
-            "I could not reach brenn.".into(),
-            "--route-wake".into(),
-            "ephemeral:pod.wake".into(),
-            "--bus-ca-file".into(),
-            "/scratch/ca.pem".into(),
-            "--op-all".into(),
-            "12,0,1,0,1,2,7,3,1,1,1,3".into(),
-        ];
-        words.extend(line());
-        let args = parse(&words).unwrap();
+    fn the_optional_keys_are_read_where_stated() {
+        let text = added(
+            &statement(),
+            "[speech]",
+            "notice_unsent = \"I could not reach brenn.\"",
+        );
+        let text = added(&text, "[[route]]", "wake = \"ephemeral:pod.wake\"");
+        let text = added(&text, "[bus]", "ca_file = \"/scratch/ca.pem\"");
+        let text = added(
+            &text,
+            "[card]",
+            "op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]",
+        );
+        let args = read_text(&text).unwrap();
         assert!(args.card.op_all.is_some());
         let s = &args.settings;
         assert_eq!(
@@ -304,42 +142,130 @@ pub(crate) mod tests {
         assert_eq!(s.bus.ca_file.as_deref(), Some("/scratch/ca.pem"));
     }
 
+    /// Every required key of every section this process reads, by header,
+    /// as the example states them.
+    const REQUIRED: [(&str, &str, &[&str]); 18] = [
+        (
+            "[card]",
+            "card",
+            &["name", "rate_hz", "format", "roles", "playback_mixer"],
+        ),
+        (
+            "[recording]",
+            "recording",
+            &[
+                "dir",
+                "budget_bytes",
+                "file_bytes",
+                "pod_id",
+                "build_commit",
+                "stream_key",
+                "clock_id",
+            ],
+        ),
+        ("[relay]", "relay", &["queue_blocks"]),
+        (
+            "[front_end]",
+            "front_end",
+            &[
+                "cancelled_stream_key",
+                "beams_stream_key",
+                "canceller_partitions",
+                "canceller_drift",
+                "array_mics",
+                "array_spacing_frames",
+                "beam_angles_deg",
+                "retain_frames",
+                "reference_block_frames",
+                "reference_floor",
+            ],
+        ),
+        ("[wake]", "wake", &["gain_db", "mic"]),
+        (
+            "[[word]]",
+            "word[0]",
+            &["name", "phrase", "threshold", "meaning", "level_floor_db"],
+        ),
+        ("[deciding]", "deciding", &["saying_frames", "source"]),
+        (
+            "[listening]",
+            "listening",
+            &["gain_db", "wake_tail_frames", "command_wait_frames"],
+        ),
+        ("[transcription]", "transcription", &["url", "model"]),
+        ("[gate]", "gate", &["no_speech_max", "avg_logprob_min"]),
+        (
+            "[turn]",
+            "turn",
+            &[
+                "room",
+                "response_wait_ms",
+                "continuation_wait_s",
+                "quiet_frames",
+                "audible_wait_ms",
+                "interruption_wait_s",
+            ],
+        ),
+        ("[own_playback]", "own_playback", &["mode"]),
+        ("[[route]]", "route[0]", &["name", "utterances", "replies"]),
+        (
+            "[bus]",
+            "bus",
+            &["url", "token_file", "ident", "first_attach_ms"],
+        ),
+        ("[speech]", "speech", &["url", "model", "voice"]),
+        (
+            "[volume]",
+            "volume",
+            &[
+                "db",
+                "min_db",
+                "max_db",
+                "auto",
+                "auto_source",
+                "k_ambient",
+                "ambient_ref_dbfs",
+                "auto_min_db",
+                "auto_max_db",
+            ],
+        ),
+        (
+            "[turn_record]",
+            "turn_record",
+            &["detail", "budget_bytes", "file_bytes"],
+        ),
+        ("[[word]]", "word[0]", &["route"]),
+    ];
+
     #[test]
-    fn each_required_flag_of_each_group_is_required() {
-        let groups: [&[&str]; 14] = [
-            &CARD_FLAGS,
-            &[PLAYBACK_MIXER_FLAG, QUEUE_FLAG],
-            &PIPELINE_FLAGS,
-            &WAKE_FLAGS,
-            &DECIDE_FLAGS,
-            &LISTEN_FLAGS,
-            &TRANSCRIBE_FLAGS,
-            &GATE_FLAGS,
-            &TURN_FLAGS,
-            &ROUTE_FLAGS,
-            &BUS_FLAGS,
-            &SPEECH_FLAGS,
-            &VOLUME_FLAGS,
-            &RECORD_FLAGS,
-        ];
-        for flag in groups.into_iter().flatten() {
-            assert_eq!(
-                parse(&without(&line(), flag)),
-                Err(format!("{flag} is required")),
-                "{flag}"
-            );
+    fn each_required_key_of_each_section_is_required() {
+        for (header, path, keys) in REQUIRED {
+            for key in keys {
+                let refused = read_text(&without(&statement(), header, key)).unwrap_err();
+                let required = format!("{path}.{key} is required");
+                if (header, *key) == ("[[word]]", "route") {
+                    // `meaning = "address"` without its route.
+                    assert!(refused.starts_with(&required), "{required}: {refused}");
+                } else {
+                    assert_eq!(refused, required);
+                }
+            }
         }
     }
 
     #[test]
-    fn a_flag_of_flex_capture_s_own_is_not_understood() {
-        for flag in [
-            "--play",
-            "--say",
-            "--front-end-lines",
-            "--front-end-lines-out",
-        ] {
-            let mut words = line();
+    fn each_section_is_required() {
+        for (header, _, _) in &REQUIRED[..17] {
+            let refused = read_text(&cut(&statement(), header)).unwrap_err();
+            let name = header.trim_matches(['[', ']']);
+            assert!(refused.contains(&format!("{name}]")), "{header}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_flag_or_a_section_of_flex_capture_s_own_is_not_understood() {
+        for flag in ["--play", "--say"] {
+            let mut words = written(&statement()).line;
             words.extend([OsString::from(flag), "x".into()]);
             let why = parse(&words).unwrap_err();
             assert!(
@@ -347,67 +273,93 @@ pub(crate) mod tests {
                 "{why}"
             );
         }
-    }
-
-    #[test]
-    fn a_value_a_group_refuses_is_refused_naming_its_flag() {
-        for (flag, value) in [
-            ("--rate", "fast"),
-            ("--playback-mixer", "loud"),
-            ("--front-end-queue-blocks", "1"),
-            ("--canceller-drift", "x"),
-            ("--wake-threshold", "2"),
-            ("--wake-meaning", "nothing"),
-            ("--listen-gain-db", "x"),
-            ("--transcribe-url", "http://user:secret@127.0.0.1:9"),
-            ("--gate-no-speech-max", "x"),
-            ("--response-wait-ms", "x"),
-            ("--own-playback", "speech"),
-            ("--bus-url", "ws://user:secret@127.0.0.1:9/bus"),
-            ("--speech-url", "http://user:secret@127.0.0.1:9"),
-            ("--volume-db", "loud"),
-            ("--volume-auto", "on"),
-            ("--turn-record-detail", "some"),
-        ] {
-            let why = parse(&with(&line(), flag, value)).unwrap_err();
-            assert!(why.contains(flag), "{flag}: {why}");
-            assert!(!why.contains("secret"), "{flag}: {why}");
-        }
-    }
-
-    #[test]
-    fn the_usage_states_every_flag() {
-        let usage = usage();
-        for flag in [
-            &CARD_FLAGS[..],
-            &[OP_ALL_FLAG, PLAYBACK_MIXER_FLAG, QUEUE_FLAG],
-            &PIPELINE_FLAGS,
-            &WAKE_FLAGS,
-            &DECIDE_FLAGS,
-            &LISTEN_FLAGS,
-            &TRANSCRIBE_FLAGS,
-            &GATE_FLAGS,
-            &TURN_FLAGS,
-            &ROUTE_FLAGS,
-            &ROUTE_OPTIONAL_FLAGS,
-            &BUS_FLAGS,
-            &BUS_OPTIONAL_FLAGS,
-            &SPEECH_FLAGS,
-            &SPEECH_OPTIONAL_FLAGS,
-            &VOLUME_FLAGS,
-            &RECORD_FLAGS,
-        ]
-        .concat()
-        {
-            assert!(usage.contains(flag), "{flag}");
-        }
-        assert!(usage.starts_with("usage: flex_assistant "));
-        assert!(
-            usage.contains(&format!(
-                "Every group is required, and so is --playback-mixer. \
-                 {PLAYBACK_MIXER_USAGE_NOTES} "
-            )),
-            "{usage}"
+        let text = format!(
+            "{}\n[front_end_lines]\ndetail = \"summary\"\nout = \"lines.jsonl\"\n",
+            statement()
         );
+        assert_eq!(
+            read_text(&text).unwrap_err(),
+            "[front_end_lines] is not a section this process reads"
+        );
+    }
+
+    #[test]
+    fn a_value_a_section_refuses_is_refused_naming_its_key() {
+        for (header, key, value) in [
+            ("[card]", "rate_hz", "\"fast\""),
+            ("[card]", "playback_mixer", "\"loud\""),
+            ("[relay]", "queue_blocks", "1"),
+            ("[front_end]", "canceller_drift", "\"x\""),
+            ("[[word]]", "threshold", "2"),
+            ("[[word]]", "meaning", "\"nothing\""),
+            ("[listening]", "gain_db", "\"x\""),
+            (
+                "[transcription]",
+                "url",
+                "\"http://user:secret@127.0.0.1:9\"",
+            ),
+            ("[gate]", "no_speech_max", "\"x\""),
+            ("[turn]", "response_wait_ms", "\"x\""),
+            ("[own_playback]", "mode", "\"speech\""),
+            ("[bus]", "url", "\"ws://user:secret@127.0.0.1:9/bus\""),
+            ("[speech]", "url", "\"http://user:secret@127.0.0.1:9\""),
+            ("[volume]", "db", "\"loud\""),
+            ("[volume]", "auto", "\"on\""),
+            ("[turn_record]", "detail", "\"some\""),
+        ] {
+            let path = match header {
+                "[[word]]" => "word[0]".to_owned(),
+                _ => header.trim_matches(['[', ']']).to_owned(),
+            };
+            let named = format!("{path}.{key}");
+            let why = read_text(&restated(&statement(), header, key, value)).unwrap_err();
+            assert!(why.contains(&named), "{named}: {why}");
+            assert!(!why.contains("secret"), "{named}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_user_information_in_a_malformed_statement_is_not_printed() {
+        for (header, key, path) in [
+            ("[transcription]", "url", "[transcription]"),
+            ("[speech]", "url", "[speech]"),
+        ] {
+            let text = restated(
+                &statement(),
+                header,
+                key,
+                "\"http://user:secret@127.0.0.1:9\"",
+            )
+            .replacen(&format!("\n{header}\n"), &format!("\n[{header}]\n"), 1);
+            let why = read_text(&text).unwrap_err();
+            assert!(why.contains(path), "{header}: {why}");
+            assert!(!why.contains("secret"), "{header}: {why}");
+        }
+        let text = restated(
+            &statement(),
+            "[bus]",
+            "url",
+            "\"ws://user:secret@127.0.0.1:9/bus",
+        );
+        let why = read_text(&text).unwrap_err();
+        assert!(why.contains(": line "), "{why}");
+        assert!(!why.contains("secret"), "{why}");
+    }
+
+    #[test]
+    fn an_unknown_key_and_an_unknown_section_are_refused() {
+        assert_eq!(
+            read_text(&added(&statement(), "[front_end]", "retane_frames = 1")).unwrap_err(),
+            "front_end.retane_frames is not a key this understands"
+        );
+        assert_eq!(
+            read_text(&format!("{}\n[listning]\ngain_db = 0\n", statement())).unwrap_err(),
+            "[listning] is not a section this process reads"
+        );
+    }
+
+    #[test]
+    fn the_usage_is_one_line_naming_the_flag() {
+        assert_eq!(usage(), "usage: flex_assistant --settings <FILE>");
     }
 }

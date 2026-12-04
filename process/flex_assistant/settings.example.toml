@@ -1,0 +1,214 @@
+# A whole statement of flex_assistant's settings, given as
+# `flex_assistant --settings <FILE>`. Every key is required unless its
+# comment says it is optional, and none has a default. A section or a key
+# the process does not read is refused, naming it. A count is a whole
+# number; a figure may be written as a whole number or a decimal one. A
+# relative path is relative to the process's working directory.
+
+[card]
+# The card's name as ALSA states it.
+name = "no such card"
+# The capture clock's nominal rate, the one the card is asked for, in Hz.
+rate_hz = 16000
+# The sample format: "s16_le" or "s32_le".
+format = "s16_le"
+# One role for each channel the card captures, in channel order: reference,
+# beamN, micN.
+roles = ["reference", "beam1", "mic0", "mic1", "mic2", "mic3"]
+# Optional: the routing to write to the chip for the capture, twelve
+# whole numbers, a category and a source for each of the six channels.
+# Absent, the chip's routing is left as it is.
+# op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]
+# One figure for each of the card's PCM playback elements, in index order,
+# each the element's own integer and not decibels. The elements are set, and
+# every playback switch of theirs put on, before the playback device opens;
+# the mixer is not put back at exit. It moves the echo reference's level as
+# well as the reply's.
+playback_mixer = [50, 50]
+
+[recording]
+# The directory every captured channel is recorded in, and the turn record
+# beside it.
+dir = "recordings"
+# The recording's budget in bytes: the oldest files are deleted past it.
+budget_bytes = 41943040
+# The most bytes one file of the recording holds.
+file_bytes = 8388608
+# The pod's name, written in every record and every utterance's turn.
+pod_id = "flex-bench"
+# The commit the binary was built from, 40 hex digits, as the caller states
+# it; nothing checks it against the binary.
+build_commit = "0123456789abcdef0123456789abcdef01234567"
+# The captured stream's key and its clock's identity: configuration, the
+# same at every start.
+stream_key = 7
+clock_id = 3
+
+[relay]
+# The relay's queue between the capture and the pipeline, in blocks; at
+# least 2: with one place, a front end that fell behind once would take no
+# block again.
+queue_blocks = 64
+
+[front_end]
+# The cancelled microphones' stream key and the beams', configuration like
+# the captured stream's.
+cancelled_stream_key = 8
+beams_stream_key = 9
+# The echo canceller's partitions and its drift.
+canceller_partitions = 8
+canceller_drift = 0.99
+# The line array: its microphones, and their spacing in frames of the
+# capture's clock.
+array_mics = 4
+array_spacing_frames = 1.5
+# One beam per angle, in degrees, each in [0, 180].
+beam_angles_deg = [0, 45, 90, 135, 180]
+# Each ring's capacity, in frames. Below what the pipeline needs, it is
+# refused with the least it takes.
+retain_frames = 1200000
+# The block, in frames, over which the playback reference's level is said;
+# above the wake scorer's lag plus the beams' lag plus one, 1299 with four
+# microphones, it is refused.
+reference_block_frames = 256
+# The mean square, at the samples' scale of [-1, 1), above which a block of
+# the reference is active.
+reference_floor = 0.0001
+
+[wake]
+# The gain every scored sample is given on its way to 16 bits, in dB.
+gain_db = 0
+# The array microphone the single-microphone detector scores, below
+# front_end.array_mics.
+mic = 0
+
+[[word]]
+# A label for the wake head the process embeds, written on every wake line;
+# it selects nothing. One word is scored.
+name = "hey_jarvis"
+# What a person says for the word, as text, holding a letter or a digit: a
+# grant of the word over a reply in progress cuts the reply, unless the
+# reply's own words have said the phrase.
+phrase = "hey jarvis"
+# The detection threshold, inside (0, 1).
+threshold = 0.5
+# "command", or "address" with `route` naming the route of [[route]].
+meaning = "address"
+route = "brain"
+# "none", or the decibels against full scale of the mean square below which
+# a claim is dropped.
+level_floor_db = "none"
+
+[deciding]
+# Claims of the word whose spans end within this many frames of the first
+# are one saying; above zero.
+saying_frames = 8000
+# This process's source, a whole number.
+source = 1
+
+[listening]
+# The gain every sample is given on its way to 16 bits for the speech
+# scorer, in dB.
+gain_db = 30
+# A run of speech ending within this many frames of the wake's end is the
+# wake word alone; above zero.
+wake_tail_frames = 4800
+# How long a granted address waits for speech to begin, in frames; above
+# zero.
+command_wait_frames = 48000
+
+[transcription]
+# The speech-to-text service's base URL, http only, with no user
+# information, and the model as the service names it.
+url = "http://127.0.0.1:9"
+model = "whisper"
+
+[gate]
+# The no_speech_prob above which a transcript is declined.
+no_speech_max = 0.5
+# "none", or the avg_logprob below which a transcript is declined.
+avg_logprob_min = "none"
+
+[turn]
+# Put in every utterance published.
+room = "bench"
+# How long a turn waits for its first reply, in milliseconds.
+response_wait_ms = 10000
+# How long a turn waits for each promised continuation, in whole seconds.
+continuation_wait_s = 30
+# How many frames of quiet reference, once a reply's speech is settled, a
+# turn waits audible_wait_ms for.
+quiet_frames = 8000
+audible_wait_ms = 5000
+# How long the estimate of a reply cut off waits for a decision to carry it,
+# in whole seconds above zero; it must exceed the longest a command can take
+# from the wake to its decision.
+interruption_wait_s = 60
+
+[own_playback]
+# What the device does with sound heard over its own playback: "wake", the
+# wake word heard over a reply cuts it; "mute", the device is deaf to wake
+# words and speech while its own playback sounds and for 0.4 s after.
+mode = "mute"
+
+[[route]]
+# The one route: its name, which word.route names, and its channels on the
+# bus.
+name = "brain"
+utterances = "ephemeral:pod.utterances"
+replies = "ephemeral:pod.replies"
+# Optional: the route's wake and contract channels.
+# wake = "ephemeral:pod.wake"
+# contract = "ephemeral:pod.contract"
+
+[bus]
+# The bus's URL, with no user information.
+url = "ws://127.0.0.1:9/bus"
+# The bus token's file, which only its owner may read.
+token_file = "bus-token"
+# Who the process attaches as.
+ident = "flex-bench"
+# The longest the first attachment is waited for, in milliseconds.
+first_attach_ms = 300
+# Optional: PEM certificates to trust; without it the machine's trust store
+# is read.
+# ca_file = "bus-ca.pem"
+
+[speech]
+# An OpenAI-compatible speech service, http only, its model and its voice.
+url = "http://127.0.0.1:9"
+model = "kokoro"
+voice = "af_heart"
+# Optional: the text said for each notice the turn asks for, each with
+# something besides white space. A notice not stated is not said. A turn
+# taken while the bus is detached is answered with notice_unsent.
+# notice_unsent = "I could not reach brenn."
+# notice_unanswered = "Brenn did not answer."
+# notice_unfinished = "Brenn did not finish."
+
+[volume]
+# The standing volume each reply plays at, in dB from the voice's natural
+# level, until a reply's <volume/> marker changes it, inside min_db to
+# max_db.
+db = -6
+min_db = -30
+max_db = 6
+# The automatic adjustment the brain may tune. `auto = true` is refused:
+# nothing measures the room's level.
+auto = false
+# "raw_mic" or "any".
+auto_source = "raw_mic"
+k_ambient = 0.5
+# In -100 to 0.
+ambient_ref_dbfs = -50
+auto_min_db = -6
+auto_max_db = 6
+
+[turn_record]
+# "decisions" leaves out what a replay regenerates from the audio;
+# "everything" adds the front end's and the scorers' lines.
+detail = "decisions"
+# The record's files are each at most file_bytes, and the oldest are deleted
+# past budget_bytes, at least twice the file size.
+budget_bytes = 16777216
+file_bytes = 4194304

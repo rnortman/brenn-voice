@@ -1,51 +1,62 @@
-//! The process's tests with the wake flags and the deciding flags, and with
-//! the listening flags beside them, through
+//! The process's tests with `[wake]`, its word and `[deciding]`, and with
+//! `[listening]` beside them, through
 //! [`main_with`], on one recording: silence, the test phrase arriving as a
 //! plane wave from the first beam's angle, silence, then a front-end loss, a
 //! capture's loss of known length, a break, and a loss and a break with no
-//! audio between, signal between the rest. With the transcribing flags too,
+//! audio between, signal between the rest. With `[transcription]` too,
 //! on a recording of the test phrase and the test command, against a server
 //! the test binds on the loopback address.
+//!
+//! Every statement here is the example's, `settings.example.toml`, with
+//! sections cut and the retention restated: two microphones four frames
+//! apart, beams at 60 and 120 degrees, `summary` lines; the word an address,
+//! a saying of 6 400 frames, no floor, source 1, the scored microphone 0; no
+//! listening gain, a tail of 8 000 frames and a wait of 128 000, so the
+//! window the phrase opens is still open at the loss after it.
 
-use std::ffi::OsString;
 use std::sync::OnceLock;
 
-use aec_beams_front_end::FLAGS;
 use loopback_http::{Behavior, Server};
 use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
 use serde_json::Value;
+use settings::quoted;
+use statement_text::{cut, restated};
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
-use wake_scoring_front_end::FLAGS as WAKE_FLAGS;
-use wake_scoring_front_end::{DECIDE_FLAGS, LISTEN_FLAGS};
 use wire_frames::wide::LossCause;
 
+use crate::cli::tests::EXAMPLE;
 use crate::tests::{Files, Ran, command, replay_given, reproducible, run_args, written};
 
 use super::*;
 
-/// The front end's values, in [`FLAGS`]' order, but the lines file's: two
-/// microphones four frames apart, beams at 60 and 120 degrees, and a
-/// retention a scoring replay of [`BLOCK`]-frame blocks takes.
-const FRONT: [&str; FLAGS.len() - 1] = [
-    "8", "9", "1", "0.99", "2", "4.0", "60,120", "40000", "256", "0", "summary",
-];
-/// The beams' stream key and the captured stream's, as [`FRONT`] and the
+/// The beams' stream key and the captured stream's, as the example and the
 /// recording give them.
 const BEAMS: u64 = 9;
 const CAPTURED: u64 = STREAM_KEY as u64;
-/// The wake values, in the wake flags' order: the scored microphone is 0.
-const WAKE: [&str; WAKE_FLAGS.len()] = ["hey_jarvis", "0.5", "0", "0"];
-/// The deciding flags and their values: an address, a saying of 6 400
-/// frames, no floor, source 1.
-const DECIDE: [&str; 2 * DECIDE_FLAGS.len()] = [
-    "--wake-meaning",
-    "address:assistant",
-    "--wake-saying-frames",
-    "6400",
-    "--wake-level-floor-db",
-    "none",
-    "--wake-source",
-    "1",
+
+/// [`EXAMPLE`] with each section of `cut_out` left out and
+/// `front_end.retain_frames` restated.
+fn statement(cut_out: &[&str], retain_frames: u32) -> String {
+    let text = cut_out
+        .iter()
+        .fold(EXAMPLE.to_owned(), |text, header| cut(&text, header));
+    restated(
+        &text,
+        "[front_end]",
+        "retain_frames",
+        &retain_frames.to_string(),
+    )
+}
+
+/// The sections [`Given`] leaves out, the later first.
+const LISTENING_ON: [&str; 1] = ["[transcription]"];
+const WAKE_ON: [&str; 2] = ["[transcription]", "[listening]"];
+const FRONT_ONLY: [&str; 5] = [
+    "[transcription]",
+    "[listening]",
+    "[deciding]",
+    "[[word]]",
+    "[wake]",
 ];
 
 /// Silence before the phrase, and after it, in frames.
@@ -55,40 +66,33 @@ const AFTER: u64 = 16_000;
 /// microphone 0 this many frames later: the spacing times cos 60 degrees.
 const ACROSS: u64 = 2;
 
-/// The flag groups a replay is given beside the front end's.
+/// The sections a replay is given beside the front end's.
 #[derive(Clone, Copy, PartialEq)]
 enum Given {
-    /// No group but the front end's.
+    /// No section but the front end's, at a retention of 40 000 frames.
     FrontOnly,
-    /// The wake flags and the deciding flags.
+    /// `[wake]`, its word and `[deciding]`, at a retention a scoring replay
+    /// of [`BLOCK`]-frame blocks takes, 40 000 frames.
     Wake,
-    /// The wake, deciding and [`LISTEN`] flags, at a retention the
-    /// listening's read-back takes.
+    /// `[listening]` as well, at a retention the listening's read-back
+    /// takes, 96 000 frames.
     Listening,
 }
 
-/// Replay `files` at [`FRONT`] with the flag groups `given` names, the
-/// lines in a fresh file.
+/// The statement of `given`.
+fn given_statement(given: Given) -> String {
+    match given {
+        Given::FrontOnly => statement(&FRONT_ONLY, 40_000),
+        Given::Wake => statement(&WAKE_ON, 40_000),
+        Given::Listening => statement(&LISTENING_ON, 96_000),
+    }
+}
+
+/// Replay `files` with the sections `given` names, the lines in a fresh
+/// file.
 fn replay(files: &[(String, Vec<u8>)], given: Given) -> Ran {
     let dir = written(files);
-    let path = dir.path();
-    let mut front = FRONT;
-    if given == Given::Listening {
-        let retain = FLAGS
-            .iter()
-            .position(|f| *f == "--retain-frames")
-            .expect("the front end takes --retain-frames");
-        front[retain] = "96000";
-    }
-    let mut rest: Vec<&dyn AsRef<std::ffi::OsStr>> = Vec::new();
-    if given != Given::FrontOnly {
-        rest.extend(DECIDE.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
-    }
-    if given == Given::Listening {
-        rest.extend(LISTEN.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
-    }
-    rest.push(&path);
-    replay_given(&front, (given != Given::FrontOnly).then_some(&WAKE), &rest)
+    replay_given(&given_statement(given), &[&dir.path()])
 }
 
 /// The two ways the recording is rolled, before the items each names.
@@ -142,7 +146,7 @@ fn script(rolls: &[usize]) -> Files {
     c.end()
 }
 
-/// The recording in one file, replayed once with the wake flags.
+/// The recording in one file, replayed once with the wake sections.
 fn scored() -> &'static Ran {
     static SCORED: OnceLock<Ran> = OnceLock::new();
     SCORED.get_or_init(|| {
@@ -309,19 +313,7 @@ fn the_wake_lines_of_a_recording_in_one_file_or_rolled_are_alike() {
     }
 }
 
-/// The listening flags and their values: no gain, a tail of 8 000 frames and
-/// a wait of 128 000, so the window the phrase opens is still open at the
-/// loss after it.
-const LISTEN: [&str; 2 * LISTEN_FLAGS.len()] = [
-    "--listen-gain-db",
-    "0",
-    "--listen-wake-tail-frames",
-    "8000",
-    "--listen-command-wait-frames",
-    "128000",
-];
-
-/// With the listening flags, the wake and listening lines, as one sequence
+/// With `[listening]`, the wake and listening lines, as one sequence
 /// in order, are the same for the recording in one file and rolled. The
 /// phrase opens a window on the granted beam, which reads speech and is
 /// closed by the loss after the phrase.
@@ -381,38 +373,22 @@ fn phrase_then_command() -> Files {
     c.end()
 }
 
-/// The front end's values with a retention that holds the utterance of the
-/// phrase and the command until it is settled.
-fn front_for_transcribing() -> [&'static str; FLAGS.len() - 1] {
-    let mut front = FRONT;
-    let retain = FLAGS
-        .iter()
-        .position(|f| *f == "--retain-frames")
-        .expect("the front end takes --retain-frames");
-    front[retain] = "160000";
-    front
-}
-
-/// Replay `files` with the wake, deciding and listening flags and the
-/// transcribing flags naming `url`, the lines in a fresh file.
+/// Replay `files` with every section of the example, `transcription.url`
+/// restated as `url`, at a retention that holds the utterance of the phrase
+/// and the command until it is settled, the lines in a fresh file.
 fn replay_transcribing(files: &[(String, Vec<u8>)], url: &str) -> Ran {
     let dir = written(files);
-    let path = dir.path();
-    let transcribing = ["--transcribe-url", url, "--transcribe-model", "small"];
-    let mut rest: Vec<&dyn AsRef<std::ffi::OsStr>> = Vec::new();
-    rest.extend(DECIDE.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
-    rest.extend(LISTEN.iter().map(|w| w as &dyn AsRef<std::ffi::OsStr>));
-    rest.extend(
-        transcribing
-            .iter()
-            .map(|w| w as &dyn AsRef<std::ffi::OsStr>),
+    let text = restated(
+        &statement(&[], 160_000),
+        "[transcription]",
+        "url",
+        &quoted(url),
     );
-    rest.push(&path);
-    replay_given(&front_for_transcribing(), Some(&WAKE), &rest)
+    replay_given(&text, &[&dir.path()])
 }
 
 #[test]
-fn a_replay_with_the_transcribing_flags_transcribes_the_command_and_dispatches_it() {
+fn a_replay_with_transcription_transcribes_the_command_and_dispatches_it() {
     let service = Server::start(Behavior::Ok(COMMAND_REPLY));
     let url = service.url().to_owned();
     let r = replay_transcribing(&phrase_then_command(), &url);
@@ -473,7 +449,7 @@ fn an_https_transcribing_url_is_refused_before_anything_is_replayed() {
 }
 
 #[test]
-fn the_front_end_s_lines_are_the_same_with_the_wake_flags_and_without() {
+fn the_front_end_s_lines_are_the_same_with_the_wake_sections_and_without() {
     let without = replay(&script(&[]), Given::FrontOnly);
     assert_eq!(without.code, 0, "{}", without.err);
     let expected = reproducible(without.front());
@@ -511,22 +487,20 @@ fn the_opening_lines_state_the_front_end_then_the_scoring() {
 }
 
 #[test]
-fn a_retention_that_takes_no_block_with_the_wake_flags_is_a_usage_error() {
+fn a_retention_that_takes_no_block_with_the_wake_sections_is_a_usage_error() {
     let mut c = Capture::new(&ROLES);
     c.blocks(1);
     let dir = written(&c.end());
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    let mut args = command(&FRONT, Some(&WAKE), &lines_out, &[&dir.path()]);
-    let at = args.iter().position(|a| a == "--retain-frames").unwrap();
-    args[at + 1] = OsString::from("16000");
-    let r = run_args(&args, &lines_out);
+    let text = statement(&WAKE_ON, 16_000);
+    let r = run_args(&command(&text, &lines_out, &[&dir.path()]).line, &lines_out);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.out.is_empty());
     assert_eq!(r.front(), &[] as &[Value]);
     assert!(
         r.err.starts_with(
-            "aec_beams_replay: --retain-frames 16000 takes no block with the wake flags"
+            "aec_beams_replay: front_end.retain_frames 16000 takes no block with [wake]"
         ),
         "{}",
         r.err
@@ -546,7 +520,7 @@ fn a_block_too_long_for_the_retention_mid_replay_exits_1_as_refused() {
     assert!(
         detail.starts_with(
             "the front end refused: a block of 9000 frames is longer than \
-             --retain-frames 40000"
+             front_end.retain_frames 40000"
         ),
         "{detail}"
     );

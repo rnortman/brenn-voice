@@ -1,6 +1,7 @@
 //! The glue every process that owns a reSpeaker Flex shares: the card's and
-//! its recording's command-line flags, and the flag of the relay's queue
-//! between the capture and what runs behind it; the recording's header; and
+//! its recording's sections of a settings statement, and the section of the
+//! relay's queue between the capture and what runs behind it; the
+//! recording's header; and
 //! the capture loop, [`run`], with what a process runs beside it on the
 //! capture's thread ([`Beside`]) and behind it on the relay's ([`Front`]);
 //! and [`session`], the whole order from the record's directory, through the
@@ -17,16 +18,12 @@
 //! minted; every reading on its lines is this host's, through
 //! `//io/alsa_pcm`.
 
-mod flags;
 mod recording;
 mod run;
 mod session;
+mod settings;
 
-pub use flags::{
-    CARD_FLAGS, CARD_USAGE_FLAGS, CardArgs, OP_ALL_FLAG, PLAYBACK_MIXER_FLAG,
-    PLAYBACK_MIXER_USAGE_NOTES, QUEUE_FLAG, QUEUE_USAGE_FLAGS, QUEUE_USAGE_NOTES, RecordArgs,
-    parse_card, parse_queue,
-};
+pub use self::settings::{CardArgs, RecordArgs, read_card, read_queue};
 pub use recording::recording;
 pub use run::{
     Announce, Beside, FAILED, Front, Halt, LEVEL_INTERVAL_SECONDS, OnEnd, Record, STOPPED, Stream,

@@ -1,5 +1,5 @@
-//! The front end and the wake scoring over its rings, built from the flags,
-//! as one consumer.
+//! The front end and the wake scoring over its rings, built from their
+//! sections, as one consumer.
 
 use std::fmt;
 use std::io::Write;
@@ -24,16 +24,16 @@ use wake_scoring_pipeline::{
     Clipped, Config, Crossing, Reset, Said, Scored, Scoring, ScoringError, Word,
 };
 
-use crate::flags::{
+use crate::listen::{Listening, Transcribe};
+use crate::settings::{
     DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, checked_gain_db,
 };
-use crate::listen::{Listening, Transcribe};
 
 /// Claims the wake policy holds pending at most. [`build`] refuses a deciding
 /// under which more could pend ([`most_pending`]).
 const PENDING_CLAIMS: usize = 64;
 
-/// The transcribing behind the listening: what the flags read, which
+/// The transcribing behind the listening: what `[transcription]` states, which
 /// `transcribing_started` states, and the transcriber its caller built from
 /// them.
 ///
@@ -67,7 +67,7 @@ pub enum WakeError {
     /// The wake policy refused a claim, a bound or a discontinuity.
     Policy(PolicyError),
     /// A block longer than the retention lets the scoring read whole:
-    /// `frames` is its length and `least` the least `--retain-frames` that
+    /// `frames` is its length and `least` the least `front_end.retain_frames` that
     /// takes a block of that length, frames of the captured stream's clock.
     BlockTooLong {
         frames: u64,
@@ -79,7 +79,7 @@ pub enum WakeError {
     /// Utterance capture refused a speech probability.
     Listening(CaptureError),
     /// The beams' ring no longer held `frame`, the next frame the listening
-    /// had to read: `least` is the least `--retain-frames` under which it
+    /// had to read: `least` is the least `front_end.retain_frames` under which it
     /// would have, frames of the captured stream's clock.
     ListenUnread {
         frame: u64,
@@ -103,9 +103,9 @@ impl fmt::Display for WakeError {
                 least,
             } => write!(
                 f,
-                "a block of {frames} frames is longer than --retain-frames {retain_frames} \
-                 lets the wake scoring read; a block of that length needs --retain-frames \
-                 {least} or more"
+                "a block of {frames} frames is longer than front_end.retain_frames \
+                 {retain_frames} lets the wake scoring read; a block of that length needs \
+                 front_end.retain_frames {least} or more"
             ),
             Self::Speech(error) => write!(f, "the speech scorer: {error}"),
             Self::Listening(error) => write!(f, "utterance capture: {error}"),
@@ -115,8 +115,9 @@ impl fmt::Display for WakeError {
                 least,
             } => write!(
                 f,
-                "the listening had to read frame {frame}, which --retain-frames \
-                 {retain_frames} no longer holds; it needed --retain-frames {least} or more"
+                "the listening had to read frame {frame}, which front_end.retain_frames \
+                 {retain_frames} no longer holds; it needed front_end.retain_frames {least} \
+                 or more"
             ),
             Self::ListenNonFinite { channel, frame } => write!(
                 f,
@@ -156,8 +157,8 @@ impl std::error::Error for WakeError {}
 ///
 /// `Err` is a usage error's text, and nothing has been written: a
 /// transcribing without the listening; a
-/// `--wake-mic` not below `--array-mics`; a captured rate other than the
-/// scorer's; whatever the front end refuses to build; a `--retain-frames`
+/// `wake.mic` not below `front_end.array_mics`; a captured rate other than the
+/// scorer's; whatever the front end refuses to build; a `front_end.retain_frames`
 /// not above the stages' lags plus the reach back of [`reach`], under which
 /// no block could be taken; whatever the scoring refuses; whatever the
 /// policy refuses; a deciding under which the policy could be handed more
@@ -180,11 +181,11 @@ pub fn build(
         listening,
     } = wake;
     if transcribing.is_some() && listening.is_none() {
-        return Err("the transcribing flags are given without the listening flags".to_owned());
+        return Err("[transcription] is given without [listening]".to_owned());
     }
     if wake.mic >= front.pipeline.array_mics {
         return Err(format!(
-            "--wake-mic {} is not below --array-mics {}",
+            "wake.mic {} is not below front_end.array_mics {}",
             wake.mic, front.pipeline.array_mics
         ));
     }
@@ -222,14 +223,14 @@ pub fn build(
     if retain_frames <= lags.saturating_add(reach) {
         return Err(match &listen {
             None => format!(
-                "--retain-frames {retain_frames} takes no block with the wake flags: it must be \
+                "front_end.retain_frames {retain_frames} takes no block with [wake]: it must be \
                  at least the stages' lags ({lags} frames) plus WAKE_HEARD_SAMPLES \
                  ({WAKE_HEARD_SAMPLES}) plus the frames of the longest block handed"
             ),
             Some(_) => format!(
-                "--retain-frames {retain_frames} takes no block with the listening flags: it \
+                "front_end.retain_frames {retain_frames} takes no block with [listening]: it \
                  must be at least the stages' lags ({lags} frames) plus the listening's reach \
-                 back ({reach} frames: --wake-saying-frames, the wake scorer's lag, \
+                 back ({reach} frames: deciding.saying_frames, the wake scorer's lag, \
                  WAKE_HEARD_SAMPLES, wake_back_frames and the speech scorer's context) plus \
                  the frames of the longest block handed"
             ),
@@ -267,7 +268,7 @@ pub fn build(
         );
         if most > PENDING_CLAIMS as u64 {
             return Err(format!(
-                "--wake-saying-frames {} with {} beams and --retain-frames {retain_frames} \
+                "deciding.saying_frames {} with {} beams and front_end.retain_frames {retain_frames} \
                  could leave {most} claims pending, more than the wake policy's \
                  {PENDING_CLAIMS}",
                 decide.saying_frames,
@@ -331,20 +332,19 @@ impl Listen {
     /// does not load.
     fn of(listening: &ListenArgs, deciding: Option<&DecideArgs>) -> Result<Self, String> {
         let Some(deciding) = deciding else {
-            return Err("the listening flags are given without the deciding flags".to_owned());
+            return Err("[listening] is given without [deciding]".to_owned());
         };
         match &deciding.meaning {
             MeaningArg::Command => {
                 return Err(
-                    "the listening flags with --wake-meaning command: no window could open"
-                        .to_owned(),
+                    "[listening] with word[0].meaning \"command\": no window could open".to_owned(),
                 );
             }
             MeaningArg::Address(route) => {
-                Route::new(route).map_err(|e| format!("--wake-meaning: {e}"))?;
+                Route::new(route).map_err(|e| format!("word[0].route: {e}"))?;
             }
         }
-        checked_gain_db(listening.gain_db, "--listen-gain-db")?;
+        checked_gain_db(listening.gain_db, "listening.gain_db")?;
         let rule = Rule::new(listening.figures(), None)
             .map_err(|e| format!("the listening's rule: {e}"))?;
         let model =
@@ -385,7 +385,7 @@ fn most_pending(beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
     beams.saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
 }
 
-/// The least `--retain-frames` under which the scoring and the listening
+/// The least `front_end.retain_frames` under which the scoring and the listening
 /// read a block of `frames` frames whole behind stages lagging `lags`
 /// frames, reaching back `reach` frames ([`reach`]), all frames of the
 /// captured stream's clock.
@@ -466,7 +466,7 @@ pub struct Built {
 
 impl Built {
     /// The longest block the consumer will take, in frames of the captured
-    /// stream's clock: `--retain-frames` less the stages' lags less the
+    /// stream's clock: `front_end.retain_frames` less the stages' lags less the
     /// reach back: [`WAKE_HEARD_SAMPLES`], and with the listening the
     /// saying's window, the wake scorer's lag, `wake_back_frames` and the
     /// speech scorer's context besides.
@@ -474,7 +474,7 @@ impl Built {
         self.longest_block
     }
 
-    /// The least `--retain-frames` under which the consumer takes a block of
+    /// The least `front_end.retain_frames` under which the consumer takes a block of
     /// `frames` frames, all in frames of the captured stream's clock: the
     /// stages' lags plus the reach back of [`Built::longest_block`] plus
     /// `frames`.
@@ -672,14 +672,14 @@ impl Deciding {
 /// Its lines are the front end's, on one writer: each wake line among the
 /// front end's lines at the point it was said, the front end's line of a
 /// discontinuity before the scoring's `wake_reset` lines of it, one per
-/// scored stream over the same span. A `--front-end-lines` choice governs
+/// scored stream over the same span. A `front_end_lines.detail` choice governs
 /// the front end's observation lines only.
 ///
 /// A block longer than the retention lets the scoring read whole is refused
 /// before anything changes: between two showings of the rings a ring's end
 /// advances by at most the block's length plus the stages' lags, and a
 /// claim's span reaches [`WAKE_HEARD_SAMPLES`] back from a chunk's end, so
-/// a block of at most `--retain-frames` less both keeps every claim's span
+/// a block of at most `front_end.retain_frames` less both keeps every claim's span
 /// held. With the listening the reach back is longer ([`Built::longest_block`]).
 ///
 /// With the deciding, each claim is written and then handed to the wake
@@ -700,7 +700,7 @@ impl Deciding {
 /// capture; those after a window closes in that call are dropped unwritten.
 /// At each discontinuity, after the policy, capture is told of it, which
 /// closes an open window. A frame the listening had to read and the ring no
-/// longer holds fails the consumer, naming the least `--retain-frames`. A
+/// longer holds fails the consumer, naming the least `front_end.retain_frames`. A
 /// run that ends says nothing of a window still open.
 ///
 /// With the transcribing, each utterance capture settles is queued, and the

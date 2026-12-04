@@ -1,4 +1,4 @@
-//! The pipeline built from the flags, and the consumer that hands it blocks,
+//! The pipeline built from the front end's sections, and the consumer that hands it blocks,
 //! gaps and losses and passes what it says to the interval figures and to
 //! the front end's own lines.
 //!
@@ -17,7 +17,7 @@ use event_lines::Lines;
 use front_end_figures::{DepthMeter, IntervalDepth, SpendMeter};
 use front_end_lines::{Detail, Started};
 
-use crate::flags::{FrontArgs, pipeline_config};
+use crate::settings::{FrontArgs, pipeline_config};
 
 /// The figures' interval, in seconds of the captured stream's clock at its
 /// nominal rate: every process that runs this front end reads this one.
@@ -112,8 +112,8 @@ impl Built {
 
 /// What `front_end_started` states of a front end: the configuration its
 /// pipeline was built with and the timings it reports, the captured stream's
-/// key and clock and the epoch it was told, and the flags' choices for its
-/// lines.
+/// key and clock and the epoch it was told, and `[front_end_lines]`' choices
+/// for its lines.
 #[derive(Clone)]
 pub struct Announcement {
     clock: ClockSpec,
@@ -377,7 +377,7 @@ mod tests {
     use audio_input::{ChannelRole, InputBlock, SampleFormat};
     use brenn_stage::{ClockId, FrameSource, Span};
 
-    use crate::flags::{LinesArgs, PipelineArgs};
+    use crate::settings::{LinesArgs, PipelineArgs};
 
     use super::*;
 
@@ -580,7 +580,7 @@ mod tests {
         wide.pipeline.array_spacing_frames = 0.0;
         let refused = build(&wide, StreamKey(7), clock(), spec()).err().unwrap();
         assert!(
-            refused.starts_with("--array-mics 2 --array-spacing-frames 0: "),
+            refused.starts_with("front_end.array_mics 2 front_end.array_spacing_frames 0: "),
             "{refused}"
         );
         let mut no_block = args();

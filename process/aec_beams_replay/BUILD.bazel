@@ -3,21 +3,23 @@
 as the live front end wrote them, and the replay's own lines (what it
 replays, where it stops being the live run's, how it ended) on stdout.
 
-With the wake flags it also scores the beams and one microphone for the wake
+Its settings are a statement, read through //io/settings_file from the file
+--settings names; settings.example.toml beside it is a whole one. With the
+wake sections it also scores the beams and one microphone for the wake
 word through //process/wake_scoring_front_end, its lines among the front
-end's. With the deciding flags as well, it decides the beams' claims into
+end's. With [deciding] as well, it decides the beams' claims into
 wake requests and rules on each with the arbiter for its one source, their
-lines among the rest. With the listening flags too, it listens on the
+lines among the rest. With [listening] too, it listens on the
 granted beam after each granted address and writes what utterance capture
-says, its lines among the rest. With the transcribing flags too, it sends
-each settled utterance to the speech-to-text service they name through
+says, its lines among the rest. With [transcription] too, it sends
+each settled utterance to the speech-to-text service it names through
 //io/http_transcriber and writes the transcript, or the failure, and the
 transcript gate's decision, its lines among the rest.
 
 A process: it wires //io/frame_log_file's selection and walk of a recording
 to //process/aec_beams_front_end's replay, and to
-//process/wake_scoring_front_end's consumer with the wake flags, and owns the
-command line. It embeds openWakeWord's three graphs, which are under
+//process/wake_scoring_front_end's consumer with the wake sections, and owns
+the command line. It embeds openWakeWord's three graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
 carries them. Started with `bazel run //process/aec_beams_replay -- <args>`
 or from bazel-bin.
@@ -51,17 +53,20 @@ rust_binary(
         "//io/frame_log_file",
         "//io/front_end_lines",
         "//io/http_transcriber",
+        "//io/settings_file",
         "//process/aec_beams_front_end",
         "//process/wake_scoring_front_end",
         "//sansio/flag_words",
         "//sansio/openai_transcription",
         "//sansio/openwakeword",
+        "//sansio/settings",
     ],
 )
 
 onnxruntime_rust_test(
     name = "aec_beams_replay_test",
     size = "small",
+    compile_data = ["settings.example.toml"],
     crate = ":aec_beams_replay",
     deps = [
         "//io/wake_lines",
@@ -70,6 +75,7 @@ onnxruntime_rust_test(
         "//tools/loopback_http",
         "//tools/oww_test_data",
         "//tools/recorded_series",
+        "//tools/statement_text",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",
     ],

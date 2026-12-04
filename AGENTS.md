@@ -206,14 +206,14 @@ runs `cargo`.
   a binary of its own among them; a pipeline that calls a stage outside the
   tier, such as a scorer on ONNX Runtime, states in its crate documentation
   that it allocates, and has none.
-- Glue that more than one process runs around such a pipeline (its
-  command-line flags, the consumer that turns what it says into lines and
+- Glue that more than one process runs around such a pipeline (the
+  reader of its settings' sections, the consumer that turns what it says into lines and
   figures, a recording read back into it) is a package beside it,
   `process/<name>_front_end/`: one public `rust_library` named for its
   directory, with its sources listed by name. It may name libraries under
   `io/`, and names none that opens a device.
 - Glue that more than one process runs around a device it owns (the
-  device's flags, the order of opening it, its record's header, the loop
+  reader of the device's settings' sections, the order of opening it, its record's header, the loop
   that turns it) is a package `process/<device>_card/`: one public
   `rust_library` named for its directory, with its sources listed by name.
   It may name any library under `io/`. It carries no run-time library; a

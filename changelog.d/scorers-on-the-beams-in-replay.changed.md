@@ -1,8 +1,7 @@
 - `aec_beams_replay` now embeds openWakeWord's three models and links ONNX
-  Runtime whether or not the wake flags are given, so it starts only where
+  Runtime whether or not the wake sections are given, so it starts only where
   `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
-  installed. Without the wake flags it replays exactly as before; the flags
-  are all or none.
+  installed. Without the wake sections it replays exactly as before.
 - `aec_beams_pipeline::Pipeline`'s `epoch_began`, `block`, `gap` and
   `not_taken` take a `Tap`, shown the four rings wherever frames were
   written; a closure taking what the pipeline says still is one.

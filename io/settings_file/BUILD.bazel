@@ -1,0 +1,34 @@
+"""A settings statement read from a file: the file read whole, as UTF-8, and
+parsed, every refusal naming the path.
+
+An I/O library: it reads the file it is given. It is on no clock.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "settings_file",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//sansio/settings"],
+)
+
+rust_test(
+    name = "settings_file_test",
+    size = "small",
+    crate = ":settings_file",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":settings_file",
+        ":settings_file_test",
+    ],
+)

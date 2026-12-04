@@ -6,7 +6,7 @@ A process and glue on brenn-acoustics' brenn_stage protocol: it wires
 //io/frame_log_file, //sansio/frame_log, //sansio/openwakeword,
 //sansio/audio_input and //io/event_lines together and owns the command line,
 reading its threshold and gain through //process/wake_scoring_front_end's
-parses, the same the wake flags use. It retains one buffer of
+parses, whose checks its sections' readers make too. It retains one buffer of
 the chosen channel's samples, holds the scorer's state, calls the scorer over
 each audio step's span and prints its messages.
 It embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see
@@ -59,6 +59,7 @@ onnxruntime_rust_test(
     },
     deps = [
         "//io/capture_recorder",
+        "//io/front_end_lines",
         "//process/aec_beams_front_end",
         "//tools/recorded_series",
         "@brenn_voice_crates//:hound",

@@ -1,13 +1,10 @@
-- `flex_capture` can now record what it captures to a file. Give it
-  `--out <PATH>`, `--pod-id <ID>` and `--build-commit <COMMIT>` together and
-  it writes one frame log (the repository's recording format) to a new file.
-  The log's header records the build as the 40-hex-digit commit you give; the
-  process takes your word for it and does not check it. `--out` must be
-  UTF-8. Before the card is opened, it refuses a path where something already
-  exists (`capture_failed` `destination_exists`, exit 1) and leaves that path
-  untouched. It also refuses a path in a directory that is missing or that it
-  cannot write (`destination`). Without the three flags, the output is
-  unchanged.
+- `flex_capture` can now record what it captures to a file. Give it a
+  pod id and a build commit (`recording.pod_id`, `recording.build_commit`)
+  and it writes frame logs (the repository's recording format). The log's
+  header records the build as the 40-hex-digit commit you give; the process
+  takes your word for it and does not check it. Before the card is opened,
+  it refuses a destination that is missing or that it cannot write
+  (`destination`).
 - While recording:
   - every event line carries the log's `record_id`, and `capture_started`
     also gives its `path`;

@@ -2,8 +2,8 @@
 //! a beam's angle is claimed on that beam live, and its claims decided into
 //! one request and one grant; a live run and its replay write the same wake
 //! and front-end lines, the deciding's among them, across a front-end loss
-//! and a capture break, and the listening's beside them when its flags are
-//! given; and a scoring failure on the relay's thread fails
+//! and a capture break, and the listening's beside them when its section is
+//! stated; and a scoring failure on the relay's thread fails
 //! the front end and leaves the capture and its record running.
 //!
 //! The capture never waits for the consumer or for the recorder's writer,
@@ -157,7 +157,7 @@ fn periods_in(wave: &[i16]) -> usize {
     wave.len() / FRONT_ROLES.len() / PERIOD as usize
 }
 
-/// The wake flags, deciding as [`deciding_args`] says, and listening as
+/// The wake settings, deciding as [`deciding_args`] says, and listening as
 /// `listening` says when given.
 fn deciding_config(listening: Option<ListenArgs>) -> WakeConfig {
     WakeConfig {
@@ -168,7 +168,7 @@ fn deciding_config(listening: Option<ListenArgs>) -> WakeConfig {
 }
 
 /// What a live run wrote: its exit status, stdout's lines, the lines file's,
-/// and the recording's first file; and the wake flags it ran with.
+/// and the recording's first file; and the wake settings it ran with.
 struct Live {
     status: u8,
     out: Vec<Value>,
@@ -218,7 +218,7 @@ fn live(
 }
 
 /// `live`'s recording replayed through the wake glue's `build` and `start`
-/// with the wake flags it ran with: the front end's lines. The replay must
+/// with the wake settings it ran with: the front end's lines. The replay must
 /// reach the recording's end.
 fn replayed(live: &Live) -> Vec<Value> {
     let selected = frame_log_file::select(std::slice::from_ref(&live.path), None).unwrap();
@@ -495,7 +495,7 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
     assert_eq!(compared(&replayed(&held_up)), compared(lines));
 }
 
-/// With the listening flags given, a live run and its replay write the same
+/// With the listening settings given, a live run and its replay write the same
 /// wake, listening and front-end lines: on the phrase and the command, whose
 /// window says one settled utterance and closes heard; and across the loss
 /// and the break, where the window the phrase opened is still open at the

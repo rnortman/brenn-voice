@@ -8,9 +8,9 @@
   cannot be checked or disagree with the routing, and a routing write that
   does not take each end the process with one `routing_refused` line and exit
   status 1, before anything is captured.
-- `//process/flex_capture` takes an optional `--op-all`, twelve
-  comma-separated bytes: a routing to write to the chip for the capture, for
-  example `12,0,1,0,1,2,7,3,1,1,1,3` to put the playback reference on channel
+- `//process/flex_capture` takes an optional `card.op_all`, an array
+  of twelve bytes: a routing to write to the chip for the capture, for
+  example `[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]` to put the playback reference on channel
   0. The roles are checked against it before it is written; the write is read
   back (`routing_written`), and after the capture the routing found at start
   is put back (`routing_restored`, or `routing_restore_failed` and exit

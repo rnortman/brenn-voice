@@ -4,9 +4,10 @@
   command complete in itself, or an address routed to a persona), and pass
   it to an arbiter that grants or refuses it. Every detection not acted on
   is reported with its reason (a better one was kept, too quiet, or too
-  late). Turn it on with four flags beside the wake flags:
-  `--wake-meaning command|address:<ROUTE>`, `--wake-saying-frames`,
-  `--wake-level-floor-db none|<DB>` and `--wake-source`. The new output
+  late). Turn it on with a `[deciding]` section
+  (`saying_frames`, `source`) beside the wake sections; the word's
+  `meaning` (`"command"`, or `"address"` with a `route`) and
+  `level_floor_db` (`"none"` or decibels) are keys of its `[[word]]`. The new output
   lines are `wake_deciding_started`, `wake_request`, `wake_dropped`,
   `wake_grant` and `wake_refusal`; a live run and its replay write the same
   ones. A configuration that could hold more pending detections than the
@@ -21,5 +22,4 @@
   single source, which grants its own source's requests at once and refuses
   any other's. In the constrained tier.
 - `//io/wake_lines` writes the five new lines; `//process/wake_scoring_front_end`
-  gains the deciding flags (`DECIDE_FLAGS`, `parse_deciding`,
-  `parse_deciding_group`, `DecideArgs`).
+  gains the deciding settings (`DecideArgs`, `MeaningArg`).

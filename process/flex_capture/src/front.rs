@@ -4,7 +4,7 @@
 //! they run behind.
 //!
 //! **Clocks.** The consumer is told the epoch this process minted, of the
-//! capture's clock, `--clock-id` at `--rate`, and no other. Both scored
+//! capture's clock, `recording.clock_id` at `card.rate_hz`, and no other. Both scored
 //! streams are on that clock in that epoch; every length here is frames of
 //! it.
 
@@ -19,7 +19,7 @@ use wake_scoring_front_end::{WakeConfig, WakeError, WakeFrontEnd};
 
 use flex_card::{Announce, CardArgs, OnEnd};
 
-/// A front end built from the command line and not yet started: the front
+/// A front end built from the statement and not yet started: the front
 /// end alone, or with the wake scoring behind it.
 #[allow(clippy::large_enum_variant)] // One per process, moved once.
 pub enum Built {
@@ -28,13 +28,14 @@ pub enum Built {
 }
 
 /// The front end `front` configures over `args`' stream, of key
-/// `--stream-key` on the capture's clock, `--clock-id` at `--rate`, with the
-/// wake scoring the wake flags configure on their models behind it when
-/// `wake` is given, with the deciding of its claims the deciding flags
-/// configure when they are given. `Err` is a usage error's text: what
-/// [`aec_beams_front_end::build`] or [`wake_scoring_front_end::build`]
-/// refuses, or with the wake flags a retention that takes no block of one
-/// period of the capture at `--rate`.
+/// `recording.stream_key` on the capture's clock, `recording.clock_id` at
+/// `card.rate_hz`, with the wake scoring the wake sections configure on
+/// their models behind it when `wake` is given, with the deciding of its
+/// claims `[deciding]` configures when it is stated. `Err` is a usage
+/// error's text: what [`aec_beams_front_end::build`] or
+/// [`wake_scoring_front_end::build`] refuses, or with the wake sections a
+/// retention that takes no block of one period of the capture at
+/// `card.rate_hz`.
 pub fn build(
     args: &CardArgs,
     front: &FrontArgs,
@@ -51,7 +52,7 @@ pub fn build(
     let period = args.period_frames();
     if longest < period {
         return Err(format!(
-            "--retain-frames {} lets the wake scoring take a block of at most {longest} \
+            "front_end.retain_frames {} lets the wake scoring take a block of at most {longest} \
              frames and a period is {period}: it must be at least {}",
             front.pipeline.retain_frames,
             built.least_retain_frames(period)

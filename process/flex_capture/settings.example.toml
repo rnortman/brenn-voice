@@ -1,0 +1,129 @@
+# A whole statement of flex_capture's settings, given as
+# `flex_capture --settings <FILE>` with the process's own flags beside it
+# (--play, --play-at, --say, --say-url, --say-model, --say-voice, --say-at).
+# Every key of a stated section is required unless its comment says it is
+# optional, and none has a default. A section or a key the process does not
+# read is refused, naming it: [transcription] is among them. A count is a
+# whole number; a figure may be written as a whole number or a decimal one.
+# A relative path is relative to the process's working directory.
+#
+# [card] and [recording] are required. [front_end], [front_end_lines] and
+# [relay] are stated all or none: with them the front end runs behind the
+# capture. The wake sections are stated only with them, and in a chain:
+# [wake] and one [[word]] together; [deciding] only with them; [listening]
+# only with [deciding].
+
+[card]
+# The card's name as ALSA states it.
+name = "Flex"
+# The capture clock's nominal rate, the one the card is asked for, in Hz.
+rate_hz = 16000
+# The sample format: "s16_le" or "s32_le".
+format = "s16_le"
+# One role for each channel the card captures, in channel order: reference,
+# beamN, micN.
+roles = ["reference", "beam1", "mic0", "mic1", "mic2", "mic3"]
+# Optional: the routing to write to the chip for the capture, twelve
+# whole numbers, a category and a source for each of the six channels.
+# Absent, the chip's routing is left as it is.
+# op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]
+# Optional: one figure for each of the card's PCM playback elements, in
+# index order, each the element's own integer and not decibels, set with
+# every playback switch of theirs put on before a play opens the playback
+# device. Absent, the mixer is neither read nor written.
+# playback_mixer = [50, 50]
+
+[recording]
+# The directory every captured channel is recorded in.
+dir = "recordings"
+# The recording's budget in bytes: the oldest files are deleted past it.
+budget_bytes = 41943040
+# The most bytes one file of the recording holds.
+file_bytes = 8388608
+# The pod's name, written in every record.
+pod_id = "bench"
+# The commit the binary was built from, 40 hex digits, as the caller states
+# it; nothing checks it against the binary.
+build_commit = "0123456789abcdef0123456789abcdef01234567"
+# The captured stream's key and its clock's identity: configuration, the
+# same at every start.
+stream_key = 7
+clock_id = 3
+
+[relay]
+# The relay's queue between the capture and the front end, in blocks; at
+# least 2: with one place, a front end that fell behind once would take no
+# block again.
+queue_blocks = 100
+
+[front_end]
+# The cancelled microphones' stream key and the beams', configuration like
+# the captured stream's.
+cancelled_stream_key = 8
+beams_stream_key = 9
+# The echo canceller's partitions and its drift.
+canceller_partitions = 16
+canceller_drift = 0.99999
+# The line array: its microphones, and their spacing in frames of the
+# capture's clock.
+array_mics = 4
+array_spacing_frames = 1.54
+# One beam per angle, in degrees, each in [0, 180].
+beam_angles_deg = [30, 90, 150]
+# Each ring's capacity, in frames. Below what the pipeline needs, it is
+# refused with the least it takes; the wake sections and the listening ask
+# for more.
+retain_frames = 200000
+# The block, in frames, over which the playback reference's level is said.
+reference_block_frames = 256
+# The mean square, at the samples' scale of [-1, 1), above which a block of
+# the reference is active.
+reference_floor = 1e-6
+
+[front_end_lines]
+# "summary" or "messages": with "summary" no observation is written.
+detail = "messages"
+# The file the front end's per-frame lines are appended to.
+out = "front.jsonl"
+
+[wake]
+# The gain every scored sample is given on its way to 16 bits, in dB.
+gain_db = 6
+# The array microphone the single-microphone detector scores, below
+# front_end.array_mics.
+mic = 1
+
+[[word]]
+# A label for the wake head the process embeds, written on every wake line;
+# it selects nothing. One word is scored.
+name = "hey_jarvis"
+# What a person says for the word, as text. A capture reads it and does not
+# use it.
+phrase = "hey jarvis"
+# The detection threshold, inside (0, 1).
+threshold = 0.5
+# "command", or "address" with `route` naming the route the word addresses;
+# [listening] opens a window only after an address.
+meaning = "address"
+route = "assistant"
+# "none", or the decibels against full scale of the mean square below which
+# a claim is dropped.
+level_floor_db = "none"
+
+[deciding]
+# Claims of the word whose spans end within this many frames of the first
+# are one saying; above zero.
+saying_frames = 9600
+# This process's source, a whole number.
+source = 2
+
+[listening]
+# The gain every sample is given on its way to 16 bits for the speech
+# scorer, in dB.
+gain_db = 6
+# A run of speech ending within this many frames of the wake's end is the
+# wake word alone; above zero.
+wake_tail_frames = 8000
+# How long a granted address waits for speech to begin, in frames; above
+# zero.
+command_wait_frames = 128000

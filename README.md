@@ -183,8 +183,18 @@ Fifty-eight libraries and six processes:
   into one slot per flag, with the refusals of a word that is not a flag it
   knows, a flag given twice, a flag with no value and a flag required and
   not given, in the same words for every process that uses it; a group
-  given in part refused, and a value read as text, a decimal or a finite
-  number. `//process/flex_capture` scans through it.
+  given in part refused, and a value read as a decimal.
+  `//process/flex_capture` scans its own flags and `--settings` through it,
+  and `//process/flex_assistant` its `--settings`.
+- `//sansio/settings`, a sans-I/O library: a statement of a run's settings,
+  a TOML document whose top-level tables are sections, each handed once to
+  the reader that understands it. A reader takes each key by name as one
+  kind of value (a string, a count that fits its type, a finite number,
+  `"none"` or a number, true or false, an array of these); a key absent or
+  of another kind is refused naming its path, `front_end.retain_frames` or
+  `word[0].threshold`, with its value as TOML writes it. A key its reader did
+  not take, and a section no reader took, are refused. Nothing has a
+  default.
 - `//sansio/wire_frames`, a sans-I/O library: the frames a recording holds
   and their encoding, the device–host connection frames and the wide frame
   that carries a capture.
@@ -355,6 +365,9 @@ Fifty-eight libraries and six processes:
 - `//io/secret_file`, an I/O library: a secret read from a file, trimmed and
   never empty, refused if its mode lets other accounts read it (or, for a
   read-only payload, write it); its debug form shows only its length.
+- `//io/settings_file`, an I/O library: a settings statement read from a
+  file whole, as UTF-8, and parsed by `//sansio/settings`; every refusal
+  names the path.
 - `//io/bus_attachment`, an I/O library: an attachment to brenn's bus as a
   remote, over brenn's blocking client, with TLS on rustls. It holds the
   attachment up and reconnects, subscribes and unsubscribes, publishes text,
@@ -396,8 +409,12 @@ Fifty-eight libraries and six processes:
   `capture_started`; no outcome of that read stops the capture. It always
   records the capture, as a series of frame logs in the directory it is given,
   under the byte budget and the file size it is given, and reports each new
-  file and each deletion as event lines. It is told the stream's key and its
-  clock's identity, `--stream-key` and `--clock-id`, the same at every start;
+  file and each deletion as event lines. Its settings are a statement, a
+  TOML file given with `--settings <FILE>`: `[card]` and `[recording]`,
+  `//process/flex_card`'s, required, and the sections below where given; a
+  section or key it does not read is refused, exit 2. It is told the
+  stream's key and its clock's identity, `recording.stream_key` and
+  `recording.clock_id`, the same at every start;
   it mints a new epoch identity at each start and reads the host's boot
   identity, and every header states all four. Given a WAV file, it plays it through the card it
   captures from, once or at stated times, and reports each play as event
@@ -407,48 +424,46 @@ Fifty-eight libraries and six processes:
   it the same way at `--say-at`'s times. The file's plays and the text's go
   through one `//sansio/reply_playback` queue, in the order of their
   starts: a start reached while a play runs waits its turn, two at most.
-  Given the front-end flags, all or none, it runs
+  Given the front end's sections, all or none, it runs
   `//process/aec_beams_pipeline` behind the capture through
   `//io/block_relay`, on a thread of its own that the capture never waits
-  for. All but one of the flags, and their parse and usage text, are
-  `//process/aec_beams_front_end`'s: `--cancelled-stream-key` and
-  `--beams-stream-key`, `--canceller-partitions` and `--canceller-drift`,
-  `--array-mics` and `--array-spacing-frames`, `--beam-angles-deg`,
-  `--retain-frames`, `--reference-block-frames` and `--reference-floor`
-  (the block over which the reference's level is said, and the mean square
-  above which a block of it is active), `--front-end-lines
-  summary|messages` and `--front-end-lines-out`; the thirteenth,
-  `--front-end-queue-blocks` (at least 2), is the relay's and its own. A block the front end did not take is recorded
+  for. Two of the sections, and their reader, are
+  `//process/aec_beams_front_end`'s: `[front_end]`, `cancelled_stream_key`
+  and `beams_stream_key`, `canceller_partitions` and `canceller_drift`,
+  `array_mics` and `array_spacing_frames`, `beam_angles_deg`,
+  `retain_frames`, `reference_block_frames` and `reference_floor` (the
+  block over which the reference's level is said, and the mean square
+  above which a block of it is active), and `[front_end_lines]`, `detail`
+  (`"summary"` or `"messages"`) and `out`; the third, `[relay]`,
+  `queue_blocks` (at least 2), is `//process/flex_card`'s. A block the front end did not take is recorded
   with a front-end loss beside its audio. `front_end_started`,
   `front_end_failed` and `front_end_stopped` go to stdout with the capture's
   lines; `front_end_depth`, `front_end_discontinuity`, `front_end_time` and,
   with `messages`, a `front_end_observation` per microphone per block and a
   `front_end_reference` per block of the reference's go to the file
-  `--front-end-lines-out` names, appended to. A front end that fails
+  `front_end_lines.out` names, appended to. A front end that fails
   or stalls leaves the capture and its record running and makes the exit
-  status 1. Given the four wake flags too, all or none and only with the
-  front-end flags, it scores every beam and microphone `--wake-mic` for the
+  status 1. Given `[wake]` and one `[[word]]` too, together and only with
+  the front end's sections, it scores every beam and microphone `wake.mic` for the
   wake word through `//process/wake_scoring_front_end`, on the front end's
   thread: `wake_scoring_started` follows `front_end_started` on stdout, and
   `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped` and
   `wake_reset` go to the lines file among the front end's lines, at the point
   each was said; `front_end_time` then includes the scorers. A wake
   configuration that cannot run, a retention that cannot take one 20 ms
-  period among them, is a command-line error, exit 2. A scoring failure
-  fails the front end as any failure does. Given the four deciding flags of
-  `//process/wake_scoring_front_end` too, all or none and only with the
-  wake flags, it decides the beams' claims into wake requests and has each
+  period among them, is a usage error, exit 2. A scoring failure
+  fails the front end as any failure does. Given `[deciding]` of
+  `//process/wake_scoring_front_end` too, only with `[wake]`, it decides the beams' claims into wake requests and has each
   ruled on by the arbiter for its one source: `wake_deciding_started`
   follows `wake_scoring_started` on stdout, and `wake_request`,
   `wake_dropped`, `wake_grant` and `wake_refusal` go to the lines file.
-  Given the three listening flags too, all or none and only with the
-  deciding flags, each granted address opens a window of
+  Given `[listening]` too, only with `[deciding]`, each granted address opens a window of
   `//sansio/utterance_capture` on the granted beam, read by the speech
   scorer from the beams' ring: `listening_started` follows
   `wake_deciding_started` on stdout, and the nine kinds of
   `LISTEN_EVENTS` go to the lines file; an utterance ends in its line.
   Without them a grant ends in its line. A live run and
-  `//process/aec_beams_replay` over its recording with the same flags write
+  `//process/aec_beams_replay` over its recording with the same sections write
   the same `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped`,
   `wake_reset`, `wake_request`, `wake_dropped`, `wake_grant`,
   `wake_refusal`, `front_end_reference`, `front_end_observation`,
@@ -456,13 +471,16 @@ Fifty-eight libraries and six processes:
   replay's limits stand: a recording whose first files were pruned, blocks
   the recorder dropped, and a front end that failed or did not stop
   cleanly. The lines file is never rotated and is outside
-  `--record-budget-bytes`: with the wake flags it takes a `wake_score` line
+  `recording.budget_bytes`: with the wake sections it takes a `wake_score` line
   for every 1280-frame chunk of every scored channel, 75 lines a second with
-  five beams and one microphone at 16 kHz, whatever `--front-end-lines`
-  says. The binary embeds openWakeWord's three graphs and links ONNX
+  five beams and one microphone at 16 kHz, whatever `front_end_lines.detail`
+  says. It reads no `[transcription]`. Its own flags, `--play`,
+  `--play-at`, `--say`, `--say-url`, `--say-model`, `--say-voice` and
+  `--say-at`, stay on its command line; `process/flex_capture/settings.example.toml`
+  is a whole statement, commented key by key. The binary embeds openWakeWord's three graphs and links ONNX
   Runtime, so it starts only where `libonnxruntime.so.1` is found through
   its runfiles and a C++ runtime is installed, with or without the wake
-  flags. Its account
+  sections. Its account
   must be able to open the Flex's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
 - `//process/flex_assistant`, a process: a voice assistant on a reSpeaker
@@ -474,10 +492,11 @@ Fifty-eight libraries and six processes:
   for: a transcriber and a synthesiser over HTTP and brenn's bus. Beside the
   capture it plays each reply through the card, and stops it there when
   the wake word is granted over it or a new command supersedes its turn.
-  Every flag group is
-  required, each a library's; a command line not understood, or a
-  configuration the pipeline refuses, is exit status 2 before anything is
-  opened, and a bus that will not attach within `--bus-first-attach-ms` is
+  Its settings are one statement, given with `--settings <FILE>`, every
+  section of it required, each a library's; a command line or a statement
+  not understood, or a configuration the pipeline refuses, is exit status 2
+  before anything is opened, and a bus that will not attach within
+  `bus.first_attach_ms` is
   exit status 1 before the card is looked for. A pipeline that ends, a
   playback stream that dies and a bus attachment over for good each stop
   the capture with exit status 1, the last after `assistant_stopping`. It
@@ -494,16 +513,21 @@ Fifty-eight libraries and six processes:
   the recorded stream's key, clock, nominal rate, epoch and host boot and the
   channel scored, so the lines together give the full address of what was
   scored; a recording whose header states no `timebase` is refused. Its
-  threshold and gain are read by the parses the wake flags use, so a gain
+  threshold and gain are read by the checks the wake sections' reader
+  makes, so a gain
   whose factor is not finite and above zero is refused, and its samples are
   gained by `//sansio/audio_input`. It embeds the three openWakeWord graphs.
 - `//process/aec_beams_replay`, a process: replays a recording
-  `flex_capture` made through the front end, given the front-end
-  flags of `//process/aec_beams_front_end` and the recording as
-  `frame_log_summary --recording` names one. The front end's
+  `flex_capture` made through the front end, given a statement with
+  `--settings <FILE>`, `[--run <N>]` and the recording as
+  `frame_log_summary --recording` names one. `[front_end]` and
+  `[front_end_lines]`, `//process/aec_beams_front_end`'s, are required; a
+  section it does not read, `[card]`, `[recording]` and `[relay]` among
+  them, is refused, exit 2. `process/aec_beams_replay/settings.example.toml`
+  is a whole statement, commented key by key. The front end's
   `front_end_reference`, `front_end_observation`, `front_end_depth` and
   `front_end_discontinuity` lines go to the file
-  `--front-end-lines-out` names, and are a live run's line for line with
+  `front_end_lines.out` names, and are a live run's line for line with
   `ts_ms` removed; stdout carries `replay_started`, `front_end_started`
   without `queue_blocks`, `replay_limit` and `replay_ended`. A recording with
   files absent between two present ones is refused. What a replay cannot
@@ -523,37 +547,37 @@ Fifty-eight libraries and six processes:
   discontinuity after the replay's first audio, for the same reason, and
   are the live run's whole from it on. Such a replay is compared with its
   live run on its discontinuity lines, and on its reference lines from that
-  discontinuity. With the four wake flags of
-  `//process/wake_scoring_front_end`, given all or none, it scores every beam
+  discontinuity. With `[wake]` and one `[[word]]` of
+  `//process/wake_scoring_front_end`, given together, it scores every beam
   and one captured microphone for the wake word: `wake_scoring_started`
   follows `front_end_started` on stdout, and the wake lines go among the
   front end's, each `front_end_discontinuity` followed by one `wake_reset`
   per scored stream. A beam's fire is a `wake_claim`, the microphone's a
-  `wake_crossing`. With the four deciding flags too, all or none and only
-  with the wake flags, the claims are decided and ruled on as
+  `wake_crossing`. With `[deciding]` too, only with `[wake]`, the claims
+  are decided and ruled on as
   `flex_capture` decides them, `wake_deciding_started` follows
   `wake_scoring_started`, and `wake_request`, `wake_dropped`, `wake_grant`
-  and `wake_refusal` go among the wake lines. With the three listening
-  flags too, all or none and only with the deciding flags, it listens after
+  and `wake_refusal` go among the wake lines. With `[listening]` too, only
+  with `[deciding]`, it listens after
   each granted address as `flex_capture` does, `listening_started` follows
   `wake_deciding_started`, and the listening's lines go among the rest. With
-  the two transcribing flags too, `--transcribe-url` (an `http` URL) and
-  `--transcribe-model`, all or none and only with the listening flags, each
+  `[transcription]` too, `url` (an `http` URL) and `model`, only with
+  `[listening]`, each
   settled utterance is read back from the beams' ring and sent to the
   speech-to-text service they name through `//io/http_transcriber`, and
   ends in a transcript and the transcript gate's verdict:
   `transcribing_started` follows `listening_started`, and `utterance_unread`,
   `transcript`, `transcript_failed` and `transcript_gate` go among the rest.
   Such a replay waits on the service and is as repeatable as it is; it
-  needs a `--retain-frames` of the longest utterance to be read plus about
+  needs a `front_end.retain_frames` of the longest utterance to be read plus about
   21 000 frames, and an utterance the ring does not hold is
-  `utterance_unread`. `flex_capture` does not take the transcribing flags.
+  `utterance_unread`. `flex_capture` does not take `[transcription]`.
   The front end's lines are the
-  same with the wake flags and without. A scoring replay needs `--retain-frames` at least the stages'
+  same with the wake sections and without. A scoring replay needs `front_end.retain_frames` at least the stages'
   lags plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest
   block handed, since a claim's level is read from the beams' ring over the
   claim's span. It embeds the three openWakeWord graphs and links ONNX
-  Runtime, with the wake flags or without: it starts only where
+  Runtime, with the wake sections or without: it starts only where
   `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
   installed.
 - `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
@@ -587,11 +611,10 @@ Fifty-eight libraries and six processes:
   does not depend on how the frames are cut into calls. It names nothing
   under `io/`, reads no clock and allocates.
 - `//process/flex_card`, glue around a device as a library: what every
-  process that owns a reSpeaker Flex shares. Today the card's four flags and
-  its recording's seven, required, the optional routing and playback
-  mixer, their usage text
-  and their values read as the card's arguments, and the relay's queue
-  flag; the recording's header, written under the caller's program name;
+  process that owns a reSpeaker Flex shares. Today the reader of the
+  `[card]` and `[recording]` sections, every key required but the optional
+  routing and playback mixer, into the card's arguments, and of `[relay]`,
+  the relay's queue; the recording's header, written under the caller's program name;
   and the capture loop, `run`, which records every block, writes the
   capture's lines, runs a process's step beside the capture on its thread
   (`Beside`, whose halt stops the capture) and its consumer behind it on a
@@ -604,13 +627,13 @@ Fifty-eight libraries and six processes:
   epoch, the timebase, the recording's identity and run, the directory, the
   grant and the playback device once the series is open, and runs what the
   process builds from them. It links `//io/alsa_pcm` and `//io/alsa_mixer`.
-  `//process/flex_capture` takes its card flags from it and runs its whole
+  `//process/flex_capture` and `//process/flex_assistant` read their card
+  sections through it and run their whole
   session on the card through it.
 - `//process/aec_beams_front_end`, glue as a library: what every process
-  that runs `//process/aec_beams_pipeline` shares. The front end's
-  command-line flags, their parse and their usage text, the pipeline's ten
-  and the lines' two also apart, and the pipeline's configuration from the
-  ten as a value; the pipeline built
+  that runs `//process/aec_beams_pipeline` shares. The reader of the front
+  end's sections, `[front_end]`'s ten keys and `[front_end_lines]`' two,
+  also apart, and the pipeline's configuration from the ten as a value; the pipeline built
   from them over a captured stream whose key and clock its caller states;
   and the consumer, a `//io/block_relay` consumer, that hands the pipeline
   blocks, gaps and losses in the one epoch it is told and writes what the
@@ -630,42 +653,40 @@ Fifty-eight libraries and six processes:
   and no file: the lines' writers and the recording's readers are its
   caller's.
 - `//process/wake_scoring_front_end`, glue as a library: what every process
-  that runs the wake scoring behind the front end shares. The four wake
-  flags, `--wake-word` (a label for the embedded wake head, selecting
-  nothing), `--wake-threshold`, `--wake-gain-db` and `--wake-mic` (the
-  microphone the single-microphone detector scores), their parse, the
-  threshold and decibel parses and the decibel factor `wake_score` shares,
-  and their usage text; the four deciding flags, given all or none and only
-  with the wake flags, which describe the one word scored:
-  `--wake-meaning` (`command`, or `address:` and a route that is not
-  empty), `--wake-saying-frames` (above zero, frames of the captured
-  stream's clock: claims whose spans end within that many frames of the
-  first are one saying; refused where, with the beams and
-  `--retain-frames`, more claims could be pending than the policy holds),
-  `--wake-level-floor-db` (`none`, or the decibels
-  against full scale of the mean square below which a claim is dropped) and
-  `--wake-source` (this process's source, a decimal `u32`), none with a
-  default, their parse and their usage text; and the consumer, built before
+  that runs the wake scoring behind the front end shares. The reader of the
+  wake sections: `[wake]`, `gain_db` and `mic` (the microphone the
+  single-microphone detector scores), and one `[[word]]`, `name` (a label
+  for the embedded wake head, selecting nothing), `phrase`, `threshold`,
+  `meaning` (`"command"`, or `"address"` with a `route` that is not
+  empty) and `level_floor_db` (`"none"`, or the decibels against full scale
+  of the mean square below which a claim is dropped), given together; the
+  threshold and decibel parses and the decibel factor `wake_score` shares;
+  `[deciding]`, only with `[wake]`, `saying_frames` (above zero, frames of
+  the captured stream's clock: claims whose spans end within that many
+  frames of the first are one saying; refused where, with the beams and
+  `front_end.retain_frames`, more claims could be pending than the policy
+  holds) and `source` (this process's source, a whole number that fits a
+  `u32`); `[listening]`, only with `[deciding]`, none with a default; and
+  the consumer, built before
   anything is opened
   and started in an epoch, a `//io/block_relay` consumer and a replay's,
   that runs the front end with `//process/wake_scoring_pipeline` behind it:
   the beams and the captured microphones are read inside each of the
   pipeline's calls, wherever frames were written, and every discontinuity
   is followed by a `wake_reset` per scored stream over its span, on the
-  front end's lines. With the deciding flags it hands each beam's claim to
+  front end's lines. With `[deciding]` it hands each beam's claim to
   `//sansio/wake_policy`, states after each scoring of the beams that every
   claim ending at or before the beams' end less the scorer's lag has been
   handed in, tells the policy of each discontinuity, and hands each request,
-  under the epoch it was told and the source the flags name, to
+  under the epoch it was told and the source `deciding.source` names, to
   `//sansio/wake_arbiter`'s arbiter for that one source, writing each thing
   either says as its line; a claim the policy refuses fails the consumer as
-  a scoring failure does. With the wake flags, `--retain-frames` must be at least
+  a scoring failure does. With the wake sections, `front_end.retain_frames` must be at least
   the stages' lags plus WAKE_HEARD_SAMPLES (31840) plus the frames of the
   longest block handed; a retention that takes no block is refused when it
-  is built, and a block too long for the retention when it is handed. The
-  two transcribing flags, `--transcribe-url` and `--transcribe-model`, given
-  all or none and only with the listening flags, have their parse and usage
-  text here; given a `//sansio/transcript` transcriber its caller built,
+  is built, and a block too long for the retention when it is handed.
+  `[transcription]`, `url` and `model`, only with `[listening]`, has its
+  reader here; given a `//sansio/transcript` transcriber its caller built,
   the consumer transcribes each settled utterance's beam, at the listening's
   gain, once, passes the transcript or the failure through
   `//sansio/transcript_gate`, and writes both, a settled utterance still
@@ -696,11 +717,12 @@ Fifty-eight libraries and six processes:
   is said unread. It names nothing under `io/`, reads no clock, and
   allocates. `//process/flex_assistant` runs it.
 - `//process/turn_front_end`, glue as a library: the turn's configuration
-  and its record. Six groups of flags no other package has, the transcript
-  gate's, the turn's, the route's, the bus's, the speech's and the turn
-  record's, with the front end's and the wake scoring's make `Settings`;
-  `build` makes the pipeline from them, one word and one route, each
-  refusal naming its flag, and `pipeline_started` writes them as one line.
+  and its record. `Settings::read` reads a live turn's sections: eight no
+  other package has, `[gate]`, `[turn]`, `[own_playback]`, one `[[route]]`,
+  `[bus]`, `[speech]`, `[volume]` and `[turn_record]`, with the front end's
+  and the wake scoring's, each of them required, into `Settings`; `build`
+  makes the pipeline from them, one word and one route, each refusal
+  naming its key, and `pipeline_started` writes them as one line.
   `Record` writes a header and then every message `//process/turn_pipeline`
   says as its event line, in the order said, through the line functions of
   the front end's, the scoring's, the wake, brain and turn line libraries.
@@ -739,7 +761,7 @@ Fifty-eight libraries and six processes:
   built on it loads its machine's libasound.
 
 `//process/flex_capture` runs the front end, and the wake scoring behind
-it, when given their flags, and `//process/aec_beams_replay` runs them over
+it, when given their sections, and `//process/aec_beams_replay` runs them over
 what `flex_capture` recorded.
 
 `//sansio/audio_input`, `//sansio/audio_output`, `//sansio/frame_retention`,
@@ -752,33 +774,59 @@ brenn-acoustics' stage protocol crate.
 ## Running the assistant
 
 `//process/flex_assistant` is started with
-`bazel run //process/flex_assistant -- <args>` or from `bazel-bin`. Every
-group of flags below is required, none has a default, and each flag is
-given once, in any order; `--help` is not understood, and any command line
-it does not understand prints the usage, which names every flag.
+`bazel run //process/flex_assistant -- --settings <FILE>` or from
+`bazel-bin`, with `--settings <FILE>` and nothing else on its command line.
+`<FILE>` is the run's settings: a statement in TOML, read once at start,
+whose sections are the ones below. `process/flex_assistant/settings.example.toml`
+is a whole statement, commented key by key. `--help` is not understood,
+and a command line or a statement it does not understand prints the
+reason and the one line of usage, exit 2, before anything is opened.
 
-| Group | Flags | Whose |
+The rules of the statement, the same for every section:
+
+- Every key is required unless the table marks it optional, and nothing
+  has a default. A key that takes `"none"` takes the string `"none"` or a
+  number; it is not left out to mean none.
+- A key the section does not have, a section the process does not read
+  and a top-level key that is not a table are refused, naming it.
+- A count is a TOML integer, not negative, that fits its type. A figure
+  may be written as an integer or a float and must be finite. A list is a
+  TOML array, a choice among words a string, an on/off a boolean.
+- Any TOML spelling of the same tables is the same statement: dotted keys,
+  inline tables, any order. A key or a table stated twice is refused by
+  the parser, with its line.
+- A path is used as given; a relative one is relative to the process's
+  working directory.
+- The statement holds no secret: the bus token is a path to a file only
+  its owner may read, and a URL that holds user information is refused.
+- A refusal names a key by its path: `front_end.retain_frames`,
+  `word[0].threshold`, `route[0].replies`.
+
+| Section | Keys | Whose |
 |---|---|---|
-| card and recording | `--card` `--rate` `--format` `--roles` `--record-dir` `--record-budget-bytes` `--record-file-bytes` `--pod-id` `--build-commit` `--stream-key` `--clock-id` `--playback-mixer` `[--op-all]` | `//process/flex_card` |
-| relay | `--front-end-queue-blocks` | `//process/flex_card` |
-| front end | `--cancelled-stream-key` `--beams-stream-key` `--canceller-partitions` `--canceller-drift` `--array-mics` `--array-spacing-frames` `--beam-angles-deg` `--retain-frames` `--reference-block-frames` `--reference-floor` | `//process/aec_beams_front_end` |
-| wake | `--wake-word` `--wake-threshold` `--wake-gain-db` `--wake-mic` | `//process/wake_scoring_front_end` |
-| deciding | `--wake-meaning` `--wake-saying-frames` `--wake-level-floor-db` `--wake-source` | `//process/wake_scoring_front_end` |
-| listening | `--listen-gain-db` `--listen-wake-tail-frames` `--listen-command-wait-frames` | `//process/wake_scoring_front_end` |
-| transcribing | `--transcribe-url` `--transcribe-model` | `//process/wake_scoring_front_end` |
-| gate | `--gate-no-speech-max` `--gate-avg-logprob-min` | `//process/turn_front_end` |
-| turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` `--interruption-wait-s` `--wake-phrase` `--own-playback` | `//process/turn_front_end` |
-| route | `--route-name` `--route-utterances` `--route-replies` `[--route-wake]` `[--route-contract]` | `//process/turn_front_end` |
-| bus | `--bus-url` `--bus-token-file` `--bus-ident` `--bus-first-attach-ms` `[--bus-ca-file]` | `//process/turn_front_end` |
-| speech | `--speech-url` `--speech-model` `--speech-voice` `[--notice-unsent]` `[--notice-unanswered]` `[--notice-unfinished]` | `//process/turn_front_end` |
-| volume | `--volume-db` `--volume-min-db` `--volume-max-db` `--volume-auto` `--volume-auto-source` `--volume-k-ambient` `--volume-ambient-ref-dbfs` `--volume-auto-min-db` `--volume-auto-max-db` | `//process/turn_front_end` |
-| turn record | `--turn-record-detail` `--turn-record-budget-bytes` `--turn-record-file-bytes` | `//process/turn_front_end` |
+| `[card]` | `name` `rate_hz` `format` (`"s16_le"` or `"s32_le"`) `roles` (one per channel) `playback_mixer` (array of integers) `[op_all]` (twelve integers) | `//process/flex_card` |
+| `[recording]` | `dir` `budget_bytes` `file_bytes` `pod_id` `build_commit` `stream_key` `clock_id` | `//process/flex_card` |
+| `[relay]` | `queue_blocks` | `//process/flex_card` |
+| `[front_end]` | `cancelled_stream_key` `beams_stream_key` `canceller_partitions` `canceller_drift` `array_mics` `array_spacing_frames` `beam_angles_deg` (array) `retain_frames` `reference_block_frames` `reference_floor` | `//process/aec_beams_front_end` |
+| `[wake]` | `gain_db` `mic` | `//process/wake_scoring_front_end` |
+| `[[word]]`, one | `name` `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
+| `[deciding]` | `saying_frames` `source` | `//process/wake_scoring_front_end` |
+| `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` | `//process/wake_scoring_front_end` |
+| `[transcription]` | `url` `model` | `//process/wake_scoring_front_end` |
+| `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
+| `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` | `//process/turn_front_end` |
+| `[own_playback]` | `mode` (`"wake"` or `"mute"`) | `//process/turn_front_end` |
+| `[[route]]`, one | `name` `utterances` `replies` `[wake]` `[contract]` | `//process/turn_front_end` |
+| `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
+| `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` | `//process/turn_front_end` |
+| `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
+| `[turn_record]` | `detail` (`"decisions"` or `"everything"`) `budget_bytes` `file_bytes` | `//process/turn_front_end` |
 
-Bracketed flags are optional. `--wake-meaning address:ROUTE` names the
-route `--route-name` names. A URL that holds user information is refused;
-the bus token is read from its file, which only its owner may read.
-`--retain-frames` below what the pipeline needs is refused with the least it
-takes. `--interruption-wait-s`, whole seconds above zero, is how long the
+Bracketed keys are optional. The form states words and routes as arrays of
+tables, and a run takes one of each: any other number is refused. A word
+whose `meaning` is `"address"` names in `route` the route `route[0].name`
+names. `front_end.retain_frames` below what the pipeline needs is refused
+with the least it takes. `turn.interruption_wait_s`, whole seconds above zero, is how long the
 estimate of a reply cut off waits for a decision to carry it before it is
 sent alone; it must exceed the longest a command can take from the wake to
 its decision: the command wait, the utterance's cap and the transcription.
@@ -788,13 +836,13 @@ command's decision was 3.98 s, of 31 requests in 23 runs; it was of a
 request with a pause of two seconds between the wake word and the command,
 and the longest of the requests said in one breath was 1.82 s. The
 transcription's share of that time depends on the service.
-`--wake-phrase` is what a person says for `--wake-word`, as text, and holds
+A word's `phrase` is what a person says for the word, as text, and holds
 a letter or a digit: a grant of the word over a reply in progress cuts the
 reply, unless the reply's own words have said the phrase.
-`--reference-block-frames` above the wake scorer's lag plus the beams' lag
-plus one, 1 299 with four microphones, is refused.
+`front_end.reference_block_frames` above the wake scorer's lag plus the
+beams' lag plus one, 1 299 with four microphones, is refused.
 
-`--own-playback`, which has no default, says what the device does with
+`own_playback.mode`, which has no default, says what the device does with
 sound heard over its own playback, as the reference channel states it.
 Under `wake`, the wake word heard over a reply cuts it, as above. Under
 `mute`, the device is deaf to wake words and speech while its own playback
@@ -809,8 +857,8 @@ silent. If a segment starts over the command just before the cut lands, the
 device is deaf for about half a second; a person still speaking after that
 is heard whole, with the segment's sound inside what the brain is sent, and
 one who had finished is cut short or not heard. Measured on one reSpeaker
-Flex in one room, with `--playback-mixer 47,47`, `--volume-db 0`,
-`--wake-threshold 0.5` and `--wake-gain-db 0`: three replies of 17 s
+Flex in one room, with `card.playback_mixer = [47, 47]`, `volume.db = 0`,
+`word[0].threshold = 0.5` and `wake.gain_db = 0`: three replies of 17 s
 played with nobody speaking, under each mode, made no wake claim from their own sound, so none was dropped,
 none granted and no reply was cut. The wake phrase played over such a reply
 five times under `mute` made three to five claims each time; every one was
@@ -822,8 +870,8 @@ In either mode a listen window closes when the device plays over it (`listen_clo
 reason `playback`), and every `utterance` line says whether the device
 played over it (`over_playback`).
 
-`flex_assistant` sets the card's playback mixer: `--playback-mixer`, which
-it requires, gives one figure for each of the card's `PCM` playback
+`flex_assistant` sets the card's playback mixer: `card.playback_mixer`,
+which it requires, gives one figure for each of the card's `PCM` playback
 elements in index order (on the Flex two, its two `PCM Playback Volume`
 controls), each the element's own integer and not decibels. The process
 writes each figure to every channel of its element and puts every
@@ -834,11 +882,11 @@ it set. A count of figures other than the card's elements, a figure outside
 an element's range, or an element with no playback volume is refused before
 anything is written, as `playback_failed` with reason `mixer`, and the
 process exits 1. The mixer is not put back at exit. `flex_capture` takes
-the same flag, optionally. The mixer moves the echo reference's level as
+the same key, optionally. The mixer moves the echo reference's level as
 well as the reply's, since the chip takes its reference after both
 controls. A reply's level in the room is the gain the volume state resolved
-for it, `--volume-db` until a reply's `<volume/>` marker changes it, under
-that mixer setting. `--volume-auto on` is refused: nothing measures
+for it, `volume.db` until a reply's `<volume/>` marker changes it, under
+that mixer setting. `volume.auto = true` is refused: nothing measures
 the room's level, and every gain is resolved with none (`no_level` on
 `turn_gain`). Above 0 dB the gain saturates any sample it pushes past full
 scale, with no limiter (tracked as `reply-gain-no-limiter`), so how far
@@ -849,9 +897,9 @@ gain its clip was made at, `gain_db`, and how many samples it saturated,
 room, taking "above the room" as the level over a reply's span, the room
 included, at least 3 dB above the room's level just before it on each of
 the four microphone channels, which a reply about as loud as the room
-meets: at `--volume-db 0`, with the two elements at one figure, the lowest
+meets: at `volume.db = 0`, with the two elements at one figure, the lowest
 setting at which a reply was above the room in five replies of five was
-`--playback-mixer 47,47`, in a room that read about −72 to −73 dBFS at the
+`card.playback_mixer = [47, 47]`, in a room that read about −72 to −73 dBFS at the
 card's microphones; the replies read about −68 dBFS there, and the echo
 reference about −48 dBFS over each reply. From `40,40` to `46,46` a reply
 was not above that room. Each element moves the echo reference by about
@@ -869,14 +917,14 @@ What it writes, and where:
   `playback_started`, `playback_ended` and the rest; `turn_record_pruned`
   for each turn-record file deleted to keep its budget; and
   `assistant_stopping`.
-- `--record-dir`: the recording of every captured channel, under
-  `--record-budget-bytes`, as `flex_capture` records it; and beside it the
+- `recording.dir`: the recording of every captured channel, under
+  `recording.budget_bytes`, as `flex_capture` records it; and beside it the
   turn record, `<run>-<record_id>-<seq>.turn.jsonl`, every message of the
-  pipeline under `--turn-record-detail` (`decisions`, or `everything`, which
+  pipeline under `turn_record.detail` (`"decisions"`, or `"everything"`, which
   adds the front end's and the scorers' lines), under
-  `--turn-record-budget-bytes`. A directory that already holds a turn record
+  `turn_record.budget_bytes`. A directory that already holds a turn record
   of this or a later run is refused before the capture starts.
-- stderr, prose: a command line not understood, a bus that would not attach,
+- stderr, prose: a command line or a statement not understood, a bus that would not attach,
   a state the chip would not give, a routing not put back.
 
 Exit statuses:
@@ -884,11 +932,11 @@ Exit statuses:
 | Status | When |
 |---|---|
 | 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean and the routing put back |
-| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `--bus-first-attach-ms`, before the card is looked for |
-| 2 | a command line not understood, or a configuration the pipeline or a client refuses, before anything is opened |
+| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for |
+| 2 | a command line or a statement not understood, or a configuration the pipeline or a client refuses, before anything is opened |
 
 A bus that is merely detached is not an end: the attachment reconnects, and
-a turn meanwhile is answered with the `--notice-unsent` text if one is
+a turn meanwhile is answered with the `speech.notice_unsent` text if one is
 given. The assistant and `flex_capture` cannot hold the card together: the
 second to start fails to open the card or the record directory.
 

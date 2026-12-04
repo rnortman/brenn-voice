@@ -1548,16 +1548,30 @@ mod tests {
             .collect();
         let clipped = frame(&events(&lines, "summary")[0]["samples_clipped"]);
 
-        let front = aec_beams_front_end::parse(
-            [
-                "8", "9", "1", "0.99", "2", "1.0", "90", "40000", "256", "0", "summary", "unused",
-            ]
-            .map(OsString::from),
-        )
-        .unwrap();
-        let wake =
-            wake_scoring_front_end::parse(["hey_jarvis", "0.5", gain_db, "0"].map(OsString::from))
-                .unwrap();
+        let front = aec_beams_front_end::FrontArgs {
+            pipeline: aec_beams_front_end::PipelineArgs {
+                cancelled_stream_key: 8,
+                beams_stream_key: 9,
+                canceller_partitions: 1,
+                canceller_drift: 0.99,
+                array_mics: 2,
+                array_spacing_frames: 1.0,
+                beam_angles_deg: vec![90.0],
+                retain_frames: 40_000,
+                reference_block_frames: 256,
+                reference_floor: 0.0,
+            },
+            lines: aec_beams_front_end::LinesArgs {
+                lines: front_end_lines::Detail::Summary,
+                lines_out: "unused".to_owned(),
+            },
+        };
+        let wake = wake_scoring_front_end::WakeArgs {
+            word: "hey_jarvis".to_owned(),
+            threshold: 0.5,
+            gain_db: gain_db.parse().unwrap(),
+            mic: 0,
+        };
         let models = OwwModels::from_bytes(&GRAPHS).unwrap();
         let written = recorded_series::Shared::default();
         let front_lines = event_lines::Lines::new("front", written.clone());

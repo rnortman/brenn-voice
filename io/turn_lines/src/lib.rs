@@ -44,7 +44,7 @@
 //! - `turn_record_pruned`: a file of the record deleted to keep its budget,
 //!   its name and length.
 //! - `turn_pipeline_started`: the live pipeline's configuration,
-//!   [`PipelineStarted`]: every figure its process was given, by flag, with
+//!   [`PipelineStarted`]: every figure its process was given, by key, with
 //!   the token file's path and never the token, and the own-playback tail
 //!   the pipeline was built with.
 //! - `assistant_stopping`: the process stops its capture because it can no
@@ -676,8 +676,25 @@ pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, said: u32, gain: &Re
 
 /// What `turn_pipeline_started` states: a live turn pipeline's whole
 /// configuration as its process was given it, the figures the run adds, and
-/// the least retention the pipeline was built to take. Each figure's field
-/// is named for its flag, `-` as `_`. Plain values, as the flags read them.
+/// the least retention the pipeline was built to take. Plain values, as the
+/// settings' readers read them.
+///
+/// What each field holds: `stream_key`, `clock_id` and `nominal_rate_hz`,
+/// the captured stream's key, its clock's identity and that clock's nominal
+/// rate; `turn_tag`, `pod`, `longest_block` and `least_retain_frames`, what
+/// the run adds; `front_end_queue_blocks`, `relay.queue_blocks`. Every other
+/// field holds one setting: a key of `[front_end]` or `[turn]` under its own
+/// name; a key of `[wake]`, `[gate]`, `[[route]]`, `[bus]`, `[speech]`,
+/// `[volume]` or `[turn_record]` under its section's name and its own, as
+/// `wake_mic` holds `wake.mic`, but `[speech]`'s three notices, which are
+/// `notice_unsent`, `notice_unanswered` and `notice_unfinished`; the word's
+/// `name`, `threshold`, `level_floor_db` and `phrase` as `wake_word`,
+/// `wake_threshold`, `wake_level_floor_db` and `wake_phrase`, and its
+/// `meaning` and `route` together as `wake_meaning`; `[deciding]`'s keys as
+/// `wake_saying_frames` and `wake_source`; `[listening]`'s as `listen_` and
+/// the key; `[transcription]`'s as `transcribe_url` and `transcribe_model`;
+/// `own_playback.mode` as `own_playback`. `own_playback_tail_frames` is a
+/// fixed figure of the mode.
 ///
 /// **Clocks.** `stream_key`, `clock_id` and `nominal_rate_hz` are the
 /// captured stream's, on whose clock every field named `_frames` counts,
@@ -733,7 +750,7 @@ pub struct PipelineStarted<'a> {
     /// The mode's name, as `own_playback::Mode::name` writes it.
     pub own_playback: &'a str,
     /// The tail after the device's own playback in frames, a fixed
-    /// figure and not a flag's.
+    /// figure of the mode and no setting's.
     pub own_playback_tail_frames: u64,
     pub route_name: &'a str,
     pub route_utterances: &'a str,

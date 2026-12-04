@@ -1,6 +1,7 @@
 - `flex_capture` can now run the audio front end behind the capture: the
   echo canceller on the microphones, using the chip's playback reference,
-  followed by fixed beams. Eleven new front-end flags turn it on. The front
+  followed by fixed beams. The `[front_end]`, `[front_end_lines]` and
+  `[relay]` sections turn it on. The front
   end runs on its own thread and the capture never waits for it. A block the
   front end did not take is recorded as a front-end loss. The front end's
   per-frame output goes to a file of its own. If the front end fails or

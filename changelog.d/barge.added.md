@@ -2,9 +2,9 @@
   say the wake word over it, or when a new command replaces the turn. The
   reply stops at the loudspeaker at once, queued and not-yet-synthesised
   speech for that turn is dropped, and the assistant's brain is told how
-  much of the reply was heard before the cut. Two new required flags:
-  `--wake-phrase` (what a person says for `--wake-word`) and
-  `--interruption-wait-s` (how long to wait for a follow-up utterance before
+  much of the reply was heard before the cut. Two new required settings:
+  a word's `phrase` (what a person says for the word's `name`) and
+  `turn.interruption_wait_s` (how long to wait for a follow-up utterance before
   reporting an interruption on its own). Turn records written before this
   change do not read back.
 - `//sansio/barge`, a new library holding the rule of the cut: for each wake

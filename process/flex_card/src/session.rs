@@ -78,11 +78,11 @@ pub struct Running<B, K, A> {
 /// first seen; the card's capture opened; the card's USB device found and
 /// confirmed as the Flex, `routing_refused` with reason `not_flex`
 /// otherwise, so nothing is written to a card that is not the Flex; with
-/// `--playback-mixer`, the card's `PCM` playback elements set and read back,
+/// `card.playback_mixer`, the card's `PCM` playback elements set and read back,
 /// `playback_mixer_set`, or `playback_failed` with reason `mixer` before the
 /// playback device or the chip is touched; its playback device opened when
 /// `session.playback` asks, one refused being `playback_failed`; the chip's
-/// routing checked, or written as `--op-all` gives it, `routing_refused`
+/// routing checked, or written as `card.op_all` gives it, `routing_refused`
 /// where either cannot be done; the chip's state
 /// read once, a read that failed or was cut short told on stderr; the
 /// recording's header assembled and its series opened; then `open`, handed
@@ -197,7 +197,7 @@ where
     }
 }
 
-/// The name of the card's playback elements `--playback-mixer` sets: on the
+/// The name of the card's playback elements `card.playback_mixer` sets: on the
 /// Flex, the two `PCM Playback Volume` controls with their switches.
 pub(crate) const PLAYBACK_ELEMENT: &str = "PCM";
 
@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn the_timebase_takes_each_identity_from_its_own_flag_and_the_wall_reading() {
+    fn the_timebase_takes_each_identity_from_its_own_key_and_the_wall_reading() {
         let record = args(false).record;
         let first_seen = ClockPair {
             mono_us: 11,

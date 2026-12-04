@@ -1,6 +1,6 @@
-- `flex_capture` now requires two more flags, `--stream-key <N>` and
-  `--clock-id <N>` (each a decimal `u32`, kept the same across restarts and
-  reboots). Existing command lines fail until they add them. Each recorded
+- `flex_capture` now requires two more settings, `recording.stream_key` and
+  `recording.clock_id` (each a whole number that fits a `u32`, kept the same
+  across restarts and reboots). Each recorded
   file's header states the stream and clock they name, an epoch identity
   minted at each start, and the host's boot identity; if the boot identity
   cannot be read, the capture fails before the card is opened.

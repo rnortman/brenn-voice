@@ -1,6 +1,6 @@
 """aec_beams_front_end: the glue every process that runs
-//process/aec_beams_pipeline shares. The front end's command-line flags and
-their usage text, the pipeline built from them over a captured stream, and
+//process/aec_beams_pipeline shares. The front end's sections of a settings
+statement, the pipeline built from them over a captured stream, and
 the consumer that hands it blocks, gaps and losses and writes what it says as
 interval figures and the front end's per-frame lines.
 
@@ -14,11 +14,11 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
 rust_library(
     name = "aec_beams_front_end",
     srcs = [
-        "src/flags.rs",
         "src/front.rs",
         "src/lib.rs",
         "src/replay.rs",
         "src/replay_tests.rs",
+        "src/settings.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -28,9 +28,9 @@ rust_library(
         "//io/front_end_lines",
         "//process/aec_beams_pipeline",
         "//sansio/audio_input",
-        "//sansio/flag_words",
         "//sansio/frame_log",
         "//sansio/front_end_figures",
+        "//sansio/settings",
         "//sansio/wire_frames",
         "@brenn_acoustics",
         "@brenn_acoustics//brenn_stage",
@@ -44,6 +44,7 @@ rust_test(
     crate = ":aec_beams_front_end",
     deps = [
         "//tools/recorded_series",
+        "//tools/statement_text",
         "@brenn_voice_crates//:serde_json",
     ],
 )

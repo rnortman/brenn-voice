@@ -6,36 +6,33 @@
 //! record beside the recording.
 //!
 //! ```text
-//! flex_assistant <the card's and its recording's flags> --front-end-queue-blocks <N>
-//!     <the front end's ten> <the wake's four> <the deciding's four>
-//!     <the listening's three> <the transcribing's two>
-//!     <the gate's two> <the turn's five> <the route's three> [--route-wake <CHANNEL>]
-//!     [--route-contract <CHANNEL>] <the bus's four> [--bus-ca-file <PATH>]
-//!     <the speech's four> [--notice-unsent <TEXT>] [--notice-unanswered <TEXT>]
-//!     [--notice-unfinished <TEXT>] <the turn record's three>
+//! flex_assistant --settings <FILE>
 //! ```
 //!
-//! Every group is required; the usage names every flag. The card's,
-//! the recording's and the queue's flags are `flex_card`'s and mean what
-//! they mean to `flex_capture`; the front end's are `aec_beams_front_end`'s;
-//! the wake's, the deciding's, the listening's and the transcribing's are
-//! `wake_scoring_front_end`'s; the rest are `turn_front_end`'s.
+//! `<FILE>` is a TOML statement of the run's settings, read once at start;
+//! `settings.example.toml` beside the process is a whole one. Every section
+//! is required, and a section or a key not read here is refused. `[card]`,
+//! `[recording]` and `[relay]` are `flex_card`'s and mean what they mean to
+//! `flex_capture`, `card.playback_mixer` required here; `[front_end]` is
+//! `aec_beams_front_end`'s; `[wake]`, `[[word]]`, `[deciding]`,
+//! `[listening]` and `[transcription]` are `wake_scoring_front_end`'s; the
+//! rest are `turn_front_end`'s.
 //!
-//! In order: the command line is read; openWakeWord's graphs and Silero's
+//! In order: the statement is read; openWakeWord's graphs and Silero's
 //! are loaded; the transcriber and the synthesiser are built, which opens
 //! nothing; the pipeline is built once from the configuration and dropped,
 //! so every refusal of the configuration is found before anything is
 //! opened; the bus's token and certificate files are read and the bus
-//! attached, waiting at most `--bus-first-attach-ms`. Then the card's
+//! attached, waiting at most `bus.first_attach_ms`. Then the card's
 //! session, as `flex_card` runs it, with the card's playback mixer set to
-//! `--playback-mixer` and read back (`playback_mixer_set`, or
+//! `card.playback_mixer` and read back (`playback_mixer_set`, or
 //! `playback_failed` with reason `mixer`) and the card's playback device
-//! opened after it at two channels and `--rate`; the mixer is not put back
+//! opened after it at two channels and `card.rate_hz`; the mixer is not put back
 //! at exit. Once the recording's series is open the
 //! pipeline is built again under the run's tag, the first eight digits of
 //! the recording's `record_id`; the turn record is opened in the
 //! recording's directory, `<run>-<record_id>-<seq>.turn.jsonl` under
-//! `--turn-record-budget-bytes`; the workers are started; and the record's
+//! `turn_record.budget_bytes`; the workers are started; and the record's
 //! header is written. A directory that already holds a turn record of this
 //! or a later run, and anything else refused there, is `capture_failed`,
 //! reason `open`, before the capture starts. After the session every
@@ -49,12 +46,13 @@
 //! bus's end checked, the turn record's deletions written as
 //! `turn_record_pruned`, then one step of the reply player, which plays
 //! each synthesised reply through the card at the gain the volume state
-//! resolved for it: the standing volume, `--volume-db` at start, or the
-//! reply's own `<volume db>`, inside `--volume-min-db` to `--volume-max-db`,
+//! resolved for it: the standing volume, `volume.db` at start, or the
+//! reply's own `<volume db>`, inside `volume.min_db` to `volume.max_db`,
 //! each stated on the record's `turn_gain`. Lines on
 //! stdout: the capture's, the routing's, the playback's, `front_end_failed`
 //! and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`
-//! and `assistant_stopping`. Prose on stderr: a command line not understood,
+//! and `assistant_stopping`. Prose on stderr: a command line or a statement
+//! not understood,
 //! a failed attach, a state the chip would not give, a routing not put back.
 //!
 //! Exit status 0 after a stop signal (SIGINT, SIGTERM, SIGHUP) with the
@@ -66,8 +64,9 @@
 //! finish that failed, when the routing was not put back, when the graphs
 //! would not load, and when the bus would not attach in time; each of these
 //! once the session has begun stops the capture and ends its recording. 2
-//! for a command line it does not understand or a configuration the
-//! pipeline refuses, before anything is opened.
+//! for a command line or a statement it does not understand or a
+//! configuration the pipeline or a client refuses, before anything is
+//! opened.
 //!
 //! The binary embeds openWakeWord's three graphs, which are under CC
 //! BY-NC-SA 4.0 (see `//sansio/openwakeword`'s `README.md`), and links ONNX
@@ -75,7 +74,7 @@
 //! its runfiles and a C++ runtime is installed.
 //!
 //! **Clocks.** The process is glue for one capture stream on one clock in
-//! one epoch per start, `--clock-id` at `--rate`; the pipeline it runs holds
+//! one epoch per start, `recording.clock_id` at `card.rate_hz`; the pipeline it runs holds
 //! the table. The epoch is minted by `flex_card` directly before the PCM is
 //! opened. The pipeline's `now` is this host's `CLOCK_MONOTONIC`, in the
 //! boot the record's header names, from the origin the header states, read
@@ -136,8 +135,8 @@ const GRAPHS: OwwGraphs<'static> = OwwGraphs {
     wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
 };
 
-/// Exit status for a command line not understood or a configuration
-/// refused.
+/// Exit status for a command line or a statement not understood or a
+/// configuration refused.
 const USAGE_ERROR: u8 = 2;
 
 /// The tag the configuration is checked under, before the run's own is
@@ -286,7 +285,7 @@ struct Clients {
 
 impl Clients {
     /// The transcriber and the synthesiser `args` describe, the synthesiser
-    /// asking for one channel at `--rate`. Nothing is dialled. `Err` is a
+    /// asking for one channel at `card.rate_hz`. Nothing is dialled. `Err` is a
     /// usage error's text.
     fn new(args: &Args) -> Result<Clients, String> {
         let settings = &args.settings;
@@ -312,7 +311,7 @@ impl Clients {
     }
 }
 
-/// What a run adds to the settings: the longest block, `--pod-id` and `tag`.
+/// What a run adds to the settings: the longest block, `recording.pod_id` and `tag`.
 fn run<'a>(card: &'a CardArgs, tag: &'a str) -> Run<'a> {
     Run {
         longest_block: card.period_frames(),
@@ -337,7 +336,7 @@ fn check(args: &Args, models: Models) -> Result<(), String> {
 }
 
 /// The bus attached as `settings` describe, its files read first, waiting at
-/// most `--bus-first-attach-ms` and giving up when `stop` is raised. `Err`
+/// most `bus.first_attach_ms` and giving up when `stop` is raised. `Err`
 /// is one line of prose.
 fn attach(settings: &Settings, stop: &AtomicBool) -> Result<Attachment, String> {
     let bus = &settings.bus;

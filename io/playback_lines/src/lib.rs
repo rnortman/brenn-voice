@@ -29,6 +29,11 @@
 //! - `playback_rejected`: the queue did not accept a play. The source and
 //!   `reason` (`queue_full`, `stream_dead` or `shape`); no `play`, since a
 //!   rejected play was never numbered.
+//! - `playback_dropped`: a clip made for a play was never offered to the
+//!   queue. The source and `reason` (`cut`: its owner's speech was cut); no
+//!   `play`.
+//! - `playback_cut_refused`: the queue refused a cut and nothing changed.
+//!   `reason` is `nothing_held`, `not_interruptible` or `stream_dead`.
 //! - `playback_failed`: no play, or no more plays. `reason` is `file`,
 //!   `synthesis`, `open`, `params`, `stream_died` or `mixer`; `detail` the
 //!   error's text; and, once a play has started, that play's `play`, `frames`
@@ -50,7 +55,9 @@
 //!   that are not for the stream), `detail`, and `elapsed_us`.
 //!
 //! [`event`] writes the line of each [`reply_playback::Event`] and
-//! [`rejected`] that of an `enqueue` the queue refused, so every process that
+//! [`rejected`] that of an `enqueue` the queue refused, [`cut_refused`] that
+//! of a `cut` it refused and [`dropped`] that of a clip a cut kept from it,
+//! so every process that
 //! plays through the queue writes the same lines for the same plays.
 //!
 //! **Clocks.** Every `at_frame` is a frame index of the capture clock: the
@@ -61,7 +68,8 @@
 //! through (one at its start and one more after each underrun). The two
 //! clocks are related only by these pairs of readings, to within one capture
 //! turn. An evicted or a rejected play was never on the playback clock; its
-//! `frames` is its length. A `speech_synthesised` line is about frames on no
+//! `frames` is its length. A dropped clip was never on it either, and a
+//! refused cut is about no frames. A `speech_synthesised` line is about frames on no
 //! clock: `rate_hz` is their nominal rate, and `elapsed_us` is the difference
 //! of two of this host's monotonic readings taken around the request, as it
 //! is on a `speech_not_synthesised` line, which is about no frames. A
@@ -74,7 +82,7 @@ use alsa_mixer::{Found, Set};
 use alsa_pcm::{ClockPair, Opened, PlaybackOpenError};
 use event_lines::Lines;
 use pcm_lines::GrantedLine;
-use reply_playback::{ClipError, Ending, Event, Eviction, Rejected, Shape};
+use reply_playback::{ClipError, CutRefused, Ending, Event, Eviction, Rejected, Shape};
 use serde::Serialize;
 use source_failure::Failure;
 
@@ -481,6 +489,81 @@ pub fn rejected<W: Write>(lines: &mut Lines<W>, source: &Source, why: Rejected, 
         "playback_rejected",
         &PlaybackRejected {
             source,
+            reason: why.into(),
+            at_frame: at.frame,
+            mono_us: at.clocks.mono_us,
+            wall_us: at.clocks.wall_us,
+        },
+    );
+}
+
+#[derive(Serialize)]
+struct PlaybackDropped<'a> {
+    #[serde(flatten)]
+    source: &'a Source,
+    reason: DropReason,
+    at_frame: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+/// Why a clip was dropped before it was offered to the queue, as
+/// `playback_dropped`'s `reason` states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DropReason {
+    Cut,
+}
+
+/// `playback_dropped`: a clip of `source` was made and never offered to the
+/// queue, since its owner's speech was cut, with the capture at `at`.
+pub fn dropped<W: Write>(lines: &mut Lines<W>, source: &Source, at: At) {
+    lines.emit(
+        "playback_dropped",
+        &PlaybackDropped {
+            source,
+            reason: DropReason::Cut,
+            at_frame: at.frame,
+            mono_us: at.clocks.mono_us,
+            wall_us: at.clocks.wall_us,
+        },
+    );
+}
+
+/// Why the queue refused a cut, as `playback_cut_refused`'s `reason` states
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CutReason {
+    NothingHeld,
+    NotInterruptible,
+    StreamDead,
+}
+
+impl From<CutRefused> for CutReason {
+    fn from(why: CutRefused) -> Self {
+        match why {
+            CutRefused::NothingHeld => Self::NothingHeld,
+            CutRefused::NotInterruptible => Self::NotInterruptible,
+            CutRefused::Dead => Self::StreamDead,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PlaybackCutRefused {
+    reason: CutReason,
+    at_frame: u64,
+    mono_us: u64,
+    wall_us: u64,
+}
+
+/// `playback_cut_refused`: the queue refused a cut for `why` and nothing
+/// changed, with the capture at `at`.
+pub fn cut_refused<W: Write>(lines: &mut Lines<W>, why: CutRefused, at: At) {
+    lines.emit(
+        "playback_cut_refused",
+        &PlaybackCutRefused {
             reason: why.into(),
             at_frame: at.frame,
             mono_us: at.clocks.mono_us,
@@ -1048,6 +1131,44 @@ mod tests {
                 "wall_us": 2_000,
             })
         );
+    }
+
+    #[test]
+    fn a_dropped_clip_names_its_source_and_the_cut() {
+        let line = one(|l| dropped(l, &speech(), AT));
+        assert_eq!(
+            fields(line),
+            json!({
+                "event": "playback_dropped",
+                "source": "speech",
+                "text": "Hello there.",
+                "reason": "cut",
+                "at_frame": 32_000,
+                "mono_us": 1_000,
+                "wall_us": 2_000,
+            })
+        );
+    }
+
+    #[test]
+    fn a_refused_cut_names_its_reason() {
+        for (why, name) in [
+            (CutRefused::NothingHeld, "nothing_held"),
+            (CutRefused::NotInterruptible, "not_interruptible"),
+            (CutRefused::Dead, "stream_dead"),
+        ] {
+            let line = one(|l| cut_refused(l, why, AT));
+            assert_eq!(
+                fields(line),
+                json!({
+                    "event": "playback_cut_refused",
+                    "reason": name,
+                    "at_frame": 32_000,
+                    "mono_us": 1_000,
+                    "wall_us": 2_000,
+                })
+            );
+        }
     }
 
     #[test]

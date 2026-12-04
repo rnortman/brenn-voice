@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
+use barge::Barge;
 use brain_codec::{TurnRef, Wake};
 use brain_link::{Action, Link, Outbound};
 use brenn_acoustics::activity::Block;
@@ -15,7 +16,7 @@ use brenn_stage::{
 use reply_volume::Volume;
 use silero_vad::SILERO_TIMING;
 use transcript::{Failure, Transcript};
-use turn_ledger::Ledger;
+use turn_ledger::{Ledger, What};
 use utterance_capture::{Heard, Listen, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
@@ -109,6 +110,8 @@ pub(crate) struct Turn {
     pub(crate) listening: Listening,
     pub(crate) lending: Lending,
     pub(crate) gate: transcript_gate::Rule,
+    /// Barge's floor, of the ledger's turns.
+    pub(crate) barge: Barge<TurnRef>,
     pub(crate) ledger: Ledger,
     /// The volume state, for the pipeline's life, across epochs.
     pub(crate) volume: Volume,
@@ -138,9 +141,27 @@ impl Turn {
         self.shown = None;
     }
 
-    /// A request the arbiter granted: to the ledger, then to capture,
-    /// listening on the claim's own stream, channel and direction.
+    /// A request the arbiter granted: to Barge, with no prior; then to the
+    /// ledger, then to capture, listening on the claim's own stream, channel
+    /// and direction. What Barge says is passed on, and a cut is asked of
+    /// whatever plays as [`Said::Cut`], then handed to the ledger as the
+    /// turn's interruption.
     fn granted(&mut self, granted: Sourced<'_>, said: &mut impl Sink) -> Result<(), PipelineError> {
+        let mut barged = Vec::new();
+        self.barge
+            .granted(&granted, None, &mut |b| barged.push(b))
+            .expect("every word has a phrase, checked when built");
+        for b in barged {
+            said.emit(Said::Barge(b.clone()));
+            if let barge::Said::Cut { owner, .. } = b.body {
+                said.emit(Said::Cut {
+                    turn: owner.clone(),
+                });
+                let mut out = Vec::new();
+                self.ledger.interrupted(&owner, &mut |s| out.push(s));
+                self.turn_said(out, said)?;
+            }
+        }
         let mut out = Vec::new();
         self.ledger.granted(&granted, &mut |s| out.push(s));
         self.turn_said(out, said)?;
@@ -205,13 +226,15 @@ impl Turn {
         Ok(())
     }
 
-    /// What the ledger said: passed on, then routed. A nudge and a dispatch
-    /// go to the link, a transcript asked makes the utterance one waiting to
+    /// What the ledger said: passed on, then routed. A nudge, a dispatch and
+    /// an interruption go to the link, a transcript asked makes the utterance one waiting to
     /// be lent with the floor as it stands, a listen request is placed, a
     /// segment's `<volume/>` mark goes to the volume state, and a thing asked
-    /// to be said is asked again as [`Said::Say`] with the gain the volume
-    /// state resolved for it. A segment comes before its own `Say`, so a
-    /// standing change in a reply governs that reply's speech.
+    /// to be said goes to Barge with its text and is asked again as
+    /// [`Said::Say`] with the gain the volume state resolved for it. A
+    /// segment comes before its own `Say`, so a standing change in a reply
+    /// governs that reply's speech. A reply over goes to Barge, and a cut is
+    /// asked as [`Said::Cut`].
     fn turn_said(
         &mut self,
         out: Vec<turn_ledger::Said>,
@@ -251,20 +274,32 @@ impl Turn {
                 }
                 turn_ledger::Said::Say {
                     turn,
+                    said: asked,
                     what,
                     interruptible,
                     db,
                 } => {
+                    let text = match &what {
+                        What::Text(text) => Some(text.as_str()),
+                        What::Notice(_) => None,
+                    };
+                    self.barge.saying(&turn, text);
                     // TODO(room-level-for-volume): nothing measures the
                     // room's level, so every gain is resolved with none.
                     let gain = self.volume.resolve(db, None);
                     said.emit(Said::Say {
                         turn,
+                        said: asked,
                         what,
                         interruptible,
                         gain,
                     });
                 }
+                turn_ledger::Said::Interruption { route, body } => {
+                    self.send(&route, Outbound::Interruption(&body), said);
+                }
+                turn_ledger::Said::ReplyOver { turn } => self.barge.over(&turn),
+                turn_ledger::Said::Cut { turn } => said.emit(Said::Cut { turn }),
                 _ => {}
             }
         }

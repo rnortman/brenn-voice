@@ -10,11 +10,12 @@
 //!   as [`Event`]s handed to its caller's function. Each play belongs to an
 //!   owner, of a type the caller chooses, and the queue compares two owners
 //!   for equality and reads nothing else of one.
-//! - A cut names an owner, and is carried out only when that owner's play is
-//!   the one the device is playing and it may be interrupted: then that play
-//!   is cut and every waiting play of the same owner is evicted, and other
-//!   owners' plays stay, in order. Every other cut is refused with no effect.
-//!   A stop ends everything held.
+//! - A cut names an owner, and everything held of that owner goes: its
+//!   running play is cut, or evicted if the device took none of it, and every
+//!   waiting play of it is evicted; other owners' plays stay, in order. A cut
+//!   is refused with no effect when the owner's running play may not be
+//!   interrupted, and when nothing of the owner is held. A stop ends
+//!   everything held.
 //!
 //! The queue is a caller's value, turned once per turn of the caller's, that
 //! waits for nothing, as [`Play`] is. Its audio comes in as whole clips handed
@@ -228,13 +229,9 @@ impl std::error::Error for Rejected {}
 /// Why a cut was refused. Nothing changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutRefused {
-    /// Nothing is running, or the device has taken no frame of the running
-    /// play. Plays of the owner named may still be held, as between two of
-    /// its plays.
-    NotPlaying,
-    /// The running play belongs to another owner.
-    WrongOwner,
-    /// The running play may not be interrupted.
+    /// No play of the owner named is running or waiting.
+    NothingHeld,
+    /// The running play is the owner's and may not be interrupted.
     NotInterruptible,
     /// The stream has died.
     Dead,
@@ -243,9 +240,8 @@ pub enum CutRefused {
 impl fmt::Display for CutRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NotPlaying => "nothing is playing",
-            Self::WrongOwner => "the play running belongs to another owner",
-            Self::NotInterruptible => "the play running may not be interrupted",
+            Self::NothingHeld => "no play of the owner is held",
+            Self::NotInterruptible => "the owner's play running may not be interrupted",
             Self::Dead => "the stream has died",
         })
     }
@@ -524,23 +520,22 @@ impl<O: PartialEq> ReplyPlayback<O> {
         }
     }
 
-    /// Cut `owner`'s play. Carried out only when a play is running, the device
-    /// has taken frames of it, it belongs to `owner` and it is interruptible:
-    /// the seam is stopped, the running play is `Ended` with `Cut`, and every
-    /// waiting play of `owner` is `Evicted` with `Cut`; plays of other owners
-    /// stay, in their order, and the first of them is the running play, which
-    /// begins at the next turn. A play whose frames have all been taken is
-    /// running until its drain finds the stream idle, so a cut then cuts the
-    /// drain short. Whether a waiting play is interruptible is not read.
+    /// Cut everything held of `owner`. When the running play is `owner`'s,
+    /// the seam is stopped and that play is `Ended` with `Cut` when the device
+    /// had taken frames of it and `Evicted` with `Cut` when it had not; a play
+    /// whose frames have all been taken is running until its drain finds the
+    /// stream idle, so a cut then cuts the drain short. Every waiting play of
+    /// `owner` is `Evicted` with `Cut`, whether or not it is interruptible.
+    /// Plays of other owners stay, in their order, and with no play running
+    /// the first of them becomes the running play, which begins at the next
+    /// turn.
     ///
-    /// Otherwise refused, with nothing changed: `Dead`, `NotPlaying`,
-    /// `WrongOwner`, `NotInterruptible`, tested in that order. Between two
-    /// plays, from the turn that ends one until the device takes a frame of
-    /// the next, a cut is `NotPlaying` even when the next play is `owner`'s:
-    /// that play and every other waiting play of `owner` stay, and play. A
-    /// stop the device fails is the stream dying: `Died` naming the running
-    /// play, the waiting plays `Evicted` with `Died`, and `Ok`, the cut having
-    /// ended it.
+    /// Refused, with nothing changed: `Dead` after the stream has died;
+    /// `NotInterruptible` when the running play is `owner`'s and may not be
+    /// interrupted, `owner`'s waiting plays staying too; `NothingHeld` when no
+    /// play of `owner` is running or waiting. A stop the device fails is the
+    /// stream dying: `Died` naming the running play, the waiting plays
+    /// `Evicted` with `Died`, and `Ok`, the cut having ended it.
     pub fn cut(
         &mut self,
         owner: &O,
@@ -550,26 +545,29 @@ impl<O: PartialEq> ReplyPlayback<O> {
         if self.dead {
             return Err(CutRefused::Dead);
         }
-        // TODO(reply-cut-refused-between-plays-of-one-owner): a running play the
-        // device has taken nothing of is refused even when it follows another
-        // play of `owner`, so that owner's remaining plays play whole.
-        let running = match &self.running {
-            Some(running) if running.taken() > 0 => running,
-            _ => return Err(CutRefused::NotPlaying),
-        };
-        if running.owner != *owner {
-            return Err(CutRefused::WrongOwner);
+        let running = self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.owner == *owner);
+        if running {
+            let mut running = self.running.take().expect("a play is running");
+            if !running.interruptible {
+                self.running = Some(running);
+                return Err(CutRefused::NotInterruptible);
+            }
+            if let Err(reason) = running.frames.stop(out) {
+                self.running = Some(running);
+                self.die(&reason, said);
+                return Ok(());
+            }
+            if running.taken() > 0 {
+                said(running.ended(Ending::Cut));
+            } else {
+                said(running.evicted(Eviction::Cut));
+            }
+        } else if !self.waiting.iter().any(|waiting| waiting.owner == *owner) {
+            return Err(CutRefused::NothingHeld);
         }
-        if !running.interruptible {
-            return Err(CutRefused::NotInterruptible);
-        }
-        let mut running = self.running.take().expect("a play is running");
-        if let Err(reason) = running.frames.stop(out) {
-            self.running = Some(running);
-            self.die(&reason, said);
-            return Ok(());
-        }
-        said(running.ended(Ending::Cut));
         self.waiting.retain(|waiting| {
             if waiting.owner != *owner {
                 return true;

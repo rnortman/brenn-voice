@@ -23,6 +23,7 @@ rust_library(
         "//io/event_lines",
         "//io/wake_lines",
         "//sansio/audio_input",
+        "//sansio/barge",
         "//sansio/brain_codec",
         "//sansio/brain_link",
         "//sansio/bus",
@@ -44,6 +45,10 @@ rust_test(
     name = "turn_lines_test",
     size = "small",
     crate = ":turn_lines",
+    deps = [
+        "//sansio/wake_arbiter",
+        "//sansio/wake_policy",
+    ],
 )
 
 rustfmt_test(

@@ -47,6 +47,10 @@ pub enum Said<'a> {
     },
     /// The arbiter's ruling on a request.
     Ruling(Ruling<'a>),
+    /// What Barge said of a grant over a turn's reply in progress, under the
+    /// grant's address; said after the grant's [`Said::Ruling`] and before
+    /// anything the grant leads to.
+    Barge(Addressed<barge::Said<'a, TurnRef>>),
     /// One speech probability of `channel` of the stream listened on.
     Speech {
         channel: usize,
@@ -73,12 +77,20 @@ pub enum Said<'a> {
     /// resolution of the gain of this one play. Answered through
     /// [`Input::Voice`] by exactly one of [`Voice::Played`], [`Voice::Cut`]
     /// and [`Voice::Lost`], as the ledger's `Say` it answers for states.
+    /// `said` is the ledger's count of the things `turn` asked, which its
+    /// play's [`Voice::Started`] names.
     Say {
         turn: TurnRef,
+        said: u32,
         what: What,
         interruptible: bool,
         gain: Resolution,
     },
+    /// A request: everything held to be said of `turn` goes, whatever is
+    /// playing and whatever waits. Answered by no message of its own: each
+    /// thing `turn` asked is still answered through [`Input::Voice`], as its
+    /// [`Said::Say`] states.
+    Cut { turn: TurnRef },
     /// What the brain link said, every one.
     Link(brain_link::Said),
     /// A request: transcribe `utterance`. Answered by exactly one
@@ -131,6 +143,7 @@ impl fmt::Debug for Said<'_> {
                 .field("said", said)
                 .finish(),
             Self::Ruling(s) => f.debug_tuple("Ruling").field(s).finish(),
+            Self::Barge(s) => f.debug_tuple("Barge").field(s).finish(),
             Self::Speech {
                 channel,
                 probability,
@@ -150,16 +163,19 @@ impl fmt::Debug for Said<'_> {
             Self::Volume(s) => f.debug_tuple("Volume").field(s).finish(),
             Self::Say {
                 turn,
+                said,
                 what,
                 interruptible,
                 gain,
             } => f
                 .debug_struct("Say")
                 .field("turn", turn)
+                .field("said", said)
                 .field("what", what)
                 .field("interruptible", interruptible)
                 .field("gain", gain)
                 .finish(),
+            Self::Cut { turn } => f.debug_struct("Cut").field("turn", turn).finish(),
             Self::Link(s) => f.debug_tuple("Link").field(s).finish(),
             Self::Transcribe {
                 utterance,
@@ -297,6 +313,8 @@ pub enum BuildError {
     },
     /// A word's route the link's routes do not hold.
     UnknownRoute { word: String, route: String },
+    /// A word Barge's configuration has no phrase for.
+    NoPhrase { word: String },
     /// `ledger.continuation_wait` is not a whole number of seconds.
     ContinuationWait { wait: Duration },
     /// More claims could pend than the policy holds.
@@ -328,6 +346,9 @@ impl fmt::Display for BuildError {
                     f,
                     "word {word:?} names route {route:?}, which routes does not hold"
                 )
+            }
+            Self::NoPhrase { word } => {
+                write!(f, "word {word:?} has no phrase in barge's configuration")
             }
             Self::ContinuationWait { wait } => write!(
                 f,

@@ -8,6 +8,8 @@
 //! Every `Option` field is required on reading: a key that is absent is an
 //! error, and `null` is `None`. A key that no form names is an error.
 
+use std::time::Duration;
+
 use brain_codec::TurnRef;
 use brain_lines::{EndFields, FactsFields, GapFields};
 use brain_link::Purpose;
@@ -349,7 +351,7 @@ impl TryFrom<PurposeWire> for Purpose {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VoiceWire {
-    Started,
+    Started { said: u32, length_us: u64 },
     Played,
     Cut,
     Lost,
@@ -358,7 +360,10 @@ pub(crate) enum VoiceWire {
 impl From<Voice> for VoiceWire {
     fn from(voice: Voice) -> Self {
         match voice {
-            Voice::Started => Self::Started,
+            Voice::Started { said, length } => Self::Started {
+                said,
+                length_us: u64::try_from(length.as_micros()).unwrap_or(u64::MAX),
+            },
             Voice::Played => Self::Played,
             Voice::Cut => Self::Cut,
             Voice::Lost => Self::Lost,
@@ -369,7 +374,10 @@ impl From<Voice> for VoiceWire {
 impl From<VoiceWire> for Voice {
     fn from(wire: VoiceWire) -> Self {
         match wire {
-            VoiceWire::Started => Voice::Started,
+            VoiceWire::Started { said, length_us } => Voice::Started {
+                said,
+                length: Duration::from_micros(length_us),
+            },
             VoiceWire::Played => Voice::Played,
             VoiceWire::Cut => Voice::Cut,
             VoiceWire::Lost => Voice::Lost,

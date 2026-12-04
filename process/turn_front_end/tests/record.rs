@@ -60,6 +60,11 @@ fn event(rec: &Rec) -> String {
         Rec::Policy(_) => "wake_dropped".into(),
         Rec::Ruling { granted: true } => "wake_grant".into(),
         Rec::Ruling { granted: false } => "wake_refusal".into(),
+        Rec::Barge { spared: None, .. } => "barge_cut".into(),
+        Rec::Barge {
+            spared: Some(_), ..
+        } => "barge_spared".into(),
+        Rec::Cut(_) => "cut_asked".into(),
         Rec::Speech(_) => "speech_probability".into(),
         Rec::SpeechClipped => "speech_clipped".into(),
         Rec::Capture { said, .. } => match said {
@@ -85,6 +90,10 @@ fn event(rec: &Rec) -> String {
             turn_ledger::Said::Horizon { .. } => "turn_horizon",
             turn_ledger::Said::Ended { .. } => "turn_ended",
             turn_ledger::Said::Dropped { .. } => "turn_reply_dropped",
+            turn_ledger::Said::Cut { .. } => "turn_cut",
+            turn_ledger::Said::Interrupted { .. } => "turn_interrupted",
+            turn_ledger::Said::ReplyOver { .. } => "turn_reply_over",
+            turn_ledger::Said::Interruption { .. } => "turn_interruption",
         }
         .into(),
         Rec::Volume(reply_volume::Said::Set { .. }) => "turn_volume_set".into(),
@@ -168,7 +177,7 @@ fn recorded() -> Recorded {
     run.taken(Taken::BusEvent(turn_script::reply(format!(
         "<reply to=\"{turn}\"/>Anything else?<listen/>"
     ))));
-    run.voice(turn_ledger::Voice::Started);
+    run.voice(turn_script::started(1));
     run.voice(turn_ledger::Voice::Played);
     run.epoch(NEXT_EPOCH);
     run.now += AUDIBLE_WAIT;
@@ -316,8 +325,8 @@ fn each_input_reads_back_as_it_was_taken() {
 }
 
 /// The messages the scripted run never says: a crossing, a clipping, a
-/// drop, a refusal and a speech clipping, all at one address of the
-/// captured stream in [`EPOCH`].
+/// drop, a refusal, a speech clipping, Barge's cut and sparing, and a cut
+/// asked, all at one address of the captured stream in [`EPOCH`].
 fn unreached() -> Vec<Said<'static>> {
     let span = Span::new(14_400, 46_240).unwrap();
     let address = Address {
@@ -333,6 +342,18 @@ fn unreached() -> Vec<Said<'static>> {
         direction: Direction::FixedBeam { angle: 1.5 },
         wake_end: 40_000,
     };
+    let grant = Sourced {
+        source: SourceId(5),
+        request: Addressed {
+            address,
+            body: WakeRequest {
+                claim,
+                meaning: Meaning::Address { route: "assistant" },
+                claims: 2,
+            },
+        },
+    };
+    let owner = || TurnRef::new("t-1").unwrap();
     vec![
         Said::Wake(wake_scoring_pipeline::Said::Crossing(Addressed {
             address,
@@ -382,6 +403,22 @@ fn unreached() -> Vec<Said<'static>> {
                 samples: 9,
             },
         }),
+        Said::Barge(Addressed {
+            address,
+            body: barge::Said::Cut {
+                owner: owner(),
+                by: grant,
+            },
+        }),
+        Said::Barge(Addressed {
+            address,
+            body: barge::Said::Spared {
+                owner: owner(),
+                by: grant,
+                why: barge::Spared::SaysWord,
+            },
+        }),
+        Said::Cut { turn: owner() },
     ]
 }
 
@@ -408,6 +445,8 @@ fn unreached_lines() -> Vec<Value> {
                     body: wake_lines::Clipped { channel, samples },
                 },
             ),
+            Said::Barge(b) => turn_lines::barge(&mut lines, &b),
+            Said::Cut { turn } => turn_lines::cut_asked(&mut lines, &turn),
             other => panic!("not one of the unreached: {other:?}"),
         }
     }
@@ -425,7 +464,10 @@ fn the_messages_no_run_says_are_their_lines() {
             "wake_clipped",
             "wake_dropped",
             "wake_refusal",
-            "speech_clipped"
+            "speech_clipped",
+            "barge_cut",
+            "barge_spared",
+            "cut_asked",
         ]
     );
     for detail in [Detail::Everything, Detail::Decisions] {

@@ -303,7 +303,7 @@ fn whole_turn(run: &mut Run) -> u64 {
     run.taken(Taken::BusEvent(turn_script::reply(format!(
         "<reply to=\"{turn}\"/>It is noon."
     ))));
-    run.voice(turn_ledger::Voice::Started);
+    run.voice(turn_script::started(1));
     run.sound(3_200);
     run.feed(3_200);
     run.now = s(3);
@@ -370,7 +370,7 @@ fn listened_across_a_break(time_first: bool) -> Live {
     run.taken(Taken::BusEvent(turn_script::reply(format!(
         "<reply to=\"{turn}\"/>Anything else?<listen/>"
     ))));
-    run.voice(turn_ledger::Voice::Started);
+    run.voice(turn_script::started(1));
     run.voice(turn_ledger::Voice::Played);
     run.now += AUDIBLE_WAIT;
     if time_first {

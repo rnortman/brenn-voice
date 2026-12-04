@@ -27,7 +27,8 @@ use crate::serve::Asks;
 /// then one [`turn_pipeline::Input::Time`]; every message is written to the
 /// record in the order said, and a request among them is then sent to its
 /// worker: a transcription with the utterance's span converted at its gain,
-/// a subscribe or a publish to the bus's calls, a `Say` to the synthesiser.
+/// a subscribe or a publish to the bus's calls, a `Say` to the synthesiser,
+/// a `Cut` to the reply player with its marker behind the turn's `Say`s.
 ///
 /// A refusal of the pipeline's, a record that can no longer be written, and
 /// a worker's thread that has ended each end the consumer with the reason.
@@ -172,16 +173,19 @@ fn sink<'r, F: Write>(
             }
             Said::Say {
                 turn,
+                said,
                 what,
                 interruptible,
                 gain,
             } => asks.say(
                 turn,
+                said,
                 what,
                 interruptible,
                 Gain::from_db(gain.applied_db())
                     .expect("a resolved gain lies inside finite bounds"),
             ),
+            Said::Cut { turn } => asks.cut(turn),
             _ => Ok(()),
         };
         if let Err(e) = sent {

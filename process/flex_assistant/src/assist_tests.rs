@@ -508,11 +508,14 @@ fn input(kind: &'static str) -> impl Fn(&Value) -> bool {
     move |l: &Value| l["event"] == turn_lines::INPUT_EVENT && l["input"]["kind"] == kind
 }
 
+/// A `voice` input of the fate `voice`: a name alone, or an object under
+/// that name, as `started` is with its `said` and `length_us`.
 fn voice(voice: &'static str) -> impl Fn(&Value) -> bool {
     move |l: &Value| {
+        let told = &l["input"]["voice"];
         l["event"] == turn_lines::INPUT_EVENT
             && l["input"]["kind"] == "voice"
-            && l["input"]["voice"] == voice
+            && (*told == voice || told[voice].is_object())
     }
 }
 

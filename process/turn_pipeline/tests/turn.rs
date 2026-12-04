@@ -25,9 +25,9 @@ use turn_pipeline::{
     BuildError, Config, Models, Pipeline, PipelineError, Said, Stamp, Unreadable, Word,
 };
 use turn_script::{
-    AUDIBLE_WAIT, BEAMS, BLOCK, BUDGET, CAPTURED, Call, EPOCH, JARVIS, NEXT_EPOCH, REPLIES,
-    RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES, WAKE, answered, config, configured,
-    dispatched, first, least, lent, models, reply, s, spec, spoken,
+    AUDIBLE_WAIT, BEAMS, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
+    NEXT_EPOCH, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES, WAKE, answered,
+    config, configured, dispatched, first, least, lent, models, reply, s, spec, spoken,
 };
 use utterance_capture::{Closing, Opening, Utterance};
 use wake_policy::Meaning;
@@ -167,7 +167,7 @@ fn a_whole_turn() {
 
     // The play starts, the reference sounds, the play ends, the reference
     // goes quiet: the horizon on the capture's stream, then the end.
-    assert_eq!(run.voice(Voice::Started).len(), 1);
+    assert_eq!(run.voice(turn_script::started(1)).len(), 1);
     let sounded = run.next;
     run.sound(3_200);
     run.feed(3_200);
@@ -480,6 +480,217 @@ fn the_blocks_and_the_outside_inputs_handed_again_at_their_stamps_say_the_same()
     let recorded = listening_again();
     let replay = replayed(&recorded);
     assert_eq!(replay.said.to_vec_debug(), recorded.said.to_vec_debug());
+}
+
+/// The index of Barge's message from `from` on: of `turn`'s reply, a cut for
+/// `spared` `None`, else a sparing for that reason.
+fn barged(run: &mut Run, turn: &TurnRef, spared: Option<barge::Spared>) -> usize {
+    let at = run.until(|r| matches!(r, Rec::Barge { .. }));
+    let Rec::Barge {
+        address,
+        turn: owner,
+        spared: why,
+    } = &run.said[at]
+    else {
+        unreachable!()
+    };
+    assert_eq!((owner, *why), (turn, spared));
+    assert_eq!((address.stream, address.epoch), (BEAMS, EPOCH));
+    // Barge speaks of a grant, after its ruling.
+    assert!(matches!(run.said[at - 1], Rec::Ruling { granted: true }));
+    at
+}
+
+/// [`answered`] with a reply that does not say the wake phrase, its play
+/// started, then the wake phrase and a command said over it, heard and
+/// transcribed, and the second dispatch's publish answered.
+fn cut_by_a_wake() -> Run {
+    let mut run = answered("It is noon, and the weather is fine all afternoon.");
+    let turn = run.turn();
+    run.phrase_and_command();
+    let at = barged(&mut run, &turn, None);
+    let said = &run.said;
+    assert!(matches!(&said[at + 1], Rec::Cut(t) if *t == turn));
+    let interrupted = first(
+        said,
+        at,
+        |r| matches!(r.turn(), Some(turn_ledger::Said::Interrupted { turn: t }) if *t == turn),
+    );
+    let over = first(
+        said,
+        interrupted,
+        |r| matches!(r.turn(), Some(turn_ledger::Said::ReplyOver { turn: t }) if *t == turn),
+    );
+    // The grant still nudges and opens a window, after the interruption.
+    let nudge = first(said, over, |r| {
+        matches!(r.turn(), Some(turn_ledger::Said::Nudge { .. }))
+    });
+    first(said, nudge, |r| {
+        matches!(r.capture(), Some(utterance_capture::Said::Opened(_)))
+    });
+    run.until(Rec::is_transcribe);
+    run.now += s(1);
+    run.transcript("stop");
+    let second = run.turn();
+    assert_ne!(second, turn);
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: second,
+        },
+        outcome: Ok(()),
+    });
+    run
+}
+
+#[test]
+fn a_wake_over_the_readback_cuts_it() {
+    let run = cut_by_a_wake();
+    let turn = run
+        .said
+        .iter()
+        .find_map(|r| match r {
+            Rec::Cut(t) => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    // One cut, asked once: the supersession of a turn already interrupted
+    // asks for none.
+    assert_eq!(
+        run.said.iter().filter(|r| matches!(r, Rec::Cut(_))).count(),
+        1
+    );
+    // The command's dispatch carries what was heard of the cut reply.
+    let dispatched = bodies(&run.said);
+    assert_eq!(dispatched.len(), 2, "{dispatched:?}");
+    assert!(
+        dispatched[1].contains(&format!(r#""interrupted":{{"utterance":"{turn}""#)),
+        "{dispatched:?}"
+    );
+    assert!(!dispatched[0].contains("interrupted"), "{dispatched:?}");
+}
+
+#[test]
+fn a_recorded_run_with_a_cut_replays_to_the_same_messages() {
+    let recorded = cut_by_a_wake();
+    let replay = replayed(&recorded);
+    assert_eq!(replay.said.to_vec_debug(), recorded.said.to_vec_debug());
+}
+
+/// [`answered`] with `body`, its play told played whole where `played`, the
+/// wake phrase alone said over the reply and granted, the cut turn brought
+/// to its end by `end` and nothing more said: then a reading that says
+/// nothing and one [`INTERRUPTION_WAIT`] later, which says the estimate
+/// alone.
+fn cut_and_then_silence(body: &str, played: bool, end: impl FnOnce(&mut Run, &TurnRef)) -> Run {
+    let mut run = answered(body);
+    let turn = run.turn();
+    if played {
+        run.voice(Voice::Played);
+    }
+    run.say(40_000, oww_test_data::phrase_s16());
+    barged(&mut run, &turn, None);
+    end(&mut run, &turn);
+    // The estimate's wait starts at this reading, which says nothing.
+    run.now += s(1);
+    let said = run.taken(Taken::Time);
+    assert!(
+        matches!(said, [Rec::Outside { .. }]),
+        "the reading is kept: {said:?}"
+    );
+    run.now += INTERRUPTION_WAIT;
+    let said = run.taken(Taken::Time);
+    assert!(
+        said.iter().any(|r| matches!(
+            r.turn(),
+            Some(turn_ledger::Said::Interruption { body, .. }) if body.interrupted.turn == turn
+        )),
+        "{said:?}"
+    );
+    run
+}
+
+/// Whether `r` is the ledger's end of `turn`.
+fn ended(r: &Rec, turn: &TurnRef) -> bool {
+    matches!(r.turn(), Some(turn_ledger::Said::Ended { turn: t, .. }) if t == turn)
+}
+
+#[test]
+fn a_cut_followed_by_silence_replays_its_lone_estimate_at_the_same_reading() {
+    // The play is told cut, and the quiet reference ends the turn.
+    let recorded = cut_and_then_silence(
+        "It is noon, and the weather is fine all afternoon.",
+        false,
+        |run, turn| {
+            run.now += s(1);
+            run.voice(Voice::Cut);
+            run.until(|r| ended(r, turn));
+        },
+    );
+    let replay = replayed(&recorded);
+    assert_eq!(replay.said.to_vec_debug(), recorded.said.to_vec_debug());
+}
+
+#[test]
+fn a_cut_awaiting_a_continuation_replays_its_audible_wait_from_the_same_reading() {
+    // Everything asked had played and a continuation was awaited: the cut
+    // leaves the turn done with no reading, so its audible wait starts at
+    // the next one, which says nothing.
+    let recorded = cut_and_then_silence("<continued/>It is noon.", true, |run, turn| {
+        run.now += s(1);
+        let said = run.taken(Taken::Time);
+        assert!(
+            matches!(said, [Rec::Outside { .. }]),
+            "the reading is kept: {said:?}"
+        );
+        run.now += AUDIBLE_WAIT;
+        let said = run.taken(Taken::Time);
+        assert!(said.iter().any(|r| ended(r, turn)), "{said:?}");
+    });
+    let replay = replayed(&recorded);
+    assert_eq!(replay.said.to_vec_debug(), recorded.said.to_vec_debug());
+}
+
+#[test]
+fn a_reply_that_says_the_wake_phrase_is_not_cut_by_its_own_words() {
+    let mut run = answered("Say hey, Jarvis! whenever you need me.");
+    let turn = run.turn();
+    run.phrase_and_command();
+    let at = barged(&mut run, &turn, Some(barge::Spared::SaysWord));
+    run.until(Rec::is_transcribe);
+    assert!(
+        run.said[at..].iter().all(|r| !matches!(r, Rec::Cut(_))
+            && !matches!(r.turn(), Some(turn_ledger::Said::Interrupted { .. }))),
+        "{:?}",
+        &run.said[at..]
+    );
+    // The command's dispatch supersedes the speaking turn, which cuts it.
+    let from = run.said.len();
+    run.now += s(1);
+    run.transcript("stop");
+    let said = &run.said;
+    let cut = first(said, from, |r| matches!(r, Rec::Cut(t) if *t == turn));
+    first(
+        said,
+        cut,
+        |r| matches!(r.turn(), Some(turn_ledger::Said::Ended { turn: t, .. }) if *t == turn),
+    );
+}
+
+#[test]
+fn a_word_barge_has_no_phrase_for_is_refused_at_build() {
+    let mut c = config();
+    c.barge = barge::Config::new(&[barge::Phrase {
+        word: "hey_reachy",
+        phrase: "hey reachy",
+    }])
+    .unwrap();
+    let got = refusal(c);
+    assert!(
+        matches!(&got, BuildError::NoPhrase { word } if word == JARVIS.name),
+        "{got:?}"
+    );
+    assert!(got.to_string().contains("hey_jarvis"));
 }
 
 /// [`played_unheard`] after its audible wait, broken at the index the

@@ -61,6 +61,11 @@ pub fn build(
         level_floor: settings.deciding.level_floor(),
     }];
     let turn = &settings.turn;
+    let barge = barge::Config::new(&[barge::Phrase {
+        word: &settings.wake.word,
+        phrase: &turn.wake_phrase,
+    }])
+    .map_err(|e| format!("--wake-phrase: {e}"))?;
     let config = Config {
         front,
         longest_block: run.longest_block,
@@ -80,9 +85,11 @@ pub fn build(
             continuation_wait: turn.continuation_wait,
             quiet_frames: turn.quiet_frames,
             audible_wait: turn.audible_wait,
+            interruption_wait: turn.interruption_wait,
         },
         volume: settings.volume,
         routes,
+        barge,
     };
     Pipeline::new(config, spec, models).map_err(|e| refusal(&e))
 }
@@ -97,6 +104,7 @@ fn refusal(error: &BuildError) -> String {
             "response_wait" => "--response-wait-ms",
             "continuation_wait" => "--continuation-wait-s",
             "audible_wait" => "--audible-wait-ms",
+            "interruption_wait" => "--interruption-wait-s",
             _ => return error.to_string(),
         },
         BuildError::Ledger(InvalidConfig::QuietFrames) => "--quiet-frames",
@@ -227,6 +235,8 @@ pub fn pipeline_started<W: Write>(
             continuation_wait_s: turn.continuation_wait.as_secs(),
             quiet_frames: turn.quiet_frames,
             audible_wait_ms: turn.audible_wait.as_millis() as u64,
+            interruption_wait_s: turn.interruption_wait.as_secs(),
+            wake_phrase: &turn.wake_phrase,
             route_name: &route.name,
             route_utterances: &route.channels.utterances,
             route_replies: &route.channels.replies,

@@ -66,6 +66,18 @@ pub const BUDGET: usize = 400_000;
 
 pub const RESPONSE_WAIT: Duration = Duration::from_secs(10);
 pub const AUDIBLE_WAIT: Duration = Duration::from_secs(5);
+/// How long an estimate of an interrupted reply waits for a decision.
+pub const INTERRUPTION_WAIT: Duration = Duration::from_secs(30);
+/// The length every play started by [`started`] is reported with.
+pub const LENGTH: Duration = Duration::from_secs(1);
+
+/// The start of the thing a turn asked `said`th, of [`LENGTH`].
+pub fn started(said: u32) -> Voice {
+    Voice::Started {
+        said,
+        length: LENGTH,
+    }
+}
 const QUIET_FRAMES: u64 = 1_600;
 
 static ANGLES: [f32; 2] = [FRAC_PI_3, 2.0 * FRAC_PI_3];
@@ -130,11 +142,20 @@ pub fn configured(retain_frames: usize) -> Config<'static> {
             continuation_wait: Duration::from_secs(12),
             quiet_frames: QUIET_FRAMES,
             audible_wait: AUDIBLE_WAIT,
+            interruption_wait: INTERRUPTION_WAIT,
         },
         volume: VOLUME,
         routes: routes(),
+        barge: barge::Config::new(&[barge::Phrase {
+            word: JARVIS.name,
+            phrase: PHRASE,
+        }])
+        .unwrap(),
     }
 }
+
+/// What a person says for [`JARVIS`].
+pub const PHRASE: &str = "hey jarvis";
 
 /// The volume state every run starts from: a standing volume of −3 dB
 /// inside bounds of −30 to 6 dB, the automatic adjustment off.
@@ -291,6 +312,14 @@ pub enum Rec {
     Ruling {
         granted: bool,
     },
+    /// What Barge said: under the grant's address, of `turn`'s reply, `None`
+    /// for a cut and the reason for a sparing.
+    Barge {
+        address: Address,
+        turn: TurnRef,
+        spared: Option<barge::Spared>,
+    },
+    Cut(TurnRef),
     Speech(Addressed<SpeechProbability>),
     SpeechClipped,
     Capture {
@@ -302,6 +331,7 @@ pub enum Rec {
     Volume(reply_volume::Said),
     Say {
         turn: TurnRef,
+        said: u32,
         what: What,
         interruptible: bool,
         gain: Resolution,
@@ -347,6 +377,18 @@ impl Rec {
             Said::Ruling(r) => Rec::Ruling {
                 granted: matches!(r, Ruling::Granted(_)),
             },
+            Said::Barge(Addressed { address, body }) => {
+                let (turn, spared) = match body {
+                    barge::Said::Cut { owner, .. } => (owner, None),
+                    barge::Said::Spared { owner, why, .. } => (owner, Some(why)),
+                };
+                Rec::Barge {
+                    address,
+                    turn,
+                    spared,
+                }
+            }
+            Said::Cut { turn } => Rec::Cut(turn),
             Said::Speech { probability, .. } => Rec::Speech(probability),
             Said::SpeechClipped(_) => Rec::SpeechClipped,
             Said::Capture { epoch, said } => Rec::Capture { epoch, said },
@@ -355,11 +397,13 @@ impl Rec {
             Said::Volume(s) => Rec::Volume(s),
             Said::Say {
                 turn,
+                said,
                 what,
                 interruptible,
                 gain,
             } => Rec::Say {
                 turn,
+                said,
                 what,
                 interruptible,
                 gain,
@@ -762,6 +806,6 @@ pub fn answered(body: &str) -> Run {
     run.taken(Taken::BusEvent(reply(format!(
         "<reply to=\"{turn}\"/>{body}"
     ))));
-    run.voice(Voice::Started);
+    run.voice(started(1));
     run
 }

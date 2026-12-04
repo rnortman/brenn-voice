@@ -20,6 +20,8 @@ use wake_scoring_pipeline::Clipped;
 /// | `Wake(Claim, Crossing, Clipped, Reset)` | `wake_claim`, `wake_crossing`, `wake_clipped`, `wake_reset` | written |
 /// | `Policy` | `wake_request`, `wake_dropped` | written |
 /// | `Ruling` | `wake_grant`, `wake_refusal` | written |
+/// | `Barge` | `barge_cut`, `barge_spared` | written |
+/// | `Cut` | `cut_asked` | written |
 /// | `Speech` | `speech_probability` | left out |
 /// | `SpeechClipped` | `speech_clipped` | written |
 /// | `Capture` | the seven listening lines | written |
@@ -89,6 +91,8 @@ impl<F: Write> Record<F> {
                 wake_policy::Said::Dropped(d) => wake_lines::dropped(lines, &d.addressed(*epoch)),
             },
             Said::Ruling(r) => wake_lines::ruling(lines, r),
+            Said::Barge(s) => turn_lines::barge(lines, s),
+            Said::Cut { turn } => turn_lines::cut_asked(lines, turn),
             Said::Speech {
                 channel,
                 probability,
@@ -114,7 +118,9 @@ impl<F: Write> Record<F> {
             Said::Gate(d) => wake_lines::transcript_gate(lines, d),
             Said::Turn(s) => turn_lines::ledger(lines, s),
             Said::Volume(s) => turn_lines::volume(lines, s),
-            Said::Say { turn, gain, .. } => turn_lines::gain(lines, turn, gain),
+            Said::Say {
+                turn, said, gain, ..
+            } => turn_lines::gain(lines, turn, *said, gain),
             Said::Link(s) => brain_lines::emit(lines, s),
             Said::Transcribe {
                 utterance,

@@ -489,6 +489,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         device,
         &settings.speech,
         served.spoken,
+        served.cuts,
         served.voices,
         clock_pair as fn() -> ClockPair,
     );

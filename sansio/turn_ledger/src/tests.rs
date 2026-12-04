@@ -20,6 +20,10 @@ const HEARD_EPOCH: EpochId = EpochId(0x5eed);
 const REFERENCE: StreamKey = StreamKey(1);
 const REFERENCE_EPOCH: EpochId = EpochId(0xfeed);
 const DIRECTION: Direction = Direction::FixedBeam { angle: 0.5 };
+/// The reference stream's nominal rate: a frame is a millisecond.
+const REFERENCE_HZ: NonZeroU32 = NonZeroU32::new(1_000).unwrap();
+/// The length every play is reported with unless a test says otherwise.
+const LENGTH: Duration = Duration::from_secs(1);
 
 fn config() -> Config {
     Config {
@@ -30,6 +34,15 @@ fn config() -> Config {
         continuation_wait: secs(20),
         quiet_frames: 4_000,
         audible_wait: secs(2),
+        interruption_wait: secs(10),
+    }
+}
+
+/// The start of the thing asked `said`th, of [`LENGTH`].
+fn started(said: u32) -> Voice {
+    Voice::Started {
+        said,
+        length: LENGTH,
     }
 }
 
@@ -55,12 +68,16 @@ fn address(stream: StreamKey, epoch: EpochId, start: u64, end: u64) -> Address {
 
 /// An utterance heard over `[start, start + 16 000)`.
 fn heard(start: u64) -> Addressed<Utterance> {
+    heard_on(start, ROUTE)
+}
+
+fn heard_on(start: u64, route: &str) -> Addressed<Utterance> {
     Addressed {
         address: address(HEARD, HEARD_EPOCH, start, start + 16_000),
         body: Utterance {
             channel: 2,
             direction: DIRECTION,
-            route: Route::new(ROUTE).unwrap(),
+            route: Route::new(route).unwrap(),
             opening: Opening::Listen,
             end: End::Speech,
         },
@@ -89,17 +106,22 @@ fn block_in(epoch: EpochId, start: u64, len: u64, active: bool) -> Addressed<Blo
     }
 }
 
-fn say(turn: &str, what: What) -> Said {
+fn say(turn: &str, said: u32, what: What) -> Said {
     Said::Say {
         turn: token(turn),
+        said,
         what,
         interruptible: true,
         db: None,
     }
 }
 
-fn text(turn: &str, speech: &str) -> Said {
-    say(turn, What::Text(speech.into()))
+fn text(turn: &str, said: u32, speech: &str) -> Said {
+    say(turn, said, What::Text(speech.into()))
+}
+
+fn reply_over(turn: &str) -> Said {
+    Said::ReplyOver { turn: token(turn) }
 }
 
 fn answered(turn: &str, answer: Answer) -> Said {
@@ -148,7 +170,7 @@ struct Bench {
 impl Bench {
     fn new() -> Bench {
         Bench {
-            ledger: Ledger::new(config()).unwrap(),
+            ledger: Ledger::new(config(), REFERENCE_HZ).unwrap(),
             out: Vec::new(),
         }
     }
@@ -159,9 +181,13 @@ impl Bench {
 
     /// Dispatches an utterance heard at `start` with `words`, at `now`.
     fn dispatch(&mut self, start: u64, words: &str, now: Duration) {
+        self.dispatch_on(start, ROUTE, words, now);
+    }
+
+    fn dispatch_on(&mut self, start: u64, route: &str, words: &str, now: Duration) {
         self.ledger
             .decided(
-                &heard(start),
+                &heard_on(start, route),
                 dispatch(),
                 Some(words),
                 None,
@@ -189,8 +215,9 @@ impl Bench {
         self.ledger.reference(&block, &mut |s| self.out.push(s));
     }
 
-    fn time(&mut self, now: Duration) {
-        self.ledger.time(now, &mut |s| self.out.push(s));
+    /// [`Ledger::time`]: whether it kept `now`.
+    fn time(&mut self, now: Duration) -> bool {
+        self.ledger.time(now, &mut |s| self.out.push(s))
     }
 
     fn send_failed(&mut self, turn: &str, now: Duration) {
@@ -198,10 +225,35 @@ impl Bench {
             .send_failed(&token(turn), now, &mut |s| self.out.push(s));
     }
 
-    /// One play of `turn`, started and played whole.
+    /// One play of `turn`, the first thing it asked whose play has not
+    /// started, started and played whole.
     fn played(&mut self, turn: &str, now: Duration) {
-        self.voice(turn, Voice::Started, now).unwrap();
+        let unstarted = self
+            .ledger
+            .open
+            .as_ref()
+            .filter(|open| open.token == token(turn))
+            .and_then(|open| open.plays.iter().position(|play| play.length.is_none()));
+        let said = unstarted.map_or(1, |index| index as u32 + 1);
+        self.voice(turn, started(said), now).unwrap();
         self.voice(turn, Voice::Played, now).unwrap();
+    }
+
+    fn interrupted(&mut self, turn: &str) {
+        self.ledger
+            .interrupted(&token(turn), &mut |s| self.out.push(s));
+    }
+
+    fn decline(&mut self, start: u64, now: Duration) {
+        let decline = Decision {
+            provenance: Provenance::Wake,
+            verdict: Verdict::Decline(Reason::Empty),
+        };
+        self.ledger
+            .decided(&heard(start), decline, None, None, now, &mut |s| {
+                self.out.push(s)
+            })
+            .unwrap();
     }
 }
 
@@ -210,7 +262,7 @@ fn a_configuration_outside_its_shape_is_refused() {
     let with = |change: fn(&mut Config)| {
         let mut config = config();
         change(&mut config);
-        Ledger::new(config).err()
+        Ledger::new(config, REFERENCE_HZ).err()
     };
     let tag = |t: &str| InvalidConfig::Tag { tag: t.into() };
     assert_eq!(with(|c| c.tag = String::new()), Some(tag("")));
@@ -229,6 +281,10 @@ fn a_configuration_outside_its_shape_is_refused() {
     assert_eq!(
         with(|c| c.audible_wait = Duration::ZERO),
         wait("audible_wait")
+    );
+    assert_eq!(
+        with(|c| c.interruption_wait = Duration::ZERO),
+        wait("interruption_wait")
     );
     assert_eq!(
         with(|c| c.quiet_frames = 0),
@@ -293,7 +349,7 @@ fn a_wake_nudges_the_peer_and_a_command_says_nothing() {
 
 #[test]
 fn a_settled_utterance_is_transcribed_and_a_later_one_takes_an_unsettled_one_s_place() {
-    let mut ledger = Ledger::new(config()).unwrap();
+    let mut ledger = Ledger::new(config(), REFERENCE_HZ).unwrap();
     let mut out = Vec::new();
     let settled = |u: &Addressed<Utterance>| Addressed {
         address: u.address,
@@ -373,7 +429,7 @@ fn a_turn_publishes_its_utterance_and_speaks_the_reply() {
         bench.said(),
         vec![
             segment("r7-1", 1, false, r#"<reply to="r7-1"/>It is noon."#),
-            text("r7-1", "It is noon."),
+            text("r7-1", 1, "It is noon."),
             answered("r7-1", Answer::Final { listen: false }),
         ]
     );
@@ -432,16 +488,16 @@ fn a_chain_speaks_each_segment_and_ends_on_the_terminal_one() {
                 false,
                 r#"<reply to="r7-1"/><continued/>Once upon a time."#
             ),
-            text("r7-1", "Once upon a time."),
+            text("r7-1", 1, "Once upon a time."),
             segment(
                 "r7-1",
                 2,
                 false,
                 r#"<reply to="r7-1"/><continued/>There was a fox."#
             ),
-            text("r7-1", "There was a fox."),
+            text("r7-1", 2, "There was a fox."),
             segment("r7-1", 3, false, r#"<reply to="r7-1"/>The end."#),
-            text("r7-1", "The end."),
+            text("r7-1", 3, "The end."),
             answered("r7-1", Answer::Final { listen: false }),
         ]
     );
@@ -459,7 +515,7 @@ fn no_response_times_out_and_asks_for_the_notice() {
         bench.said(),
         vec![
             answered("r7-1", Answer::Unanswered { waited: secs(31) }),
-            say("r7-1", What::Notice(Notice::Unanswered)),
+            say("r7-1", 1, What::Notice(Notice::Unanswered)),
         ]
     );
     // A reply racing in behind the failure finds no turn to join.
@@ -479,7 +535,7 @@ fn a_reply_or_a_publish_failure_read_past_the_deadline_finds_the_turn_unanswered
     let late = r#"<reply to="r7-1"/>Late."#;
     let unanswered = vec![
         answered("r7-1", Answer::Unanswered { waited: secs(31) }),
-        say("r7-1", What::Notice(Notice::Unanswered)),
+        say("r7-1", 1, What::Notice(Notice::Unanswered)),
     ];
 
     // No call of `time` between the dispatch and the late reply.
@@ -505,7 +561,7 @@ fn a_reply_or_a_publish_failure_read_past_the_deadline_finds_the_turn_unanswered
         bench.said()[..2],
         [
             answered("r7-1", Answer::Unfinished { waited: secs(20) }),
-            say("r7-1", What::Notice(Notice::Unfinished)),
+            say("r7-1", 2, What::Notice(Notice::Unfinished)),
         ]
     );
 
@@ -529,12 +585,12 @@ fn a_reading_decides_the_same_whether_or_not_time_was_called_with_it_first() {
     let script = [
         (secs(0), Step::Dispatch(0, "hello")),
         (secs(31), Step::Reply("Late.")),
-        (secs(32), Step::Voice(Voice::Started)),
+        (secs(32), Step::Voice(started(1))),
         (secs(33), Step::Voice(Voice::Played)),
         (secs(40), Step::Dispatch(40_000, "again")),
         (secs(41), Step::Reply("<continued/><listen/>One.")),
         (secs(62), Step::SendFailed),
-        (secs(63), Step::Voice(Voice::Started)),
+        (secs(63), Step::Voice(started(1))),
         (secs(64), Step::Voice(Voice::Played)),
         (secs(65), Step::Voice(Voice::Played)),
         (secs(70), Step::Dispatch(80_000, "and again")),
@@ -591,7 +647,7 @@ fn a_promised_continuation_that_never_arrives_times_out_after_what_was_spoken() 
         bench.said(),
         vec![
             answered("r7-1", Answer::Unfinished { waited: secs(20) }),
-            say("r7-1", What::Notice(Notice::Unfinished)),
+            say("r7-1", 2, What::Notice(Notice::Unfinished)),
         ]
     );
     // Both the segment and the notice are to be settled before the turn ends.
@@ -599,7 +655,7 @@ fn a_promised_continuation_that_never_arrives_times_out_after_what_was_spoken() 
     assert_eq!(bench.said(), vec![]);
     bench.played("r7-1", secs(27));
     bench.time(secs(29));
-    assert_eq!(bench.said(), vec![ended("r7-1", 2, 2)]);
+    assert_eq!(bench.said(), vec![reply_over("r7-1"), ended("r7-1", 2, 2)]);
 }
 
 #[test]
@@ -616,7 +672,7 @@ fn a_runaway_chain_is_capped_without_a_notice_and_closes_whatever_it_asked() {
         bench.said(),
         vec![
             segment("r7-1", 16, true, "<continued/><listen/>Sixteen."),
-            text("r7-1", "Sixteen."),
+            text("r7-1", 16, "Sixteen."),
             answered("r7-1", Answer::Capped),
         ]
     );
@@ -632,7 +688,10 @@ fn a_runaway_chain_is_capped_without_a_notice_and_closes_whatever_it_asked() {
         bench.played("r7-1", secs(18));
     }
     bench.time(secs(20));
-    assert_eq!(bench.said(), vec![ended("r7-1", 16, 16)]);
+    assert_eq!(
+        bench.said(),
+        vec![reply_over("r7-1"), ended("r7-1", 16, 16)]
+    );
 }
 
 #[test]
@@ -648,7 +707,7 @@ fn a_publish_failure_asks_for_the_notice_without_awaiting_a_response() {
         bench.said(),
         vec![
             answered("r7-1", Answer::Unsent),
-            say("r7-1", What::Notice(Notice::Unsent)),
+            say("r7-1", 1, What::Notice(Notice::Unsent)),
         ]
     );
     // The publish may have landed; its reply finds no turn.
@@ -663,7 +722,7 @@ fn a_publish_failure_asks_for_the_notice_without_awaiting_a_response() {
     // Nothing configured for the notice: it is lost, and the turn, none of
     // whose plays started, ends at once.
     bench.voice("r7-1", Voice::Lost, secs(3)).unwrap();
-    assert_eq!(bench.said(), vec![ended("r7-1", 1, 0)]);
+    assert_eq!(bench.said(), vec![reply_over("r7-1"), ended("r7-1", 1, 0)]);
 }
 
 #[test]
@@ -712,7 +771,7 @@ fn a_mismatched_reply_id_is_dropped_naming_the_open_turn_and_the_real_response_s
     // The deadline is still the dispatch's.
     bench.reply(r#"<reply to="r7-1"/>Real."#, secs(29));
     let said = bench.said();
-    assert_eq!(said[1], text("r7-1", "Real."));
+    assert_eq!(said[1], text("r7-1", 1, "Real."));
 }
 
 #[test]
@@ -763,7 +822,7 @@ fn a_message_with_no_reply_marker_or_a_mangled_one_is_taken_as_assumed() {
         reply.unknown().collect::<Vec<_>>(),
         [r#"<reply to="r7 1"/>"#]
     );
-    assert_eq!(said[3], text("r7-1", "Mangled."));
+    assert_eq!(said[3], text("r7-1", 2, "Mangled."));
 }
 
 #[test]
@@ -777,7 +836,7 @@ fn an_unknown_marker_rides_the_segment_and_the_speech_survives() {
         unreachable!()
     };
     assert_eq!(reply.unknown().collect::<Vec<_>>(), ["<wave/>"]);
-    assert_eq!(said[1], text("r7-1", "Hello there."));
+    assert_eq!(said[1], text("r7-1", 1, "Hello there."));
 }
 
 #[test]
@@ -794,7 +853,7 @@ fn a_reply_s_cues_are_handed_on_in_the_segment_before_its_speech() {
         reply.cues().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         ["lean"]
     );
-    assert_eq!(said[1], text("r7-1", "Hi."));
+    assert_eq!(said[1], text("r7-1", 1, "Hi."));
 }
 
 #[test]
@@ -892,14 +951,18 @@ fn a_window_opens_once_whichever_of_the_answer_and_the_last_play_comes_second() 
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("<listen/>Yes?", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 4_000, false));
     bench.said();
     bench.voice("r7-1", Voice::Played, secs(2)).unwrap();
     bench.reference(block(4_000, 4_000, false));
     assert_eq!(
         bench.said(),
-        vec![ended("r7-1", 1, 1), listen("r7-1", None)]
+        vec![
+            reply_over("r7-1"),
+            ended("r7-1", 1, 1),
+            listen("r7-1", None)
+        ]
     );
 }
 
@@ -911,7 +974,7 @@ fn a_turn_that_was_cut_lost_a_play_or_never_spoke_opens_no_window() {
         bench.reply("<continued/>One.", secs(1));
         bench.reply("<listen/>Two.", secs(2));
         bench.played("r7-1", secs(3));
-        bench.voice("r7-1", Voice::Started, secs(3)).unwrap();
+        bench.voice("r7-1", started(2), secs(3)).unwrap();
         bench.voice("r7-1", ending, secs(4)).unwrap();
         bench.said();
         bench.time(secs(6));
@@ -933,7 +996,7 @@ fn the_horizon_is_the_end_of_the_last_active_block_of_the_reply() {
     bench.reply("<listen/>Hello there.", secs(1));
     // Active before any play of the turn started: nobody's.
     bench.reference(block(0, 256, true));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(256, 256, false));
     bench.reference(block(512, 256, true));
     bench.reference(block(768, 256, false));
@@ -966,7 +1029,7 @@ fn quiet_frames_end_a_turn_only_once_everything_asked_is_settled() {
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("<continued/>One.", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 1_000, true));
     // Long silence while the brain's part is open ends nothing.
     bench.reference(block(1_000, 10_000, false));
@@ -984,7 +1047,7 @@ fn quiet_frames_end_a_turn_only_once_everything_asked_is_settled() {
     // So does a discontinuity of the reference.
     bench.ledger.reference_lost();
     bench.reference(block(40_000, 3_999, false));
-    assert_eq!(bench.said(), vec![]);
+    assert_eq!(bench.said(), vec![reply_over("r7-1")]);
     bench.reference(block(43_999, 1, false));
     let audible = address(REFERENCE, REFERENCE_EPOCH, 0, 34_500);
     assert_eq!(
@@ -1004,7 +1067,7 @@ fn with_the_reference_unfed_a_turn_ends_at_the_audible_wait_and_its_window_has_n
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("<listen/>Anything else?", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.voice("r7-1", Voice::Played, ms(4_500)).unwrap();
     bench.said();
     bench.time(ms(6_499));
@@ -1024,7 +1087,7 @@ fn a_turn_none_of_whose_plays_started_ends_at_once() {
     bench.reply("<listen/>Hello.", secs(1));
     bench.said();
     bench.voice("r7-1", Voice::Lost, secs(2)).unwrap();
-    assert_eq!(bench.said(), vec![ended("r7-1", 1, 0)]);
+    assert_eq!(bench.said(), vec![reply_over("r7-1"), ended("r7-1", 1, 0)]);
 }
 
 #[test]
@@ -1032,7 +1095,7 @@ fn a_block_of_a_new_epoch_replaces_the_audible_span() {
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("Hello.", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 256, true));
     bench.reference(block(256, 256, true));
     bench.ledger.reference_lost();
@@ -1058,7 +1121,7 @@ fn a_block_of_another_stream_replaces_the_audible_span() {
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("Hello.", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 256, true));
     bench.ledger.reference_lost();
     // Another stream, in the same epoch, with indices past the span held.
@@ -1088,23 +1151,33 @@ fn a_dispatch_while_a_turn_awaits_ends_it_superseded_with_no_answer() {
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("<continued/><listen/>Thinking.", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 256, true));
     bench.said();
     bench.dispatch(40_000, "never mind", secs(2));
     let said = bench.said();
+    // Its reply was in progress: it is interrupted and its speech cut.
     assert_eq!(
-        said[0],
-        Said::Ended {
-            turn: token("r7-1"),
-            superseded_by: Some(token("r7-2")),
-            asked: 1,
-            played: 0,
-        }
+        said[..4],
+        [
+            Said::Cut {
+                turn: token("r7-1")
+            },
+            Said::Interrupted {
+                turn: token("r7-1")
+            },
+            reply_over("r7-1"),
+            Said::Ended {
+                turn: token("r7-1"),
+                superseded_by: Some(token("r7-2")),
+                asked: 1,
+                played: 0,
+            },
+        ]
     );
-    assert!(matches!(&said[1], Said::Started { turn, .. } if *turn == token("r7-2")));
-    assert!(matches!(said[2], Said::Dispatch { .. }));
-    assert_eq!(said.len(), 3);
+    assert!(matches!(&said[4], Said::Started { turn, .. } if *turn == token("r7-2")));
+    assert!(matches!(said[5], Said::Dispatch { .. }));
+    assert_eq!(said.len(), 6);
     // The old turn's reply and its speech change nothing.
     bench.reply(r#"<reply to="r7-1"/>Done."#, secs(3));
     assert!(matches!(
@@ -1127,14 +1200,14 @@ fn a_dispatch_while_a_reply_plays_ends_it_superseded_with_no_horizon_or_window()
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("<listen/>A long answer.", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 256, true));
     let said = bench.said();
     assert!(said.contains(&answered("r7-1", Answer::Final { listen: true })));
     bench.dispatch(40_000, "stop", secs(2));
     let said = bench.said();
     assert_eq!(
-        said[0],
+        said[3],
         Said::Ended {
             turn: token("r7-1"),
             superseded_by: Some(token("r7-2")),
@@ -1154,7 +1227,7 @@ fn a_dispatch_while_a_reply_plays_ends_it_superseded_with_no_horizon_or_window()
         bench.said(),
         vec![
             answered("r7-2", Answer::Unanswered { waited: secs(30) }),
-            say("r7-2", What::Notice(Notice::Unanswered)),
+            say("r7-2", 1, What::Notice(Notice::Unanswered)),
         ]
     );
 }
@@ -1177,10 +1250,10 @@ fn a_settle_beyond_what_was_asked_is_refused_and_changes_nothing() {
     bench.said();
     bench.played("r7-1", secs(4));
     bench.time(secs(6));
-    assert_eq!(bench.said(), vec![ended("r7-1", 2, 2)]);
+    assert_eq!(bench.said(), vec![reply_over("r7-1"), ended("r7-1", 2, 2)]);
     assert_eq!(
         Misuse::Unasked.to_string(),
-        "more plays settled than the turn asked for"
+        "a play the turn did not ask for, or one already settled or started"
     );
 }
 
@@ -1189,12 +1262,12 @@ fn a_clone_taken_mid_turn_continues_as_the_original() {
     let mut bench = Bench::new();
     bench.dispatch(0, "hello", secs(0));
     bench.reply("<continued/>One.", secs(1));
-    bench.voice("r7-1", Voice::Started, secs(1)).unwrap();
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
     bench.reference(block(0, 256, true));
     bench.said();
     let mut clone = bench.clone();
     for b in [&mut bench, &mut clone] {
-        b.played("r7-1", secs(2));
+        b.voice("r7-1", Voice::Played, secs(2)).unwrap();
         b.reply("<listen/>Two.", secs(3));
         b.played("r7-1", secs(4));
         b.reference(block(256, 256, true));
@@ -1230,11 +1303,15 @@ fn a_say_carries_the_replys_db_as_asked_and_none_otherwise() {
     bench.reply("<continued/>Three.", secs(3));
     let said = bench.said();
     assert_eq!(said[1], {
-        let Said::Say { turn, what, .. } = text("r7-1", "One.") else {
+        let Said::Say {
+            turn, said, what, ..
+        } = text("r7-1", 1, "One.")
+        else {
             unreachable!()
         };
         Said::Say {
             turn,
+            said,
             what,
             interruptible: true,
             db: Some(-40.0),
@@ -1244,7 +1321,7 @@ fn a_say_carries_the_replys_db_as_asked_and_none_otherwise() {
     // The continuation that never comes asks for a notice, with no `db`.
     bench.time(secs(30));
     let said = bench.said();
-    assert!(said.contains(&say("r7-1", What::Notice(Notice::Unfinished))));
+    assert!(said.contains(&say("r7-1", 4, What::Notice(Notice::Unfinished))));
     assert_eq!(says_db(&said), vec![None]);
 }
 
@@ -1265,7 +1342,7 @@ fn volume_state(held_db: f32) -> VolumeState {
 #[test]
 fn a_dispatch_renders_the_volume_state_given_and_none_without() {
     let mut out = Vec::new();
-    let mut ledger = Ledger::new(config()).unwrap();
+    let mut ledger = Ledger::new(config(), REFERENCE_HZ).unwrap();
     ledger
         .decided(
             &heard(0),
@@ -1305,7 +1382,7 @@ fn a_dispatch_renders_the_volume_state_given_and_none_without() {
 #[test]
 fn a_volume_state_that_is_not_finite_is_refused_and_opens_no_turn() {
     let mut out = Vec::new();
-    let mut ledger = Ledger::new(config()).unwrap();
+    let mut ledger = Ledger::new(config(), REFERENCE_HZ).unwrap();
     for held_db in [f32::NAN, f32::INFINITY] {
         assert_eq!(
             ledger.decided(
@@ -1331,5 +1408,534 @@ fn a_volume_state_that_is_not_finite_is_refused_and_opens_no_turn() {
     assert_eq!(
         Misuse::VolumeNotFinite.to_string(),
         "a volume state holds a number that is not finite"
+    );
+}
+
+// --- interruption ---
+
+fn interruption(turn: &str, heard_ms: u64, total_ms: u64, text: Option<&str>) -> Interrupted {
+    Interrupted {
+        turn: token(turn),
+        heard_ms,
+        total_ms,
+        heard_text: text.map(str::to_owned),
+    }
+}
+
+/// The utterance body a dispatch of `words` for `turn` publishes, carrying
+/// `interrupted`.
+fn body(turn: &str, words: &str, interrupted: Option<Interrupted>) -> brain_codec::Utterance {
+    let body = brain_codec::Utterance::new(token(turn), "kitchen-pod", "kitchen", words).unwrap();
+    match interrupted {
+        Some(interrupted) => body.with_interrupted(interrupted),
+        None => body,
+    }
+}
+
+/// The body of the one dispatch in `said`.
+fn dispatched(said: &[Said]) -> &brain_codec::Utterance {
+    let bodies: Vec<_> = said
+        .iter()
+        .filter_map(|s| match s {
+            Said::Dispatch { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), 1, "{said:?}");
+    bodies[0]
+}
+
+fn alone(interrupted: Interrupted) -> Said {
+    Said::Interruption {
+        route: ROUTE.into(),
+        body: Interruption {
+            pod: "kitchen-pod".into(),
+            room: "kitchen".into(),
+            interrupted,
+        },
+    }
+}
+
+impl Bench {
+    /// A turn `r7-1` whose one reply, `speech`, starts to play with
+    /// `length`; `feed` hands the reference; then it is interrupted and its
+    /// play cut. Returns what a dispatch of `next` at 5 s says.
+    fn cut_one(
+        &mut self,
+        speech: &str,
+        length: Duration,
+        feed: impl FnOnce(&mut Bench),
+    ) -> Vec<Said> {
+        self.dispatch(0, "hello", secs(0));
+        self.reply(speech, secs(1));
+        self.voice("r7-1", Voice::Started { said: 1, length }, secs(1))
+            .unwrap();
+        feed(self);
+        self.interrupted("r7-1");
+        self.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+        self.said();
+        self.dispatch(40_000, "next", secs(5));
+        self.said()
+    }
+}
+
+#[test]
+fn an_interrupt_chains_the_turns_transcript_and_response() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "what time is it", secs(0));
+    bench.reply("<listen/>It is noon and the sun is high.", secs(1));
+    bench
+        .voice(
+            "r7-1",
+            Voice::Started {
+                said: 1,
+                length: secs(2),
+            },
+            secs(1),
+        )
+        .unwrap();
+    bench.reference(block(0, 500, true));
+    bench.said();
+    bench.interrupted("r7-1");
+    assert_eq!(
+        bench.said(),
+        vec![
+            Said::Interrupted {
+                turn: token("r7-1")
+            },
+            reply_over("r7-1"),
+        ]
+    );
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    // The play's last frames show after the cut, and count.
+    bench.reference(block(500, 100, true));
+    bench.reference(block(600, 4_000, false));
+    let said = bench.said();
+    // A cut turn ends without a window, whatever its reply asked.
+    assert_eq!(said.last(), Some(&ended("r7-1", 1, 0)));
+    assert!(!said.iter().any(|s| matches!(s, Said::Listen { .. })));
+    // The next dispatch carries the estimate; the one after it none.
+    bench.dispatch(40_000, "what day", secs(3));
+    let heard = interruption("r7-1", 600, 2_000, Some("It is"));
+    assert_eq!(
+        dispatched(&bench.said()),
+        &body("r7-2", "what day", Some(heard))
+    );
+    bench.dispatch(80_000, "and the year", secs(4));
+    assert_eq!(
+        dispatched(&bench.said()),
+        &body("r7-3", "and the year", None)
+    );
+}
+
+#[test]
+fn an_interrupted_turn_never_completes_even_if_a_clip_settles_clean() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("<listen/>Hello there.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.interrupted("r7-1");
+    // A fate in flight: the play settles as heard whole.
+    bench.voice("r7-1", Voice::Played, secs(2)).unwrap();
+    bench.said();
+    bench.time(secs(5));
+    assert_eq!(bench.said(), vec![ended("r7-1", 1, 1)]);
+    // Every text played whole and the brain's part was over: nothing to tell.
+    bench.dispatch(40_000, "next", secs(6));
+    assert_eq!(dispatched(&bench.said()), &body("r7-2", "next", None));
+}
+
+#[test]
+fn an_interruption_while_a_continuation_is_awaited_answers_the_turn_and_drops_the_late_reply() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "tell me a story", secs(0));
+    bench.reply("<continued/>Once upon a time.", secs(1));
+    bench.played("r7-1", secs(2));
+    bench.said();
+    bench.interrupted("r7-1");
+    assert_eq!(
+        bench.said(),
+        vec![
+            Said::Interrupted {
+                turn: token("r7-1")
+            },
+            answered("r7-1", Answer::Interrupted),
+            reply_over("r7-1"),
+        ]
+    );
+    bench.reply("There was a fox.", secs(3));
+    assert!(matches!(
+        bench.said()[..],
+        [Said::Dropped {
+            reason: DropReason::NoTurn,
+            ..
+        }]
+    ));
+    // No notice is asked; the turn ends at the audible wait.
+    bench.time(secs(5));
+    assert_eq!(bench.said(), vec![ended("r7-1", 1, 1)]);
+    // The brain's part was awaited: it is told, though all it said was heard.
+    bench.decline(40_000, secs(6));
+    assert_eq!(
+        bench.said(),
+        vec![alone(interruption(
+            "r7-1",
+            1_000,
+            1_000,
+            Some("Once upon a time.")
+        ))]
+    );
+}
+
+#[test]
+fn interrupted_changes_nothing_for_another_turn_or_a_reply_not_in_progress() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    // Nothing asked yet: no reply in progress.
+    bench.said();
+    bench.interrupted("r7-1");
+    assert_eq!(bench.said(), vec![]);
+    bench.reply("<continued/>One.", secs(1));
+    bench.said();
+    bench.interrupted("r7-9");
+    assert_eq!(bench.said(), vec![]);
+    bench.interrupted("r7-1");
+    assert_eq!(bench.said().len(), 3);
+    // Once: its reply is over.
+    bench.interrupted("r7-1");
+    assert_eq!(bench.said(), vec![]);
+    // A reply over by its own account takes no interruption either.
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("One.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.voice("r7-1", Voice::Played, secs(2)).unwrap();
+    assert!(bench.said().contains(&reply_over("r7-1")));
+    bench.interrupted("r7-1");
+    assert_eq!(bench.said(), vec![]);
+}
+
+#[test]
+fn a_superseding_dispatch_over_a_speaking_turn_cuts_it_and_carries_the_estimate() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("Hello there my friend.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.reference(block(0, 500, true));
+    bench.said();
+    bench.dispatch(40_000, "stop", secs(2));
+    let said = bench.said();
+    assert_eq!(
+        said[..4],
+        [
+            Said::Cut {
+                turn: token("r7-1")
+            },
+            Said::Interrupted {
+                turn: token("r7-1")
+            },
+            reply_over("r7-1"),
+            Said::Ended {
+                turn: token("r7-1"),
+                superseded_by: Some(token("r7-2")),
+                asked: 1,
+                played: 0,
+            },
+        ]
+    );
+    assert!(matches!(said[4], Said::Started { .. }));
+    let heard = interruption("r7-1", 500, 1_000, Some("Hello there"));
+    assert_eq!(dispatched(&said), &body("r7-2", "stop", Some(heard)));
+}
+
+#[test]
+fn a_dispatch_on_another_route_says_the_estimate_alone_first() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("Hello there my friend.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.said();
+    bench.dispatch_on(40_000, "other", "stop", secs(2));
+    let said = bench.said();
+    assert!(matches!(said[3], Said::Ended { .. }));
+    assert_eq!(said[4], alone(interruption("r7-1", 0, 1_000, None)));
+    assert!(matches!(said[5], Said::Started { .. }));
+    assert_eq!(dispatched(&said), &body("r7-2", "stop", None));
+}
+
+#[test]
+fn a_gated_barge_tells_the_brain_its_response_was_cut() {
+    let mut bench = Bench::new();
+    let said = bench.cut_one("Hello there my friend.", LENGTH, |b| {
+        b.reference(block(0, 500, true))
+    });
+    let heard = interruption("r7-1", 500, 1_000, Some("Hello there"));
+    assert_eq!(dispatched(&said), &body("r7-2", "next", Some(heard)));
+    // Declined instead: said alone, at once, and once.
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("Hello there my friend.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.interrupted("r7-1");
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    bench.time(secs(5));
+    bench.said();
+    bench.decline(40_000, secs(6));
+    assert_eq!(
+        bench.said(),
+        vec![alone(interruption("r7-1", 0, 1_000, None))]
+    );
+    bench.decline(80_000, secs(7));
+    bench.time(secs(60));
+    assert_eq!(bench.said(), vec![]);
+}
+
+#[test]
+fn an_estimate_no_decision_carries_is_said_alone_after_the_interruption_wait() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("Hello there.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.interrupted("r7-1");
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    // Ended by the audible wait at 4 s; the wait counts from the next reading.
+    bench.time(secs(4));
+    assert_eq!(bench.said().last(), Some(&ended("r7-1", 1, 0)));
+    bench.time(secs(5));
+    bench.time(ms(14_999));
+    assert_eq!(bench.said(), vec![]);
+    bench.time(secs(15));
+    assert_eq!(
+        bench.said(),
+        vec![alone(interruption("r7-1", 0, 1_000, None))]
+    );
+    bench.dispatch(40_000, "later", secs(16));
+    assert_eq!(dispatched(&bench.said()), &body("r7-2", "later", None));
+}
+
+#[test]
+fn a_reading_is_kept_where_a_wait_starts_at_it_and_nowhere_else() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "tell me a story", secs(0));
+    assert!(!bench.time(secs(1)));
+    bench.reply("<continued/>Once upon a time.", secs(1));
+    bench.played("r7-1", secs(2));
+    bench.interrupted("r7-1");
+    bench.said();
+    // `interrupted` took no reading: the audible wait starts at the next.
+    assert!(bench.time(secs(3)));
+    assert!(!bench.time(ms(4_999)));
+    assert_eq!(bench.said(), vec![]);
+    // Ended at the audible wait; the estimate made then waits from the next
+    // reading.
+    assert!(!bench.time(secs(5)));
+    assert_eq!(bench.said(), vec![ended("r7-1", 1, 1)]);
+    assert!(bench.time(secs(6)));
+    assert!(!bench.time(ms(15_999)));
+    assert_eq!(bench.said(), vec![]);
+    assert!(!bench.time(secs(16)));
+    assert_eq!(
+        bench.said(),
+        vec![alone(interruption(
+            "r7-1",
+            1_000,
+            1_000,
+            Some("Once upon a time.")
+        ))]
+    );
+    assert!(!bench.time(secs(60)));
+}
+
+#[test]
+fn heard_frames_bridge_a_pause_restart_after_a_lost_reference_and_stop_at_the_length() {
+    let estimate = |feed: fn(&mut Bench)| {
+        let mut bench = Bench::new();
+        let said = bench.cut_one("Hello there my friend.", LENGTH, feed);
+        dispatched(&said).clone()
+    };
+    let heard = |ms| body("r7-2", "next", Some(interruption("r7-1", ms, 1_000, None)));
+    // A pause inside the play counts as heard.
+    let paused = estimate(|b| {
+        b.reference(block(0, 100, true));
+        b.reference(block(100, 100, false));
+        b.reference(block(200, 50, true));
+    });
+    assert_eq!(
+        paused,
+        body(
+            "r7-2",
+            "next",
+            Some(interruption("r7-1", 250, 1_000, Some("Hello")))
+        )
+    );
+    // After a lost reference the next block adds its own length only.
+    let lost = estimate(|b| {
+        b.reference(block(0, 50, true));
+        b.ledger.reference_lost();
+        b.reference(block(1_000, 50, true));
+    });
+    assert_eq!(lost, heard(100));
+    // Never more than the play's length.
+    let long = estimate(|b| b.reference(block(0, 5_000, true)));
+    assert_eq!(
+        long,
+        body(
+            "r7-2",
+            "next",
+            Some(interruption(
+                "r7-1",
+                1_000,
+                1_000,
+                Some("Hello there my friend.")
+            ))
+        )
+    );
+}
+
+#[test]
+fn of_two_segments_the_first_heard_whole_and_the_second_cut_none_of_the_silence_between_counts() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "count", secs(0));
+    bench.reply("<continued/>One two three.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.reference(block(0, 1_000, true));
+    bench.voice("r7-1", Voice::Played, secs(2)).unwrap();
+    bench.reply("Four five six seven.", secs(3));
+    // A long silence between the two segments is no play's.
+    bench.reference(block(1_000, 3_000, false));
+    bench.voice("r7-1", started(2), secs(3)).unwrap();
+    bench.reference(block(4_000, 200, true));
+    bench.interrupted("r7-1");
+    bench.voice("r7-1", Voice::Cut, secs(4)).unwrap();
+    bench.said();
+    bench.dispatch(40_000, "next", secs(7));
+    let heard = interruption("r7-1", 1_200, 2_000, Some("One two three. Four"));
+    assert_eq!(
+        dispatched(&bench.said()),
+        &body("r7-2", "next", Some(heard))
+    );
+}
+
+#[test]
+fn a_turns_first_play_counts_nothing_from_before_its_start() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("Hi.", secs(1));
+    bench.played("r7-1", secs(1));
+    bench.reference(block(0, 1_000, true));
+    bench.reference(block(1_000, 4_000, false));
+    bench.said();
+    // The next turn, in the same epoch: active audio before its play starts
+    // is nobody's.
+    bench.dispatch(40_000, "again", secs(5));
+    bench.reply("Hello there my friend.", secs(6));
+    bench.reference(block(5_000, 100, true));
+    bench.voice("r7-2", started(1), secs(6)).unwrap();
+    bench.reference(block(5_100, 100, true));
+    bench.interrupted("r7-2");
+    bench.voice("r7-2", Voice::Cut, secs(7)).unwrap();
+    bench.said();
+    bench.dispatch(80_000, "next", secs(10));
+    let heard = interruption("r7-2", 100, 1_000, None);
+    assert_eq!(
+        dispatched(&bench.said()),
+        &body("r7-3", "next", Some(heard))
+    );
+}
+
+#[test]
+fn a_turn_nothing_of_which_started_is_estimated_unheard() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("Hello there.", secs(1));
+    bench.interrupted("r7-1");
+    bench.voice("r7-1", Voice::Lost, secs(2)).unwrap();
+    assert_eq!(bench.said().last(), Some(&ended("r7-1", 1, 0)));
+    bench.dispatch(40_000, "next", secs(3));
+    let heard = interruption("r7-1", 0, 0, None);
+    assert_eq!(
+        dispatched(&bench.said()),
+        &body("r7-2", "next", Some(heard))
+    );
+}
+
+#[test]
+fn a_turn_whose_only_cut_speech_was_a_notice_tells_the_brain_nothing() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.send_failed("r7-1", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.said();
+    bench.interrupted("r7-1");
+    assert_eq!(
+        bench.said(),
+        vec![
+            Said::Interrupted {
+                turn: token("r7-1")
+            },
+            reply_over("r7-1"),
+        ]
+    );
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    bench.dispatch(40_000, "next", secs(5));
+    assert_eq!(dispatched(&bench.said()), &body("r7-2", "next", None));
+}
+
+#[test]
+fn a_start_the_turn_never_asked_or_already_saw_is_refused() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("<continued/>One.", secs(1));
+    bench.said();
+    for said in [0, 2] {
+        assert_eq!(
+            bench.voice("r7-1", started(said), secs(1)),
+            Err(Misuse::Unasked)
+        );
+    }
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    assert_eq!(
+        bench.voice("r7-1", started(1), secs(1)),
+        Err(Misuse::Unasked)
+    );
+    // Another turn's start changes nothing and is not refused.
+    bench.voice("r7-9", started(7), secs(1)).unwrap();
+    assert_eq!(bench.said(), vec![]);
+}
+
+#[test]
+fn heard_milliseconds_are_read_at_the_reference_rate() {
+    let at = |hz: u32| {
+        let mut bench = Bench {
+            ledger: Ledger::new(config(), NonZeroU32::new(hz).unwrap()).unwrap(),
+            out: Vec::new(),
+        };
+        let said = bench.cut_one("Hello there my friend.", secs(10), |b| {
+            b.reference(block(0, 4_000, true))
+        });
+        let Some(Said::Dispatch { body, .. }) = said
+            .into_iter()
+            .find(|s| matches!(s, Said::Dispatch { .. }))
+        else {
+            unreachable!()
+        };
+        body
+    };
+    let total = 10_000;
+    assert_eq!(
+        at(1_000),
+        body(
+            "r7-2",
+            "next",
+            Some(interruption("r7-1", 4_000, total, Some("Hello")))
+        )
+    );
+    assert_eq!(
+        at(2_000),
+        body(
+            "r7-2",
+            "next",
+            Some(interruption("r7-1", 2_000, total, None))
+        )
     );
 }

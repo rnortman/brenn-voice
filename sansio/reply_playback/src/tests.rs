@@ -839,45 +839,120 @@ fn flush_evicts_same_turn_queue_and_keeps_other_turns() {
 }
 
 #[test]
-fn a_cut_between_two_plays_of_one_owner_is_refused_and_both_play() {
+fn a_cut_between_two_plays_of_one_owner_evicts_the_second() {
     let mut bench = Bench::mono();
     bench.out.accept = [10, 0].into();
     bench.playing_over(&[(42, 10), (42, 10)]);
     bench.turn();
-    let heard = bench.heard.len();
     assert_eq!(
-        bench.cut(42),
-        Err(CutRefused::NotPlaying),
+        bench.queue.playing().map(|p| (p.play, p.frames_taken)),
+        Some((2, 0)),
         "the first ended and the device has taken nothing of the second"
     );
+    assert_eq!(bench.cut(42), Ok(()));
+    assert_eq!(
+        bench.heard.last(),
+        Some(&Said::Evicted {
+            play: 2,
+            owner: 42,
+            why: Eviction::Cut,
+            frames: 10
+        })
+    );
+    assert_eq!(bench.out.stops(), 1);
+    bench.run_out(20);
+    assert_eq!(bench.started_owners(), [42]);
+    assert_eq!(bench.out.written.len(), 10, "only the first played");
+    bench.assert_one_ending_each();
+}
+
+#[test]
+fn a_barge_evicts_a_running_play_the_device_has_taken_nothing_of() {
+    let mut bench = Bench::mono();
+    bench.out.accept = [0].into();
+    bench.queue(42, 5);
+    bench.queue(43, 3);
     bench.turn();
     assert_eq!(
-        bench.cut(42),
-        Err(CutRefused::NotPlaying),
-        "a write that took nothing"
+        bench.queue.playing().map(|p| (*p.owner, p.frames_taken)),
+        Some((42, 0))
     );
-    assert_eq!(bench.heard.len(), heard, "nothing was said");
-    assert_eq!(bench.out.stops(), 0);
+    assert_eq!(bench.cut(42), Ok(()));
+    assert_eq!(
+        bench.heard,
+        [Said::Evicted {
+            play: 1,
+            owner: 42,
+            why: Eviction::Cut,
+            frames: 5
+        }],
+        "no Started was said, so the play is evicted and not ended"
+    );
+    assert_eq!(bench.out.stops(), 1);
+    bench.run_out(10);
+    assert_eq!(bench.started_owners(), [43]);
+    assert_eq!(bench.out.written, [4300, 4301, 4302]);
+    bench.assert_one_ending_each();
+}
+
+#[test]
+fn a_cut_while_another_owners_play_runs_evicts_the_named_owners_waiting_plays() {
+    let mut bench = Bench::new(MONO, 3);
+    bench.out.accept = [1].into();
+    bench.playing_over(&[(43, 3), (42, 3), (44, 2), (42, 2)]);
+    let heard = bench.heard.len();
+    assert_eq!(bench.cut(42), Ok(()));
+    assert_eq!(
+        &bench.heard[heard..],
+        &[
+            Said::Evicted {
+                play: 2,
+                owner: 42,
+                why: Eviction::Cut,
+                frames: 3
+            },
+            Said::Evicted {
+                play: 4,
+                owner: 42,
+                why: Eviction::Cut,
+                frames: 2
+            },
+        ]
+    );
+    assert_eq!(bench.out.stops(), 0, "the running play is not 42's");
     bench.run_out(20);
-    assert_eq!(bench.started_owners(), [42, 42]);
+    assert_eq!(bench.started_owners(), [43, 44]);
+    assert_eq!(bench.out.written, [4300, 4301, 4302, 4400, 4401]);
+    bench.assert_one_ending_each();
+}
+
+#[test]
+fn a_refused_cut_of_an_uninterruptible_play_keeps_the_owners_waiting_plays() {
+    let mut bench = Bench::mono();
+    bench.enqueue(7, mono_clip(7, 3), false).expect("accepted");
+    bench.queue(7, 2);
+    bench.turn();
+    assert_eq!(bench.cut(7), Err(CutRefused::NotInterruptible));
+    assert_eq!(bench.out.stops(), 0);
+    bench.run_out(10);
+    assert_eq!(bench.started_owners(), [7, 7]);
     assert_eq!(bench.evicted(), []);
-    assert_eq!(bench.out.written.len(), 20, "both played whole");
     bench.assert_one_ending_each();
 }
 
 #[test]
 fn flush_rejections_are_side_effect_free() {
     let mut bench = Bench::mono();
-    assert_eq!(bench.cut(1), Err(CutRefused::NotPlaying));
+    assert_eq!(bench.cut(1), Err(CutRefused::NothingHeld));
     assert!(bench.queue.playing().is_none());
 
-    // Running with no frame taken yet is not playing.
+    // Running with no frame taken yet is still the owner's to refuse.
     bench.out.accept = [0, 50].into();
     bench
         .enqueue(7, mono_clip(7, 1000), false)
         .expect("accepted");
     bench.turn();
-    assert_eq!(bench.cut(7), Err(CutRefused::NotPlaying));
+    assert_eq!(bench.cut(7), Err(CutRefused::NotInterruptible));
 
     bench.turn();
     let before = bench
@@ -888,8 +963,8 @@ fn flush_rejections_are_side_effect_free() {
     assert_eq!(bench.cut(7), Err(CutRefused::NotInterruptible));
     assert_eq!(
         bench.cut(8),
-        Err(CutRefused::WrongOwner),
-        "an owner that is not playing never cuts the playing play"
+        Err(CutRefused::NothingHeld),
+        "an owner with nothing held never cuts the playing play"
     );
     let after = bench
         .queue
@@ -1008,8 +1083,8 @@ fn flush_after_the_audible_end_is_a_no_op() {
     bench.run_out(10);
     assert_eq!(
         bench.cut(42),
-        Err(CutRefused::NotPlaying),
-        "nothing is playing once the play has ended"
+        Err(CutRefused::NothingHeld),
+        "nothing of the owner is held once its play has ended"
     );
     bench.queue(43, 5);
     bench.run_out(10);

@@ -11,7 +11,8 @@
 //! and [`serve`] starts the workers that answer its requests on threads of
 //! their own, so the pipeline's thread waits for no service. [`Replies`]
 //! plays what the synthesiser made through a playback stream's queue, on
-//! the capture's thread, and tells each turn what became of it.
+//! the capture's thread, takes each cut the pipeline asks for, and tells
+//! each turn what became of it.
 //!
 //! Glue as a library: it names nothing that opens a device. The lines'
 //! writer, the recording's walk, the record's lines, the bus attachment and

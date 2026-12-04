@@ -198,6 +198,8 @@ pub(crate) mod tests {
             ("--continuation-wait-s", "30"),
             ("--quiet-frames", "8000"),
             ("--audible-wait-ms", "5000"),
+            ("--interruption-wait-s", "60"),
+            ("--wake-phrase", "hey jarvis"),
             ("--route-name", "brain"),
             ("--route-utterances", "ephemeral:pod.utterances"),
             ("--route-replies", "ephemeral:pod.replies"),

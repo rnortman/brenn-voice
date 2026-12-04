@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifty-six libraries and six processes:
+Fifty-seven libraries and six processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -55,9 +55,10 @@ Fifty-six libraries and six processes:
   samples it saturated counted. The queue takes a clip at any moment, at most
   a bound waiting beyond the one playing, and plays them first in, first out
   through `//sansio/audio_output`'s seam, each ending when the device has
-  played it and the stream is idle. A cut names an owner and is carried out
-  only on that owner's playing, interruptible play, evicting the owner's
-  waiting plays and keeping the rest; a stop ends everything. It says each
+  played it and the stream is idle. A cut names an owner and everything held
+  of it goes, its running play cut and its waiting plays evicted, the rest
+  kept; it is refused when the owner's running play may not be interrupted
+  and when nothing of the owner is held. A stop ends everything. It says each
   start, underrun, end, eviction and death as an event naming the play and
   its owner. Its turns, queueing, cuts and stops allocate nothing; it is not
   in the constrained tier. `//process/flex_capture` plays through it.
@@ -144,6 +145,12 @@ Fifty-six libraries and six processes:
   and says a grant or a refusal carrying the request whole. The arbiter for
   one source grants its requests at once; none among several sources is
   built. It is not a stage: it reads no frame.
+- `//sansio/barge`, a sans-I/O library: whether a wake granted while the
+  device is replying cuts the reply. Told what each reply in progress asks to
+  be said and when it is over, it says for a grant over one a cut naming the
+  reply's owner, or a sparing when the reply's own words said the granted
+  word's phrase or a prior says nobody is present; one cut per reply. Speech
+  over a reply cuts nothing. It is not a stage: it reads no frame.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
   XVF3800, the chip on the reSpeaker Flex, over any transport, and the read
   of its state: firmware identity, routing and gains, seventeen registers in
@@ -229,8 +236,12 @@ Fifty-six libraries and six processes:
   the brain's part ended with a notice after a failure, where the reply was
   last audible, how the turn ended and, when the reply asked and played
   whole, a request to listen again. A turn's token is a tag of the run and a
-  count. A dispatch while a turn is open supersedes it. It takes no
-  interruption yet.
+  count. A dispatch while a turn is open supersedes it, and interrupts it
+  and asks for its speech to be cut when its reply is in progress. It
+  takes an interruption of a turn whose reply is in progress, estimates
+  from the reference what of each play was heard when the turn ends, and
+  hands the estimate to the next dispatch, or says it alone after a decline
+  or a wait.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -446,7 +457,9 @@ Fifty-six libraries and six processes:
   `Live`, which writes the turn's record beside the recording, and its
   workers answer the pipeline's requests on threads the capture never waits
   for: a transcriber and a synthesiser over HTTP and brenn's bus. Beside the
-  capture it plays each reply through the card. Every flag group is
+  capture it plays each reply through the card, and stops it there when
+  the wake word is granted over it or a new command supersedes its turn.
+  Every flag group is
   required, each a library's; a command line not understood, or a
   configuration the pipeline refuses, is exit status 2 before anything is
   opened, and a bus that will not attach within `--bus-first-attach-ms` is
@@ -645,10 +658,13 @@ Fifty-six libraries and six processes:
   blocks for as long as the transcriber takes.
 - `//process/turn_pipeline`, glue as a library: the turn. It runs
   `//process/aec_beams_pipeline` and `//process/wake_scoring_pipeline`
-  behind it, and calls the wake policy, the arbiter, utterance capture with
-  the speech scorer, the transcript gate, `//sansio/turn_ledger` and
-  `//sansio/brain_link` in one fixed order, routing what each says to the
-  next. It takes the capture's blocks, gaps and epochs, and from outside,
+  behind it, and calls the wake policy, the arbiter, `//sansio/barge`,
+  utterance capture with the speech scorer, the transcript gate,
+  `//sansio/turn_ledger` and `//sansio/brain_link` in one fixed order,
+  routing what each says to the next. A grant goes to Barge first; a cut it
+  says leaves as a request to cut the turn's speech and goes to the ledger
+  as the turn's interruption. Every word needs a phrase in Barge's
+  configuration, or the pipeline is refused when built. It takes the capture's blocks, gaps and epochs, and from outside,
   through one method, a transcript, the bus's events, a subscribe's answer,
   a publish's outcome, what became of a thing said and the time, each said
   back with its stamp
@@ -687,13 +703,18 @@ Fifty-six libraries and six processes:
   starts the workers: one thread that transcribes and one that synthesises,
   each in the order asked, the bus's reader and its calls, every answer and
   bus event into the inbox and every clip or failed synthesis down a channel
-  of its own for a reply player. A notice with no text, or a text of nothing
-  but white space, is answered lost with nothing asked. `Replies` is the
-  reply player, stepped on the capture's thread without waiting: it writes
-  each clip or failed synthesis, keeps the clips until the playback queue
-  takes them, so a long answer plays whole, turns the queue against the
-  stream, writes each play's lines and tells each turn what became of what
-  it asked to be said. It names nothing that opens a device; it reads the
+  of its own for a reply player. A cut the pipeline asks for goes to the
+  reply player at once down a third channel, and its marker down the
+  synthesiser's queue behind the turn's last request. A notice with no
+  text, a text of nothing but white space, or a request of a cut turn still
+  waiting in the synthesiser's queue, is answered lost with nothing asked.
+  `Replies` is the reply player, stepped on the capture's thread without
+  waiting: it writes each clip or failed synthesis, keeps the clips
+  until the playback queue takes them, so a long answer plays whole, turns
+  the queue against the stream, writes each play's lines and tells each
+  turn what became of what it asked to be said. A cut takes everything held
+  of its turn, playing, queued or kept, and drops every clip of it that
+  arrives until its marker. It names nothing that opens a device; it reads the
   bus's token and certificate files when asked for the attachment's
   parameters, and speaks to the bus through an attachment its caller made.
   It links `//io/alsa_pcm` through `//io/playback_lines`, so a process
@@ -728,7 +749,7 @@ it does not understand prints the usage, which names every flag.
 | listening | `--listen-gain-db` `--listen-wake-tail-frames` `--listen-command-wait-frames` | `//process/wake_scoring_front_end` |
 | transcribing | `--transcribe-url` `--transcribe-model` | `//process/wake_scoring_front_end` |
 | gate | `--gate-no-speech-max` `--gate-avg-logprob-min` | `//process/turn_front_end` |
-| turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` | `//process/turn_front_end` |
+| turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` `--interruption-wait-s` `--wake-phrase` | `//process/turn_front_end` |
 | route | `--route-name` `--route-utterances` `--route-replies` `[--route-wake]` `[--route-contract]` | `//process/turn_front_end` |
 | bus | `--bus-url` `--bus-token-file` `--bus-ident` `--bus-first-attach-ms` `[--bus-ca-file]` | `//process/turn_front_end` |
 | speech | `--speech-url` `--speech-model` `--speech-voice` `[--notice-unsent]` `[--notice-unanswered]` `[--notice-unfinished]` | `//process/turn_front_end` |
@@ -739,7 +760,19 @@ Bracketed flags are optional. `--wake-meaning address:ROUTE` names the
 route `--route-name` names. A URL that holds user information is refused;
 the bus token is read from its file, which only its owner may read.
 `--retain-frames` below what the pipeline needs is refused with the least it
-takes.
+takes. `--interruption-wait-s`, whole seconds above zero, is how long the
+estimate of a reply cut off waits for a decision to carry it before it is
+sent alone; it must exceed the longest a command can take from the wake to
+its decision: the command wait, the utterance's cap and the transcription.
+Measured on one reSpeaker Flex with one transcription service, under a
+command wait of eight seconds, the longest time from a wake's grant to its
+command's decision was 3.98 s, of 31 requests in 23 runs; it was of a
+request with a pause of two seconds between the wake word and the command,
+and the longest of the requests said in one breath was 1.82 s. The
+transcription's share of that time depends on the service.
+`--wake-phrase` is what a person says for `--wake-word`, as text, and holds
+a letter or a digit: a grant of the word over a reply in progress cuts the
+reply, unless the reply's own words have said the phrase.
 
 `flex_assistant` sets the card's playback mixer: `--playback-mixer`, which
 it requires, gives one figure for each of the card's `PCM` playback

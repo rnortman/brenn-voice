@@ -274,7 +274,8 @@ Each message on the utterance channel is one JSON object with a `type` field.
                mid-sentence. See below.
 
 `{\"type\": \"interruption\", ...}` — you were cut off mid-reply, and no usable
-command came out of the speech that cut you. Carries `pod`, `room`, and
+command came out of the speech that cut you, or nothing was said after cutting
+you. Carries `pod`, `room`, and
 `interrupted`. Never reply to this message. No turn is pending, so anything you
 publish in response to it is dropped. Note it and wait.
 
@@ -282,10 +283,10 @@ publish in response to it is dropped. Note it and wait.
 
   utterance    id of the turn whose reply was cut off — one of your earlier answers.
   heard_ms     milliseconds of that reply the listener heard before the cut.
-  total_ms     estimated length of the whole reply.
-  heard_text   best-effort estimate of the words they actually heard, or null when
-               there is no estimate. It is an estimate from timing, not a
-               recording: do not quote it back as if it were exact.
+  total_ms     length of the part of that reply that had started to play.
+  heard_text   best-effort estimate of the words of that part they actually heard,
+               or null when there is no estimate. It is an estimate from timing,
+               not a recording: do not quote it back as if it were exact.
 
 Where it appears is the whole difference:
 

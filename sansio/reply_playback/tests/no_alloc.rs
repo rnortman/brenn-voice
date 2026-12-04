@@ -90,15 +90,18 @@ fn queueing_turning_cutting_and_stopping_allocate_nothing() {
         queue.enqueue(2, clips.next().unwrap(), true).unwrap();
         queue.enqueue(3, clips.next().unwrap(), true).unwrap();
         queue.cut(&2, &mut out, &mut said).unwrap();
-        // A stop with one running and one waiting.
+        // A cut of an owner with a waiting play only, another owner's running.
         queue.turn(&mut out, &mut said);
+        queue.enqueue(5, clips.next().unwrap(), true).unwrap();
+        queue.cut(&5, &mut out, &mut said).unwrap();
+        // A stop with one running and one waiting.
         queue.enqueue(4, clips.next().unwrap(), true).unwrap();
         queue.stop(&mut out, &mut said);
         (events, ended)
     });
 
     assert_eq!(allocated, 0);
-    assert_eq!(ended, 5, "every accepted play ended or was evicted");
+    assert_eq!(ended, 6, "every accepted play ended or was evicted");
     assert!(events > ended);
     assert!(out.writes >= 97, "the play ran through an underrun");
     assert_eq!(out.stops, 2);

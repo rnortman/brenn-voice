@@ -60,7 +60,16 @@ fn settings(retain_frames: usize) -> Settings {
             model: "whisper".to_owned(),
         },
         gate: parse_gate(os(["0.2", "none"])).unwrap(),
-        turn: parse_turn(os(["kitchen", "10000", "12", "1600", "5000"])).unwrap(),
+        turn: parse_turn(os([
+            "kitchen",
+            "10000",
+            "12",
+            "1600",
+            "5000",
+            "30",
+            "hey jarvis",
+        ]))
+        .unwrap(),
         route: parse_route(
             os([ROUTE, "brenn:pod.utterances", "brenn:pod.replies"]),
             [Some("brenn:pod.wake".into()), None],
@@ -139,10 +148,11 @@ fn a_continuation_wait_of_zero_is_refused_naming_its_flag() {
 #[test]
 fn each_wait_of_zero_is_refused_naming_its_flag() {
     type Wait = fn(&mut Settings) -> &mut Duration;
-    let waits: [(Wait, &str); 3] = [
+    let waits: [(Wait, &str); 4] = [
         (|s| &mut s.turn.response_wait, "--response-wait-ms: "),
         (|s| &mut s.turn.continuation_wait, "--continuation-wait-s: "),
         (|s| &mut s.turn.audible_wait, "--audible-wait-ms: "),
+        (|s| &mut s.turn.interruption_wait, "--interruption-wait-s: "),
     ];
     for (wait, flag) in waits {
         let mut zero = settings(AMPLE);
@@ -234,6 +244,8 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("continuation_wait_s", json!(12)),
         ("quiet_frames", json!(1_600)),
         ("audible_wait_ms", json!(5_000)),
+        ("interruption_wait_s", json!(30)),
+        ("wake_phrase", json!("hey jarvis")),
         ("route_wake", json!("brenn:pod.wake")),
         ("route_contract", Value::Null),
         ("bus_url", json!("ws://127.0.0.1:9/attach")),

@@ -1,7 +1,12 @@
 //! The turn pipeline: the front end, the wake scoring, the wake policy, the
-//! arbiter, utterance capture with the speech scorer, the transcript gate,
-//! the turn ledger, the volume state and the brain link, called in one fixed
-//! order.
+//! arbiter, Barge, utterance capture with the speech scorer, the transcript
+//! gate, the turn ledger, the volume state and the brain link, called in one
+//! fixed order.
+//!
+//! Barge is handed every grant before the ledger and capture are; a cut it
+//! says is asked of whatever plays as [`Said::Cut`] and handed to the ledger
+//! as the turn's interruption. It is told each thing the ledger asks to be
+//! said and each reply the ledger says is over.
 //!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
 //! holds the stages' states, calls them in a fixed order, routes what each
@@ -51,12 +56,16 @@
 //!   epoch, then the new epoch: the scoring is told it as an epoch and every
 //!   other stage as a discontinuity, and the floor, the beams' position and
 //!   the index a [`Stamp`] names start again in the new epoch.
-//! - A transcript, a bus event, a route and a turn's token are on no clock.
+//! - Barge is handed grants under the address the arbiter ruled on, and
+//!   nothing else of a clock.
+//! - A transcript, a bus event, a route, a turn's token and a phrase are on
+//!   no clock.
 
 use std::time::Duration;
 
 use aec_beams_pipeline::PipelineError as FrontError;
 use audio_input::{Gap, InputBlock, StreamSpec};
+use barge::Barge;
 use brain_codec::{ContractLevels, ContractTerms, TurnRef};
 use brain_link::{Link, Purpose, Routes};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
@@ -137,6 +146,8 @@ pub struct Config<'a> {
     pub volume: reply_volume::Config,
     /// The brain link's routes.
     pub routes: Routes,
+    /// Barge's phrases: one for every word of `words`.
+    pub barge: barge::Config,
 }
 
 /// The models the two scorers run: resources handed in at construction.
@@ -196,7 +207,7 @@ impl Pipeline {
     /// microphones and a `wake_gain` whose factor is not finite and above
     /// zero; a capture clock not at the scorers' 16 kHz; a `listen_gain`
     /// whose factor is not finite and above zero; a word whose route `routes` does not hold or capture does
-    /// not take; a `ledger.continuation_wait` that is not whole seconds; a
+    /// not take; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
     /// configuration under which more claims could pend than the policy
     /// holds; and a `front.retain_frames` below
     /// [`Pipeline::least_retain_frames`], naming the least that would do.
@@ -221,7 +232,9 @@ impl Pipeline {
             aec_beams_pipeline::Pipeline::new(config.front, spec).map_err(BuildError::Front)?;
         let rule = utterance_capture::Rule::new(config.capture).map_err(BuildError::Capture)?;
         let gate = transcript_gate::Rule::new(config.gate).map_err(BuildError::Gate)?;
-        let ledger = Ledger::new(config.ledger.clone()).map_err(BuildError::Ledger)?;
+        // The reference is the capture's stream, on the capture's clock.
+        let ledger =
+            Ledger::new(config.ledger.clone(), clock.nominal_hz).map_err(BuildError::Ledger)?;
         let volume = Volume::new(config.volume).map_err(BuildError::Volume)?;
         // TODO(room-level-for-volume): nothing measures the room's level, so
         // the contract states that no utterance carries one.
@@ -285,6 +298,11 @@ impl Pipeline {
                     });
                 }
             }
+        }
+        if let Some(word) = config.words.iter().find(|w| !config.barge.knows(w.name)) {
+            return Err(BuildError::NoPhrase {
+                word: word.name.to_owned(),
+            });
         }
         let continuation_wait = config.ledger.continuation_wait;
         if continuation_wait.subsec_nanos() != 0 {
@@ -353,6 +371,7 @@ impl Pipeline {
                 lending: Lending::default(),
                 gate,
                 pod: config.ledger.pod.clone(),
+                barge: Barge::new(config.barge),
                 ledger,
                 volume,
                 link,
@@ -481,7 +500,8 @@ impl Pipeline {
     ///   to the ledger. Refuses, saying nothing, a play's fate the ledger
     ///   refuses.
     /// - [`Input::Time`]: the host's clock read `now`, to the link and the
-    ///   ledger. Says nothing when neither says anything.
+    ///   ledger. Says nothing when neither says anything and the ledger did
+    ///   not keep the reading.
     ///
     /// **Clocks.** `now` is a reading of the host's monotonic clock from the
     /// caller's origin, as on every operation that takes one; the input is
@@ -649,8 +669,8 @@ impl Pipeline {
             .turn
             .ask_link(|link, mut act, _| link.time(now, &mut act));
         let mut out = Vec::new();
-        self.turn.ledger.time(now, &mut |s| out.push(s));
-        if asked.is_empty() && out.is_empty() {
+        let kept = self.turn.ledger.time(now, &mut |s| out.push(s));
+        if asked.is_empty() && out.is_empty() && !kept {
             return Ok(());
         }
         said.emit(Said::Outside {

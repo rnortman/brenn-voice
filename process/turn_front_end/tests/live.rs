@@ -23,7 +23,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use aec_beams_front_end::replay::{EndKind, ReplayEnd};
-use audio_input::{Gap, InputBlock, LossCause};
+use alsa_pcm::{Opened, StreamGranted};
+use audio_input::{ClockPair, Gap, InputBlock, LossCause, SampleFormat};
 use block_relay::{Consumer, Handed};
 use brain_codec::TurnRef;
 use brenn_stage::{Address, EpochId, Span};
@@ -31,14 +32,17 @@ use bus::Event;
 use bus_attachment::{Attachment, Params};
 use event_lines::Lines;
 use loopback_bus::{Read, Script, Server};
-use playback_lines::Unsynthesised;
+use playback_lines::{Device, Unsynthesised};
 use recorded_series::{Capture, Shared, of, walk_of, without_ts};
 use reply_playback::{ClipError, Gain, Shape};
+use scripted_card::FakeOut;
 use secret_file::{Posture, Secret};
 use serde_json::Value;
 use synthesis::{Speech, Synthesiser, Text};
 use transcript::{Audio, Failure, FailureKind, Transcriber, Transcript};
-use turn_front_end::{Live, Notices, Served, Services, Spoken, Workers, replay, serve};
+use turn_front_end::{
+    Live, Notices, Replies, Served, Services, SpeechArgs, Spoken, Workers, replay, serve,
+};
 use turn_ledger::{Notice, Voice, What};
 use turn_lines::{Detail, Input, Started};
 use turn_pipeline::Pipeline;
@@ -223,6 +227,7 @@ struct Rig {
     broken: Arc<AtomicBool>,
     voices: Sender<Input>,
     spoken: Receiver<Spoken>,
+    cuts: Receiver<TurnRef>,
     workers: Workers,
     wave: VecDeque<[i16; 3]>,
     next: u64,
@@ -242,6 +247,7 @@ impl Rig {
             asks,
             inbox,
             spoken,
+            cuts,
             voices,
             workers,
         } = served;
@@ -272,6 +278,7 @@ impl Rig {
             broken,
             voices,
             spoken,
+            cuts,
             workers,
             wave,
             next: 0,
@@ -485,6 +492,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
     match rig.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Ready {
             turn: said_for,
+            said,
             text,
             interruptible,
             clip,
@@ -493,6 +501,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
             took,
         } => {
             assert_eq!(said_for.as_str(), turn);
+            assert_eq!(said, 1);
             assert_eq!(text, "It is noon.");
             assert!(interruptible);
             assert_eq!(clip.frames(), 320);
@@ -523,12 +532,25 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
         .collect();
     assert_eq!(gains, [-12.0, f64::from(turn_script::VOLUME.held_db)]);
     assert_eq!(synthesiser_saw.recv_timeout(WAIT).unwrap(), "That is all.");
+
+    // The wake phrase said over the reply cuts it while the synthesiser still
+    // holds its second message: the cut reaches the reply player at once, and
+    // its marker comes down the spoken channel behind that message's clip.
+    turn_script::phrase_and_command(&mut rig.wave);
+    let asked = rig.until("cut_asked");
+    assert_eq!(asked["turn"], turn.as_str());
+    assert_eq!(rig.cuts.recv_timeout(WAIT).unwrap().as_str(), turn);
+    assert!(rig.spoken.try_recv().is_err());
     release_synthesiser.send(()).unwrap();
     match rig.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Ready { text, clip, .. } => {
             assert_eq!(text, "That is all.");
             assert_eq!(clip.gain(), reply_gain());
         }
+        other => panic!("{other:?}"),
+    }
+    match rig.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::CutPassed { turn: cut } => assert_eq!(cut.as_str(), turn),
         other => panic!("{other:?}"),
     }
     rig.workers.stop();
@@ -689,11 +711,17 @@ fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_aske
     let (_server, served, saw) = synthesising(speech, notices);
     served
         .asks
-        .say(turn(), What::Notice(Notice::Unanswered), true, reply_gain())
+        .say(
+            turn(),
+            1,
+            What::Notice(Notice::Unanswered),
+            true,
+            reply_gain(),
+        )
         .unwrap();
     served
         .asks
-        .say(turn(), What::Notice(Notice::Unsent), false, reply_gain())
+        .say(turn(), 2, What::Notice(Notice::Unsent), false, reply_gain())
         .unwrap();
     assert!(matches!(
         &answers(&served.inbox, 1)[..],
@@ -717,6 +745,149 @@ fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_aske
 }
 
 #[test]
+fn a_cut_turns_requests_still_queued_are_lost_with_nothing_asked_and_the_next_turns_follow() {
+    let server = Server::start(Script::default());
+    let (asked, saw) = mpsc::channel();
+    let (release, waits) = mpsc::channel();
+    let served = served(
+        &server,
+        Delayed {
+            delays: VecDeque::new(),
+            n: 0,
+        },
+        ScriptedSynth {
+            asked,
+            release: Some(waits),
+            answer: Answer::Speech {
+                rate_hz: 16_000,
+                channels: 2,
+            },
+        },
+        Notices::default(),
+    );
+    let other = TurnRef::new("t-2").unwrap();
+    let say = |turn: TurnRef, said: u32, text: &str| {
+        served
+            .asks
+            .say(turn, said, What::Text(text.to_owned()), true, reply_gain())
+            .unwrap();
+    };
+    say(turn(), 1, "One.");
+    // The first is being synthesised; a second waits behind it when the
+    // turn is cut, and another turn's first behind the marker.
+    assert_eq!(saw.recv_timeout(WAIT).unwrap(), "One.");
+    say(turn(), 2, "Two.");
+    served.asks.cut(turn()).unwrap();
+    say(other.clone(), 1, "Other.");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        got.push(match served.spoken.recv_timeout(WAIT).unwrap() {
+            Spoken::Ready { turn, text, .. } => format!("{turn} {text}"),
+            Spoken::CutPassed { turn } => format!("{turn} passed"),
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(got, ["t-1 One.", "t-1 passed", "t-2 Other."]);
+    assert!(matches!(
+        &answers(&served.inbox, 1)[..],
+        [Input::Voice { turn: t, voice: Voice::Lost }] if *t == turn()
+    ));
+    assert_eq!(saw.try_iter().collect::<Vec<_>>(), ["Other."]);
+}
+
+#[test]
+fn a_notice_with_no_text_between_two_texts_leaves_the_second_told_started_as_the_third_asked() {
+    let speech = Answer::Speech {
+        rate_hz: 16_000,
+        channels: 2,
+    };
+    let (_server, served, _saw) = synthesising(speech, Notices::default());
+    let Served {
+        asks,
+        inbox,
+        spoken,
+        cuts,
+        voices,
+        workers,
+    } = served;
+    asks.say(turn(), 1, What::Text("One.".to_owned()), true, reply_gain())
+        .unwrap();
+    asks.say(turn(), 2, What::Notice(Notice::Unsent), true, reply_gain())
+        .unwrap();
+    asks.say(
+        turn(),
+        3,
+        What::Text("Three.".to_owned()),
+        true,
+        reply_gain(),
+    )
+    .unwrap();
+    let device = Device::from(&Opened {
+        card: None,
+        device: "scripted-out".to_owned(),
+        granted: StreamGranted {
+            rate_hz: STREAM.rate_hz,
+            channels: u32::from(STREAM.channels),
+            format: SampleFormat::S16Le,
+            period_frames: 320,
+            buffer_frames: 1_280,
+        },
+    });
+    let speech_args = SpeechArgs {
+        url: "http://127.0.0.1:8000".to_owned(),
+        model: "kokoro".to_owned(),
+        voice: "af_heart".to_owned(),
+        notices: Notices::default(),
+    };
+    let mut replies = Replies::new(
+        FakeOut::default(),
+        device,
+        &speech_args,
+        spoken,
+        cuts,
+        voices,
+        || ClockPair {
+            mono_us: 0,
+            wall_us: 0,
+        },
+    );
+    let mut lines = Lines::new("test", Vec::new());
+    let mut started = Vec::new();
+    let mut lost = 0;
+    let deadline = std::time::Instant::now() + WAIT;
+    while started.len() < 2 && std::time::Instant::now() < deadline {
+        replies.step(0, &mut lines).unwrap();
+        while let Ok(input) = inbox.try_recv() {
+            match input {
+                Input::Voice {
+                    voice: Voice::Started { said, length },
+                    ..
+                } => started.push((said, length)),
+                Input::Voice {
+                    voice: Voice::Lost, ..
+                } => lost += 1,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // 320 frames at 16 kHz each; the notice was lost and never reached the
+    // reply player.
+    assert_eq!(
+        started,
+        [
+            (1, Duration::from_millis(20)),
+            (3, Duration::from_millis(20))
+        ]
+    );
+    assert_eq!(lost, 1);
+    drop(asks);
+    workers.stop();
+}
+
+#[test]
 fn a_text_that_trims_to_nothing_is_lost_with_nothing_asked() {
     let speech = Answer::Speech {
         rate_hz: 16_000,
@@ -725,7 +896,7 @@ fn a_text_that_trims_to_nothing_is_lost_with_nothing_asked() {
     let (_server, served, saw) = synthesising(speech, Notices::default());
     served
         .asks
-        .say(turn(), What::Text(" \n ".to_owned()), true, reply_gain())
+        .say(turn(), 1, What::Text(" \n ".to_owned()), true, reply_gain())
         .unwrap();
     assert!(matches!(
         &answers(&served.inbox, 1)[..],
@@ -742,7 +913,13 @@ fn a_failed_synthesis_and_speech_not_for_the_stream_are_failures_with_their_turn
     let (_server, served, _saw) = synthesising(Answer::Fails, Notices::default());
     served
         .asks
-        .say(turn(), What::Text("Hello.".to_owned()), true, reply_gain())
+        .say(
+            turn(),
+            1,
+            What::Text("Hello.".to_owned()),
+            true,
+            reply_gain(),
+        )
         .unwrap();
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Failed {
@@ -775,7 +952,13 @@ fn a_failed_synthesis_and_speech_not_for_the_stream_are_failures_with_their_turn
     let (_server, served, _saw) = synthesising(other_rate, Notices::default());
     served
         .asks
-        .say(turn(), What::Text("Hello.".to_owned()), true, reply_gain())
+        .say(
+            turn(),
+            1,
+            What::Text("Hello.".to_owned()),
+            true,
+            reply_gain(),
+        )
         .unwrap();
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Failed { why, took, .. } => {
@@ -903,7 +1086,7 @@ fn live_turn(detail: Detail, losses: Losses, message: &str) -> LiveRun {
     let turn = TurnRef::new(&turn).unwrap();
     rig.input(Input::Voice {
         turn: turn.clone(),
-        voice: Voice::Started,
+        voice: turn_script::started(1),
     });
     if losses == Losses::BetweenInputs {
         rig.not_taken().unwrap();

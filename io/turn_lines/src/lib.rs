@@ -29,6 +29,10 @@
 //!   body, and `why`: `epoch_ended`, `before_floor` or `not_held`.
 //! - `turn_unplaced`: a turn's listen that opened no window: the turn's
 //!   token.
+//! - `barge_cut`, `barge_spared`: what Barge said of a grant over a turn's
+//!   reply, by [`barge`].
+//! - `cut_asked`: a request that everything held to be said of a turn go:
+//!   the turn's token.
 //! - What the turn ledger says, one line for each of its messages, `turn_nudge`
 //!   to `turn_reply_dropped`, by [`ledger`].
 //! - What the volume state says of a mark, `turn_volume_set` or
@@ -516,6 +520,58 @@ pub fn unplaced<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SparedName {
+    SaysWord,
+    Nobody,
+}
+
+#[derive(Serialize)]
+struct BargeLine<'a> {
+    turn: &'a TurnRef,
+    word: &'a str,
+    source: u32,
+    #[serde(flatten)]
+    at: AddressLine,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<SparedName>,
+}
+
+/// What Barge said of a grant over a turn's reply in progress, as its line,
+/// under the grant's address: `barge_cut` or `barge_spared`, with `turn`,
+/// the granted `word`, its `source`, and for a sparing `reason`,
+/// `says_word` or `nobody`.
+pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, TurnRef>>) {
+    let (event, turn, by, reason) = match &said.body {
+        barge::Said::Cut { owner, by } => ("barge_cut", owner, by, None),
+        barge::Said::Spared { owner, by, why } => (
+            "barge_spared",
+            owner,
+            by,
+            Some(match why {
+                barge::Spared::SaysWord => SparedName::SaysWord,
+                barge::Spared::Nobody => SparedName::Nobody,
+            }),
+        ),
+    };
+    lines.emit(
+        event,
+        &BargeLine {
+            turn,
+            word: by.request.body.claim.word,
+            source: by.source.0,
+            at: AddressLine::of(&said.address),
+            reason,
+        },
+    );
+}
+
+/// `cut_asked`: a request that everything held to be said of `turn` go.
+pub fn cut_asked<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
+    lines.emit("cut_asked", &TurnLine { turn });
+}
+
+#[derive(Serialize)]
 struct VolumeSetLine<'a> {
     asked: VolumeMarkFields,
     state: &'a VolumeState,
@@ -580,6 +636,7 @@ enum AutoName {
 #[derive(Serialize)]
 struct GainLine<'a> {
     turn: &'a TurnRef,
+    said: u32,
     held_db: f32,
     auto_db: f32,
     auto: AutoName,
@@ -589,15 +646,16 @@ struct GainLine<'a> {
 }
 
 /// `turn_gain`: the gain resolved for one thing `turn` asked to be said, the
-/// one its `turn_say` just before states: `held_db`, `auto_db`, `auto`
-/// (`applied`, `off`, `no_level`, `stale`, `source_rejected` or
-/// `overridden`), `ambient_weight` and `override_db` (each `null` where there
-/// is none), and `applied_db`. On no clock.
-pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, gain: &Resolution) {
+/// one its `turn_say` just before states: `said`, which thing `turn` asked,
+/// `held_db`, `auto_db`, `auto` (`applied`, `off`, `no_level`, `stale`,
+/// `source_rejected` or `overridden`), `ambient_weight` and `override_db`
+/// (each `null` where there is none), and `applied_db`. On no clock.
+pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, said: u32, gain: &Resolution) {
     lines.emit(
         "turn_gain",
         &GainLine {
             turn,
+            said,
             held_db: gain.held_db,
             auto_db: gain.auto_db,
             auto: match gain.auto {
@@ -669,6 +727,8 @@ pub struct PipelineStarted<'a> {
     pub continuation_wait_s: u64,
     pub quiet_frames: u64,
     pub audible_wait_ms: u64,
+    pub interruption_wait_s: u64,
+    pub wake_phrase: &'a str,
     pub route_name: &'a str,
     pub route_utterances: &'a str,
     pub route_replies: &'a str,
@@ -766,8 +826,14 @@ enum WhatLine<'a> {
 }
 
 #[derive(Serialize)]
+struct TurnLine<'a> {
+    turn: &'a TurnRef,
+}
+
+#[derive(Serialize)]
 struct SayLine<'a> {
     turn: &'a TurnRef,
+    said: u32,
     #[serde(flatten)]
     what: WhatLine<'a>,
     interruptible: bool,
@@ -817,6 +883,7 @@ enum AnswerLine {
     Unsent,
     Unanswered { waited_ns: u128 },
     Unfinished { waited_ns: u128 },
+    Interrupted,
 }
 
 #[derive(Serialize)]
@@ -868,9 +935,13 @@ struct DroppedLine<'a> {
 /// - `turn_nudge`: `route`.
 /// - `turn_transcribe`: the utterance's address and body.
 /// - `turn_dispatch`: `route`, and `body`, the utterance body published.
-/// - `turn_say`: `turn`, `what` as `text` with `text` or `notice` with
-///   `notice` (`unsent`, `unanswered` or `unfinished`), `interruptible`, and
-///   `db`, the gain the reply asked for this speech alone, or `null`.
+/// - `turn_say`: `turn`, `said`, the count of things the turn has asked,
+///   `what` as `text` with `text` or `notice` with `notice` (`unsent`,
+///   `unanswered` or `unfinished`), `interruptible`, and `db`, the gain the
+///   reply asked for this speech alone, or `null`.
+/// - `turn_cut`, `turn_interrupted`, `turn_reply_over`: `turn`.
+/// - `turn_interruption`: `route`, and `body`, the interruption body
+///   published.
 /// - `turn_listen`: `turn`, the stream's `stream_key`, `channel`,
 ///   `direction`, `route`, and `after`, the audible span's address as an
 ///   object, or `null`.
@@ -878,7 +949,8 @@ struct DroppedLine<'a> {
 ///   and `provenance`, `wake` or `listen`.
 /// - `turn_segment`: `turn`, `index`, `assumed`, and the reply.
 /// - `turn_answered`: `turn`, and `answer`: `final` with `listen`, `capped`,
-///   `unsent`, or `unanswered` or `unfinished` with `waited_ns`.
+///   `unsent`, `interrupted`, or `unanswered` or `unfinished` with
+///   `waited_ns`.
 /// - `turn_horizon`: `turn`, and the audible span's address.
 /// - `turn_ended`: `turn`, `superseded_by` or `null`, `asked` and `played`.
 /// - `turn_reply_dropped`: `route`, the reply, and `reason`: `no_turn`,
@@ -903,6 +975,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
         ),
         Said::Say {
             turn,
+            said,
             what,
             interruptible,
             db,
@@ -910,6 +983,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
             "turn_say",
             &SayLine {
                 turn,
+                said: *said,
                 what: match what {
                     What::Text(text) => WhatLine::Text { text },
                     What::Notice(notice) => WhatLine::Notice {
@@ -987,6 +1061,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                     Answer::Unfinished { waited } => AnswerLine::Unfinished {
                         waited_ns: waited.as_nanos(),
                     },
+                    Answer::Interrupted => AnswerLine::Interrupted,
                 },
             },
         ),
@@ -1009,6 +1084,17 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                 superseded_by: superseded_by.as_ref(),
                 asked: *asked,
                 played: *played,
+            },
+        ),
+        Said::Cut { turn } => lines.emit("turn_cut", &TurnLine { turn }),
+        Said::Interrupted { turn } => lines.emit("turn_interrupted", &TurnLine { turn }),
+        Said::ReplyOver { turn } => lines.emit("turn_reply_over", &TurnLine { turn }),
+        Said::Interruption { route, body } => lines.emit(
+            "turn_interruption",
+            &DispatchLine {
+                route,
+                body: serde_json::from_str(&body.render())
+                    .expect("an interruption body renders as JSON"),
             },
         ),
         Said::Dropped {

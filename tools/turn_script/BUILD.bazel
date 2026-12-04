@@ -23,6 +23,7 @@ rust_library(
         "//process/turn_pipeline",
         "//process/wake_scoring_pipeline",
         "//sansio/audio_input",
+        "//sansio/barge",
         "//sansio/brain_codec",
         "//sansio/brain_link",
         "//sansio/bus",

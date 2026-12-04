@@ -1,6 +1,7 @@
 //! The workers that answer a live turn pipeline's requests, each on a thread
 //! of its own, so the pipeline's thread waits for none of them.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -43,9 +44,12 @@ pub struct Served {
     pub asks: Asks,
     /// Every answer and bus event, owned, for [`crate::Live`] to hand.
     pub inbox: Receiver<Input>,
-    /// Clips ready to play and syntheses that failed, in the order asked,
-    /// for the reply player.
+    /// Clips ready to play, syntheses that failed and the markers of cuts,
+    /// in the order asked, for the reply player.
     pub spoken: Receiver<Spoken>,
+    /// The turns whose speech is cut, in the order cut, for the reply
+    /// player.
+    pub cuts: Receiver<TurnRef>,
     /// A sender into the inbox, for the reply player's plays' fates.
     pub voices: Sender<Input>,
     /// The bus's reader, and whether the attachment is over.
@@ -53,14 +57,16 @@ pub struct Served {
 }
 
 /// Where a live pipeline's requests go: the transcriber's queue, the
-/// synthesiser's queue, and the bus's calls. Owned by the pipeline's thread.
+/// synthesiser's queue, the reply player's cuts, and the bus's calls. Owned
+/// by the pipeline's thread.
 ///
 /// Dropped, the two queues close, and their threads end once the request in
 /// flight returns; they are not joined. The calls are stopped and joined as
 /// [`Calls`] is dropped; a publish among them may have landed.
 pub struct Asks {
     transcribe: Sender<Transcription>,
-    say: Sender<Say>,
+    say: Sender<Asked>,
+    cut: Sender<TurnRef>,
     calls: Calls,
 }
 
@@ -86,24 +92,41 @@ impl Asks {
             .map_err(|_| "the transcriber's thread has ended".to_owned())
     }
 
-    /// Say `what` for `turn` at `gain`: its clip, made at `gain`, or its
-    /// failure goes down the spoken channel, or its `Lost` into the inbox,
-    /// after every one asked before it. `Err` where the synthesiser's thread
-    /// has ended. Does not wait.
+    /// Say `what`, the thing `turn` asked `said`th, at `gain`: its clip,
+    /// made at `gain`, or its failure goes down the spoken channel, or its
+    /// `Lost` into the inbox, after every one asked before it. `Err` where
+    /// the synthesiser's thread has ended. Does not wait.
     pub fn say(
         &self,
         turn: TurnRef,
+        said: u32,
         what: What,
         interruptible: bool,
         gain: Gain,
     ) -> Result<(), String> {
         self.say
-            .send(Say {
+            .send(Asked::Say(Say {
                 turn,
+                said,
                 what,
                 interruptible,
                 gain,
-            })
+            }))
+            .map_err(|_| "the synthesiser's thread has ended".to_owned())
+    }
+
+    /// Cut everything `turn` asked to be said: `turn` goes down the cuts
+    /// channel to the reply player at once, then a marker down the
+    /// synthesiser's queue, behind every `Say` asked before it, which the
+    /// synthesiser's thread passes on as [`Spoken::CutPassed`]. A `Say` of
+    /// `turn` still waiting in that queue is told `Lost` into the inbox and
+    /// not synthesised; one already being synthesised is finished. `Err` where
+    /// the synthesiser's thread has ended; a cut whose reply player is gone
+    /// is dropped. Does not wait.
+    pub fn cut(&self, turn: TurnRef) -> Result<(), String> {
+        let _ = self.cut.send(turn.clone());
+        self.say
+            .send(Asked::CutPassed(turn))
             .map_err(|_| "the synthesiser's thread has ended".to_owned())
     }
 
@@ -120,16 +143,25 @@ struct Transcription {
     rate_hz: u32,
 }
 
+/// What the synthesiser's thread is handed, in the order asked.
+enum Asked {
+    Say(Say),
+    /// Every `Say` of the turn's sent before its cut is ahead of this.
+    CutPassed(TurnRef),
+}
+
 /// One thing a turn asked to be said.
 struct Say {
     turn: TurnRef,
+    said: u32,
     what: What,
     interruptible: bool,
     gain: Gain,
 }
 
 /// What became of one thing a turn asked to be said that reached the
-/// synthesiser: a clip, or why there is none. In the order asked.
+/// synthesiser: a clip, or why there is none; or the marker of a cut, behind
+/// every one the cut turn asked. In the order asked.
 ///
 /// **Clocks.** A clip's frames are on no clock until a device plays them.
 /// `took` is the difference of two readings of the clock the synthesiser's
@@ -138,6 +170,8 @@ struct Say {
 pub enum Spoken {
     Ready {
         turn: TurnRef,
+        /// Which thing `turn` asked, counted from 1.
+        said: u32,
         text: String,
         interruptible: bool,
         /// The frames for the stream, at the gain asked with it.
@@ -153,6 +187,9 @@ pub enum Spoken {
         why: Unsynthesised,
         took: Duration,
     },
+    /// Nothing more of `turn`'s comes down this channel: every clip or
+    /// failure of a thing it asked before it was cut is ahead of this.
+    CutPassed { turn: TurnRef },
 }
 
 /// The bus's reader, kept running until stopped, and whether the attachment
@@ -187,7 +224,10 @@ impl Workers {
 ///   is its configured text; with none, or a text that trims to nothing, it
 ///   sends `Input::Voice` with [`Voice::Lost`] into the inbox and asks the
 ///   service nothing. Otherwise it asks the service and sends a clip at the
-///   gain asked with the `Say`, or the failure, down the spoken channel.
+///   gain asked with the `Say`, or the failure, down the spoken channel. A
+///   `Say` with its turn's cut marker already queued behind it is told
+///   [`Voice::Lost`] into the inbox and the service is asked nothing. A
+///   cut's marker goes down the spoken channel as [`Spoken::CutPassed`].
 /// - The reader sends `Input::BusEvent` for each event and then
 ///   `Input::BusEnded`, raising [`Workers::bus_ended`] after it.
 /// - Each call sends `Input::Subscribed` or `Input::Published`.
@@ -210,6 +250,7 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
     } = services;
     let (inbox_tx, inbox) = mpsc::channel();
     let (spoken_tx, spoken) = mpsc::channel();
+    let (cut, cuts) = mpsc::channel();
 
     let (transcribe, requests) = mpsc::channel();
     let answers = inbox_tx.clone();
@@ -259,10 +300,12 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
         asks: Asks {
             transcribe,
             say,
+            cut,
             calls,
         },
         inbox,
         spoken,
+        cuts,
         voices,
         workers: Workers { reader, ended },
     }
@@ -299,10 +342,36 @@ struct Synthesising<C> {
 }
 
 impl<C: FnMut() -> Duration> Synthesising<C> {
-    /// Each `Say` in the order sent, until the sender is dropped.
-    fn run(mut self, says: Receiver<Say>) {
-        for say in says {
-            self.say(say);
+    /// Each `Say` and marker in the order sent, until the sender is
+    /// dropped. Before each `Say` everything sent so far is read; a `Say`
+    /// with its turn's marker among it was cut while it waited, and is told
+    /// `Lost` into the inbox with nothing asked of the service.
+    fn run(mut self, asked: Receiver<Asked>) {
+        let mut queued = VecDeque::new();
+        loop {
+            if queued.is_empty() {
+                let Ok(next) = asked.recv() else {
+                    return;
+                };
+                queued.push_back(next);
+            }
+            queued.extend(asked.try_iter());
+            match queued.pop_front().expect("one is queued") {
+                Asked::Say(say)
+                    if queued
+                        .iter()
+                        .any(|a| matches!(a, Asked::CutPassed(turn) if *turn == say.turn)) =>
+                {
+                    let _ = self.inbox.send(Input::Voice {
+                        turn: say.turn,
+                        voice: Voice::Lost,
+                    });
+                }
+                Asked::Say(say) => self.say(say),
+                Asked::CutPassed(turn) => {
+                    let _ = self.spoken.send(Spoken::CutPassed { turn });
+                }
+            }
         }
     }
 
@@ -311,6 +380,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
     fn say(&mut self, say: Say) {
         let Say {
             turn,
+            said,
             what,
             interruptible,
             gain,
@@ -349,6 +419,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                 match Clip::for_stream(Arc::from(speech.into_samples()), made, self.stream, gain) {
                     Ok(clip) => Spoken::Ready {
                         turn,
+                        said,
                         text,
                         interruptible,
                         clip,

@@ -14,8 +14,9 @@
 //! a live turn pipeline and the services around it.
 //!
 //! **Clocks.** `--quiet-frames` is frames of the captured stream's clock;
-//! `--response-wait-ms`, `--continuation-wait-s`, `--audible-wait-ms` and
-//! `--bus-first-attach-ms` are durations on the host's monotonic clock; a
+//! `--response-wait-ms`, `--continuation-wait-s`, `--audible-wait-ms`,
+//! `--interruption-wait-s` and `--bus-first-attach-ms` are durations on the
+//! host's monotonic clock; a
 //! gain, a threshold, a byte count and a name are on no clock.
 
 use std::ffi::OsString;
@@ -39,17 +40,20 @@ pub const GATE_USAGE_FLAGS: &str = "--gate-no-speech-max <F> --gate-avg-logprob-
 
 /// The turn's flags, in the order [`TURN_USAGE_FLAGS`] states them and
 /// [`parse_turn`] takes their values.
-pub const TURN_FLAGS: [&str; 5] = [
+pub const TURN_FLAGS: [&str; 7] = [
     "--room",
     "--response-wait-ms",
     "--continuation-wait-s",
     "--quiet-frames",
     "--audible-wait-ms",
+    "--interruption-wait-s",
+    "--wake-phrase",
 ];
 
 /// The turn's flags with the shapes of their values.
 pub const TURN_USAGE_FLAGS: &str = "--room <NAME> --response-wait-ms <MS> \
-    --continuation-wait-s <S> --quiet-frames <N> --audible-wait-ms <MS>";
+    --continuation-wait-s <S> --quiet-frames <N> --audible-wait-ms <MS> \
+    --interruption-wait-s <S> --wake-phrase <TEXT>";
 
 /// The route's required flags, in the order [`ROUTE_USAGE_FLAGS`] states
 /// them and [`parse_route`] takes their values.
@@ -136,7 +140,13 @@ pub const USAGE_NOTES: &str = "Every flag of the seven turn groups not in \
     utterance published. --response-wait-ms is how long a turn waits for its \
     first reply, --continuation-wait-s, whole seconds, for each promised \
     continuation, and --audible-wait-ms for --quiet-frames frames of quiet \
-    reference once its speech is settled; the pipeline refuses a zero. The \
+    reference once its speech is settled; --interruption-wait-s, whole \
+    seconds, is how long the estimate of a reply cut off waits for a \
+    decision to carry it, and must exceed the longest a command takes from \
+    the wake to its decision; the pipeline refuses a zero. --wake-phrase is \
+    what a person says for --wake-word: a grant of the word over a reply in \
+    progress stops the reply, unless the reply's own words have said the \
+    phrase. The \
     route's channels are the bus's; --wake-meaning must be address: and \
     --route-name. No URL may hold user information. --bus-token-file must \
     be readable by its owner alone; \
@@ -167,6 +177,10 @@ pub struct TurnArgs {
     pub continuation_wait: Duration,
     pub quiet_frames: u64,
     pub audible_wait: Duration,
+    /// Whole seconds.
+    pub interruption_wait: Duration,
+    /// What a person says for the wake word; it holds a letter or a digit.
+    pub wake_phrase: String,
 }
 
 /// The one route: its name and its channels. The link's table refuses a
@@ -268,12 +282,25 @@ pub fn parse_gate(
     })
 }
 
-/// The turn's five values, in [`TURN_FLAGS`]' order, read. `Err` says which
+/// The turn's seven values, in [`TURN_FLAGS`]' order, read. `Err` says which
 /// value was not understood and why.
 pub fn parse_turn(values: [OsString; TURN_FLAGS.len()]) -> Result<TurnArgs, String> {
-    let [room, response, continuation, quiet, audible] = texts(TURN_FLAGS, values)?;
+    let [
+        room,
+        response,
+        continuation,
+        quiet,
+        audible,
+        interruption,
+        wake_phrase,
+    ] = texts(TURN_FLAGS, values)?;
     if room.is_empty() {
         return Err("--room is empty".to_owned());
+    }
+    if !barge::holds_a_word(&wake_phrase) {
+        return Err(format!(
+            "--wake-phrase {wake_phrase:?} holds no letter or digit"
+        ));
     }
     Ok(TurnArgs {
         room,
@@ -289,6 +316,12 @@ pub fn parse_turn(values: [OsString; TURN_FLAGS.len()]) -> Result<TurnArgs, Stri
         )?),
         quiet_frames: parse_decimal(&quiet, "--quiet-frames", COUNT)?,
         audible_wait: Duration::from_millis(parse_decimal(&audible, "--audible-wait-ms", COUNT)?),
+        interruption_wait: Duration::from_secs(parse_decimal(
+            &interruption,
+            "--interruption-wait-s",
+            COUNT,
+        )?),
+        wake_phrase,
     })
 }
 
@@ -565,7 +598,7 @@ mod tests {
         );
     }
 
-    const TURN: [&str; 5] = ["kitchen", "8000", "12", "8000", "3000"];
+    const TURN: [&str; 7] = ["kitchen", "8000", "12", "8000", "3000", "30", "hey jarvis"];
 
     #[test]
     fn the_turn_s_waits_are_milliseconds_and_whole_seconds() {
@@ -577,6 +610,8 @@ mod tests {
                 continuation_wait: Duration::from_secs(12),
                 quiet_frames: 8_000,
                 audible_wait: Duration::from_secs(3),
+                interruption_wait: Duration::from_secs(30),
+                wake_phrase: "hey jarvis".to_owned(),
             }
         );
         let zero = parse_turn(with(TURN_FLAGS, TURN, "--continuation-wait-s", "0")).unwrap();
@@ -592,6 +627,21 @@ mod tests {
                 "--response-wait-ms",
                 "8s",
                 "--response-wait-ms \"8s\" is not a decimal count",
+            ),
+            (
+                "--interruption-wait-s",
+                "0.5",
+                "--interruption-wait-s \"0.5\" is not a decimal count",
+            ),
+            (
+                "--wake-phrase",
+                " ,!",
+                "--wake-phrase \" ,!\" holds no letter or digit",
+            ),
+            (
+                "--wake-phrase",
+                "",
+                "--wake-phrase \"\" holds no letter or digit",
             ),
         ] {
             assert_eq!(

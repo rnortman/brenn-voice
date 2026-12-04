@@ -68,24 +68,32 @@ fn counting() -> impl FnMut() -> ClockPair {
 struct Rig {
     replies: Replies<FakeOut, Box<dyn FnMut() -> ClockPair>>,
     spoken: Sender<Spoken>,
+    cuts: Sender<TurnRef>,
     voices: Receiver<Input>,
     lines: Lines<Vec<u8>>,
 }
 
 fn rig(out: FakeOut) -> Rig {
+    rig_with(out, Box::new(counting()))
+}
+
+fn rig_with(out: FakeOut, clocks: Box<dyn FnMut() -> ClockPair>) -> Rig {
     let (spoken, spoken_rx) = mpsc::channel();
+    let (cuts, cuts_rx) = mpsc::channel();
     let (voices_tx, voices) = mpsc::channel();
     let replies = Replies::new(
         out,
         device(),
         &speech(),
         spoken_rx,
+        cuts_rx,
         voices_tx,
-        Box::new(counting()) as Box<dyn FnMut() -> ClockPair>,
+        clocks,
     );
     Rig {
         replies,
         spoken,
+        cuts,
         voices,
         lines: Lines::new("test", Vec::new()),
     }
@@ -131,11 +139,13 @@ fn turn(token: &str) -> TurnRef {
     TurnRef::new(token).unwrap()
 }
 
-/// A clip of `frames` frames for the stream, each frame's samples `mark`.
-fn ready(token: &str, text: &str, frames: usize, mark: i16) -> Spoken {
+/// A clip of `frames` frames for the stream, each frame's samples `mark`,
+/// of the thing `token` asked `said`th.
+fn ready(token: &str, said: u32, text: &str, frames: usize, mark: i16) -> Spoken {
     let samples: Vec<i16> = vec![mark; frames * OUT_CHANNELS];
     Spoken::Ready {
         turn: turn(token),
+        said,
         text: text.to_owned(),
         interruptible: true,
         clip: Clip::for_stream(Arc::from(samples), STREAM, STREAM, Gain::UNITY).unwrap(),
@@ -149,7 +159,7 @@ fn ready(token: &str, text: &str, frames: usize, mark: i16) -> Spoken {
 fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played() {
     let mut rig = rig(FakeOut::default());
     rig.spoken
-        .send(ready("t-1", "It is noon.", 100, 7))
+        .send(ready("t-1", 1, "It is noon.", 100, 7))
         .unwrap();
     rig.step(640, 4).unwrap();
     let lines = rig.lines();
@@ -178,7 +188,14 @@ fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played
     assert_eq!(
         rig.fates(),
         [
-            ("t-1".to_owned(), Voice::Started),
+            (
+                "t-1".to_owned(),
+                // A hundred frames at 16 kHz.
+                Voice::Started {
+                    said: 1,
+                    length: Duration::from_micros(6_250)
+                }
+            ),
             ("t-1".to_owned(), Voice::Played)
         ]
     );
@@ -195,6 +212,7 @@ fn a_clip_made_at_a_saturating_gain_states_the_gain_and_its_count() {
     rig.spoken
         .send(Spoken::Ready {
             turn: turn("t-9"),
+            said: 1,
             text: "Loud.".to_owned(),
             interruptible: true,
             clip: Clip::for_stream(Arc::from(samples), STREAM, STREAM, gain).unwrap(),
@@ -262,7 +280,13 @@ fn five_clips_of_one_turn_against_a_queue_of_two_waiting_all_play_in_order() {
     let mut rig = rig(FakeOut::default());
     for part in 0..5 {
         rig.spoken
-            .send(ready("t-4", &format!("Part {part}."), 50, part))
+            .send(ready(
+                "t-4",
+                part as u32 + 1,
+                &format!("Part {part}."),
+                50,
+                part,
+            ))
             .unwrap();
     }
     rig.step(0, 40).unwrap();
@@ -294,15 +318,25 @@ fn five_clips_of_one_turn_against_a_queue_of_two_waiting_all_play_in_order() {
     assert_eq!(played, 5);
     let fates = rig.fates();
     assert_eq!(fates.len(), 10);
+    // Each play's start names the thing asked it is of.
     assert!(
-        fates.chunks(2).all(|pair| pair
+        fates.chunks(2).zip(1..).all(|(pair, said)| pair
             == [
-                ("t-4".to_owned(), Voice::Started),
+                (
+                    "t-4".to_owned(),
+                    Voice::Started {
+                        said,
+                        length: FIFTY
+                    }
+                ),
                 ("t-4".to_owned(), Voice::Played)
             ]),
         "{fates:?}"
     );
 }
+
+/// Fifty frames at 16 kHz.
+const FIFTY: Duration = Duration::from_micros(3_125);
 
 #[test]
 fn a_stream_that_dies_tells_lost_for_the_running_the_waiting_and_the_kept() {
@@ -311,7 +345,9 @@ fn a_stream_that_dies_tells_lost_for_the_running_the_waiting_and_the_kept() {
         .extend([OutWrite::Take(10), OutWrite::Fatal("the device went away")]);
     let mut rig = rig(out);
     for (token, mark) in [("t-a", 1), ("t-b", 2), ("t-c", 3), ("t-d", 4)] {
-        rig.spoken.send(ready(token, "Words.", 50, mark)).unwrap();
+        rig.spoken
+            .send(ready(token, 1, "Words.", 50, mark))
+            .unwrap();
     }
     assert_eq!(rig.step(0, 1), Ok(()));
     assert_eq!(rig.step(320, 1), Err(Died));
@@ -333,7 +369,13 @@ fn a_stream_that_dies_tells_lost_for_the_running_the_waiting_and_the_kept() {
     assert_eq!(
         fates,
         [
-            ("t-a".to_owned(), Voice::Started),
+            (
+                "t-a".to_owned(),
+                Voice::Started {
+                    said: 1,
+                    length: FIFTY
+                }
+            ),
             ("t-a".to_owned(), Voice::Lost),
             ("t-b".to_owned(), Voice::Lost),
             ("t-c".to_owned(), Voice::Lost),
@@ -348,7 +390,9 @@ fn a_stream_that_dies_on_an_idle_queue_s_first_write_tells_lost_for_the_play_it_
     out.writes.extend([OutWrite::Fatal("the device went away")]);
     let mut rig = rig(out);
     for (token, mark) in [("t-a", 1), ("t-b", 2)] {
-        rig.spoken.send(ready(token, "Words.", 50, mark)).unwrap();
+        rig.spoken
+            .send(ready(token, 1, "Words.", 50, mark))
+            .unwrap();
     }
     assert_eq!(rig.step(0, 1), Err(Died));
     let lines = rig.lines();
@@ -377,10 +421,12 @@ fn a_stop_tells_a_fate_for_everything_held() {
     out.writes.extend([OutWrite::Take(10); 4]);
     let mut rig = rig(out);
     for (token, mark) in [("t-a", 1), ("t-b", 2), ("t-c", 3), ("t-d", 4)] {
-        rig.spoken.send(ready(token, "Words.", 500, mark)).unwrap();
+        rig.spoken
+            .send(ready(token, 1, "Words.", 500, mark))
+            .unwrap();
     }
     rig.step(0, 2).unwrap();
-    rig.spoken.send(ready("t-e", "Late.", 50, 5)).unwrap();
+    rig.spoken.send(ready("t-e", 1, "Late.", 50, 5)).unwrap();
     let _ = rig.lines();
     let _ = rig.fates();
     assert_eq!(rig.replies.stop(640, &mut rig.lines), Ok(()));
@@ -405,4 +451,296 @@ fn a_stop_tells_a_fate_for_everything_held() {
             ("t-e".to_owned(), Voice::Lost),
         ]
     );
+}
+
+#[test]
+fn a_cut_ends_the_running_play_cut_drops_the_kept_clip_and_leaves_another_turns_plays() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 4]);
+    let mut rig = rig(out);
+    // One running and two waiting fill the queue; the fourth is kept.
+    for (token, said, mark) in [("t-a", 1, 1), ("t-b", 1, 2), ("t-b", 2, 3), ("t-a", 2, 4)] {
+        rig.spoken
+            .send(ready(token, said, "Words.", 500, mark))
+            .unwrap();
+    }
+    rig.step(0, 2).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(turn("t-a")).unwrap();
+    rig.step(640, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(
+        events(&lines),
+        ["playback_dropped", "playback_ended", "playback_started"]
+    );
+    assert_eq!(lines[0]["reason"], "cut");
+    assert_eq!(lines[0]["text"], "Words.");
+    assert_eq!(lines[0]["at_frame"], 640);
+    assert_eq!(lines[1]["reason"], "cut");
+    assert_eq!(lines[1]["play"], 1);
+    assert_eq!(lines[1]["frames"], 20);
+    assert_eq!(lines[2]["play"], 2);
+    assert_eq!(
+        rig.fates(),
+        [
+            ("t-a".to_owned(), Voice::Lost),
+            ("t-a".to_owned(), Voice::Cut),
+            (
+                "t-b".to_owned(),
+                Voice::Started {
+                    said: 1,
+                    length: Duration::from_micros(31_250)
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_cut_evicts_every_waiting_play_of_its_turn() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 4]);
+    let mut rig = rig(out);
+    for (token, said) in [("t-b", 1), ("t-a", 1), ("t-a", 2)] {
+        rig.spoken
+            .send(ready(token, said, "Words.", 500, 1))
+            .unwrap();
+    }
+    // The second step's offer queues the third behind the one running.
+    rig.step(0, 2).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(turn("t-a")).unwrap();
+    rig.step(640, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_evicted", "playback_evicted"]);
+    assert!(lines.iter().all(|l| l["reason"] == "cut"), "{lines:?}");
+    assert_eq!(
+        rig.fates(),
+        [
+            ("t-a".to_owned(), Voice::Lost),
+            ("t-a".to_owned(), Voice::Lost),
+        ]
+    );
+}
+
+#[test]
+fn a_clip_arriving_after_its_turns_cut_is_dropped_until_the_marker_passes() {
+    let mut rig = rig(FakeOut::default());
+    rig.cuts.send(turn("t-a")).unwrap();
+    rig.step(0, 1).unwrap();
+    // Nothing of the turn's was held: the cut writes nothing.
+    assert!(rig.lines().is_empty());
+    rig.spoken
+        .send(ready("t-a", 1, "Too late.", 50, 1))
+        .unwrap();
+    rig.step(320, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["speech_synthesised", "playback_dropped"]);
+    assert_eq!(lines[1]["text"], "Too late.");
+    assert_eq!(rig.fates(), [("t-a".to_owned(), Voice::Lost)]);
+
+    // After the marker the turn is forgotten: a clip of it plays.
+    rig.spoken
+        .send(Spoken::CutPassed { turn: turn("t-a") })
+        .unwrap();
+    rig.spoken.send(ready("t-a", 2, "Again.", 50, 2)).unwrap();
+    rig.step(640, 1).unwrap();
+    assert_eq!(
+        events(&rig.lines()),
+        ["speech_synthesised", "playback_started"]
+    );
+}
+
+#[test]
+fn a_cut_and_its_marker_sent_within_one_step_drop_the_clip_kept_in_it_and_forget_the_turn() {
+    let (cut_tx, cut_rx) = mpsc::channel::<(Sender<Spoken>, Sender<TurnRef>)>();
+    let mut count = counting();
+    let mut senders = None;
+    let clocks = Box::new(move || {
+        // At the first line written, the pipeline's thread cuts the turn:
+        // the cut, then its marker.
+        if senders.is_none()
+            && let Ok((spoken, cuts)) = cut_rx.try_recv()
+        {
+            cuts.send(turn("t-a")).unwrap();
+            spoken
+                .send(Spoken::CutPassed { turn: turn("t-a") })
+                .unwrap();
+            senders = Some((spoken, cuts));
+        }
+        count()
+    }) as Box<dyn FnMut() -> ClockPair>;
+    let mut rig = rig_with(FakeOut::default(), clocks);
+    cut_tx.send((rig.spoken.clone(), rig.cuts.clone())).unwrap();
+    rig.spoken.send(ready("t-a", 1, "Kept.", 50, 1)).unwrap();
+    rig.step(0, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["speech_synthesised", "playback_dropped"]);
+    assert_eq!(rig.fates(), [("t-a".to_owned(), Voice::Lost)]);
+
+    rig.spoken.send(ready("t-a", 2, "Later.", 50, 2)).unwrap();
+    rig.step(320, 1).unwrap();
+    assert_eq!(
+        events(&rig.lines()),
+        ["speech_synthesised", "playback_started"]
+    );
+}
+
+#[test]
+fn a_stream_that_dies_at_a_cut_ends_the_step_and_tells_lost_for_everything_held() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 4]);
+    out.stop_fails = true;
+    let mut rig = rig(out);
+    // One running and two waiting fill the queue; the fourth is kept.
+    for (token, said, mark) in [("t-a", 1, 1), ("t-b", 1, 2), ("t-b", 2, 3), ("t-c", 1, 4)] {
+        rig.spoken
+            .send(ready(token, said, "Words.", 500, mark))
+            .unwrap();
+    }
+    rig.step(0, 2).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(turn("t-a")).unwrap();
+    rig.spoken.send(ready("t-d", 1, "Later.", 50, 5)).unwrap();
+    assert_eq!(rig.step(640, 1), Err(Died));
+    let lines = rig.lines();
+    assert_eq!(
+        events(&lines),
+        ["playback_failed", "playback_evicted", "playback_evicted"]
+    );
+    assert_eq!(lines[0]["reason"], "stream_died");
+    assert_eq!(lines[0]["play"], 1);
+    assert_eq!(
+        rig.fates(),
+        [
+            ("t-a".to_owned(), Voice::Lost),
+            ("t-b".to_owned(), Voice::Lost),
+            ("t-b".to_owned(), Voice::Lost),
+            ("t-c".to_owned(), Voice::Lost),
+        ]
+    );
+}
+
+#[test]
+fn a_stream_that_dies_at_a_cut_taken_at_its_marker_reads_nothing_behind_the_marker() {
+    let (cut_tx, cut_rx) = mpsc::channel::<(Sender<Spoken>, Sender<TurnRef>)>();
+    let mut count = counting();
+    let mut senders = None;
+    let clocks = Box::new(move || {
+        // At the first line written once armed, after the step has taken
+        // its waiting cuts: the cut, its marker, and a clip behind it.
+        if senders.is_none()
+            && let Ok((spoken, cuts)) = cut_rx.try_recv()
+        {
+            cuts.send(turn("t-a")).unwrap();
+            spoken
+                .send(Spoken::CutPassed { turn: turn("t-a") })
+                .unwrap();
+            spoken.send(ready("t-d", 1, "Behind.", 50, 5)).unwrap();
+            senders = Some((spoken, cuts));
+        }
+        count()
+    }) as Box<dyn FnMut() -> ClockPair>;
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 4]);
+    out.stop_fails = true;
+    let mut rig = rig_with(out, clocks);
+    // One running and two waiting fill the queue.
+    for (token, said, mark) in [("t-a", 1, 1), ("t-b", 1, 2), ("t-b", 2, 3)] {
+        rig.spoken
+            .send(ready(token, said, "Words.", 500, mark))
+            .unwrap();
+    }
+    rig.step(0, 2).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    cut_tx.send((rig.spoken.clone(), rig.cuts.clone())).unwrap();
+    // Its line arms the cut; the clip is kept, the queue being full.
+    rig.spoken.send(ready("t-c", 1, "Kept.", 50, 4)).unwrap();
+    assert_eq!(rig.step(640, 1), Err(Died));
+    let lines = rig.lines();
+    assert_eq!(
+        events(&lines),
+        [
+            "speech_synthesised",
+            "playback_failed",
+            "playback_evicted",
+            "playback_evicted"
+        ]
+    );
+    assert_eq!(lines[0]["text"], "Kept.");
+    assert_eq!(lines[1]["reason"], "stream_died");
+    assert_eq!(lines[1]["play"], 1);
+    assert_eq!(
+        rig.fates(),
+        [
+            ("t-a".to_owned(), Voice::Lost),
+            ("t-b".to_owned(), Voice::Lost),
+            ("t-b".to_owned(), Voice::Lost),
+            ("t-c".to_owned(), Voice::Lost),
+        ]
+    );
+}
+
+#[test]
+fn a_cut_after_the_stream_died_is_refused_dead() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Fatal("the device went away")]);
+    let mut rig = rig(out);
+    rig.spoken.send(ready("t-a", 1, "Words.", 50, 1)).unwrap();
+    assert_eq!(rig.step(0, 1), Err(Died));
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(turn("t-a")).unwrap();
+    assert_eq!(rig.replies.stop(320, &mut rig.lines), Ok(()));
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_cut_refused"]);
+    assert_eq!(lines[0]["reason"], "stream_dead");
+    assert_eq!(lines[0]["at_frame"], 320);
+    assert!(rig.fates().is_empty());
+}
+
+#[test]
+fn a_cut_of_a_play_that_may_not_be_interrupted_is_refused_and_changes_nothing() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 4]);
+    let mut rig = rig(out);
+    let Spoken::Ready {
+        turn: owner,
+        said,
+        text,
+        clip,
+        made,
+        frames,
+        took,
+        ..
+    } = ready("t-a", 1, "Hear me.", 500, 1)
+    else {
+        unreachable!()
+    };
+    rig.spoken
+        .send(Spoken::Ready {
+            turn: owner,
+            said,
+            text,
+            interruptible: false,
+            clip,
+            made,
+            frames,
+            took,
+        })
+        .unwrap();
+    rig.step(0, 1).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(turn("t-a")).unwrap();
+    rig.step(320, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_cut_refused"]);
+    assert_eq!(lines[0]["reason"], "not_interruptible");
+    assert_eq!(lines[0]["at_frame"], 320);
+    assert!(rig.fates().is_empty());
 }

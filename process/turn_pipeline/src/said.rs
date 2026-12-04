@@ -296,6 +296,8 @@ pub enum BuildError {
     Policy(wake_policy::InvalidPolicy),
     /// Utterance capture refused its figures.
     Capture(utterance_capture::InvalidRule),
+    /// The own-playback rule refused its figures.
+    OwnPlayback(own_playback::InvalidRule),
     /// The transcript gate refused its figures.
     Gate(transcript_gate::InvalidRule),
     /// The turn ledger refused its configuration.
@@ -319,6 +321,10 @@ pub enum BuildError {
     ContinuationWait { wait: Duration },
     /// More claims could pend than the policy holds.
     Pending { most: u64, capacity: usize },
+    /// `front.reference_block` is `frames`, above `most`, the wake scorer's
+    /// lag plus the beams' lag plus one: the statement could fall behind a
+    /// claim decided.
+    ReferenceBlock { frames: u64, most: u64 },
     /// `front.retain_frames` is below `least`, the least that would do.
     Retention { retain_frames: usize, least: u64 },
 }
@@ -330,6 +336,7 @@ impl fmt::Display for BuildError {
             Self::Scoring(e) => write!(f, "the wake scoring: {e}"),
             Self::Policy(e) => write!(f, "the wake policy: {e:?}"),
             Self::Capture(e) => write!(f, "utterance capture: {e:?}"),
+            Self::OwnPlayback(e) => write!(f, "the own-playback rule: {e}"),
             Self::Gate(e) => write!(f, "the transcript gate: {e:?}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Volume(e) => write!(f, "the volume state: {e}"),
@@ -357,6 +364,10 @@ impl fmt::Display for BuildError {
             Self::Pending { most, capacity } => write!(
                 f,
                 "{most} claims could pend, more than the wake policy's {capacity}"
+            ),
+            Self::ReferenceBlock { frames, most } => write!(
+                f,
+                "front.reference_block {frames} is above the most that would do, {most}"
             ),
             Self::Retention {
                 retain_frames,

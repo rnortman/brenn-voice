@@ -17,6 +17,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//io/event_lines",
+        "//sansio/own_playback",
         "//sansio/speech_probability",
         "//sansio/transcript",
         "//sansio/transcript_gate",

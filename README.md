@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifty-seven libraries and six processes:
+Fifty-eight libraries and six processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -92,8 +92,18 @@ Fifty-seven libraries and six processes:
   how far they have been handed in, and says at most one wake request per
   saying (the claims of one word whose spans end within a window of each
   other), keeping the highest score, and reports every claim it does not act
-  on with the reason: below the floor, another claim of its saying kept, or
-  late. Its state is a fixed array; it allocates nothing.
+  on with the reason: the device's own playback sounding where the word
+  ended, under the `mute` mode, below the floor, another claim of its saying
+  kept, or late. It takes the playback statement block by block and keeps it
+  under `mute`. Its state is fixed arrays; it allocates nothing.
+- `//sansio/own_playback`, a sans-I/O library: what sound heard over the
+  device's own playback does, as a mode of two values (`wake`, the wake word
+  heard over a reply is acted on; `mute`, nothing heard while the device
+  sounds or in the tail after does anything), the tail, and the playback
+  statement (whether the reference held playing audio, block by block) kept
+  as runs of playing audio, so a reader can ask whether the device played
+  or sounded in frames already passed. The wake policy and utterance capture
+  read it. Plain data; it allocates nothing.
 - `//sansio/speech_probability`, a sans-I/O library: how likely a span of
   one channel of a stream holds speech; the body of a speech scorer's
   message. Plain data, `no_std` and with no dependency.
@@ -105,7 +115,12 @@ Fifty-seven libraries and six processes:
   an utterance as the address of its audio (stream, span, channel) with the
   direction and route that opened the window, withdraws and settles it, holds
   a wake word said alone and waits for the command after it, and says when a
-  window closed with nothing heard. The rule is data; its state is plain data
+  window closed with nothing heard. Given the source's own-playback rule, it
+  takes the playback statement block by block, kept whether or not a window
+  is open: a window a listen request opened closes when the device plays
+  over it (`playback`), under `mute` speech over the device's sound and its
+  tail is read as silence, and every utterance says whether the device
+  played over it. The rule is data; its state is plain data
   and it allocates nothing. The rule states how long an utterance's audio must
   stay readable, from its start to its settling, as `Rule::hold_frames`: 1 128
   892 frames, 70.6 s at 16 kHz, for the ported figures and the speech
@@ -664,7 +679,10 @@ Fifty-seven libraries and six processes:
   routing what each says to the next. A grant goes to Barge first; a cut it
   says leaves as a request to cut the turn's speech and goes to the ledger
   as the turn's interruption. Every word needs a phrase in Barge's
-  configuration, or the pipeline is refused when built. It takes the capture's blocks, gaps and epochs, and from outside,
+  configuration, or the pipeline is refused when built. The reference's
+  blocks go to the ledger, then to the wake policy and capture, both handed
+  the one own-playback rule made from its configuration; a window is read
+  no further than those blocks reach. It takes the capture's blocks, gaps and epochs, and from outside,
   through one method, a transcript, the bus's events, a subscribe's answer,
   a publish's outcome, what became of a thing said and the time, each said
   back with its stamp
@@ -749,7 +767,7 @@ it does not understand prints the usage, which names every flag.
 | listening | `--listen-gain-db` `--listen-wake-tail-frames` `--listen-command-wait-frames` | `//process/wake_scoring_front_end` |
 | transcribing | `--transcribe-url` `--transcribe-model` | `//process/wake_scoring_front_end` |
 | gate | `--gate-no-speech-max` `--gate-avg-logprob-min` | `//process/turn_front_end` |
-| turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` `--interruption-wait-s` `--wake-phrase` | `//process/turn_front_end` |
+| turn | `--room` `--response-wait-ms` `--continuation-wait-s` `--quiet-frames` `--audible-wait-ms` `--interruption-wait-s` `--wake-phrase` `--own-playback` | `//process/turn_front_end` |
 | route | `--route-name` `--route-utterances` `--route-replies` `[--route-wake]` `[--route-contract]` | `//process/turn_front_end` |
 | bus | `--bus-url` `--bus-token-file` `--bus-ident` `--bus-first-attach-ms` `[--bus-ca-file]` | `//process/turn_front_end` |
 | speech | `--speech-url` `--speech-model` `--speech-voice` `[--notice-unsent]` `[--notice-unanswered]` `[--notice-unfinished]` | `//process/turn_front_end` |
@@ -773,6 +791,36 @@ transcription's share of that time depends on the service.
 `--wake-phrase` is what a person says for `--wake-word`, as text, and holds
 a letter or a digit: a grant of the word over a reply in progress cuts the
 reply, unless the reply's own words have said the phrase.
+`--reference-block-frames` above the wake scorer's lag plus the beams' lag
+plus one, 1 299 with four microphones, is refused.
+
+`--own-playback`, which has no default, says what the device does with
+sound heard over its own playback, as the reference channel states it.
+Under `wake`, the wake word heard over a reply cuts it, as above. Under
+`mute`, the device is deaf to wake words and speech while its own playback
+sounds and for 0.4 s after: a wake word that ends then is dropped, written
+as `wake_dropped` with the reason `own_playback`, and speech then is read
+as silence. So a reply cannot be interrupted by voice while it sounds. A
+wake word said while the device is silent is acted on, and cuts a reply in
+progress. If the reply the turn was waiting for then starts over the
+command, the command is cut short where the reply began, or is not heard
+and the reply plays on; the person says it again once the device is
+silent. If a segment starts over the command just before the cut lands, the
+device is deaf for about half a second; a person still speaking after that
+is heard whole, with the segment's sound inside what the brain is sent, and
+one who had finished is cut short or not heard. Measured on one reSpeaker
+Flex in one room, with `--playback-mixer 47,47`, `--volume-db 0`,
+`--wake-threshold 0.5` and `--wake-gain-db 0`: three replies of 17 s
+played with nobody speaking, under each mode, made no wake claim from their own sound, so none was dropped,
+none granted and no reply was cut. The wake phrase played over such a reply
+five times under `mute` made three to five claims each time; every one was
+dropped and the reply played whole all five times. The same phrase played
+over it five times under `wake` cut the reply all five times. In each of
+those five plays a request followed the phrase after a pause: it was heard
+in three, and in the other two the listen window closed with nothing heard.
+In either mode a listen window closes when the device plays over it (`listen_closed` with the
+reason `playback`), and every `utterance` line says whether the device
+played over it (`over_playback`).
 
 `flex_assistant` sets the card's playback mixer: `--playback-mixer`, which
 it requires, gives one figure for each of the card's `PCM` playback

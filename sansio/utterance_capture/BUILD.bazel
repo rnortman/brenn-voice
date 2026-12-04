@@ -3,7 +3,9 @@ that owns the endpointing rule and the listen window: a granted address or a
 turn's request to listen again opens a window, speech probabilities of the
 stream and channel it names are endpointed, and it says an utterance as the
 address of its audio, or that the window closed with nothing heard. Holds
-the hold after a wake and the wake-alone rule.
+the hold after a wake and the wake-alone rule, and the rules over the
+source's own playback: a listen window closed by a play, speech read as
+silence under the mute, and an utterance's mark.
 
 A sans-I/O library and a member of the constrained tier: its state is plain
 data its caller owns, and it starts no thread, reads no clock and allocates
@@ -22,6 +24,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/own_playback",
         "//sansio/speech_probability",
         "//sansio/wake_claim",
         "//sansio/wake_policy",
@@ -44,6 +47,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":utterance_capture",
+        "//sansio/own_playback",
         "//sansio/speech_probability",
         "//sansio/wake_claim",
         "//sansio/wake_policy",

@@ -23,7 +23,9 @@ use serde_json::Value;
 use turn_front_end::{Record, replay};
 use turn_lines::{Detail, Started};
 use turn_pipeline::Pipeline;
-use turn_script::{AUDIBLE_WAIT, BLOCK, CAPTURED, CLOCK, Call, NEXT_EPOCH, Rec, Run, Taken, s};
+use turn_script::{
+    AUDIBLE_WAIT, BEFORE, BLOCK, CAPTURED, CLOCK, Call, Mode, NEXT_EPOCH, Rec, Run, Taken, s,
+};
 
 /// The recording's epoch, which every run here is told.
 const EPOCH: EpochId = EpochId(recorded_series::EPOCH);
@@ -64,7 +66,7 @@ struct Live {
 }
 
 impl Live {
-    fn new() -> Live {
+    fn new(mode: Mode) -> Live {
         let everything = Shared::default();
         let decisions = Shared::default();
         let records: Records = Rc::new(RefCell::new(vec![
@@ -73,7 +75,7 @@ impl Live {
         ]));
         let tee = records.clone();
         let run = Run::built_in(
-            turn_script::config(),
+            turn_script::config(mode),
             turn_script::models(),
             EPOCH,
             Some(Box::new(move |said| {
@@ -173,23 +175,24 @@ struct Replayed {
 }
 
 /// `files` replayed with the record `record` through a pipeline of
-/// `turn_script`'s configuration under the header's tag, its record of
-/// `detail`.
+/// `turn_script`'s configuration under [`Mode::Wake`] and the header's tag,
+/// its record of `detail`.
 fn replayed(
     files: &[(String, Vec<u8>)],
     record: impl IntoIterator<Item = io::Result<String>, IntoIter: Send + 'static>,
     detail: Detail,
 ) -> Replayed {
-    replayed_tagged(files, record, detail, None)
+    replayed_tagged(files, record, detail, None, Mode::Wake)
 }
 
-/// [`replayed`], the pipeline's ledger tagged `tag` where one is given in
-/// place of the header's.
+/// [`replayed`] under `mode`, the pipeline's ledger tagged `tag` where one
+/// is given in place of the header's.
 fn replayed_tagged(
     files: &[(String, Vec<u8>)],
     record: impl IntoIterator<Item = io::Result<String>, IntoIter: Send + 'static>,
     detail: Detail,
     tag: Option<&str>,
+    mode: Mode,
 ) -> Replayed {
     let out = Shared::default();
     let lines = Shared::default();
@@ -199,7 +202,7 @@ fn replayed_tagged(
         record.into_iter(),
         &mut Lines::new("test", out.clone()),
         |recorded, header| {
-            let mut config = turn_script::config();
+            let mut config = turn_script::config(mode);
             config.ledger.tag = tag.map_or_else(|| header.turn_tag.clone(), str::to_owned);
             let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
                 .map_err(|e| e.to_string())?;
@@ -316,7 +319,7 @@ fn whole_turn(run: &mut Run) -> u64 {
 
 #[test]
 fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_recorded() {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     let last = whole_turn(&mut live.run);
 
     let files = live.recording();
@@ -360,7 +363,7 @@ fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_r
 /// audible wait the time that asks to listen again taken before a break at
 /// the index the capture goes on from, or after it, then two blocks.
 fn listened_across_a_break(time_first: bool) -> Live {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     let run = &mut live.run;
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
@@ -561,7 +564,7 @@ fn discontinuities(record: &[Value]) -> Vec<(String, Value)> {
 
 #[test]
 fn a_loss_and_a_block_not_taken_replay_as_recorded() {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     live.run.phrase_and_command();
     live.run.until(Rec::is_transcribe);
     live.run.now = s(1);
@@ -597,7 +600,7 @@ fn a_loss_and_a_block_not_taken_replay_as_recorded() {
 /// the number of its calls before the cut, and the number of lines of its
 /// `decisions` record before the cut.
 fn cut_by(cut: impl FnOnce(&mut Run)) -> (Live, usize, usize) {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     live.run.feed(2 * BLOCK);
     let calls = live.run.calls.len();
     let lines = live.record(Detail::Decisions).len();
@@ -649,7 +652,7 @@ fn a_recording_cut_before_the_record_s_last_input_ends_the_replay_refused() {
 #[test]
 fn a_recording_and_a_turn_record_each_in_several_files_replay_as_recorded() {
     let dir = tempfile::tempdir().unwrap();
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     let series = LineSeries::open(
         dir.path(),
         Name::first("turn", 1, recorded_series::ID).unwrap(),
@@ -680,7 +683,7 @@ const NEXT_SEEN_WALL_US: u64 = 1_794_000_100_000_000;
 
 #[test]
 fn a_run_through_two_epochs_writes_a_record_of_each_and_replays_only_the_first() {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     live.run.feed(2 * BLOCK);
     live.run.taken(attached());
     live.run.feed(BLOCK);
@@ -760,7 +763,7 @@ fn a_run_through_two_epochs_writes_a_record_of_each_and_replays_only_the_first()
 
 #[test]
 fn a_replay_under_another_tag_departs_from_the_run_at_the_first_token() {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     whole_turn(&mut live.run);
     let files = live.recording();
     let record = live.record(Detail::Decisions);
@@ -775,6 +778,7 @@ fn a_replay_under_another_tag_departs_from_the_run_at_the_first_token() {
         record.into_iter().map(Ok),
         Detail::Decisions,
         Some("u"),
+        Mode::Wake,
     );
     assert_whole(&replay.end);
     let replayed = bare(&replay.record);
@@ -797,9 +801,72 @@ fn a_replay_under_another_tag_departs_from_the_run_at_the_first_token() {
     );
 }
 
+/// The `wake_dropped` lines of `record` with the reason `own_playback`, and
+/// its `wake_grant` lines.
+fn drops_and_grants(record: &[Value]) -> (usize, usize) {
+    let dropped = record
+        .iter()
+        .filter(|l| event_of(l) == "wake_dropped" && l["reason"] == "own_playback")
+        .count();
+    let granted = record
+        .iter()
+        .filter(|l| event_of(l) == "wake_grant")
+        .count();
+    (dropped, granted)
+}
+
+#[test]
+fn a_recorded_muted_wake_replays_as_recorded_under_mute_and_to_a_grant_under_wake() {
+    let mut live = Live::new(Mode::Mute);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.taken(attached());
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.now = s(2);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(published(run));
+    run.taken(Taken::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>It is noon, and the weather is fine all afternoon."
+    ))));
+    run.voice(turn_script::started(1));
+    // The wake phrase alone, said while the reply sounds.
+    let phrase = oww_test_data::phrase_s16();
+    run.sound(BEFORE + phrase.len() + 4_000);
+    run.say(BEFORE, phrase);
+    run.feed(BEFORE + phrase.len() + 24_000);
+
+    let files = live.recording();
+    let record = live.record(Detail::Everything);
+    let wrote = parsed(&record);
+    let (dropped, granted) = drops_and_grants(&wrote);
+    assert!(dropped > 0, "{wrote:?}");
+    assert_eq!(granted, 1, "the first wake alone is granted");
+
+    let muted = replayed_tagged(
+        &files,
+        record.clone().into_iter().map(Ok),
+        Detail::Everything,
+        None,
+        Mode::Mute,
+    );
+    assert_whole(&muted.end);
+    assert_eq!(bare(&muted.record), bare(&wrote));
+
+    let woken = replayed_tagged(
+        &files,
+        record.into_iter().map(Ok),
+        Detail::Everything,
+        None,
+        Mode::Wake,
+    );
+    assert_eq!(drops_and_grants(&woken.record), (0, 2));
+}
+
 #[test]
 fn a_turn_input_that_does_not_parse_ends_the_replay_refused_at_its_line() {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     whole_turn(&mut live.run);
     let files = live.recording();
     let record = live.record(Detail::Decisions);
@@ -829,7 +896,7 @@ fn a_turn_input_that_does_not_parse_ends_the_replay_refused_at_its_line() {
 
 #[test]
 fn a_record_refused_part_way_ends_the_replay_refused_at_its_line() {
-    let mut live = Live::new();
+    let mut live = Live::new(Mode::Wake);
     whole_turn(&mut live.run);
     let files = live.recording();
     let record = live.record(Detail::Decisions);
@@ -947,7 +1014,12 @@ fn a_replay_that_cannot_be_built_is_unbuildable_and_writes_nothing() {
     // A pipeline handed a block in the recorded epoch, and one handed a
     // block in another epoch.
     let handed_a_block_in = |epoch| -> Result<Pipeline, String> {
-        let mut run = Run::built_in(turn_script::config(), turn_script::models(), epoch, None);
+        let mut run = Run::built_in(
+            turn_script::config(turn_script::Mode::Wake),
+            turn_script::models(),
+            epoch,
+            None,
+        );
         run.block();
         Ok(run.pipeline)
     };
@@ -984,7 +1056,7 @@ fn a_replay_whose_own_record_cannot_be_written_is_not_whole() {
         vec![Ok(header_line(&header(Detail::Decisions)))].into_iter(),
         &mut Lines::new("test", Shared::default()),
         |recorded, header| {
-            let mut config = turn_script::config();
+            let mut config = turn_script::config(turn_script::Mode::Wake);
             config.ledger.tag = header.turn_tag.clone();
             let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
                 .map_err(|e| e.to_string())?;

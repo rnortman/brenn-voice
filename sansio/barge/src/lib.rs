@@ -16,6 +16,12 @@
 //! prior says no person is present. It acts on a grant, never on a claim or a
 //! request the arbiter has not ruled on.
 //!
+//! The rule is the same whatever the device does with sound heard over its
+//! own playback. Where it is deaf to that sound, the wake policy drops every
+//! claim whose word ended while the device sounded, so a grant over a reply
+//! in progress is of a word that ended while the device was silent: between
+//! two segments, or while the next is being made. Such a grant cuts.
+//!
 //! `O` is whatever owns a reply; Barge compares owners for equality only and
 //! names them in what it says.
 //!

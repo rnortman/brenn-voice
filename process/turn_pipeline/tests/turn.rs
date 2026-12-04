@@ -25,9 +25,10 @@ use turn_pipeline::{
     BuildError, Config, Models, Pipeline, PipelineError, Said, Stamp, Unreadable, Word,
 };
 use turn_script::{
-    AUDIBLE_WAIT, BEAMS, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
-    NEXT_EPOCH, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES, WAKE, answered,
-    config, configured, dispatched, first, least, lent, models, reply, s, spec, spoken,
+    AUDIBLE_WAIT, BEAMS, BEFORE, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
+    Mode, NEXT_EPOCH, PAUSE, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES,
+    WAKE, answered, config, configured, dispatched, first, least, lent, models, reply, s, spec,
+    spoken, started,
 };
 use utterance_capture::{Closing, Opening, Utterance};
 use wake_policy::Meaning;
@@ -35,7 +36,7 @@ use wake_scoring_pipeline::ScoringError;
 
 #[test]
 fn a_whole_turn() {
-    let mut run = lent();
+    let mut run = lent(Mode::Wake);
     let said = &run.said;
     let is_capture = |want: fn(&utterance_capture::Said) -> bool| {
         move |r: &Rec| r.capture().as_ref().is_some_and(want)
@@ -211,7 +212,7 @@ impl Debugged for [Rec] {
 /// A reply that asks to keep listening, played over a sounding reference,
 /// and a second command heard in the window it opens.
 fn listening_again() -> Run {
-    let mut run = answered("Anything else?<listen/>");
+    let mut run = answered(Mode::Wake, "Anything else?<listen/>");
     run.sound(3_200);
     run.feed(3_200);
     run.voice(Voice::Played);
@@ -288,7 +289,7 @@ fn an_empty_transcript_and_a_failure_are_each_declined_and_start_no_turn() {
         (Ok(spoken("  ")), Reason::Empty),
         (Err(failure), Reason::Failed(FailureKind::Unreachable)),
     ] {
-        let mut run = lent();
+        let mut run = lent(Mode::Wake);
         let utterance = run.lent().address;
         let said = run.taken(Taken::Transcript { utterance, heard });
         assert!(matches!(said[0], Rec::Outside { .. }));
@@ -303,7 +304,7 @@ fn an_empty_transcript_and_a_failure_are_each_declined_and_start_no_turn() {
 
 #[test]
 fn each_outside_input_is_stamped_before_what_follows() {
-    let mut run = Run::new();
+    let mut run = Run::new(Mode::Wake);
     let facts = Facts {
         session: "s-1".to_owned(),
         protocol: 6,
@@ -377,7 +378,7 @@ fn each_outside_input_is_stamped_before_what_follows() {
 
 #[test]
 fn the_bus_s_end_is_stamped_and_said_by_the_link() {
-    let mut run = Run::new();
+    let mut run = Run::new(Mode::Wake);
     run.feed(2 * BLOCK);
     run.now = s(4);
     let said = run.taken(Taken::BusEnded(End::CredentialRejected { status: 401 }));
@@ -428,7 +429,7 @@ fn replayed(recorded: &Run) -> Run {
         .collect();
     assert!(inputs.len() >= 6, "{inputs:?}");
 
-    let mut replay = Run::new();
+    let mut replay = Run::new(Mode::Wake);
     let mut inputs = inputs.into_iter().peekable();
     let mut broken = 0;
     let mut hand_through = |replay: &mut Run, upto: Option<u64>, broken: usize| {
@@ -505,7 +506,10 @@ fn barged(run: &mut Run, turn: &TurnRef, spared: Option<barge::Spared>) -> usize
 /// started, then the wake phrase and a command said over it, heard and
 /// transcribed, and the second dispatch's publish answered.
 fn cut_by_a_wake() -> Run {
-    let mut run = answered("It is noon, and the weather is fine all afternoon.");
+    let mut run = answered(
+        Mode::Wake,
+        "It is noon, and the weather is fine all afternoon.",
+    );
     let turn = run.turn();
     run.phrase_and_command();
     let at = barged(&mut run, &turn, None);
@@ -583,7 +587,7 @@ fn a_recorded_run_with_a_cut_replays_to_the_same_messages() {
 /// nothing and one [`INTERRUPTION_WAIT`] later, which says the estimate
 /// alone.
 fn cut_and_then_silence(body: &str, played: bool, end: impl FnOnce(&mut Run, &TurnRef)) -> Run {
-    let mut run = answered(body);
+    let mut run = answered(Mode::Wake, body);
     let turn = run.turn();
     if played {
         run.voice(Voice::Played);
@@ -653,7 +657,7 @@ fn a_cut_awaiting_a_continuation_replays_its_audible_wait_from_the_same_reading(
 
 #[test]
 fn a_reply_that_says_the_wake_phrase_is_not_cut_by_its_own_words() {
-    let mut run = answered("Say hey, Jarvis! whenever you need me.");
+    let mut run = answered(Mode::Wake, "Say hey, Jarvis! whenever you need me.");
     let turn = run.turn();
     run.phrase_and_command();
     let at = barged(&mut run, &turn, Some(barge::Spared::SaysWord));
@@ -679,7 +683,7 @@ fn a_reply_that_says_the_wake_phrase_is_not_cut_by_its_own_words() {
 
 #[test]
 fn a_word_barge_has_no_phrase_for_is_refused_at_build() {
-    let mut c = config();
+    let mut c = config(Mode::Wake);
     c.barge = barge::Config::new(&[barge::Phrase {
         word: "hey_reachy",
         phrase: "hey reachy",
@@ -779,7 +783,7 @@ fn an_input_on_either_side_of_a_break_has_one_stamp_and_is_placed_by_the_order_s
 
 #[test]
 fn no_reply_and_a_failed_publish_each_answer_the_turn_and_ask_for_a_notice() {
-    let mut run = dispatched();
+    let mut run = dispatched(Mode::Wake);
     let turn = run.turn();
     run.taken(Taken::Published {
         purpose: Purpose::Utterance {
@@ -807,7 +811,7 @@ fn no_reply_and_a_failed_publish_each_answer_the_turn_and_ask_for_a_notice() {
         }
     ));
 
-    let mut run = dispatched();
+    let mut run = dispatched(Mode::Wake);
     let turn = run.turn();
     let said = run.taken(Taken::Published {
         purpose: Purpose::Utterance {
@@ -845,7 +849,7 @@ fn no_reply_and_a_failed_publish_each_answer_the_turn_and_ask_for_a_notice() {
 /// capture lost `frames` frames, or broke for `None`: the run, with the
 /// index of the first record after the gap.
 fn settled_by(frames: Option<u64>) -> (Run, usize) {
-    let mut run = Run::new();
+    let mut run = Run::new(Mode::Wake);
     run.phrase_and_command();
     run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
     let from = run.said.len();
@@ -909,7 +913,7 @@ fn an_utterance_a_break_settled_is_lent_at_the_next_showing() {
 
 #[test]
 fn a_new_epoch_ends_the_old_and_listening_goes_on_in_the_new() {
-    let mut run = Run::new();
+    let mut run = Run::new(Mode::Wake);
     run.feed(4 * BLOCK);
     assert!(
         run.said
@@ -989,7 +993,7 @@ fn a_new_epoch_ends_the_old_and_listening_goes_on_in_the_new() {
 /// A turn whose reply asks to keep listening, its one play played whole,
 /// with no reference sounding and none of it fed after the play.
 fn played_unheard() -> Run {
-    let mut run = answered("Anything else?<listen/>");
+    let mut run = answered(Mode::Wake, "Anything else?<listen/>");
     run.voice(Voice::Played);
     run
 }
@@ -1046,7 +1050,7 @@ fn a_listen_request_with_nothing_audible_opens_at_the_stream_s_position() {
 
 #[test]
 fn refusals_change_nothing_and_say_nothing() {
-    let mut run = Run::new();
+    let mut run = Run::new(Mode::Wake);
     let too_long = vec![0u8; (BLOCK + 1) * ROLES.len() * 2];
     let block = InputBlock::new(spec(), 0, &too_long).unwrap();
     let Run { pipeline, said, .. } = &mut run;
@@ -1076,7 +1080,7 @@ fn refusals_change_nothing_and_say_nothing() {
         "{refused}"
     );
     assert_eq!(run.said.len(), from, "{:?}", &run.said[from..]);
-    let mut unstated = Pipeline::new(config(), spec(), models()).unwrap();
+    let mut unstated = Pipeline::new(config(Mode::Wake), spec(), models()).unwrap();
     let first = InputBlock::new(spec(), 0, &silence).unwrap();
     let mut said = Vec::new();
     let refused = unstated
@@ -1158,7 +1162,7 @@ fn a_scorer_s_failure_leaves_the_pipeline_unusable_and_every_call_refuses() {
         wake: oww_test_data::models_with_a_broken_wake_head(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH).unwrap(),
     };
-    let mut run = Run::built(config(), models);
+    let mut run = Run::built(config(Mode::Wake), models);
     let failed = loop {
         assert!(run.next < BUDGET as u64, "no failure: {:?}", run.said);
         let bytes = vec![0u8; BLOCK * ROLES.len() * 2];
@@ -1242,12 +1246,12 @@ fn refusal(config: Config<'static>) -> BuildError {
 
 #[test]
 fn the_least_retention_is_the_sum_of_its_parts_and_one_frame_less_is_refused() {
-    let at = config();
+    let at = config(Mode::Wake);
     let least = least(&at);
     let built = Pipeline::new(at, spec(), models()).unwrap();
     assert_eq!(built.least_retain_frames(), least);
     assert!(matches!(
-        refusal(configured(least as usize - 1)),
+        refusal(configured(least as usize - 1, Mode::Wake)),
         BuildError::Retention { retain_frames, least: named }
             if retain_frames as u64 == least - 1 && named == least
     ));
@@ -1255,7 +1259,7 @@ fn the_least_retention_is_the_sum_of_its_parts_and_one_frame_less_is_refused() {
 
 #[test]
 fn each_configuration_new_refuses_names_what_it_refused() {
-    let base = config;
+    let base = || config(Mode::Wake);
     let expect = |config: Config<'static>, want: fn(&BuildError) -> bool| {
         let got = refusal(config);
         assert!(want(&got), "{got:?}");
@@ -1274,6 +1278,30 @@ fn each_configuration_new_refuses_names_what_it_refused() {
     let mut c = base();
     c.front.reference_block = 0;
     expect(c, |e| matches!(e, BuildError::Front(_)));
+    let mut c = base();
+    c.own_playback.tail_frames = 0;
+    expect(c, |e| matches!(e, BuildError::OwnPlayback(_)));
+
+    // The wake scorer's lag, 1 279, plus two microphones' beams' lag, plus
+    // one: a block of the most is taken and one frame more is refused.
+    let at_most = |frames: usize| {
+        let mut c = configured(1_000_000, Mode::Mute);
+        c.front.reference_block = frames;
+        Pipeline::new(c, spec(), models())
+    };
+    let most = match at_most(4_096).err().expect("refused") {
+        BuildError::ReferenceBlock {
+            frames: 4_096,
+            most,
+        } => most,
+        other => panic!("{other:?}"),
+    };
+    assert!(most > 1_279, "{most}");
+    at_most(most as usize).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(
+        at_most(most as usize + 1).err().expect("refused"),
+        BuildError::ReferenceBlock { frames, most: named } if frames == most + 1 && named == most
+    ));
 
     let mut c = base();
     c.mic = 2;
@@ -1380,7 +1408,7 @@ fn bodies(said: &[Rec]) -> Vec<String> {
 
 #[test]
 fn a_hold_governs_its_own_message_and_the_next_utterance_reports_it() {
-    let run = dispatched();
+    let run = dispatched(Mode::Wake);
     let started = bodies(&run.said);
     assert_eq!(started.len(), 1);
     assert!(
@@ -1388,7 +1416,10 @@ fn a_hold_governs_its_own_message_and_the_next_utterance_reports_it() {
         "{started:?}"
     );
 
-    let mut run = answered(r#"<volume hold="-6" auto="on"/><listen/>Anything else?"#);
+    let mut run = answered(
+        Mode::Wake,
+        r#"<volume hold="-6" auto="on"/><listen/>Anything else?"#,
+    );
     let set = first(&run.said, 0, |r| r.volume().is_some());
     let say = first(&run.said, set, |r| r.say().is_some());
     assert!(matches!(
@@ -1424,7 +1455,7 @@ fn a_hold_governs_its_own_message_and_the_next_utterance_reports_it() {
 
 #[test]
 fn a_db_governs_one_message_and_a_later_hold_leaves_earlier_gains_as_resolved() {
-    let mut run = dispatched();
+    let mut run = dispatched(Mode::Wake);
     let turn = run.turn();
     run.taken(Taken::Published {
         purpose: Purpose::Utterance {
@@ -1470,14 +1501,14 @@ fn a_db_governs_one_message_and_a_later_hold_leaves_earlier_gains_as_resolved() 
         ]
     );
     // An override beyond the bounds is clamped into them.
-    let mut run = answered(r#"<volume db="40"/>Loud."#);
+    let mut run = answered(Mode::Wake, r#"<volume db="40"/>Loud."#);
     assert_eq!(gains(&run.said), vec![(6.0, AutoStatus::Overridden)]);
     run.voice(Voice::Played);
 }
 
 #[test]
 fn a_refused_mark_is_said_and_its_speech_is_still_asked_for() {
-    let run = answered(r#"<volume hold="-20" min="5" max="-5"/>Hi."#);
+    let run = answered(Mode::Wake, r#"<volume hold="-20" min="5" max="-5"/>Hi."#);
     let volumes: Vec<&reply_volume::Said> = run.said.iter().filter_map(Rec::volume).collect();
     assert!(
         matches!(
@@ -1494,7 +1525,7 @@ fn a_refused_mark_is_said_and_its_speech_is_still_asked_for() {
 
 #[test]
 fn a_dropped_replys_mark_changes_nothing() {
-    let mut run = dispatched();
+    let mut run = dispatched(Mode::Wake);
     let turn = run.turn();
     run.taken(Taken::Published {
         purpose: Purpose::Utterance {
@@ -1524,7 +1555,7 @@ fn a_dropped_replys_mark_changes_nothing() {
 
 #[test]
 fn a_notice_resolves_at_the_standing_volume() {
-    let mut run = dispatched();
+    let mut run = dispatched(Mode::Wake);
     let turn = run.turn();
     run.taken(Taken::Published {
         purpose: Purpose::Utterance {
@@ -1550,7 +1581,7 @@ fn a_notice_resolves_at_the_standing_volume() {
 
 #[test]
 fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() {
-    let mut c = config();
+    let mut c = config(Mode::Wake);
     c.routes = Routes::new(vec![(
         ROUTE.to_owned(),
         RouteChannels {
@@ -1595,7 +1626,7 @@ fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() 
 
 #[test]
 fn a_volume_the_state_refuses_is_refused_at_build() {
-    let mut c = config();
+    let mut c = config(Mode::Wake);
     c.volume.held_db = 7.0;
     let got = refusal(c);
     assert!(
@@ -1609,10 +1640,312 @@ fn a_volume_the_state_refuses_is_refused_at_build() {
         got.to_string(),
         "the volume state: the standing volume lies outside the volume's bounds"
     );
-    let mut c = config();
+    let mut c = config(Mode::Wake);
     c.volume.auto.ambient_ref_dbfs = 3.0;
     assert!(matches!(
         refusal(c),
         BuildError::Volume(reply_volume::InvalidConfig::AmbientRef)
     ));
+}
+
+// Sound over the device's own playback: the reference scripted active.
+
+/// A reply that does not say the wake phrase.
+const NOON: &str = "It is noon, and the weather is fine all afternoon.";
+
+/// Whether `r` is the policy's drop of a claim for the device's own
+/// playback.
+fn dropped_for_playback(r: &Rec) -> bool {
+    matches!(r, Rec::Policy(s) if s.contains("Dropped") && s.contains("OwnPlayback"))
+}
+
+fn opened(r: &Rec) -> bool {
+    matches!(r.capture(), Some(utterance_capture::Said::Opened(_)))
+}
+
+fn onset(r: &Rec) -> bool {
+    matches!(r.capture(), Some(utterance_capture::Said::Onset(_)))
+}
+
+/// The reason a window closed, where `r` is a closing.
+fn closed(r: &Rec) -> Option<Closing> {
+    match r.capture() {
+        Some(utterance_capture::Said::Closed(m)) => Some(m.body.reason),
+        _ => None,
+    }
+}
+
+/// The utterance said, where `r` is one, under its span.
+fn said_utterance(r: &Rec) -> Option<(Span, Utterance)> {
+    match r.capture() {
+        Some(utterance_capture::Said::Utterance(m)) => Some((m.span, m.body)),
+        _ => None,
+    }
+}
+
+/// The waiting turn's publish answered, its reply `body` taken and its one
+/// play started.
+fn answer(run: &mut Run, body: &str) {
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/>{body}"
+    ))));
+    run.voice(started(1));
+}
+
+#[test]
+fn under_mute_a_wake_over_the_sounding_reply_is_dropped_and_does_nothing() {
+    let mut run = answered(Mode::Mute, NOON);
+    let phrase = oww_test_data::phrase_s16().len();
+    run.sound(BEFORE + phrase + 4_000);
+    run.phrase_and_command();
+    let from = run.said.len();
+    run.until(dropped_for_playback);
+    run.feed(PAUSE + oww_test_data::command_s16().len() + 40_000);
+    let said = &run.said[from..];
+    assert!(
+        said.iter().all(|r| !matches!(
+            r,
+            Rec::Ruling { .. } | Rec::Barge { .. } | Rec::Cut(_) | Rec::Transcribe { .. }
+        ) && !opened(r)),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|r| matches!(r, Rec::Front(FrontSaid::Reference(b)) if b.body.active))
+    );
+}
+
+#[test]
+fn under_mute_a_wake_in_a_pause_longer_than_the_tail_is_granted_and_cuts_the_reply() {
+    let mut run = answered(Mode::Mute, NOON);
+    let turn = run.turn();
+    let phrase = oww_test_data::phrase_s16().len();
+    // The first segment ends 20 000 frames before the phrase starts, and the
+    // second starts once the command is long settled.
+    run.sound(BEFORE - 20_000);
+    run.sound_at(BEFORE + phrase + 80_000, 6_400);
+    run.phrase_and_command();
+    let from = run.said.len();
+    let at = barged(&mut run, &turn, None);
+    assert!(matches!(&run.said[at + 1], Rec::Cut(t) if *t == turn));
+    run.until(Rec::is_transcribe);
+    assert!(
+        run.said[from..].iter().all(|r| !dropped_for_playback(r)),
+        "{:?}",
+        &run.said[from..]
+    );
+}
+
+#[test]
+fn under_wake_a_wake_over_the_sounding_reply_cuts_it_and_its_command_is_marked() {
+    let mut run = answered(Mode::Wake, NOON);
+    let turn = run.turn();
+    let phrase = oww_test_data::phrase_s16().len();
+    run.sound(BEFORE + phrase + 4_000);
+    run.phrase_and_command();
+    let from = run.said.len();
+    let at = barged(&mut run, &turn, None);
+    assert!(matches!(&run.said[at + 1], Rec::Cut(t) if *t == turn));
+    run.until(Rec::is_transcribe);
+    assert!(run.said[from..].iter().all(|r| !dropped_for_playback(r)));
+    assert_eq!(run.lent().body.over_playback, Some(true));
+}
+
+#[test]
+fn a_play_over_a_listen_window_closes_it_for_playback_in_either_mode() {
+    for mode in [Mode::Wake, Mode::Mute] {
+        let mut run = answered(mode, "Anything else?<listen/>");
+        run.sound(3_200);
+        run.feed(3_200);
+        run.voice(Voice::Played);
+        run.until(opened);
+        // Nothing heard over the tail; then a play.
+        run.feed(12_800);
+        run.sound(3_200);
+        let from = run.said.len();
+        let at = run.until(|r| closed(r).is_some());
+        assert_eq!(closed(&run.said[at]), Some(Closing::Playback), "{mode:?}");
+        assert!(
+            run.said[from..at].iter().all(|r| !onset(r)),
+            "{mode:?}: {:?}",
+            &run.said[from..at]
+        );
+    }
+}
+
+/// [`dispatched`] under `mode`, then the wake phrase granted while the turn
+/// waits for its first reply; the reply then answered and started, its
+/// reference sounding from `sounds_after` frames past the phrase's end for
+/// `sounding` frames, with the command said from [`PAUSE`] frames past the
+/// phrase's end. Returns the run, the waiting turn, the index of the grant's
+/// ruling, and the first frame the reference sounds in.
+fn granted_then_answered_over(
+    mode: Mode,
+    sounds_after: usize,
+    sounding: usize,
+) -> (Run, TurnRef, usize, u64) {
+    let mut run = dispatched(mode);
+    let waiting = run.turn();
+    let phrase = oww_test_data::phrase_s16().len();
+    let base = run.next;
+    run.say(BEFORE, oww_test_data::phrase_s16());
+    run.say(BEFORE + phrase + PAUSE, oww_test_data::command_s16());
+    run.sound_at(BEFORE + phrase + sounds_after, sounding);
+    let ruled = run.until(|r| matches!(r, Rec::Ruling { granted: true }));
+    // No reply is in progress: Barge says nothing.
+    assert!(
+        !matches!(run.said.get(ruled + 1), Some(Rec::Barge { .. })),
+        "{:?}",
+        &run.said[ruled..]
+    );
+    answer(&mut run, NOON);
+    let sounds_from = base + (BEFORE + phrase + sounds_after) as u64;
+    assert!(
+        run.next < sounds_from + 6_400,
+        "the reply's play starts late"
+    );
+    (run, waiting, ruled, sounds_from)
+}
+
+#[test]
+fn under_mute_a_command_the_awaited_reply_sounds_over_is_not_heard() {
+    // The reply starts before the command and sounds past the deadline.
+    let (mut run, waiting, ruled, _) = granted_then_answered_over(Mode::Mute, 2_000, 160_000);
+    let at = run.until(|r| closed(r).is_some());
+    assert_eq!(closed(&run.said[at]), Some(Closing::NothingHeard));
+    // The wake word alone is a run, held; nothing is heard after it.
+    let held = first(&run.said, ruled, |r| {
+        matches!(r.capture(), Some(utterance_capture::Said::Held(_)))
+    });
+    let said = &run.said[held..at];
+    assert!(
+        said.iter()
+            .all(|r| !onset(r) && said_utterance(r).is_none() && !matches!(r, Rec::Cut(_))),
+        "{said:?}"
+    );
+    // The speech lines hold the scorer's own probabilities.
+    assert!(
+        said.iter()
+            .any(|r| matches!(r, Rec::Speech(p) if p.body.p >= 0.5)),
+        "{said:?}"
+    );
+    run.feed(32_000);
+    assert!(
+        run.said[ruled..]
+            .iter()
+            .all(|r| !r.is_transcribe() && !matches!(r, Rec::Cut(t) if *t == waiting))
+    );
+}
+
+#[test]
+fn under_mute_a_command_the_awaited_reply_starts_over_is_cut_short_where_it_began() {
+    // The command runs from PAUSE past the word's end, more than the wake
+    // tail, when the reply starts.
+    let (mut run, waiting, ruled, sounds_from) =
+        granted_then_answered_over(Mode::Mute, PAUSE + 6_000, 160_000);
+    let lent = run.until(Rec::is_transcribe);
+    let utterances: Vec<(Span, Utterance)> = run.said[ruled..lent]
+        .iter()
+        .filter_map(said_utterance)
+        .collect();
+    let [(span, utterance)] = utterances[..] else {
+        panic!("{utterances:?}");
+    };
+    assert!(span.end() <= sounds_from, "{span:?} {sounds_from}");
+    assert_eq!(utterance.over_playback, Some(true));
+    let from = run.said.len();
+    run.now += s(1);
+    run.transcript("what is the date");
+    first(
+        &run.said,
+        from,
+        |r| matches!(r, Rec::Cut(t) if *t == waiting),
+    );
+}
+
+#[test]
+fn under_wake_a_command_the_awaited_reply_sounds_over_is_heard_and_cuts_it() {
+    let (mut run, waiting, ruled, _) = granted_then_answered_over(Mode::Wake, 2_000, 160_000);
+    let lent = run.until(Rec::is_transcribe);
+    let heard = run.said[ruled..lent]
+        .iter()
+        .filter_map(said_utterance)
+        .next_back();
+    assert_eq!(heard.map(|(_, u)| u.over_playback), Some(Some(true)));
+    assert_eq!(run.lent().body.over_playback, Some(true));
+    let from = run.said.len();
+    run.now += s(1);
+    run.transcript("what is the date");
+    first(
+        &run.said,
+        from,
+        |r| matches!(r, Rec::Cut(t) if *t == waiting),
+    );
+}
+
+#[test]
+fn under_mute_a_segment_that_starts_before_the_cut_lands_leaves_the_command_whole() {
+    let mut run = answered(Mode::Mute, NOON);
+    let turn = run.turn();
+    let phrase = oww_test_data::phrase_s16();
+    let command = oww_test_data::command_s16();
+    let base = run.next;
+    run.say(BEFORE, phrase);
+    run.say(BEFORE + phrase.len(), command);
+    // Three reference blocks inside the command, before the ruling.
+    run.sound_at(BEFORE + phrase.len() + 2_048, 768);
+    let from = run.said.len();
+    let at = barged(&mut run, &turn, None);
+    assert!(matches!(&run.said[at + 1], Rec::Cut(t) if *t == turn));
+    let lent = run.until(Rec::is_transcribe);
+    let word_end = base + (BEFORE + phrase.len()) as u64;
+    let speech_end = word_end + oww_test_data::COMMAND_AUDIBLE_END as u64;
+    let utterance = run.lent();
+    let span = utterance.address.span;
+    assert!(span.start() <= word_end, "{span:?} {word_end}");
+    assert!(span.end() + 8_000 >= speech_end, "{span:?} {speech_end}");
+    assert_eq!(utterance.body.over_playback, Some(true));
+    assert_eq!(
+        run.said[from..lent]
+            .iter()
+            .filter(|r| r.is_transcribe())
+            .count(),
+        0
+    );
+    let from = run.said.len();
+    run.now += s(1);
+    run.transcript("what is the date");
+    assert_eq!(bodies(&run.said[from..]).len(), 1);
+}
+
+#[test]
+fn a_window_is_read_no_further_than_the_playback_statement() {
+    // A reference block longer than a block handed: the statement trails
+    // the ring, and every probability is read once the statement reaches
+    // it.
+    let mut c = configured(1_000_000, Mode::Mute);
+    c.front.reference_block = 1_024;
+    let least = least(&c);
+    c.front.retain_frames = least as usize;
+    let mut run = Run::with(c);
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    let mut through = 0;
+    for r in &run.said {
+        match r {
+            Rec::Front(FrontSaid::Reference(b)) => through = b.address.span.end(),
+            Rec::Speech(p) => assert!(p.address.span.end() <= through, "{p:?} {through}"),
+            _ => {}
+        }
+    }
+    let lent = run.lent();
+    assert_eq!(lent.body.over_playback, Some(false));
 }

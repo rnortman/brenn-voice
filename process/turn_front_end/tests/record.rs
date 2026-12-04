@@ -118,7 +118,7 @@ struct Recorded {
 }
 
 fn recorded() -> Recorded {
-    let mut run = Run::new();
+    let mut run = Run::new(turn_script::Mode::Wake);
     let everything = Shared::default();
     let decisions = Shared::default();
     let records = Rc::new(RefCell::new([

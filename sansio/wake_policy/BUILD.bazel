@@ -19,6 +19,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/own_playback",
         "//sansio/wake_claim",
         "@brenn_acoustics//brenn_stage",
     ],
@@ -39,6 +40,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":wake_policy",
+        "//sansio/own_playback",
         "//sansio/wake_claim",
         "//tools/counting_alloc",
         "@brenn_acoustics//brenn_stage",

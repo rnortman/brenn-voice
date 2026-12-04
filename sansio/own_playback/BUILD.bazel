@@ -1,0 +1,51 @@
+"""Sound over the device's own playback: the mode that says what sound heard
+while the device's own playback is audible does, its tail, and the playback
+statement kept as runs that the wake policy and utterance capture read.
+
+A sans-I/O library and a member of the constrained tier: its state is plain
+fixed-size data its caller owns, and it starts no thread, reads no clock and
+allocates nothing.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "own_playback",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_acoustics//brenn_stage"],
+)
+
+rust_test(
+    name = "own_playback_test",
+    size = "small",
+    crate = ":own_playback",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":own_playback",
+        "//tools/counting_alloc",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":own_playback",
+        ":own_playback_test",
+        ":no_alloc_test",
+    ],
+)

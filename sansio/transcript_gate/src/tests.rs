@@ -20,6 +20,7 @@ fn utterance(opening: Opening) -> Message<Utterance> {
             route: Route::new("brain").unwrap(),
             opening,
             end: End::Speech,
+            over_playback: None,
         },
     }
 }

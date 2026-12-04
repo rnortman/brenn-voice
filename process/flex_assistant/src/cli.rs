@@ -200,6 +200,7 @@ pub(crate) mod tests {
             ("--audible-wait-ms", "5000"),
             ("--interruption-wait-s", "60"),
             ("--wake-phrase", "hey jarvis"),
+            ("--own-playback", "mute"),
             ("--route-name", "brain"),
             ("--route-utterances", "ephemeral:pod.utterances"),
             ("--route-replies", "ephemeral:pod.replies"),
@@ -267,6 +268,7 @@ pub(crate) mod tests {
         assert_eq!(s.listening.command_wait_frames, 48_000);
         assert_eq!(s.transcribing.model, "whisper");
         assert_eq!(s.turn.room, "bench");
+        assert_eq!(s.turn.own_playback, own_playback::Mode::Mute);
         assert_eq!(s.route.name, "brain");
         assert_eq!(s.route.channels.wake, None);
         assert_eq!(s.bus.ident, "flex-bench");
@@ -360,6 +362,7 @@ pub(crate) mod tests {
             ("--transcribe-url", "http://user:secret@127.0.0.1:9"),
             ("--gate-no-speech-max", "x"),
             ("--response-wait-ms", "x"),
+            ("--own-playback", "speech"),
             ("--bus-url", "ws://user:secret@127.0.0.1:9/bus"),
             ("--speech-url", "http://user:secret@127.0.0.1:9"),
             ("--volume-db", "loud"),

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 use audio_input::ConvertError;
 use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, MessageSink, Planar, Span};
+use own_playback::Playing;
 use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
 use utterance_capture::{Capture, CaptureError, Heard, Listen, Rule, Said, Utterance};
@@ -48,7 +49,9 @@ pub(crate) struct Scored {
 /// on, no frame the ring holds is missing and none lies across a break. A
 /// window is read from no earlier than the floor; a discontinuity closes the
 /// window, so the floor stands from a window's opening to its settling. A new
-/// epoch forgets the floor.
+/// epoch forgets the floor. The playback statement capture is handed is of
+/// the reference's stream, on the listened stream's clock in the same epoch,
+/// and a window is read no further than it reaches.
 pub(crate) struct Listening {
     model: SileroModel,
     vad: SileroVad,
@@ -131,6 +134,11 @@ impl Listening {
         said
     }
 
+    /// One block of the playback statement, to capture. Says nothing.
+    pub(crate) fn playback(&mut self, block: Message<Playing>) -> Result<(), CaptureError> {
+        self.capture.playback(&self.rule, block)
+    }
+
     /// The floor becomes `end`, the end of a discontinuity's span.
     pub(crate) fn moved_floor(&mut self, end: u64) {
         self.floor = Some(end);
@@ -142,8 +150,10 @@ impl Listening {
     }
 
     /// While a window is open, its channel of `ring` from where it reads, no
-    /// earlier than the floor, to the ring's end, converted at the gain and
-    /// scored. `None` with no window open or nothing new to read.
+    /// earlier than the floor, to the ring's end or to where the playback
+    /// statement reaches, whichever is less, converted at the gain and
+    /// scored; with a rule that takes a statement, nothing before its first
+    /// block. `None` with no window open or nothing new to read.
     ///
     /// Fails, with nothing scored: the ring no longer holds the next frame
     /// to read ([`PipelineError::ListenUnread`]); a sample that is not finite
@@ -161,10 +171,17 @@ impl Listening {
                 frame: reading.next,
             });
         }
-        if reading.next >= held.end() {
+        let end = match self.rule.own_playback() {
+            None => held.end(),
+            Some(_) => match self.capture.playback_through() {
+                None => return Ok(None),
+                Some(through) => through.min(held.end()),
+            },
+        };
+        if reading.next >= end {
             return Ok(None);
         }
-        let span = Span::new(reading.next, held.end()).expect("next is before the ring's end");
+        let span = Span::new(reading.next, end).expect("next is before the end read to");
         let channel = reading.channel;
         let saturated = channel_to_s16(ring, channel, span, self.gain, &mut self.samples).map_err(
             |e| match e {
@@ -367,6 +384,7 @@ mod tests {
                 route: Route::new("assistant").unwrap(),
                 opening: Opening::Listen,
                 end: End::Speech,
+                over_playback: None,
             },
         }
     }
@@ -453,7 +471,7 @@ mod tests {
     /// gain of 1.
     fn reading_from(channel: usize, next: u64) -> Listening {
         let model = SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
-        let rule = Rule::new(utterance_capture::Figures::PORTED).unwrap();
+        let rule = Rule::new(utterance_capture::Figures::PORTED, None).unwrap();
         let mut listening = Listening::new(model, rule, 1.0);
         listening.reading = Some(Reading {
             channel,
@@ -461,6 +479,40 @@ mod tests {
             fresh: true,
         });
         listening
+    }
+
+    #[test]
+    fn a_window_is_read_no_further_than_the_playback_statement() {
+        let samples = [0.0f32; 1_000];
+        let channels = [samples.as_slice(), samples.as_slice()];
+        let ring = Planar::new(BEAMS, 500, &channels).unwrap();
+        let own = own_playback::Rule::new(own_playback::Figures {
+            mode: own_playback::Mode::Wake,
+            tail_frames: own_playback::PORTED_TAIL_FRAMES,
+        })
+        .unwrap();
+        let mut listening = reading_from(1, 600);
+        listening.rule = Rule::new(utterance_capture::Figures::PORTED, Some(own)).unwrap();
+
+        // No block yet: nothing is read.
+        assert!(listening.score(&ring).unwrap().is_none());
+        assert_eq!(read_at(&listening), (600, true));
+
+        // A statement to 1 200: read to there and not to the ring's end.
+        let block = |start: u64, end: u64| Message {
+            stream: StreamKey(7),
+            span: Span::new(start, end).unwrap(),
+            body: Playing { active: false },
+        };
+        listening.playback(block(0, 1_200)).unwrap();
+        assert!(listening.score(&ring).unwrap().is_some());
+        assert_eq!(read_at(&listening), (1_200, false));
+        assert!(listening.score(&ring).unwrap().is_none());
+
+        // A statement past the ring's end: read to the ring's end.
+        listening.playback(block(1_200, 2_000)).unwrap();
+        assert!(listening.score(&ring).unwrap().is_some());
+        assert_eq!(read_at(&listening), (1_500, false));
     }
 
     /// Where `listening` reads next and whether it is fresh.

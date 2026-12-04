@@ -68,6 +68,7 @@ fn settings(retain_frames: usize) -> Settings {
             "5000",
             "30",
             "hey jarvis",
+            "mute",
         ]))
         .unwrap(),
         route: parse_route(
@@ -142,6 +143,19 @@ fn a_continuation_wait_of_zero_is_refused_naming_its_flag() {
     assert_eq!(
         built(&zero).err().unwrap(),
         "--continuation-wait-s: the turn ledger: continuation_wait is zero"
+    );
+}
+
+#[test]
+fn a_reference_block_too_long_for_the_wake_policy_is_refused_naming_its_flag() {
+    let mut long = settings(AMPLE);
+    long.front.reference_block_frames = 4_096;
+    let refused = built(&long).err().unwrap();
+    assert!(
+        refused.starts_with(
+            "--reference-block-frames: front.reference_block 4096 is above the most that would do, "
+        ),
+        "{refused}"
     );
 }
 
@@ -246,6 +260,8 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("audible_wait_ms", json!(5_000)),
         ("interruption_wait_s", json!(30)),
         ("wake_phrase", json!("hey jarvis")),
+        ("own_playback", json!("mute")),
+        ("own_playback_tail_frames", json!(6_400)),
         ("route_wake", json!("brenn:pod.wake")),
         ("route_contract", Value::Null),
         ("bus_url", json!("ws://127.0.0.1:9/attach")),

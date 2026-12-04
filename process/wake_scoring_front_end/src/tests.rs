@@ -654,6 +654,7 @@ fn with_the_deciding_the_opening_lines_end_with_its_policy_and_source() {
                 "event": "wake_deciding_started",
                 "source": 5,
                 "saying_frames": 6_400,
+                "own_playback": null,
                 "words": [{
                     "word": "hey_jarvis",
                     "meaning": "address",
@@ -1225,7 +1226,7 @@ const READ_FROM: u64 = LISTEN_WAKE_END
 /// `retain_frames`, shown a ring from frame 0 and granted, on beam 1, a
 /// claim whose wake ends at [`LISTEN_WAKE_END`], writing on `lines`.
 fn granted_listening(gain_db: f64, retain_frames: usize, lines: &mut Lines<Shared>) -> Listening {
-    let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
+    let rule = utterance_capture::Rule::new(listening(16_000).figures(), None).unwrap();
     let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
     let mut listen = Listening::new(
         model,
@@ -1905,7 +1906,7 @@ fn an_utterance_a_second_grant_settles_is_transcribed_at_the_next_read() {
     let calls = Calls::default();
     let out = Shared::default();
     let mut lines = Lines::new("test", out.clone());
-    let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
+    let rule = utterance_capture::Rule::new(listening(16_000).figures(), None).unwrap();
     let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
     let mut listen = Listening::new(
         model,
@@ -1997,7 +1998,7 @@ fn an_utterance_whose_window_starts_before_a_break_is_unread() {
         let calls = Calls::default();
         let out = Shared::default();
         let mut lines = Lines::new("test", out.clone());
-        let rule = utterance_capture::Rule::new(listening(16_000).figures()).unwrap();
+        let rule = utterance_capture::Rule::new(listening(16_000).figures(), None).unwrap();
         let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
         let mut listen = Listening::new(
             model,

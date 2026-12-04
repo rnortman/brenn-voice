@@ -50,6 +50,7 @@ fn utterance(opening: Opening, end: utterance_capture::End) -> Addressed<Utteran
             route: Route::new("kitchen").unwrap(),
             opening,
             end,
+            over_playback: None,
         },
     }
 }
@@ -77,6 +78,7 @@ fn granted_utterance_fields() -> Value {
         "claim_end_frame": 1200,
         "wake_end_frame": 1100,
         "end": "speech",
+        "over_playback": null,
     })
 }
 
@@ -112,6 +114,7 @@ fn transcribe_asked_states_the_utterance_gain_and_rate_and_no_frames() {
             "route": "kitchen",
             "opening": "listen",
             "end": "capped",
+            "over_playback": null,
             "gain": 1.0,
             "rate_hz": 16000,
         })
@@ -285,6 +288,8 @@ fn configured() -> PipelineStarted<'static> {
         audible_wait_ms: 3_000,
         interruption_wait_s: 30,
         wake_phrase: "hey jarvis",
+        own_playback: "mute",
+        own_playback_tail_frames: 6_400,
         route_name: "assistant",
         route_utterances: "pod.utterances",
         route_replies: "pod.replies",
@@ -346,6 +351,7 @@ fn the_pipeline_s_start_states_every_figure() {
         "continuation_wait_s": 12, "quiet_frames": 8_000,
         "audible_wait_ms": 3_000, "interruption_wait_s": 30,
         "wake_phrase": "hey jarvis",
+        "own_playback": "mute", "own_playback_tail_frames": 6_400,
         "route_name": "assistant", "route_utterances": "pod.utterances",
         "route_replies": "pod.replies", "route_wake": "pod.wake",
         "route_contract": null,

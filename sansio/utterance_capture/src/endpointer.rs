@@ -103,6 +103,14 @@ impl Endpointer {
         }
     }
 
+    /// Whether [`probability`](Endpointer::probability) would take `span`:
+    /// [`SpanError::NotContinuous`] where it does not start where the last
+    /// one ended, unless the machine is new or was
+    /// [`reset`](Endpointer::reset) since. Changes nothing.
+    pub fn check(&self, span: Span) -> Result<(), SpanError> {
+        self.cursor.check(span)
+    }
+
     /// Takes the probability `p` that `span` holds speech, and says what it
     /// ended or continued, if anything. `p` is compared with the rule's
     /// thresholds and is not checked: the caller hands it a finite value in
@@ -224,16 +232,19 @@ mod tests {
     /// Short figures so tests stay compact: onset two chunks, release three,
     /// continuation four, preroll 100 frames, cap twenty chunks.
     fn rule() -> Rule {
-        Rule::new(Figures {
-            onset: 0.5,
-            release: 0.35,
-            onset_frames: 2 * CHUNK,
-            release_frames: 3 * CHUNK,
-            continuation_frames: 4 * CHUNK,
-            preroll_frames: 100,
-            max_utterance_frames: 20 * CHUNK,
-            ..Figures::PORTED
-        })
+        Rule::new(
+            Figures {
+                onset: 0.5,
+                release: 0.35,
+                onset_frames: 2 * CHUNK,
+                release_frames: 3 * CHUNK,
+                continuation_frames: 4 * CHUNK,
+                preroll_frames: 100,
+                max_utterance_frames: 20 * CHUNK,
+                ..Figures::PORTED
+            },
+            None,
+        )
         .unwrap()
     }
 
@@ -393,7 +404,7 @@ mod tests {
 
     #[test]
     fn the_ported_figures_give_the_legacy_chunk_counts() {
-        let rule = Rule::new(Figures::PORTED).unwrap();
+        let rule = Rule::new(Figures::PORTED, None).unwrap();
         let mut ep = Endpointer::new();
         let mut events = Vec::new();
         let mut push = |ep: &mut Endpointer, i: u64, p: f32| {

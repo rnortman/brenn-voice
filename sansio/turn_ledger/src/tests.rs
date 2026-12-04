@@ -80,6 +80,7 @@ fn heard_on(start: u64, route: &str) -> Addressed<Utterance> {
             route: Route::new(route).unwrap(),
             opening: Opening::Listen,
             end: End::Speech,
+            over_playback: None,
         },
     }
 }

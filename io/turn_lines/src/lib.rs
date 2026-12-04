@@ -45,7 +45,8 @@
 //!   its name and length.
 //! - `turn_pipeline_started`: the live pipeline's configuration,
 //!   [`PipelineStarted`]: every figure its process was given, by flag, with
-//!   the token file's path and never the token.
+//!   the token file's path and never the token, and the own-playback tail
+//!   the pipeline was built with.
 //! - `assistant_stopping`: the process stops its capture because it can no
 //!   longer answer anyone, and why, [`Stopping`].
 //!
@@ -729,6 +730,11 @@ pub struct PipelineStarted<'a> {
     pub audible_wait_ms: u64,
     pub interruption_wait_s: u64,
     pub wake_phrase: &'a str,
+    /// The mode's name, as `own_playback::Mode::name` writes it.
+    pub own_playback: &'a str,
+    /// The tail after the device's own playback in frames, a fixed
+    /// figure and not a flag's.
+    pub own_playback_tail_frames: u64,
     pub route_name: &'a str,
     pub route_utterances: &'a str,
     pub route_replies: &'a str,

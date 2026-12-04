@@ -16,16 +16,18 @@
 //! - `wake_clipped`: samples of one channel saturated under the gain, in the
 //!   span one call of the scoring read.
 //! - `wake_reset`: a scored stream's scorers were told of a discontinuity.
-//! - `wake_deciding_started`: the wake policy's words and window and the
+//! - `wake_deciding_started`: the wake policy's words and window, its
+//!   own-playback rule (`null` for none, or the mode and the tail), and the
 //!   source its requests are from, once.
 //! - `wake_request`: a saying's request, the claim kept and what its word
 //!   means.
-//! - `wake_dropped`: a claim not acted on, and why: `level` (with the
-//!   floor), `same_saying` or `late`.
+//! - `wake_dropped`: a claim not acted on, and why: `own_playback`, `level`
+//!   (with the floor), `same_saying` or `late`.
 //! - `wake_grant`, `wake_refusal`: an arbiter's ruling on a request, with
 //!   the source; a refusal with its reason.
-//! - `listening_started`: the speech scorer's gain, rate and timing, and
-//!   every figure of the endpointing rule by its name, once.
+//! - `listening_started`: the speech scorer's gain, rate and timing, every
+//!   figure of the endpointing rule by its name, and the own-playback rule
+//!   (`null` for none, or the mode and the tail), once.
 //! - `speech_probability`: one chunk of the channel listened on, its
 //!   probability of speech.
 //! - `speech_clipped`: samples of the channel listened on saturated under
@@ -38,10 +40,13 @@
 //! - `listen_held`: a run that was the wake word alone, with the window's
 //!   new deadline.
 //! - `utterance`: the address of an utterance's audio, as `listen_opened`
-//!   states its window, and why its speech ended.
+//!   states its window, why its speech ended, and `over_playback`: whether
+//!   the source's own playback played over it, `true` or `false`, or `null`
+//!   where the listening was told nothing of it.
 //! - `utterance_withdrawn`, `utterance_settled`: an utterance already said
 //!   is withdrawn, or will not be.
-//! - `listen_closed`: a window closed, and why.
+//! - `listen_closed`: a window closed, and why: `heard`, `nothing_heard`,
+//!   `superseded`, `discontinuity` or `playback`.
 //! - `transcribing_started`: the transcribing's service, model and rate, and
 //!   the transcript gate's figures, once.
 //! - `utterance_unread`: a settled utterance whose audio was no longer held
@@ -100,15 +105,15 @@
 //! `wake_end_frame` is an index of the same stream's clock in the same
 //! epoch. `wake_scoring_started` states each stream's clock and epoch, and
 //! the scorer's lag, context and heard span in frames of a scored stream's
-//! clock; `wake_deciding_started`'s `saying_frames` is frames of the claims'
-//! streams' clock. A threshold, a gain, a score, a level, a level floor and
+//! clock; `wake_deciding_started`'s `saying_frames` and `tail_frames` are
+//! frames of the claims' streams' clock. A threshold, a gain, a score, a level, a level floor and
 //! a source are on no clock. A listening line's address is of the stream
 //! listened on; a grant's `claim_stream_key`, `claim_start_frame`,
 //! `claim_end_frame` and `wake_end_frame`, and `listen_held`'s
 //! `wake_end_frame` and `deadline_frame`, are indices of the same clock in
 //! the same epoch, which the listening's caller holds.
-//! `listening_started`'s timing and every length of its rule are frames of
-//! the stream listened on's clock. A probability and a route are on no
+//! `listening_started`'s timing, every length of its rule and its
+//! `tail_frames` are frames of the stream listened on's clock. A probability and a route are on no
 //! clock. A transcribing line's address is its utterance's, as `utterance`
 //! states it; `transcribing_started`'s `rate_hz` is the rate of the frames a
 //! transcriber is handed. A text, a confidence, a failure, a provenance, a
@@ -382,10 +387,27 @@ struct PolicyWordLine<'p> {
     level_floor: Option<f32>,
 }
 
+/// An own-playback rule: its mode, by its name, and its tail.
+#[derive(Serialize)]
+struct OwnPlaybackFields {
+    mode: &'static str,
+    tail_frames: u64,
+}
+
+impl OwnPlaybackFields {
+    fn of(rule: own_playback::Rule) -> Self {
+        Self {
+            mode: rule.mode().name(),
+            tail_frames: rule.tail_frames(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct DecidingStartedLine<'p> {
     source: u32,
     saying_frames: u64,
+    own_playback: Option<OwnPlaybackFields>,
     words: Vec<PolicyWordLine<'p>>,
 }
 
@@ -420,6 +442,7 @@ struct RequestLine<'p> {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ReasonName {
+    OwnPlayback,
     Level,
     SameSaying,
     Late,
@@ -555,14 +578,15 @@ pub fn claim<W: Write>(lines: &mut Lines<W>, claim: &Addressed<WakeClaim<'_>>) {
 }
 
 /// `wake_deciding_started`: the source the requests are from, the window of
-/// a saying in frames of the claims' streams' clock, and every word's
-/// policy.
+/// a saying in frames of the claims' streams' clock, the own-playback rule,
+/// and every word's policy.
 pub fn deciding_started<W: Write>(lines: &mut Lines<W>, source: SourceId, policy: &Policy<'_>) {
     lines.emit(
         "wake_deciding_started",
         &DecidingStartedLine {
             source: source.0,
             saying_frames: policy.saying_frames(),
+            own_playback: policy.own_playback().map(OwnPlaybackFields::of),
             words: policy
                 .words()
                 .iter()
@@ -590,6 +614,7 @@ pub fn request<W: Write>(lines: &mut Lines<W>, request: &Addressed<WakeRequest<'
 /// `wake_dropped`: a claim not acted on and why, under its address.
 pub fn dropped<W: Write>(lines: &mut Lines<W>, dropped: &Addressed<Dropped<'_>>) {
     let (reason, level_floor) = match dropped.body.reason {
+        Reason::OwnPlayback => (ReasonName::OwnPlayback, None),
         Reason::Level { floor } => (ReasonName::Level, Some(floor)),
         Reason::SameSaying => (ReasonName::SameSaying, None),
         Reason::Late => (ReasonName::Late, None),
@@ -663,14 +688,17 @@ pub fn reset<W: Write>(lines: &mut Lines<W>, reset: &Addressed<Reset>) {
 
 /// The listening's configuration, as `listening_started` states it.
 ///
-/// `rate_hz` is the rate the speech scorer takes; `timing` and every length
-/// of `figures` are frames of the stream listened on's clock.
+/// `rate_hz` is the rate the speech scorer takes; `timing`, every length of
+/// `figures` and the own-playback rule's tail are frames of the stream
+/// listened on's clock. `own_playback` is `None` for a listening told
+/// nothing of its source's own playback.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Listening {
     pub gain_db: f64,
     pub rate_hz: u32,
     pub timing: Timing,
     pub figures: Figures,
+    pub own_playback: Option<own_playback::Rule>,
 }
 
 #[derive(Serialize)]
@@ -700,6 +728,7 @@ struct ListeningLine {
     gain_db: f64,
     scorer: SpeechScorerLine,
     rule: RuleLine,
+    own_playback: Option<OwnPlaybackFields>,
 }
 
 #[derive(Serialize)]
@@ -802,8 +831,10 @@ enum EndName {
 
 /// An utterance's address and body as the `utterance` line states them: the
 /// address's fields, `channel`, `direction`, `route`, `opening` with the
-/// claim's address and `wake_end_frame` for a grant, and `end`. For
-/// `#[serde(flatten)]` in any line that states an utterance.
+/// claim's address and `wake_end_frame` for a grant, `end`, and
+/// `over_playback`, `null` where the listening was told nothing of its
+/// source's own playback. For `#[serde(flatten)]` in any line that states an
+/// utterance.
 ///
 /// **Clocks.** The address and the claim are of the capture's clock, each in
 /// the epoch the address names; `wake_end_frame` is an index on the claim's
@@ -815,6 +846,7 @@ pub struct UtteranceFields<'r> {
     #[serde(flatten)]
     window: WindowFields<'r>,
     end: EndName,
+    over_playback: Option<bool>,
 }
 
 impl<'r> UtteranceFields<'r> {
@@ -827,6 +859,7 @@ impl<'r> UtteranceFields<'r> {
             route,
             opening,
             end,
+            over_playback,
         } = body;
         Self {
             at,
@@ -835,6 +868,7 @@ impl<'r> UtteranceFields<'r> {
                 End::Speech => EndName::Speech,
                 End::Capped => EndName::Capped,
             },
+            over_playback: *over_playback,
         }
     }
 }
@@ -846,6 +880,7 @@ enum ClosingName {
     NothingHeard,
     Superseded,
     Discontinuity,
+    Playback,
 }
 
 #[derive(Serialize)]
@@ -870,6 +905,7 @@ pub fn listening_started<W: Write>(lines: &mut Lines<W>, l: &Listening) {
         command_wait_frames,
         listen_wait_frames,
     } = l.figures;
+    let own_playback = l.own_playback.map(OwnPlaybackFields::of);
     lines.emit(
         "listening_started",
         &ListeningLine {
@@ -892,6 +928,7 @@ pub fn listening_started<W: Write>(lines: &mut Lines<W>, l: &Listening) {
                 command_wait_frames,
                 listen_wait_frames,
             },
+            own_playback,
         },
     );
 }
@@ -980,6 +1017,7 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
                     Closing::NothingHeard => ClosingName::NothingHeard,
                     Closing::Superseded => ClosingName::Superseded,
                     Closing::Discontinuity => ClosingName::Discontinuity,
+                    Closing::Playback => ClosingName::Playback,
                 },
             },
         ),
@@ -1204,6 +1242,7 @@ pub fn transcript_gate<W: Write>(lines: &mut Lines<W>, decision: &Addressed<Deci
 mod tests {
     use super::*;
     use brenn_stage::{Address, Span};
+    use own_playback::Mode;
     use serde_json::{Value, json};
     use transcript::{Confidence, FailureKind};
     use wake_arbiter::Sourced;
@@ -1570,19 +1609,39 @@ mod tests {
                 level_floor: None,
             },
         ];
-        let policy = Policy::new(&words, 9_600).unwrap();
-        assert_eq!(
-            one(|l| deciding_started(l, SourceId(4), &policy)),
-            json!({
-                "event": "wake_deciding_started",
-                "source": 4,
-                "saying_frames": 9_600,
-                "words": [
-                    { "word": "stop", "meaning": "command", "level_floor": 0.000_976_562_5 },
-                    { "word": "hey_jarvis", "meaning": "address", "route": "assistant" },
-                ],
+        let rule = |mode| {
+            own_playback::Rule::new(own_playback::Figures {
+                mode,
+                tail_frames: 6_400,
             })
-        );
+            .unwrap()
+        };
+        for (own, stated) in [
+            (None, json!(null)),
+            (
+                Some(rule(Mode::Wake)),
+                json!({ "mode": "wake", "tail_frames": 6_400 }),
+            ),
+            (
+                Some(rule(Mode::Mute)),
+                json!({ "mode": "mute", "tail_frames": 6_400 }),
+            ),
+        ] {
+            let policy = Policy::new(&words, 9_600, own).unwrap();
+            assert_eq!(
+                one(|l| deciding_started(l, SourceId(4), &policy)),
+                json!({
+                    "event": "wake_deciding_started",
+                    "source": 4,
+                    "saying_frames": 9_600,
+                    "own_playback": stated,
+                    "words": [
+                        { "word": "stop", "meaning": "command", "level_floor": 0.000_976_562_5 },
+                        { "word": "hey_jarvis", "meaning": "address", "route": "assistant" },
+                    ],
+                })
+            );
+        }
     }
 
     #[test]
@@ -1608,6 +1667,7 @@ mod tests {
     fn a_drop_states_the_claim_and_its_reason_a_level_with_the_floor() {
         let claim = a_request(Meaning::Command).claim;
         for (reason, more) in [
+            (Reason::OwnPlayback, json!({ "reason": "own_playback" })),
             (
                 Reason::Level { floor: 0.125 },
                 json!({ "reason": "level", "level_floor": 0.125 }),
@@ -1649,36 +1709,57 @@ mod tests {
 
     #[test]
     fn listening_started_states_the_gain_the_scorer_and_every_figure() {
-        let l = Listening {
-            gain_db: 6.0,
-            rate_hz: 16_000,
-            timing: Timing {
-                lag: 511,
-                context: 2_560,
-            },
-            figures: Figures::PORTED,
-        };
-        assert_eq!(
-            one(|lines| listening_started(lines, &l)),
-            json!({
-                "event": "listening_started",
-                "gain_db": 6.0,
-                "scorer": { "rate_hz": 16_000, "lag_frames": 511, "context_frames": 2_560 },
-                "rule": {
-                    "onset": 0.5,
-                    "release": 0.35,
-                    "onset_frames": 1_536,
-                    "release_frames": 4_096,
-                    "continuation_frames": 15_872,
-                    "preroll_frames": 8_000,
-                    "max_utterance_frames": 960_000,
-                    "wake_back_frames": 24_000,
-                    "wake_tail_frames": 8_000,
-                    "command_wait_frames": 128_000,
-                    "listen_wait_frames": 128_000,
-                },
+        let rule = |mode| {
+            own_playback::Rule::new(own_playback::Figures {
+                mode,
+                tail_frames: 6_400,
             })
-        );
+            .unwrap()
+        };
+        for (own, stated) in [
+            (None, json!(null)),
+            (
+                Some(rule(Mode::Wake)),
+                json!({ "mode": "wake", "tail_frames": 6_400 }),
+            ),
+            (
+                Some(rule(Mode::Mute)),
+                json!({ "mode": "mute", "tail_frames": 6_400 }),
+            ),
+        ] {
+            let l = Listening {
+                gain_db: 6.0,
+                rate_hz: 16_000,
+                timing: Timing {
+                    lag: 511,
+                    context: 2_560,
+                },
+                figures: Figures::PORTED,
+                own_playback: own,
+            };
+            assert_eq!(
+                one(|lines| listening_started(lines, &l)),
+                json!({
+                    "event": "listening_started",
+                    "gain_db": 6.0,
+                    "scorer": { "rate_hz": 16_000, "lag_frames": 511, "context_frames": 2_560 },
+                    "rule": {
+                        "onset": 0.5,
+                        "release": 0.35,
+                        "onset_frames": 1_536,
+                        "release_frames": 4_096,
+                        "continuation_frames": 15_872,
+                        "preroll_frames": 8_000,
+                        "max_utterance_frames": 960_000,
+                        "wake_back_frames": 24_000,
+                        "wake_tail_frames": 8_000,
+                        "command_wait_frames": 128_000,
+                        "listen_wait_frames": 128_000,
+                    },
+                    "own_playback": stated,
+                })
+            );
+        }
     }
 
     /// The address every listening line below is under: stream 9, frames
@@ -1791,26 +1872,33 @@ mod tests {
                 address("listen_opened", 16_000, 168_000, window(opening, json!({})))
             );
             for (end, name) in [(End::Speech, "speech"), (End::Capped, "capped")] {
-                let utterance = utterance_capture::Utterance {
-                    channel: 2,
-                    direction,
-                    route,
-                    opening,
-                    end,
-                };
-                assert_eq!(
-                    one(|l| listened(
-                        l,
-                        EPOCH,
-                        &Said::Utterance(message(30_000, 60_000, utterance))
-                    )),
-                    address(
-                        "utterance",
-                        30_000,
-                        60_000,
-                        window(opening, json!({ "end": name }))
-                    )
-                );
+                for (over_playback, over) in [
+                    (None, json!(null)),
+                    (Some(true), json!(true)),
+                    (Some(false), json!(false)),
+                ] {
+                    let utterance = utterance_capture::Utterance {
+                        channel: 2,
+                        direction,
+                        route,
+                        opening,
+                        end,
+                        over_playback,
+                    };
+                    assert_eq!(
+                        one(|l| listened(
+                            l,
+                            EPOCH,
+                            &Said::Utterance(message(30_000, 60_000, utterance))
+                        )),
+                        address(
+                            "utterance",
+                            30_000,
+                            60_000,
+                            window(opening, json!({ "end": name, "over_playback": over }))
+                        )
+                    );
+                }
             }
         }
     }
@@ -1851,6 +1939,7 @@ mod tests {
             (Closing::NothingHeard, "nothing_heard"),
             (Closing::Superseded, "superseded"),
             (Closing::Discontinuity, "discontinuity"),
+            (Closing::Playback, "playback"),
         ] {
             let closed = utterance_capture::Closed { reason };
             assert_eq!(
@@ -1889,6 +1978,7 @@ mod tests {
             route,
             opening: grant(),
             end: End::Speech,
+            over_playback: None,
         };
         let held = utterance_capture::Held {
             wake_end: 0,

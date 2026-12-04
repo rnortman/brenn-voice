@@ -21,6 +21,8 @@ use brenn_acoustics::array::LineArray;
 use brenn_stage::{Address, Addressed, ClockId, ClockSpec, EpochId, Span, StreamKey};
 use bus::{Body, CallFailure, Delivery, End, Event, Hold, Publish, Subscribed};
 use openwakeword::{OWW_TIMING, WAKE_HEARD_SAMPLES};
+pub use own_playback::Mode;
+use own_playback::PORTED_TAIL_FRAMES;
 use reply_volume::Resolution;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use speech_probability::SpeechProbability;
@@ -58,9 +60,9 @@ pub const BLOCK: usize = 640;
 /// Frames between the two microphones' copies of a clip.
 const ACROSS: usize = 2;
 /// Silence before the wake phrase.
-const BEFORE: usize = 40_000;
+pub const BEFORE: usize = 40_000;
 /// Silence between the wake phrase's end and the command.
-const PAUSE: usize = 8_000;
+pub const PAUSE: usize = 8_000;
 /// The most frames [`Run::until`] hands before it gives up.
 pub const BUDGET: usize = 400_000;
 
@@ -106,8 +108,9 @@ pub fn routes() -> Routes {
     .unwrap()
 }
 
-/// The configuration of every run, its retention at `retain_frames`.
-pub fn configured(retain_frames: usize) -> Config<'static> {
+/// The configuration of every run, its retention at `retain_frames`, under
+/// the own-playback `mode` with the ported tail.
+pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
     Config {
         front: aec_beams_pipeline::Config {
             captured: CAPTURED,
@@ -132,6 +135,10 @@ pub fn configured(retain_frames: usize) -> Config<'static> {
         capture: utterance_capture::Figures {
             max_utterance_frames: 160_000,
             ..utterance_capture::Figures::PORTED
+        },
+        own_playback: own_playback::Figures {
+            mode,
+            tail_frames: PORTED_TAIL_FRAMES,
         },
         gate: transcript_gate::Figures::PORTED,
         ledger: turn_ledger::Config {
@@ -177,10 +184,11 @@ pub const VOLUME: reply_volume::Config = reply_volume::Config {
 
 /// The least retention of `config`, summed here from its parts: the front
 /// end's lags, the longest block, the reach back of the scoring and an
-/// opening window, and the endpointing rule's hold.
+/// opening window, the endpointing rule's hold, and the most a window's
+/// reading trails the ring for the playback statement.
 pub fn least(config: &Config<'_>) -> u64 {
     let front = aec_beams_pipeline::Pipeline::new(config.front, spec()).unwrap();
-    let rule = utterance_capture::Rule::new(config.capture).unwrap();
+    let rule = utterance_capture::Rule::new(config.capture, None).unwrap();
     front.canceller_timing().lag
         + front.beams_timing().lag
         + config.longest_block
@@ -190,12 +198,14 @@ pub fn least(config: &Config<'_>) -> u64 {
         + config.capture.wake_back_frames
         + SILERO_TIMING.context
         + rule.hold_frames(SILERO_CHUNK as u64)
+        + (config.front.reference_block as u64 - 1)
 }
 
-/// The configuration of every run at the least retention it takes.
-pub fn config() -> Config<'static> {
-    let least = least(&configured(1_000_000));
-    configured(least as usize)
+/// The configuration of every run under `mode`, at the least retention it
+/// takes.
+pub fn config(mode: Mode) -> Config<'static> {
+    let least = least(&configured(1_000_000, mode));
+    configured(least as usize, mode)
 }
 
 pub fn models() -> Models {
@@ -520,10 +530,16 @@ pub fn phrase_and_command(wave: &mut VecDeque<[i16; 3]>) {
 
 /// The reference of `wave` sounding a tone over its next `frames` frames.
 pub fn sound(wave: &mut VecDeque<[i16; 3]>, frames: usize) {
-    if wave.len() < frames {
-        wave.resize(frames, [0; 3]);
+    sound_at(wave, 0, frames);
+}
+
+/// The reference of `wave` sounding a tone over `frames` frames from
+/// `after` frames on.
+pub fn sound_at(wave: &mut VecDeque<[i16; 3]>, after: usize, frames: usize) {
+    if wave.len() < after + frames {
+        wave.resize(after + frames, [0; 3]);
     }
-    for (i, frame) in wave.iter_mut().take(frames).enumerate() {
+    for (i, frame) in wave.iter_mut().skip(after).take(frames).enumerate() {
         frame[0] = (8_000.0 * (i as f64 * 0.05).sin()) as i16;
     }
 }
@@ -557,10 +573,10 @@ fn keep<'r>(tee: &'r mut Option<Tee>, said: &'r mut Vec<Rec>) -> impl FnMut(Said
 }
 
 impl Run {
-    /// A pipeline of [`config`] told [`EPOCH`], which says nothing.
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Run {
-        Run::with(config())
+    /// A pipeline of [`config`] under `mode` told [`EPOCH`], which says
+    /// nothing.
+    pub fn new(mode: Mode) -> Run {
+        Run::with(config(mode))
     }
 
     pub fn with(config: Config<'static>) -> Run {
@@ -621,6 +637,11 @@ impl Run {
     /// [`sound`] on the run's wave.
     pub fn sound(&mut self, frames: usize) {
         sound(&mut self.wave, frames);
+    }
+
+    /// [`sound_at`] on the run's wave.
+    pub fn sound_at(&mut self, after: usize, frames: usize) {
+        sound_at(&mut self.wave, after, frames);
     }
 
     /// One block of [`BLOCK`] frames from `next`.
@@ -776,25 +797,26 @@ pub fn first(said: &[Rec], from: usize, what: impl Fn(&Rec) -> bool) -> usize {
         .unwrap_or_else(|| panic!("not said: {:?}", &said[from..]))
 }
 
-/// The pipeline heard the phrase and the command, and lent the utterance.
-pub fn lent() -> Run {
-    let mut run = Run::new();
+/// The pipeline under `mode` heard the phrase and the command, and lent the
+/// utterance.
+pub fn lent(mode: Mode) -> Run {
+    let mut run = Run::new(mode);
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     run
 }
 
 /// [`lent`], then transcribed and dispatched: the turn started.
-pub fn dispatched() -> Run {
-    let mut run = lent();
+pub fn dispatched(mode: Mode) -> Run {
+    let mut run = lent(mode);
     run.transcript("what time is it");
     run
 }
 
 /// [`dispatched`], sent, answered with `body` after the reply marker, and
 /// its one play started.
-pub fn answered(body: &str) -> Run {
-    let mut run = dispatched();
+pub fn answered(mode: Mode, body: &str) -> Run {
+    let mut run = dispatched(mode);
     let turn = run.turn();
     run.taken(Taken::Published {
         purpose: Purpose::Utterance {

@@ -31,7 +31,7 @@ fn figures() -> Figures {
 }
 
 fn rule() -> Rule {
-    Rule::new(figures()).unwrap()
+    Rule::new(figures(), None).unwrap()
 }
 
 fn request(wake_end: u64, meaning: Meaning<'static>) -> Message<WakeRequest<'static>> {
@@ -179,6 +179,7 @@ fn utterance(start: u64, end: u64, opening: Opening, why: End) -> Said {
             route: route(),
             opening,
             end: why,
+            over_playback: None,
         },
     ))
 }
@@ -540,11 +541,14 @@ fn a_listen_request_opens_from_its_span_end_and_holds_nothing_as_a_wake() {
 fn off_the_probabilities_grid_the_settling_comes_up_to_two_spans_past_the_lag() {
     // Waits one frame past two and three chunks: each runs on to the next
     // chunk's end, a chunk less a frame past it.
-    let off = Rule::new(Figures {
-        release_frames: 2 * CHUNK + 1,
-        continuation_frames: 3 * CHUNK + 1,
-        ..figures()
-    })
+    let off = Rule::new(
+        Figures {
+            release_frames: 2 * CHUNK + 1,
+            continuation_frames: 3 * CHUNK + 1,
+            ..figures()
+        },
+        None,
+    )
     .unwrap();
     let from = 50 * CHUNK;
     let mut capture = Capture::new();
@@ -807,7 +811,7 @@ fn the_rule_refuses_bad_thresholds_and_zero_lengths() {
     let with = |change: Change| {
         let mut f = figures();
         change(&mut f);
-        Rule::new(f)
+        Rule::new(f, None)
     };
     assert_eq!(with(|f| f.onset = f32::NAN), Err(InvalidRule::Onset));
     assert_eq!(with(|f| f.onset = 1.0), Err(InvalidRule::Onset));
@@ -836,7 +840,7 @@ fn the_rule_refuses_bad_thresholds_and_zero_lengths() {
     for (figure, change) in zeroed {
         assert_eq!(with(change), Err(InvalidRule::ZeroLength { figure }));
     }
-    assert!(Rule::new(Figures::PORTED).is_ok());
+    assert!(Rule::new(Figures::PORTED, None).is_ok());
     assert_eq!(
         rule().timing(),
         Timing {
@@ -1037,7 +1041,7 @@ fn to_the_continuation() -> Script {
 
 #[test]
 fn the_hold_is_met_by_a_held_wake_a_late_onset_a_late_resume_and_the_cap() {
-    let rule = Rule::new(hold_figures()).unwrap();
+    let rule = Rule::new(hold_figures(), None).unwrap();
     assert_eq!(rule.hold_frames(P), 86);
     let mut capture = granted_under(&rule);
     // The resume, `P` long, ends at `W + 72`; the next, `P` long, is capped.
@@ -1047,7 +1051,7 @@ fn the_hold_is_met_by_a_held_wake_a_late_onset_a_late_resume_and_the_cap() {
 
 #[test]
 fn without_the_resume_the_hold_falls_short_by_one_probability() {
-    let rule = Rule::new(hold_figures()).unwrap();
+    let rule = Rule::new(hold_figures(), None).unwrap();
     let mut capture = granted_under(&rule);
     let script = to_the_continuation().to(W + 72, LO);
     assert_eq!(
@@ -1058,7 +1062,7 @@ fn without_the_resume_the_hold_falls_short_by_one_probability() {
 
 #[test]
 fn a_run_capped_without_a_release_is_held_less() {
-    let rule = Rule::new(hold_figures()).unwrap();
+    let rule = Rule::new(hold_figures(), None).unwrap();
     let mut capture = granted_under(&rule);
     let script = Script::from(W - 10)
         .to(W + 7, HI)
@@ -1071,7 +1075,7 @@ fn a_run_capped_without_a_release_is_held_less() {
 
 #[test]
 fn a_granted_window_with_no_held_wake_is_held_less() {
-    let rule = Rule::new(hold_figures()).unwrap();
+    let rule = Rule::new(hold_figures(), None).unwrap();
     let mut capture = granted_under(&rule);
     // An onset run from `W + 19`, one before the deadline; a run from
     // `W + 16`, released, resumed and capped as late as it can be.
@@ -1089,7 +1093,7 @@ fn a_granted_window_with_no_held_wake_is_held_less() {
 
 #[test]
 fn a_listen_window_is_held_by_the_run_alone() {
-    let rule = Rule::new(hold_figures()).unwrap();
+    let rule = Rule::new(hold_figures(), None).unwrap();
     let at = W;
     let mut capture = listening_under(&rule, at);
     // An onset run from `at + 3`, so a run from `at`; released at 39 after
@@ -1117,7 +1121,7 @@ fn a_cap_shorter_than_the_onset_is_held_by_the_onset() {
         continuation_frames: 1,
         ..hold_figures()
     };
-    let rule = Rule::new(figures).unwrap();
+    let rule = Rule::new(figures, None).unwrap();
     let at = W;
     let mut capture = listening_under(&rule, at);
     // An onset run from `at + 3` becomes speech at the probability ending
@@ -1137,21 +1141,522 @@ fn a_cap_shorter_than_the_onset_is_held_by_the_onset() {
 
 #[test]
 fn the_hold_saturates_and_the_ported_figures_hold_1_128_892() {
-    let ported = Rule::new(Figures::PORTED).unwrap();
+    let ported = Rule::new(Figures::PORTED, None).unwrap();
     assert_eq!(ported.hold_frames(512), 1_128_892);
-    let long = Rule::new(Figures {
-        max_utterance_frames: u64::MAX,
-        ..hold_figures()
-    })
+    let long = Rule::new(
+        Figures {
+            max_utterance_frames: u64::MAX,
+            ..hold_figures()
+        },
+        None,
+    )
     .unwrap();
     assert_eq!(long.hold_frames(P), u64::MAX);
     assert_eq!(long.hold_frames(u64::MAX), u64::MAX);
     // A preroll past the window's reach back leaves nothing before the run.
-    let preroll = Rule::new(Figures {
-        preroll_frames: 1_000,
-        ..hold_figures()
-    })
+    let preroll = Rule::new(
+        Figures {
+            preroll_frames: 1_000,
+            ..hold_figures()
+        },
+        None,
+    )
     .unwrap();
     assert_eq!(preroll.hold_frames(P), 1_000 + 6 + 1 + 2 * (P - 1));
     assert_eq!(preroll.hold_frames(1), 1_007);
+}
+
+// The source's own playback.
+
+/// The reference stream.
+const REFERENCE: StreamKey = StreamKey(9);
+/// The tail with the short figures: two chunks.
+const TAIL: u64 = 2 * CHUNK;
+
+fn own(mode: Mode, tail_frames: u64) -> own_playback::Rule {
+    own_playback::Rule::new(own_playback::Figures { mode, tail_frames }).unwrap()
+}
+
+/// A capture with its rule, the playback statement handed to it so far and
+/// the plays the statement holds. Every probability is handed after the
+/// statement has reached its end.
+struct Rig {
+    rule: Rule,
+    capture: Capture,
+    block: u64,
+    stated: u64,
+    plays: Vec<Span>,
+}
+
+impl Rig {
+    /// The short figures, with the tail of two chunks under `mode`.
+    fn new(mode: Mode) -> Self {
+        Self::with(Rule::new(figures(), Some(own(mode, TAIL))).unwrap(), 256)
+    }
+
+    fn with(rule: Rule, block: u64) -> Self {
+        Self {
+            rule,
+            capture: Capture::new(),
+            block,
+            stated: 0,
+            plays: Vec::new(),
+        }
+    }
+
+    /// The device plays frames `start..end`.
+    fn play(mut self, start: u64, end: u64) -> Self {
+        self.plays.push(span(start, end));
+        self
+    }
+
+    /// Hands blocks until the statement reaches `upto`; a block is active
+    /// where a play overlaps it.
+    fn state(&mut self, upto: u64) {
+        while self.stated < upto {
+            let block = Span::from_len(self.stated, self.block).unwrap();
+            let active = self
+                .plays
+                .iter()
+                .any(|p| p.start() < block.end() && block.start() < p.end());
+            let message = Message {
+                stream: REFERENCE,
+                span: block,
+                body: Playing { active },
+            };
+            self.capture.playback(&self.rule, message).unwrap();
+            self.stated = block.end();
+        }
+    }
+
+    fn grant(&mut self, wake_end: u64) -> Vec<Said> {
+        let mut said = Vec::new();
+        self.capture
+            .granted(&self.rule, address(wake_end), on(), &mut |m| said.push(m))
+            .unwrap();
+        said
+    }
+
+    fn listen(&mut self, end: u64) -> Vec<Said> {
+        let mut said = Vec::new();
+        self.capture
+            .listen(&self.rule, listen_request(end, "assistant"), &mut |m| {
+                said.push(m)
+            })
+            .unwrap();
+        said
+    }
+
+    /// Feeds `probs` as consecutive chunks from chunk `first`, stating the
+    /// playback through each before it; returns each message with the chunk
+    /// that said it.
+    fn feed(&mut self, first: u64, probs: &[f32]) -> Vec<(u64, Said)> {
+        let mut out = Vec::new();
+        for (i, &p) in probs.iter().enumerate() {
+            let i = first + i as u64;
+            let span = Span::from_len(i * CHUNK, CHUNK).unwrap();
+            self.state(span.end());
+            self.capture
+                .probability(&self.rule, probability(span, p), &mut |m| out.push((i, m)))
+                .unwrap();
+        }
+        out
+    }
+}
+
+fn marked(start: u64, end: u64, opening: Opening, over: bool) -> Said {
+    let Said::Utterance(mut m) = utterance(start, end, opening, End::Speech) else {
+        unreachable!()
+    };
+    m.body.over_playback = Some(over);
+    Said::Utterance(m)
+}
+
+fn c(chunk: u64) -> u64 {
+    chunk * CHUNK
+}
+
+#[test]
+fn under_mute_speech_over_the_reply_and_its_tail_opens_no_utterance() {
+    // A play over chunks 92 to 96; its tail runs to chunk 98.
+    for (mode, onset_at) in [(Mode::Mute, 99), (Mode::Wake, 93)] {
+        let mut rig = Rig::new(mode).play(c(92), c(96));
+        rig.grant(W);
+        let said = rig.feed(92, &run(0.9, 8));
+        let start = c(onset_at - 1) - 100;
+        assert_eq!(
+            said,
+            vec![(onset_at, onset(start, c(onset_at + 1)))],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn under_mute_an_utterance_the_reply_starts_over_is_released_and_carved() {
+    let mut rig = Rig::new(Mode::Mute).play(c(108), c(120));
+    rig.grant(W);
+    let said = rig.feed(96, &run(0.9, 15));
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, c(98))),
+            (110, marked(WAKE_RUN, c(108), grant_opening(W), true)),
+        ]
+    );
+}
+
+#[test]
+fn a_reply_starting_closes_a_listen_window_in_either_mode() {
+    for mode in [Mode::Wake, Mode::Mute] {
+        let mut rig = Rig::new(mode).play(c(55), c(60));
+        rig.listen(c(50));
+        let said = rig.feed(50, &cat(&[run(0.1, 2), run(0.9, 4)]));
+        assert_eq!(
+            said,
+            vec![
+                (53, onset(c(52) - 100, c(54))),
+                (55, closed(c(50), c(56), Closing::Playback)),
+            ],
+            "{mode:?}"
+        );
+        assert!(rig.feed(56, &run(0.9, 4)).is_empty(), "{mode:?}");
+    }
+}
+
+#[test]
+fn speech_resuming_over_playback_is_not_heard() {
+    // A listen window opened under a play closes at its first probability.
+    let mut rig = Rig::new(Mode::Wake).play(c(40), c(70));
+    rig.listen(c(50));
+    assert_eq!(
+        rig.feed(50, &run(0.9, 3)),
+        vec![(50, closed(c(50), c(51), Closing::Playback))]
+    );
+
+    // An utterance said and not settled is settled as it stands.
+    let mut rig = Rig::new(Mode::Wake).play(c(63), c(70));
+    rig.listen(c(50));
+    let said = rig.feed(50, &cat(&[run(0.9, 10), run(0.1, 3), run(0.9, 2)]));
+    let listened = |start, end| {
+        let Said::Utterance(mut m) = utterance(start, end, Opening::Listen, End::Speech) else {
+            unreachable!()
+        };
+        m.body.over_playback = Some(false);
+        Said::Utterance(m)
+    };
+    assert_eq!(
+        said,
+        vec![
+            (51, onset(c(50), c(52))),
+            (62, listened(c(50), c(60))),
+            (63, settled(c(50), c(60))),
+            (63, closed(c(50), c(64), Closing::Playback)),
+        ]
+    );
+}
+
+#[test]
+fn speech_that_runs_into_a_reply_is_over_playback_and_the_mark_does_not_leak() {
+    // A play over part of the speech, ended before the probability that
+    // says it; a play over the release only; no play at all.
+    let mut rig = Rig::new(Mode::Wake)
+        .play(c(104), c(106))
+        .play(c(159), c(160));
+    for (wake_end, over) in [(W, true), (c(150), true), (c(200), false)] {
+        let first = wake_end / CHUNK - 4;
+        rig.grant(wake_end);
+        let said = rig.feed(first, &cat(&[run(0.9, 12), run(0.1, 7)]));
+        let start = c(first) - 100;
+        let end = c(first + 12);
+        let opening = grant_opening(wake_end);
+        assert_eq!(
+            said,
+            vec![
+                (first + 1, onset(start, c(first + 2))),
+                (first + 14, marked(start, end, opening, over)),
+                (first + 18, settled(start, end)),
+                (
+                    first + 18,
+                    closed(wake_end - c(10), c(first + 19), Closing::Heard)
+                ),
+            ],
+            "the wake at chunk {}",
+            wake_end / CHUNK
+        );
+    }
+}
+
+#[test]
+fn a_wake_barge_marks_a_carve_that_onsets_after_the_reply_stopped() {
+    let mut rig = Rig::new(Mode::Wake).play(c(85), c(95));
+    rig.grant(W);
+    let said = rig.feed(90, &cat(&[run(0.1, 15), run(0.9, 11), run(0.1, 3)]));
+    assert_eq!(
+        said,
+        vec![
+            (106, onset(c(105) - 100, c(107))),
+            (118, marked(FROM, c(116), grant_opening(W), true)),
+        ]
+    );
+}
+
+#[test]
+fn under_wake_a_grant_s_window_over_a_play_reads_every_probability_as_it_is() {
+    let mut rig = Rig::new(Mode::Wake).play(c(90), c(140));
+    rig.grant(W);
+    let said = rig.feed(90, &cat(&[run(0.1, 30), run(0.9, 3)]));
+    assert_eq!(said, vec![(121, onset(c(120) - 100, c(122)))]);
+}
+
+#[test]
+fn under_mute_a_window_muted_past_its_deadline_closes_nothing_heard() {
+    let mut rig = Rig::new(Mode::Mute).play(c(90), c(140));
+    rig.grant(W);
+    let said = rig.feed(90, &run(0.9, 40));
+    assert_eq!(
+        said,
+        vec![(129, closed(FROM, DEADLINE, Closing::NothingHeard))]
+    );
+}
+
+#[test]
+fn a_listen_window_in_the_tail_reads_as_it_is_under_wake_and_zeros_under_mute() {
+    for (mode, onset_at) in [(Mode::Wake, 49), (Mode::Mute, 51)] {
+        let mut rig = Rig::new(mode).play(c(40), c(48));
+        rig.listen(c(48));
+        let said = rig.feed(48, &run(0.9, 4));
+        let start = (c(onset_at - 1) - 100).max(c(48));
+        assert_eq!(
+            said,
+            vec![(onset_at, onset(start, c(onset_at + 1)))],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_probability_past_the_statement_is_refused_and_changes_nothing() {
+    for stated in [None, Some(c(95))] {
+        let mut rig = Rig::new(Mode::Wake);
+        if let Some(upto) = stated {
+            rig.state(upto);
+        }
+        rig.grant(W);
+        let before = rig.capture.clone();
+        let mut said = Vec::new();
+        assert_eq!(
+            rig.capture
+                .probability(&rig.rule, probability(span(c(95), c(96)), 0.9), &mut |m| {
+                    said.push(m)
+                }),
+            Err(CaptureError::PlaybackBehind {
+                through: stated,
+                end: c(96)
+            })
+        );
+        assert!(said.is_empty());
+        assert_eq!(rig.capture, before);
+    }
+
+    // One before the window's `from`, and one with no window, are not read
+    // and are not refused.
+    let mut rig = Rig::new(Mode::Mute);
+    let mut said = Vec::new();
+    let mut sink = |m| said.push(m);
+    let early = probability(span(c(80), c(81)), 0.9);
+    rig.capture
+        .probability(&rig.rule, early, &mut sink)
+        .unwrap();
+    rig.grant(W);
+    rig.capture
+        .probability(&rig.rule, early, &mut sink)
+        .unwrap();
+    assert!(said.is_empty());
+}
+
+#[test]
+fn a_gap_is_refused_as_a_gap_before_the_statement_is_read() {
+    let mut rig = Rig::new(Mode::Mute);
+    rig.grant(W);
+    rig.feed(90, &run(0.1, 2));
+    let before = rig.capture.clone();
+    let mut said = Vec::new();
+    assert!(matches!(
+        rig.capture
+            .probability(&rig.rule, probability(span(c(95), c(96)), 0.9), &mut |m| {
+                said.push(m)
+            }),
+        Err(CaptureError::Gap(_))
+    ));
+    assert_eq!(rig.capture, before);
+}
+
+#[test]
+fn with_no_own_playback_rule_no_statement_is_kept() {
+    let mut capture = Capture::new();
+    let block = Message {
+        stream: REFERENCE,
+        span: span(0, 256),
+        body: Playing { active: true },
+    };
+    capture.playback(&rule(), block).unwrap();
+    assert_eq!(capture.playback_through(), None);
+    assert_eq!(capture, Capture::new());
+    assert_eq!(rule().own_playback(), None);
+    let own = own(Mode::Mute, TAIL);
+    assert_eq!(
+        Rule::new(figures(), Some(own)).unwrap().own_playback(),
+        Some(own)
+    );
+}
+
+#[test]
+fn an_utterance_withdrawn_and_said_again_is_marked_over_its_longer_span() {
+    let mut rig = Rig::new(Mode::Wake).play(c(111), c(112));
+    rig.grant(W);
+    let said = rig.feed(
+        96,
+        &cat(&[run(0.9, 12), run(0.1, 3), run(0.9, 5), run(0.1, 3)]),
+    );
+    let opening = grant_opening(W);
+    assert_eq!(
+        said,
+        vec![
+            (97, onset(WAKE_RUN, c(98))),
+            (110, marked(WAKE_RUN, c(108), opening, false)),
+            (111, withdrawn(WAKE_RUN, c(108))),
+            (118, marked(WAKE_RUN, c(116), opening, true)),
+        ]
+    );
+}
+
+#[test]
+fn a_block_that_does_not_continue_is_refused_and_a_discontinuity_forgets_the_statement() {
+    let mut rig = Rig::new(Mode::Mute);
+    rig.state(c(10));
+    let before = rig.capture.clone();
+    let late = Message {
+        stream: REFERENCE,
+        span: span(c(11), c(12)),
+        body: Playing { active: true },
+    };
+    assert_eq!(
+        rig.capture.playback(&rig.rule, late),
+        Err(CaptureError::Playback(SpanError::NotContinuous {
+            expected: c(10),
+            got: c(11)
+        }))
+    );
+    assert_eq!(rig.capture, before);
+    assert_eq!(rig.capture.playback_through(), Some(c(10)));
+
+    rig.capture.discontinuity(&mut |_| {});
+    assert_eq!(rig.capture.playback_through(), None);
+    rig.capture.playback(&rig.rule, late).unwrap();
+    assert_eq!(rig.capture.playback_through(), Some(c(12)));
+}
+
+// A short play over a command in a grant's window under `Mute`, with the
+// ported figures, speech-level probabilities throughout, and blocks of 128
+// frames so that a play of 640 frames is five of them. The word ends at chunk
+// 1000; the window is from frame 488 000, and the first chunk it reads is
+// chunk 954. The tail is 6 400 frames.
+
+const PW: u64 = 1_000 * CHUNK;
+const PFROM: u64 = PW - 24_000;
+const PLAY: u64 = 640;
+
+fn ported_rig(play_from: u64, play_len: u64) -> Rig {
+    let rule = Rule::new(
+        Figures::PORTED,
+        Some(own(Mode::Mute, own_playback::PORTED_TAIL_FRAMES)),
+    )
+    .unwrap();
+    let mut rig = Rig::with(rule, 128).play(play_from, play_from + play_len);
+    rig.grant(PW);
+    rig
+}
+
+fn ported_marked(end: u64) -> Said {
+    marked(PFROM, end, grant_opening(PW), true)
+}
+
+#[test]
+fn under_mute_a_short_play_starting_inside_the_wake_tail_holds_then_joins_the_command() {
+    // The play starts 2 560 frames after the word's end and sounds to frame
+    // 521 600: chunks 1005 to 1018 are read as zero.
+    let mut rig = ported_rig(c(1005), PLAY);
+    let said = rig.feed(954, &cat(&[run(0.9, 77), run(0.1, 8)]));
+    assert_eq!(
+        said,
+        vec![
+            (956, onset(PFROM, c(957))),
+            (1012, held(PFROM, c(1005), PW, c(1005) + 128_000)),
+            (1038, ported_marked(c(1031))),
+        ]
+    );
+}
+
+#[test]
+fn under_mute_a_short_play_past_the_wake_tail_cuts_then_a_longer_utterance_follows() {
+    // The play starts 10 240 frames after the word's end and sounds to frame
+    // 529 280: chunks 1020 to 1033 are read as zero.
+    let mut rig = ported_rig(c(1020), PLAY);
+    let said = rig.feed(954, &cat(&[run(0.9, 92), run(0.1, 8)]));
+    assert_eq!(
+        said,
+        vec![
+            (956, onset(PFROM, c(957))),
+            (1027, ported_marked(c(1020))),
+            (1034, withdrawn(PFROM, c(1020))),
+            (1053, ported_marked(c(1046))),
+        ]
+    );
+}
+
+#[test]
+fn under_mute_a_long_play_past_the_wake_tail_settles_the_cut_utterance() {
+    // The play sounds to frame 569 600, past the continuation's end.
+    let mut rig = ported_rig(c(1020), c(1100) - c(1020));
+    let said = rig.feed(954, &run(0.9, 170));
+    assert_eq!(
+        said,
+        vec![
+            (956, onset(PFROM, c(957))),
+            (1027, ported_marked(c(1020))),
+            (1058, settled(PFROM, c(1020))),
+            (1058, closed(PFROM, c(1059), Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn under_mute_a_long_play_inside_the_wake_tail_leaves_the_window_open_for_speech_after() {
+    let mut rig = ported_rig(c(1005), c(1100) - c(1005));
+    let said = rig.feed(954, &cat(&[run(0.9, 177), run(0.1, 8)]));
+    assert_eq!(
+        said,
+        vec![
+            (956, onset(PFROM, c(957))),
+            (1012, held(PFROM, c(1005), PW, c(1005) + 128_000)),
+            (1115, onset(c(1113) - 8_000, c(1116))),
+            (1138, ported_marked(c(1131))),
+        ]
+    );
+}
+
+#[test]
+fn under_mute_a_held_wake_with_nothing_past_the_tail_closes_at_its_re_dated_deadline() {
+    let mut rig = ported_rig(c(1005), c(1100) - c(1005));
+    let said = rig.feed(954, &cat(&[run(0.9, 159), run(0.1, 142)]));
+    let deadline = c(1005) + 128_000;
+    assert_eq!(
+        said,
+        vec![
+            (956, onset(PFROM, c(957))),
+            (1012, held(PFROM, c(1005), PW, deadline)),
+            (1254, closed(PFROM, deadline, Closing::NothingHeard)),
+        ]
+    );
 }

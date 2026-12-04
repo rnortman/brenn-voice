@@ -9,13 +9,16 @@
 //!
 //! - [`Policy`] is the per-word policy as data: what each word means (a
 //!   [`Meaning::Command`] complete in itself, or a [`Meaning::Address`] with a
-//!   route), an optional level floor, and the window of a saying. It is a
+//!   route), an optional level floor, the window of a saying, and the source's
+//!   own-playback rule, or none for a source that states no playback. It is a
 //!   validated, borrowed view and holds nothing that changes.
 //! - [`Pending`] is the state: the claims handed in and not yet decided, in
 //!   storage of a fixed capacity. [`Pending::claim`] takes one claim;
 //!   [`Pending::heard_through`] is the caller's statement of how far every
 //!   claim has been handed in, and decides every saying it completes;
 //!   [`Pending::discontinuity`] decides every pending saying as it stands.
+//!   [`Pending::playback`] takes one block of the source's playback
+//!   statement, kept where the rule's mode is `Mute`.
 //!
 //! # A saying, and how one is decided
 //!
@@ -24,12 +27,23 @@
 //! span ends at or before `anchor + saying_frames`. It is complete when the
 //! stated bound is at or past `anchor + saying_frames`. Then:
 //!
-//! 1. each claim whose level is below the word's floor is dropped with
-//!    [`Reason::Level`];
+//! 0. under an own-playback rule whose mode is `Mute`, each claim whose word
+//!    ended where the device sounds is dropped with [`Reason::OwnPlayback`]:
+//!    the frame judged is the last of the word, the one before the claim's
+//!    `wake_end`;
+//! 1. of the rest, each claim whose level is below the word's floor is
+//!    dropped with [`Reason::Level`];
 //! 2. of the rest, one is kept: the highest score; among equal scores the
 //!    higher level; then the lower channel; then the one handed in first;
 //! 3. each of the rest not kept is dropped with [`Reason::SameSaying`];
 //! 4. the kept claim, if any, is said as one [`WakeRequest`].
+//!
+//! A saying whose every claim is dropped makes no request. Under `Mute`, a
+//! claim is never judged on frames the statement has not reached: a bound or
+//! a discontinuity that would decide a claim whose `wake_end` is past the
+//! statement's end, or with no block handed, is refused with
+//! [`PolicyError::PlaybackBehind`]. Under `Wake`, and with no own-playback
+//! rule, no claim is dropped for playback and no block is kept.
 //!
 //! Sayings are decided in order of anchor, words in the policy's order among
 //! equal anchors. A saying's messages are in order of span end, then channel,
@@ -60,6 +74,12 @@
 //! of the claim it is about, so a request's envelope is the kept claim's. A
 //! score, a level and a floor are on no clock.
 //!
+//! The playback statement handed to one state is of a stream on the clock
+//! every claim is on, in its epoch: glue's to hold with
+//! `StreamClocks::shared`. Its blocks are in order, none missing, and a
+//! discontinuity forgets them, a running tail with them. The rule's
+//! `tail_frames` is frames of that clock.
+//!
 //! # Known limits
 //!
 //! - The pick is by the score a claim carries, which for a scorer that claims
@@ -76,18 +96,24 @@
 //!   with the phrase's share of the span. A floor is a figure of one
 //!   installation, set from its own recorded claims; `level_floor: None` is a
 //!   complete policy.
+//! - The statement keeps sixteen runs. A claim whose word ended before the
+//!   oldest run kept is dropped as sounding, under `Mute`.
 //!
 //! # Allocation
 //!
-//! None: the state is a fixed array, every message body is plain `Copy` data,
+//! None: the state is fixed arrays, every message body is plain `Copy` data,
 //! and a word in a message is the policy's own string. [`Pending::claim`]
 //! says at most one message; [`Pending::heard_through`] and
 //! [`Pending::discontinuity`] say at most `C`.
 
 use std::fmt;
 
-use brenn_stage::{Message, MessageSink, Span, StreamKey, Timing};
+use brenn_stage::{Message, MessageSink, Span, SpanError, StreamKey, Timing};
+use own_playback::{Mode, Playing, Sounding};
 use wake_claim::{Direction, WakeClaim};
+
+/// Runs of the playback statement a state keeps.
+const RUNS: usize = 16;
 
 /// What a word means when it is acted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,12 +140,14 @@ pub struct WordPolicy<'p> {
     pub level_floor: Option<f32>,
 }
 
-/// The policy of every word a source is scored for, and the window of a
-/// saying. A validated, borrowed view, made by [`Policy::new`].
+/// The policy of every word a source is scored for, the window of a saying,
+/// and the source's own-playback rule. A validated, borrowed view, made by
+/// [`Policy::new`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Policy<'p> {
     words: &'p [WordPolicy<'p>],
     saying_frames: u64,
+    own_playback: Option<own_playback::Rule>,
 }
 
 /// Why [`Policy::new`] refused. `index` is the offending entry's in `words`.
@@ -162,9 +190,15 @@ impl std::error::Error for InvalidPolicy {}
 impl<'p> Policy<'p> {
     /// The policy of `words`, with a saying's claims ending within
     /// `saying_frames` of its first: frames of the claims' streams' clock.
+    /// `own_playback` is the source's own-playback rule, whose tail is frames
+    /// of that clock too; `None` for a source that states no playback.
     /// Refuses no word, a word named twice, an empty word or route, a floor
     /// that is not finite or is negative, and a window of zero.
-    pub fn new(words: &'p [WordPolicy<'p>], saying_frames: u64) -> Result<Self, InvalidPolicy> {
+    pub fn new(
+        words: &'p [WordPolicy<'p>],
+        saying_frames: u64,
+        own_playback: Option<own_playback::Rule>,
+    ) -> Result<Self, InvalidPolicy> {
         if words.is_empty() {
             return Err(InvalidPolicy::NoWords);
         }
@@ -192,7 +226,19 @@ impl<'p> Policy<'p> {
         Ok(Self {
             words,
             saying_frames,
+            own_playback,
         })
+    }
+
+    /// The source's own-playback rule; `None` for a source that states no
+    /// playback.
+    pub fn own_playback(&self) -> Option<own_playback::Rule> {
+        self.own_playback
+    }
+
+    /// The own-playback rule where its mode is `Mute`.
+    fn mute(&self) -> Option<own_playback::Rule> {
+        self.own_playback.filter(|rule| rule.mode() == Mode::Mute)
     }
 
     /// Every word's policy, in the order given.
@@ -206,8 +252,10 @@ impl<'p> Policy<'p> {
     }
 
     /// The stage's timing, in frames of the claims' streams' clock: once told
-    /// a bound `end`, it has said everything about sayings whose first claim's
-    /// span ends at or before `end - saying_frames`. It needs no look-back.
+    /// a bound `end`, and handed a playback statement that has reached every
+    /// claim it decides, it has said everything about sayings whose first
+    /// claim's span ends at or before `end - saying_frames`. It needs no
+    /// look-back.
     pub fn timing(&self) -> Timing {
         Timing {
             lag: self.saying_frames,
@@ -228,8 +276,9 @@ pub struct WakeRequest<'p> {
     pub claim: WakeClaim<'p>,
     /// What the word means.
     pub meaning: Meaning<'p>,
-    /// Claims of this saying that passed the level floor, the kept one
-    /// included: an observation for whoever weighs the request.
+    /// Claims of this saying not dropped for playback that passed the level
+    /// floor, the kept one included: an observation for whoever weighs the
+    /// request.
     pub claims: u32,
 }
 
@@ -244,10 +293,11 @@ pub struct Dropped<'p> {
 }
 
 /// Why a claim was not acted on.
-// TODO(wake-policy-mute-rule): no rule drops a claim made while the source's
-// own playback is audible, or in a tail after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reason {
+    /// Under `Mute`, its word ended where the device's own playback sounds:
+    /// in a run of playing audio or in the tail after one.
+    OwnPlayback,
     /// Its level was below its word's floor, given here.
     Level { floor: f32 },
     /// Another claim of its saying was kept.
@@ -280,6 +330,11 @@ pub enum PolicyError {
     BoundFellBack { last: u64, end: u64 },
     /// A policy of another word count than the one the state was used with.
     WordCount { used: usize, given: usize },
+    /// A block of the playback statement that does not continue the last.
+    Playback(SpanError),
+    /// Under `Mute`, a claim to be decided whose `wake_end` is past the
+    /// statement's end, `None` where no block has been handed.
+    PlaybackBehind { through: Option<u64>, wake_end: u64 },
 }
 
 impl fmt::Display for PolicyError {
@@ -299,6 +354,21 @@ impl fmt::Display for PolicyError {
             Self::WordCount { used, given } => {
                 write!(f, "a policy of {given} words for a state used with {used}")
             }
+            Self::Playback(e) => write!(f, "a playback block refused: {e}"),
+            Self::PlaybackBehind {
+                through: Some(through),
+                wake_end,
+            } => write!(
+                f,
+                "a claim whose word ends at {wake_end} where the playback statement reaches {through}"
+            ),
+            Self::PlaybackBehind {
+                through: None,
+                wake_end,
+            } => write!(
+                f,
+                "a claim whose word ends at {wake_end} where no playback has been stated"
+            ),
         }
     }
 }
@@ -366,7 +436,8 @@ impl Held {
 }
 
 /// The wake policy's state: the claims handed in and not yet decided, at most
-/// `C`, in the order they were handed in, and the bound last stated.
+/// `C`, in the order they were handed in, the bound last stated, and the
+/// playback statement kept.
 ///
 /// A value its caller owns, created fresh by [`Pending::new`]; a clone
 /// continues exactly as the original would. It allocates nothing. It is to be
@@ -378,6 +449,7 @@ pub struct Pending<const C: usize> {
     len: usize,
     bound: Option<u64>,
     words: Option<usize>,
+    sounding: Sounding<RUNS>,
 }
 
 impl<const C: usize> Default for Pending<C> {
@@ -387,14 +459,34 @@ impl<const C: usize> Default for Pending<C> {
 }
 
 impl<const C: usize> Pending<C> {
-    /// A state with nothing pending and no bound stated.
+    /// A state with nothing pending, no bound stated and no playback.
     pub fn new() -> Self {
         Self {
             held: [None; C],
             len: 0,
             bound: None,
             words: None,
+            sounding: Sounding::new(),
         }
+    }
+
+    /// Takes one block of the source's playback statement, stamped with the
+    /// reference stream and the block's span: frames of the clock every claim
+    /// of this state is on, in its one epoch, each block starting where the
+    /// last ended. Kept only where the policy's own-playback rule is `Mute`;
+    /// otherwise it changes nothing. Refuses, changing nothing, a block that
+    /// does not continue the last. Says nothing.
+    pub fn playback(
+        &mut self,
+        policy: Policy<'_>,
+        block: Message<Playing>,
+    ) -> Result<(), PolicyError> {
+        if let Some(rule) = policy.mute() {
+            self.sounding
+                .block(&rule, block)
+                .map_err(PolicyError::Playback)?;
+        }
+        Ok(())
     }
 
     /// Takes one claim, stamped with the stream and span its scorer fired on:
@@ -438,8 +530,9 @@ impl<const C: usize> Pending<C> {
     /// `end`, on every stream this state is handed claims of, has been handed
     /// in: a frame of those streams' clock, in their epoch. Decides every
     /// saying it completes. Refuses, changing nothing, an `end` below the one
-    /// last stated since the state was made or told of a discontinuity, and a
-    /// policy of another word count.
+    /// last stated since the state was made or told of a discontinuity, a
+    /// policy of another word count, and under `Mute` a claim it would decide
+    /// that the playback statement has not reached.
     pub fn heard_through<'p>(
         &mut self,
         policy: Policy<'p>,
@@ -452,6 +545,7 @@ impl<const C: usize> Pending<C> {
         {
             return Err(PolicyError::BoundFellBack { last, end });
         }
+        self.check_statement(policy, Some(end))?;
         self.words = Some(policy.words.len());
         self.bound = Some(end);
         self.decide(policy, Some(end), said);
@@ -460,19 +554,55 @@ impl<const C: usize> Pending<C> {
 
     /// The caller's statement that the claims' streams will not be scored
     /// over some frames: a loss, a break, a new epoch. Decides every pending
-    /// saying with the claims it has, as if complete, and forgets the bound;
-    /// what it says belongs to the side before. Refuses, changing nothing, a
-    /// policy of another word count.
+    /// saying with the claims it has, as if complete, then forgets the bound
+    /// and the playback statement; what it says belongs to the side before.
+    /// Refuses, changing nothing, a policy of another word count, and under
+    /// `Mute` a claim it would decide that the playback statement has not
+    /// reached.
     pub fn discontinuity<'p>(
         &mut self,
         policy: Policy<'p>,
         said: &mut impl MessageSink<Said<'p>>,
     ) -> Result<(), PolicyError> {
         self.check_words(policy)?;
+        self.check_statement(policy, None)?;
         self.words = Some(policy.words.len());
         self.decide(policy, None, said);
         self.bound = None;
+        self.sounding.lost();
         Ok(())
+    }
+
+    /// Under `Mute`, refuses where deciding at `bound` would judge a claim
+    /// whose word ends past the playback statement's end. Where no pending
+    /// claim's word ends past it, none decided can; otherwise it decides a
+    /// copy and reads what the copy says.
+    fn check_statement(&self, policy: Policy<'_>, bound: Option<u64>) -> Result<(), PolicyError> {
+        if policy.mute().is_none() {
+            return Ok(());
+        }
+        let through = self.sounding.through();
+        if self
+            .pending()
+            .all(|(_, held)| through.is_some_and(|through| held.wake_end <= through))
+        {
+            return Ok(());
+        }
+        let mut behind = None;
+        let mut probe = self.clone();
+        probe.decide(policy, bound, &mut |said: Said<'_>| {
+            let wake_end = match said {
+                Said::Request(m) => m.body.claim.wake_end,
+                Said::Dropped(m) => m.body.claim.wake_end,
+            };
+            if behind.is_none() && through.is_none_or(|through| wake_end > through) {
+                behind = Some(wake_end);
+            }
+        });
+        match behind {
+            Some(wake_end) => Err(PolicyError::PlaybackBehind { through, wake_end }),
+            None => Ok(()),
+        }
     }
 
     fn check_words(&self, policy: Policy<'_>) -> Result<(), PolicyError> {
@@ -522,11 +652,16 @@ impl<const C: usize> Pending<C> {
         let member = |held: &Held| held.word == word && held.span.end() <= limit;
         let floor = policy.words[word].level_floor;
         let passes = |held: &Held| floor.is_none_or(|floor| held.level >= floor);
+        let sounding = &self.sounding;
+        let mute = policy.mute();
+        let muted = |held: &Held| {
+            mute.is_some_and(|rule| sounding.sounds_at(&rule, held.wake_end.saturating_sub(1)))
+        };
 
         let mut kept: Option<(usize, &Held)> = None;
         let mut claims = 0u32;
         for (index, held) in self.pending() {
-            if !member(held) || !passes(held) {
+            if !member(held) || muted(held) || !passes(held) {
                 continue;
             }
             claims += 1;
@@ -547,6 +682,7 @@ impl<const C: usize> Pending<C> {
                 .min_by_key(|(key, _)| *key);
             let Some((key, held)) = next else { break };
             let reason = match floor {
+                _ if muted(held) => Reason::OwnPlayback,
                 Some(floor) if !passes(held) => Reason::Level { floor },
                 _ => Reason::SameSaying,
             };

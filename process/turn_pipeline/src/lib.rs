@@ -3,6 +3,11 @@
 //! gate, the turn ledger, the volume state and the brain link, called in one
 //! fixed order.
 //!
+//! The reference's blocks, the playback statement, go to the ledger, then to
+//! the wake policy and capture, each built with the one own-playback rule
+//! made from [`Config::own_playback`]; the pipeline reads nothing of the
+//! mode. An open window is read no further than the statement reaches.
+//!
 //! Barge is handed every grant before the ledger and capture are; a cut it
 //! says is asked of whatever plays as [`Said::Cut`] and handed to the ledger
 //! as the turn's interruption. It is told each thing the ledger asks to be
@@ -48,8 +53,19 @@
 //! - It holds its own table of which clock each stream is on, with the
 //!   capture's stream, which is also the reference's, and the beams', and
 //!   each clock's epoch beside it. It asks the table before it hands a grant
-//!   to capture, before it places a listen window, and before it lends an
-//!   utterance.
+//!   to capture, before it places a listen window, before it lends an
+//!   utterance, and before it hands a reference block to the wake policy and
+//!   capture: the reference's stream and the beams' share a clock. A block
+//!   is handed under the epoch that clock is in; the block cut short at an
+//!   epoch's end comes before the epoch's discontinuity, under the epoch
+//!   that ended.
+//! - The statement reaches every claim the policy decides: a claim decided
+//!   at a bound ends at or before the beams' ring's end less the wake
+//!   scorer's lag, the ring's end at or before the captured frames' end less
+//!   the beams' lag, and the statement within `front.reference_block - 1`
+//!   frames of the captured frames' end, which [`Pipeline::new`] holds. A
+//!   window is read no further than the statement reaches, and nothing of it
+//!   before the first block of the epoch or since a discontinuity.
 //! - A discontinuity is told to every stage that holds frames' state, in the
 //!   fixed order: a window, a pending saying and the ledger's count of quiet
 //!   frames do not outlive one. A new epoch is a discontinuity under the old
@@ -110,9 +126,9 @@ pub struct Word<'a> {
 ///
 /// **Clocks.** `front.clock` is the capture's clock, and every stream is put
 /// on it. `longest_block` and `saying_frames` are frames of it, and so is
-/// every length in `capture` and the ledger's `quiet_frames`. The ledger's
-/// waits are on the host's clock of `now`. Gains, levels and thresholds are
-/// on no clock.
+/// every length in `capture`, `own_playback`'s tail and the ledger's
+/// `quiet_frames`. The ledger's waits are on the host's clock of `now`.
+/// Gains, levels, thresholds and the mode are on no clock.
 #[derive(Clone, Debug)]
 pub struct Config<'a> {
     /// The front end: keys, the capture's clock, the array, the angles,
@@ -136,6 +152,9 @@ pub struct Config<'a> {
     pub listen_gain: f64,
     /// Utterance capture's figures.
     pub capture: utterance_capture::Figures,
+    /// What the device does with sound heard over its own playback: one rule
+    /// made from it, handed to the wake policy and to capture.
+    pub own_playback: own_playback::Figures,
     /// The transcript gate's figures.
     pub gate: transcript_gate::Figures,
     /// The turn ledger's configuration; `continuation_wait` in whole
@@ -209,7 +228,10 @@ impl Pipeline {
     /// whose factor is not finite and above zero; a word whose route `routes` does not hold or capture does
     /// not take; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
     /// configuration under which more claims could pend than the policy
-    /// holds; and a `front.retain_frames` below
+    /// holds; an `own_playback` the rule refuses; a `front.reference_block`
+    /// above the wake scorer's lag plus the beams' lag plus one, under which
+    /// the statement could fall behind a claim decided, naming the most; and
+    /// a `front.retain_frames` below
     /// [`Pipeline::least_retain_frames`], naming the least that would do.
     pub fn new(
         config: Config<'_>,
@@ -230,7 +252,9 @@ impl Pipeline {
         }
         let front =
             aec_beams_pipeline::Pipeline::new(config.front, spec).map_err(BuildError::Front)?;
-        let rule = utterance_capture::Rule::new(config.capture).map_err(BuildError::Capture)?;
+        let own = own_playback::Rule::new(config.own_playback).map_err(BuildError::OwnPlayback)?;
+        let rule =
+            utterance_capture::Rule::new(config.capture, Some(own)).map_err(BuildError::Capture)?;
         let gate = transcript_gate::Rule::new(config.gate).map_err(BuildError::Gate)?;
         // The reference is the capture's stream, on the capture's clock.
         let ledger =
@@ -254,7 +278,8 @@ impl Pipeline {
                 level_floor: w.level_floor,
             })
             .collect();
-        Policy::new(&policies(&words), config.saying_frames).map_err(BuildError::Policy)?;
+        Policy::new(&policies(&words), config.saying_frames, Some(own))
+            .map_err(BuildError::Policy)?;
         let directions: Vec<Direction> = config
             .front
             .beam_angles
@@ -324,6 +349,14 @@ impl Pipeline {
                 capacity: PENDING_CLAIMS,
             });
         }
+        let reference_block = config.front.reference_block as u64;
+        let most_block = scoring.timing().lag + front.beams_timing().lag + 1;
+        if reference_block > most_block {
+            return Err(BuildError::ReferenceBlock {
+                frames: reference_block,
+                most: most_block,
+            });
+        }
         let reach = config
             .saying_frames
             .saturating_add(OWW_TIMING.lag)
@@ -333,7 +366,8 @@ impl Pipeline {
         let least_retain_frames = lags
             .saturating_add(config.longest_block)
             .saturating_add(reach)
-            .saturating_add(rule.hold_frames(SILERO_CHUNK as u64));
+            .saturating_add(rule.hold_frames(SILERO_CHUNK as u64))
+            .saturating_add(reference_block - 1);
         let retain_frames = config.front.retain_frames;
         if (retain_frames as u64) < least_retain_frames {
             return Err(BuildError::Retention {
@@ -362,6 +396,7 @@ impl Pipeline {
             deciding: Deciding {
                 words,
                 saying_frames: config.saying_frames,
+                own_playback: own,
                 pending: Pending::new(),
                 arbiter: OneSource::new(config.source),
                 source: config.source,
@@ -399,9 +434,10 @@ impl Pipeline {
     /// capture's clock: the front end's lags, plus `longest_block`, plus the
     /// reach back of the scoring and an opening window (`saying_frames`, the
     /// wake scorer's lag, `WAKE_HEARD_SAMPLES`, `wake_back_frames` and the
-    /// speech scorer's context), plus `Rule::hold_frames(SILERO_CHUNK)`.
-    /// Under it the beams' ring still holds every frame of an utterance at
-    /// the showing after it settles.
+    /// speech scorer's context), plus `Rule::hold_frames(SILERO_CHUNK)`,
+    /// plus `front.reference_block - 1`, the most a window's reading can
+    /// trail the ring's end for the statement. Under it the beams' ring still
+    /// holds every frame of an utterance at the showing after it settles.
     pub fn least_retain_frames(&self) -> u64 {
         self.least_retain_frames
     }

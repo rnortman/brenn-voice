@@ -40,7 +40,7 @@ pub const GATE_USAGE_FLAGS: &str = "--gate-no-speech-max <F> --gate-avg-logprob-
 
 /// The turn's flags, in the order [`TURN_USAGE_FLAGS`] states them and
 /// [`parse_turn`] takes their values.
-pub const TURN_FLAGS: [&str; 7] = [
+pub const TURN_FLAGS: [&str; 8] = [
     "--room",
     "--response-wait-ms",
     "--continuation-wait-s",
@@ -48,12 +48,13 @@ pub const TURN_FLAGS: [&str; 7] = [
     "--audible-wait-ms",
     "--interruption-wait-s",
     "--wake-phrase",
+    "--own-playback",
 ];
 
 /// The turn's flags with the shapes of their values.
 pub const TURN_USAGE_FLAGS: &str = "--room <NAME> --response-wait-ms <MS> \
     --continuation-wait-s <S> --quiet-frames <N> --audible-wait-ms <MS> \
-    --interruption-wait-s <S> --wake-phrase <TEXT>";
+    --interruption-wait-s <S> --wake-phrase <TEXT> --own-playback <wake|mute>";
 
 /// The route's required flags, in the order [`ROUTE_USAGE_FLAGS`] states
 /// them and [`parse_route`] takes their values.
@@ -146,7 +147,12 @@ pub const USAGE_NOTES: &str = "Every flag of the seven turn groups not in \
     the wake to its decision; the pipeline refuses a zero. --wake-phrase is \
     what a person says for --wake-word: a grant of the word over a reply in \
     progress stops the reply, unless the reply's own words have said the \
-    phrase. The \
+    phrase. --own-playback is what the device does with sound heard over its \
+    own playback: wake, the wake word heard over a reply cuts it; mute, the \
+    device is deaf to wake words and speech while its own playback sounds \
+    and for 0.4 s after, so nothing heard over a reply interrupts it, and a \
+    command a reply starts over is cut short or lost and has to be said \
+    again. The \
     route's channels are the bus's; --wake-meaning must be address: and \
     --route-name. No URL may hold user information. --bus-token-file must \
     be readable by its owner alone; \
@@ -181,6 +187,8 @@ pub struct TurnArgs {
     pub interruption_wait: Duration,
     /// What a person says for the wake word; it holds a letter or a digit.
     pub wake_phrase: String,
+    /// What the device does with sound heard over its own playback.
+    pub own_playback: own_playback::Mode,
 }
 
 /// The one route: its name and its channels. The link's table refuses a
@@ -282,7 +290,7 @@ pub fn parse_gate(
     })
 }
 
-/// The turn's seven values, in [`TURN_FLAGS`]' order, read. `Err` says which
+/// The turn's eight values, in [`TURN_FLAGS`]' order, read. `Err` says which
 /// value was not understood and why.
 pub fn parse_turn(values: [OsString; TURN_FLAGS.len()]) -> Result<TurnArgs, String> {
     let [
@@ -293,7 +301,11 @@ pub fn parse_turn(values: [OsString; TURN_FLAGS.len()]) -> Result<TurnArgs, Stri
         audible,
         interruption,
         wake_phrase,
+        own,
     ] = texts(TURN_FLAGS, values)?;
+    let own_playback: own_playback::Mode = own
+        .parse()
+        .map_err(|e| format!("--own-playback {own:?} is {e}"))?;
     if room.is_empty() {
         return Err("--room is empty".to_owned());
     }
@@ -322,6 +334,7 @@ pub fn parse_turn(values: [OsString; TURN_FLAGS.len()]) -> Result<TurnArgs, Stri
             COUNT,
         )?),
         wake_phrase,
+        own_playback,
     })
 }
 
@@ -598,7 +611,16 @@ mod tests {
         );
     }
 
-    const TURN: [&str; 7] = ["kitchen", "8000", "12", "8000", "3000", "30", "hey jarvis"];
+    const TURN: [&str; 8] = [
+        "kitchen",
+        "8000",
+        "12",
+        "8000",
+        "3000",
+        "30",
+        "hey jarvis",
+        "wake",
+    ];
 
     #[test]
     fn the_turn_s_waits_are_milliseconds_and_whole_seconds() {
@@ -612,10 +634,18 @@ mod tests {
                 audible_wait: Duration::from_secs(3),
                 interruption_wait: Duration::from_secs(30),
                 wake_phrase: "hey jarvis".to_owned(),
+                own_playback: own_playback::Mode::Wake,
             }
         );
         let zero = parse_turn(with(TURN_FLAGS, TURN, "--continuation-wait-s", "0")).unwrap();
         assert_eq!(zero.continuation_wait, Duration::ZERO);
+        for (name, mode) in [
+            ("wake", own_playback::Mode::Wake),
+            ("mute", own_playback::Mode::Mute),
+        ] {
+            let read = parse_turn(with(TURN_FLAGS, TURN, "--own-playback", name)).unwrap();
+            assert_eq!(read.own_playback, mode);
+        }
         for (flag, value, why) in [
             ("--room", "", "--room is empty"),
             (
@@ -642,6 +672,16 @@ mod tests {
                 "--wake-phrase",
                 "",
                 "--wake-phrase \"\" holds no letter or digit",
+            ),
+            (
+                "--own-playback",
+                "speech",
+                "--own-playback \"speech\" is not wake or mute",
+            ),
+            (
+                "--own-playback",
+                "Mute",
+                "--own-playback \"Mute\" is not wake or mute",
             ),
         ] {
             assert_eq!(

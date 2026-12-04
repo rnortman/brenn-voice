@@ -23,7 +23,11 @@
 //! The verdict does not depend on the provenance. The decision carries it,
 //! because a decline is answered by provenance (a wake's wait given back, or
 //! a listen window), and so that a provenance is classified in this one
-//! place.
+//! place. Both provenances are of the opening of the window the utterance
+//! was heard in.
+//!
+//! An utterance's `over_playback`, whether the device's own playback played
+//! over it, passes with the utterance and bears on no verdict.
 //!
 //! # Clocks
 //!
@@ -165,8 +169,9 @@ pub struct Decision {
 /// The decision on `utterance`, which was `heard` as a transcript or a
 /// failure, under `rule`. The decision's envelope is the utterance's,
 /// unchanged.
-// TODO(transcript-gate-own-playback-provenances): a barge and speech over the
-// device's own playback are provenances an utterance cannot yet carry.
+// TODO(transcript-gate-own-playback-provenances): a barge with no wake and
+// speech over the device's own playback with no window are utterances no
+// opening produces, so neither is a provenance.
 // TODO(transcript-failure-offline-reply): a failed wake is declined like any
 // other failure; nothing answers it with a clip.
 pub fn decide(

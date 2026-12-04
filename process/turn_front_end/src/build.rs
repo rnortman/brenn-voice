@@ -76,6 +76,7 @@ pub fn build(
         source: SourceId(settings.deciding.source),
         listen_gain: settings.listening.gain(),
         capture: settings.listening.figures(),
+        own_playback: own_playback_figures(turn.own_playback),
         gate: settings.gate,
         ledger: turn_ledger::Config {
             pod: run.pod.to_owned(),
@@ -92,6 +93,15 @@ pub fn build(
         barge,
     };
     Pipeline::new(config, spec, models).map_err(|e| refusal(&e))
+}
+
+/// The own-playback figures of `mode`: the tail is a fixed figure, frames
+/// of the captured stream's clock at a nominal 16 kHz, and not a flag.
+fn own_playback_figures(mode: own_playback::Mode) -> own_playback::Figures {
+    own_playback::Figures {
+        mode,
+        tail_frames: own_playback::PORTED_TAIL_FRAMES,
+    }
 }
 
 /// `error` as a usage error's text, naming the flag at fault where there is
@@ -112,6 +122,7 @@ fn refusal(error: &BuildError) -> String {
         BuildError::ListenGain { .. } => "--listen-gain-db",
         BuildError::RouteName { .. } | BuildError::UnknownRoute { .. } => "--wake-meaning",
         BuildError::ContinuationWait { .. } => "--continuation-wait-s",
+        BuildError::ReferenceBlock { .. } => "--reference-block-frames",
         BuildError::Retention {
             retain_frames,
             least,
@@ -237,6 +248,8 @@ pub fn pipeline_started<W: Write>(
             audible_wait_ms: turn.audible_wait.as_millis() as u64,
             interruption_wait_s: turn.interruption_wait.as_secs(),
             wake_phrase: &turn.wake_phrase,
+            own_playback: turn.own_playback.name(),
+            own_playback_tail_frames: own_playback_figures(turn.own_playback).tail_frames,
             route_name: &route.name,
             route_utterances: &route.channels.utterances,
             route_replies: &route.channels.replies,

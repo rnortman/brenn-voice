@@ -257,7 +257,7 @@ impl Rig {
             out: record.clone(),
             broken: Arc::clone(&broken),
         };
-        let mut config = turn_script::config();
+        let mut config = turn_script::config(turn_script::Mode::Wake);
         config.ledger.tag = started.turn_tag.clone();
         let pipeline = Pipeline::new(config, turn_script::spec(), turn_script::models()).unwrap();
         let live = Live::start(
@@ -1131,7 +1131,7 @@ fn assert_replays(run: &LiveRun, detail: Detail) {
         record.into_iter(),
         &mut Lines::new("test", Shared::default()),
         |recorded, header| {
-            let mut config = turn_script::config();
+            let mut config = turn_script::config(turn_script::Mode::Wake);
             config.ledger.tag = header.turn_tag.clone();
             let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
                 .map_err(|e| e.to_string())?;

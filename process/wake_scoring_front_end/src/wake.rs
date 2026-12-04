@@ -345,8 +345,8 @@ impl Listen {
             }
         }
         checked_gain_db(listening.gain_db, "--listen-gain-db")?;
-        let rule =
-            Rule::new(listening.figures()).map_err(|e| format!("the listening's rule: {e}"))?;
+        let rule = Rule::new(listening.figures(), None)
+            .map_err(|e| format!("the listening's rule: {e}"))?;
         let model =
             SileroModel::from_bytes(GRAPH).map_err(|e| format!("the speech scorer: {e}"))?;
         Ok(Self {
@@ -363,6 +363,7 @@ impl Listen {
             rate_hz: SILERO_SAMPLE_RATE as u32,
             timing: SILERO_TIMING,
             figures: *self.rule.figures(),
+            own_playback: self.rule.own_playback(),
         }
     }
 }
@@ -417,7 +418,7 @@ impl Decide {
             saying_frames: deciding.saying_frames,
             source: SourceId(deciding.source),
         };
-        Policy::new(&decide.words(), decide.saying_frames)
+        Policy::new(&decide.words(), decide.saying_frames, None)
             .map_err(|e| format!("the wake policy: {e}"))?;
         Ok(decide)
     }
@@ -436,9 +437,10 @@ impl Decide {
 }
 
 /// The policy of `words`, which [`Decide::of`] took. Made at each use: a
-/// [`Policy`] borrows the words it is made of, which [`Decide`] owns.
+/// [`Policy`] borrows the words it is made of, which [`Decide`] owns. It has
+/// no own-playback rule: this consumer takes no playback statement.
 fn policy<'p>(words: &'p [WordPolicy<'p>], saying_frames: u64) -> Policy<'p> {
-    Policy::new(words, saying_frames).expect("the policy was taken when built")
+    Policy::new(words, saying_frames, None).expect("the policy was taken when built")
 }
 
 /// The front end and the wake scoring, built and not yet told an epoch.

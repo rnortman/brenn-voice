@@ -13,6 +13,7 @@ use brenn_stage::{
     Address, Addressed, ClockEpochs, EpochId, FrameSource, Message, MessageSink, Span,
     StreamClocks, StreamKey,
 };
+use own_playback::Playing;
 use reply_volume::Volume;
 use silero_vad::SILERO_TIMING;
 use transcript::{Failure, Transcript};
@@ -59,22 +60,30 @@ pub(crate) fn policies(words: &[OwnedWord]) -> Vec<WordPolicy<'_>> {
         .collect()
 }
 
-/// The policy of `words`, made from [`policies`], with `saying_frames`, both
-/// as [`crate::Pipeline::new`] took them. Made again at each showing and
-/// each discontinuity: a [`Policy`] borrows its words, which [`Deciding`]
-/// owns, so none is held.
-pub(crate) fn policy<'p>(words: &'p [WordPolicy<'p>], saying_frames: u64) -> Policy<'p> {
-    Policy::new(words, saying_frames).expect("the policy was taken when built")
+/// The policy of `words`, made from [`policies`], with `saying_frames` and
+/// the own-playback rule `own`, each as [`crate::Pipeline::new`] took them.
+/// Made again at each showing, each reference block and each
+/// discontinuity: a [`Policy`] borrows its words, which [`Deciding`] owns, so
+/// none is held.
+pub(crate) fn policy<'p>(
+    words: &'p [WordPolicy<'p>],
+    saying_frames: u64,
+    own: own_playback::Rule,
+) -> Policy<'p> {
+    Policy::new(words, saying_frames, Some(own)).expect("the policy was taken when built")
 }
 
-/// The deciding: the words, the saying's window, the claims pending, and the
-/// arbiter its requests go to with their source.
+/// The deciding: the words, the saying's window, the own-playback rule, the
+/// claims pending with the statement, and the arbiter its requests go to
+/// with their source.
 ///
-/// **Clocks.** `saying_frames` is frames of the beams' clock, the capture's;
-/// the claims pending are of that clock in the epoch it is in.
+/// **Clocks.** `saying_frames` and the rule's tail are frames of the beams'
+/// clock, the capture's; the claims pending and the statement are of that
+/// clock in the epoch it is in.
 pub(crate) struct Deciding {
     pub(crate) words: Vec<OwnedWord>,
     pub(crate) saying_frames: u64,
+    pub(crate) own_playback: own_playback::Rule,
     pub(crate) pending: Pending<PENDING_CLAIMS>,
     pub(crate) arbiter: OneSource,
     pub(crate) source: SourceId,
@@ -557,7 +566,7 @@ impl<S: Sink> Showing<'_, S> {
             ..
         } = self;
         let words = policies(&deciding.words);
-        let policy = policy(&words, deciding.saying_frames);
+        let policy = policy(&words, deciding.saying_frames, deciding.own_playback);
         let epoch = turn
             .epoch_of(turn.beams)
             .expect("a showing is of an epoch stated");
@@ -645,8 +654,9 @@ impl<S: Sink> Showing<'_, S> {
             .map_or(Ok(()), |e| Err(PipelineError::Speech(e)))
     }
 
-    /// What the front end said: passed on; a reference block to the ledger;
-    /// a discontinuity, unless the end of an epoch, to the scoring for both
+    /// What the front end said: passed on; a reference block to the ledger,
+    /// the policy and capture; a discontinuity, unless the end of an epoch,
+    /// to the scoring for both
     /// scored streams, then any to the policy, to capture, the floor, and
     /// the ledger.
     fn front_said(&mut self, s: FrontSaid) -> Result<(), PipelineError> {
@@ -675,10 +685,11 @@ impl<S: Sink> Showing<'_, S> {
                     ..
                 } = self;
                 let words = policies(&deciding.words);
+                let policy = policy(&words, deciding.saying_frames, deciding.own_playback);
                 let mut out = Vec::new();
                 deciding
                     .pending
-                    .discontinuity(policy(&words, deciding.saying_frames), &mut |p| out.push(p))
+                    .discontinuity(policy, &mut |p| out.push(p))
                     .map_err(PipelineError::Policy)?;
                 decided(
                     turn,
@@ -699,11 +710,48 @@ impl<S: Sink> Showing<'_, S> {
         }
     }
 
-    /// One block of the reference to the ledger.
+    /// One block of the reference to the ledger; then, where the table says
+    /// the block's stream and the beams' share a clock, whether it was
+    /// active to the policy and then to capture, under the block's stream
+    /// and span. The block is of the epoch that clock is in: the one cut
+    /// short at an epoch's end is said before the new epoch is stated.
     fn reference(&mut self, block: &Addressed<Block>) -> Result<(), PipelineError> {
         let mut out = Vec::new();
         self.turn.ledger.reference(block, &mut |s| out.push(s));
-        self.turn.turn_said(out, &mut *self.said)
+        self.turn.turn_said(out, &mut *self.said)?;
+        let Address {
+            stream,
+            epoch,
+            span,
+        } = block.address;
+        let turn = &mut *self.turn;
+        turn.clocks
+            .shared(&[stream, turn.beams])
+            .map_err(PipelineError::Clock)?;
+        assert_eq!(
+            turn.epoch_of(stream),
+            Some(epoch),
+            "a reference block is of the epoch its clock is in"
+        );
+        let playing = Message {
+            stream,
+            span,
+            body: Playing {
+                active: block.body.active,
+            },
+        };
+        let deciding = &mut *self.deciding;
+        let words = policies(&deciding.words);
+        deciding
+            .pending
+            .playback(
+                policy(&words, deciding.saying_frames, deciding.own_playback),
+                playing,
+            )
+            .map_err(PipelineError::Policy)?;
+        turn.listening
+            .playback(playing)
+            .map_err(PipelineError::Capture)
     }
 }
 

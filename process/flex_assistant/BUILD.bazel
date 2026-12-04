@@ -98,6 +98,7 @@ alsa_rust_test(
     deps = [
         "//io/frame_log_file",
         "//sansio/bus",
+        "//sansio/own_playback",
         "//tools/loopback_bus",
         "//tools/loopback_http",
         "//tools/oww_test_data",

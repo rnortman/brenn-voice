@@ -1,6 +1,8 @@
 """turn_pipeline: the turn's glue. The front end of
 //process/aec_beams_pipeline, the wake scoring of
-//process/wake_scoring_pipeline over its rings, the wake policy, the
+//process/wake_scoring_pipeline over its rings, the playback statement
+handed to the wake policy and capture by one //sansio/own_playback rule, the
+wake policy, the
 arbiter, barge, utterance capture with the speech scorer, the transcript gate, the
 turn ledger and the brain link, called in one fixed order, with what
 happens outside them (a transcript, the bus, a play's fate, the time) taken
@@ -34,6 +36,7 @@ rust_library(
         "//sansio/brain_link",
         "//sansio/bus",
         "//sansio/openwakeword",
+        "//sansio/own_playback",
         "//sansio/reply_volume",
         "//sansio/silero_vad",
         "//sansio/speech_probability",
@@ -69,6 +72,7 @@ onnxruntime_rust_test(
         "//sansio/brain_codec",
         "//sansio/brain_link",
         "//sansio/bus",
+        "//sansio/own_playback",
         "//sansio/reply_volume",
         "//sansio/silero_vad",
         "//sansio/transcript",

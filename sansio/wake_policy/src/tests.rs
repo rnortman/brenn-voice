@@ -12,7 +12,7 @@ const COMMAND: [WordPolicy<'static>; 1] = [WordPolicy {
 }];
 
 fn policy(words: &'static [WordPolicy<'static>]) -> Policy<'static> {
-    Policy::new(words, WINDOW).unwrap()
+    Policy::new(words, WINDOW, None).unwrap()
 }
 
 /// A claim of `word` on `stream`, `channel`, whose span ends at `end`.
@@ -606,30 +606,39 @@ fn a_policy_is_refused_for_each_thing_it_cannot_be() {
         level_floor,
     };
     let ok = word(WORD, Meaning::Command, None);
-    assert_eq!(Policy::new(&[], WINDOW), Err(InvalidPolicy::NoWords));
-    assert_eq!(Policy::new(&[ok], 0), Err(InvalidPolicy::NoSayingFrames));
+    assert_eq!(Policy::new(&[], WINDOW, None), Err(InvalidPolicy::NoWords));
     assert_eq!(
-        Policy::new(&[ok, word("", Meaning::Command, None)], WINDOW),
+        Policy::new(&[ok], 0, None),
+        Err(InvalidPolicy::NoSayingFrames)
+    );
+    assert_eq!(
+        Policy::new(&[ok, word("", Meaning::Command, None)], WINDOW, None),
         Err(InvalidPolicy::EmptyWord { index: 1 })
     );
     assert_eq!(
-        Policy::new(&[ok, word(WORD, Meaning::Command, None)], WINDOW),
+        Policy::new(&[ok, word(WORD, Meaning::Command, None)], WINDOW, None),
         Err(InvalidPolicy::DuplicateWord { index: 1 })
     );
     assert_eq!(
-        Policy::new(&[word(WORD, Meaning::Address { route: "" }, None)], WINDOW),
+        Policy::new(
+            &[word(WORD, Meaning::Address { route: "" }, None)],
+            WINDOW,
+            None
+        ),
         Err(InvalidPolicy::EmptyRoute { index: 0 })
     );
     for floor in [f32::NAN, f32::INFINITY, -1e-9] {
         assert_eq!(
-            Policy::new(&[word(WORD, Meaning::Command, Some(floor))], WINDOW),
+            Policy::new(&[word(WORD, Meaning::Command, Some(floor))], WINDOW, None),
             Err(InvalidPolicy::LevelFloor { index: 0 })
         );
     }
     let fine = [ok, word(OTHER, Meaning::Address { route: "a" }, Some(0.0))];
-    let p = Policy::new(&fine, WINDOW).unwrap();
+    let p = Policy::new(&fine, WINDOW, Some(own_rule(Mode::Wake))).unwrap();
     assert_eq!(p.words(), &fine);
     assert_eq!(p.saying_frames(), WINDOW);
+    assert_eq!(p.own_playback(), Some(own_rule(Mode::Wake)));
+    assert_eq!(policy(&COMMAND).own_playback(), None);
     assert_eq!(
         p.timing(),
         Timing {
@@ -670,4 +679,342 @@ fn a_clone_taken_mid_saying_continues_to_the_same_messages() {
     let original = finish(&mut state);
     assert_eq!(original.len(), 3);
     assert_eq!(finish(&mut copy), original);
+}
+
+// The mute rule. A reference stream of 256-frame blocks from frame 0; a run of
+// playing audio from `RUN_START` to `RUN_END`, its tail to `TAIL_END`.
+
+const REFERENCE: StreamKey = StreamKey(7);
+const BLOCK: u64 = 256;
+const RUN_START: u64 = 3_907 * BLOCK;
+const RUN_END: u64 = RUN_START + 40 * BLOCK;
+const TAIL_END: u64 = RUN_END + PORTED_TAIL_FRAMES;
+const THROUGH: u64 = 4_400 * BLOCK;
+
+use own_playback::{Figures, PORTED_TAIL_FRAMES};
+
+fn own_rule(mode: Mode) -> own_playback::Rule {
+    own_playback::Rule::new(Figures {
+        mode,
+        tail_frames: PORTED_TAIL_FRAMES,
+    })
+    .unwrap()
+}
+
+fn with_own(mode: Mode) -> Policy<'static> {
+    Policy::new(&COMMAND, WINDOW, Some(own_rule(mode))).unwrap()
+}
+
+fn reference(start: u64, active: bool) -> Message<Playing> {
+    Message {
+        stream: REFERENCE,
+        span: Span::from_len(start, BLOCK).unwrap(),
+        body: Playing { active },
+    }
+}
+
+/// Hands blocks from `*next` until the statement reaches `upto`, each active
+/// where it starts inside one of `active`'s ranges.
+fn play(state: &mut Pending<16>, p: Policy<'_>, next: &mut u64, upto: u64, active: &[(u64, u64)]) {
+    while *next < upto {
+        let on = active.iter().any(|&(s, e)| s <= *next && *next < e);
+        state.playback(p, reference(*next, on)).unwrap();
+        *next += BLOCK;
+    }
+}
+
+/// A claim whose word ends at `wake_end`.
+fn word_ending(wake_end: u64, channel: usize, score: f32) -> Message<WakeClaim<'static>> {
+    claim(wake_end + 1280, channel, score, 1e-4)
+}
+
+/// What one run says: the statement from frame 0 to `THROUGH`, each claim,
+/// then a bound that decides them all.
+fn heard(
+    p: Policy<'static>,
+    active: &[(u64, u64)],
+    claims: &[Message<WakeClaim<'static>>],
+) -> Vec<Said<'static>> {
+    let mut state = Pending::<16>::new();
+    let mut out = Vec::new();
+    play(&mut state, p, &mut 0, THROUGH, active);
+    for c in claims {
+        state.claim(p, *c, &mut |m| out.push(m)).unwrap();
+    }
+    state
+        .heard_through(p, THROUGH, &mut |m| out.push(m))
+        .unwrap();
+    out
+}
+
+fn reasons(said: &[Said<'_>]) -> Vec<Option<Reason>> {
+    said.iter().map(|s| shape(s).3).collect()
+}
+
+#[test]
+fn under_mute_a_wake_over_the_reply_and_its_tail_is_discarded() {
+    let run = [(RUN_START, RUN_END)];
+    let mute = with_own(Mode::Mute);
+    for wake_end in [RUN_START + 1, RUN_START + 1_000, RUN_END, TAIL_END] {
+        assert_eq!(
+            reasons(&heard(mute, &run, &[word_ending(wake_end, 0, 0.9)])),
+            [Some(Reason::OwnPlayback)],
+            "a word ending at {wake_end}"
+        );
+    }
+    // Its last frame is the first past the tail.
+    let past = heard(mute, &run, &[word_ending(TAIL_END + 1, 0, 0.9)]);
+    assert_eq!(reasons(&past), [None]);
+    // Its last frame is the one before the run.
+    let before = heard(mute, &run, &[word_ending(RUN_START, 0, 0.9)]);
+    assert_eq!(reasons(&before), [None]);
+}
+
+#[test]
+fn a_muted_wake_is_counted_as_no_wake_at_all() {
+    let run = [(RUN_START, RUN_END)];
+    let mute = with_own(Mode::Mute);
+    // One saying: a strong claim in the tail and a weak one past it.
+    let said = heard(
+        mute,
+        &run,
+        &[
+            word_ending(TAIL_END - 400, 0, 0.9),
+            word_ending(TAIL_END + 400, 1, 0.6),
+        ],
+    );
+    assert_eq!(reasons(&said), [Some(Reason::OwnPlayback), None]);
+    assert_eq!(shape(&said[0]).2, 0);
+    let Said::Request(request) = said[1] else {
+        panic!("a request last")
+    };
+    assert_eq!(request.body.claim.channel, 1);
+    assert_eq!(request.body.claims, 1);
+
+    // A saying of muted claims says no request.
+    let said = heard(
+        mute,
+        &run,
+        &[
+            word_ending(RUN_END - 400, 0, 0.9),
+            word_ending(RUN_END + 400, 1, 0.6),
+        ],
+    );
+    assert_eq!(
+        reasons(&said),
+        [Some(Reason::OwnPlayback), Some(Reason::OwnPlayback)]
+    );
+}
+
+#[test]
+fn a_muted_claim_is_dropped_for_playback_before_its_level_is_read() {
+    let words = [WordPolicy {
+        word: WORD,
+        meaning: Meaning::Command,
+        level_floor: Some(1.0),
+    }];
+    let p = Policy::new(&words, WINDOW, Some(own_rule(Mode::Mute))).unwrap();
+    let mut state = Pending::<16>::new();
+    let mut out = Vec::new();
+    play(&mut state, p, &mut 0, THROUGH, &[(RUN_START, RUN_END)]);
+    for c in [
+        word_ending(RUN_END - 400, 0, 0.9),
+        word_ending(RUN_END + 400, 1, 0.6),
+    ] {
+        let mut c = c;
+        c.body.level = 1e-4;
+        state.claim(p, c, &mut |m| out.push(m)).unwrap();
+    }
+    state
+        .heard_through(p, THROUGH, &mut |m| out.push(m))
+        .unwrap();
+    assert_eq!(
+        reasons(&out),
+        [Some(Reason::OwnPlayback), Some(Reason::OwnPlayback)]
+    );
+}
+
+#[test]
+fn the_playback_tail_runs_from_the_end_of_the_last_active_block() {
+    // A second stretch after a pause shorter than the tail continues the run.
+    let later = RUN_END + 10 * BLOCK;
+    let run = [(RUN_START, RUN_END), (later, later + 2 * BLOCK)];
+    let mute = with_own(Mode::Mute);
+    let tail_end = later + 2 * BLOCK + PORTED_TAIL_FRAMES;
+    for (wake_end, reason) in [
+        (TAIL_END + 1, Some(Reason::OwnPlayback)),
+        (tail_end, Some(Reason::OwnPlayback)),
+        (tail_end + 1, None),
+    ] {
+        assert_eq!(
+            reasons(&heard(mute, &run, &[word_ending(wake_end, 0, 0.9)])),
+            [reason],
+            "a word ending at {wake_end}"
+        );
+    }
+}
+
+#[test]
+fn a_reconnect_clears_the_window_and_the_mute_tail() {
+    let mute = with_own(Mode::Mute);
+    let mut state = Pending::<16>::new();
+    let mut out = Vec::new();
+    let mut next = 0;
+    play(
+        &mut state,
+        mute,
+        &mut next,
+        RUN_END,
+        &[(RUN_START, RUN_END)],
+    );
+    state.discontinuity(mute, &mut |m| out.push(m)).unwrap();
+    assert!(out.is_empty());
+    // The statement resumes where it was, with nothing playing: a word in
+    // what was the tail is judged on the new statement alone.
+    play(&mut state, mute, &mut next, THROUGH, &[]);
+    state
+        .claim(mute, word_ending(RUN_END + 1_000, 0, 0.9), &mut |m| {
+            out.push(m)
+        })
+        .unwrap();
+    state
+        .heard_through(mute, THROUGH, &mut |m| out.push(m))
+        .unwrap();
+    assert_eq!(reasons(&out), [None]);
+}
+
+#[test]
+fn with_wake_or_no_rule_a_wake_over_playback_is_acted_on_and_nothing_kept() {
+    let run = [(RUN_START, RUN_END)];
+    for p in [with_own(Mode::Wake), policy(&COMMAND)] {
+        for wake_end in [RUN_START + 1_000, TAIL_END] {
+            assert_eq!(
+                reasons(&heard(p, &run, &[word_ending(wake_end, 0, 0.9)])),
+                [None]
+            );
+        }
+        let mut state = Pending::<16>::new();
+        play(&mut state, p, &mut 0, THROUGH, &run);
+        // Out of order: nothing is kept, so nothing is refused.
+        state.playback(p, reference(5, true)).unwrap();
+        assert_eq!(state, Pending::<16>::new());
+        // And nothing is behind.
+        let mut out = Vec::new();
+        state
+            .claim(p, word_ending(THROUGH * 2, 0, 0.9), &mut |m| out.push(m))
+            .unwrap();
+        state
+            .heard_through(p, THROUGH * 3, &mut |m| out.push(m))
+            .unwrap();
+        assert_eq!(reasons(&out), [None]);
+    }
+}
+
+#[test]
+fn a_block_that_does_not_continue_is_refused() {
+    let mute = with_own(Mode::Mute);
+    let mut state = Pending::<16>::new();
+    play(&mut state, mute, &mut 0, 10 * BLOCK, &[]);
+    let before = state.clone();
+    assert_eq!(
+        state.playback(mute, reference(11 * BLOCK, true)),
+        Err(PolicyError::Playback(SpanError::NotContinuous {
+            expected: 10 * BLOCK,
+            got: 11 * BLOCK
+        }))
+    );
+    assert_eq!(state, before);
+}
+
+#[test]
+fn a_statement_behind_a_claim_to_decide_is_refused_and_changes_nothing() {
+    let mute = with_own(Mode::Mute);
+    let mut nothing = |_: Said<'_>| panic!("nothing is said");
+
+    // No block handed and nothing pending: nothing to judge, no refusal.
+    let mut state = Pending::<16>::new();
+    state.heard_through(mute, THROUGH, &mut nothing).unwrap();
+    state.discontinuity(mute, &mut nothing).unwrap();
+
+    // No block handed, a claim pending.
+    let mut state = Pending::<16>::new();
+    let c = word_ending(RUN_START, 0, 0.9);
+    state.claim(mute, c, &mut nothing).unwrap();
+    let before = state.clone();
+    let behind = PolicyError::PlaybackBehind {
+        through: None,
+        wake_end: RUN_START,
+    };
+    assert_eq!(
+        state.heard_through(mute, THROUGH, &mut nothing),
+        Err(behind)
+    );
+    assert_eq!(state.discontinuity(mute, &mut nothing), Err(behind));
+    assert_eq!(state, before);
+
+    // The statement a block short of the word's end.
+    let mut next = 0;
+    play(&mut state, mute, &mut next, RUN_START - BLOCK, &[]);
+    let before = state.clone();
+    let behind = PolicyError::PlaybackBehind {
+        through: Some(RUN_START - BLOCK),
+        wake_end: RUN_START,
+    };
+    assert_eq!(
+        state.heard_through(mute, THROUGH, &mut nothing),
+        Err(behind)
+    );
+    assert_eq!(state.discontinuity(mute, &mut nothing), Err(behind));
+    assert_eq!(state, before);
+    // A bound that decides nothing is not refused.
+    state
+        .heard_through(mute, RUN_START + 1280, &mut nothing)
+        .unwrap();
+
+    // Reaching the word's end, the claim is decided.
+    play(&mut state, mute, &mut next, RUN_START, &[]);
+    let mut out = Vec::new();
+    state
+        .heard_through(mute, THROUGH, &mut |m| out.push(m))
+        .unwrap();
+    assert_eq!(reasons(&out), [None]);
+}
+
+#[test]
+fn messages_do_not_depend_on_when_the_blocks_were_handed() {
+    let run = [(RUN_START, RUN_END)];
+    let mute = with_own(Mode::Mute);
+    let claims = [
+        word_ending(RUN_START - 3_000, 0, 0.7),
+        word_ending(RUN_START + 500, 1, 0.9),
+        word_ending(TAIL_END + 50_000, 0, 0.6),
+        word_ending(TAIL_END + 51_000, 2, 0.8),
+    ];
+    let all_first = heard(mute, &run, &claims);
+
+    let mut state = Pending::<16>::new();
+    let mut out = Vec::new();
+    let mut next = 0;
+    for c in claims {
+        state.claim(mute, c, &mut |m| out.push(m)).unwrap();
+        play(&mut state, mute, &mut next, c.span.end(), &run);
+        state
+            .heard_through(mute, c.span.end(), &mut |m| out.push(m))
+            .unwrap();
+    }
+    play(&mut state, mute, &mut next, THROUGH, &run);
+    state
+        .heard_through(mute, THROUGH, &mut |m| out.push(m))
+        .unwrap();
+
+    assert_eq!(out, all_first);
+    assert_eq!(
+        reasons(&out),
+        [
+            Some(Reason::OwnPlayback),
+            None,
+            Some(Reason::SameSaying),
+            None
+        ]
+    );
 }

@@ -5,7 +5,8 @@
 //! over its rings, writing the scoring's lines among the front end's. With
 //! the deciding flags, the beams' claims go to `wake_policy`'s policy and its
 //! requests to `wake_arbiter`'s arbiter for this source, and their lines
-//! among the rest. With the listening flags as well, each granted address
+//! among the rest. It takes no playback statement: the front end's reference
+//! blocks go nowhere, and the policy has no own-playback rule. With the listening flags as well, each granted address
 //! opens a window of `utterance_capture` on the granted beam, which
 //! `silero_vad`'s speech scorer reads from the beams' ring, and what capture
 //! says is written among the rest. With the transcribing flags and a

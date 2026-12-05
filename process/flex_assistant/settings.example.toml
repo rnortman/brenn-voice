@@ -83,8 +83,9 @@ gain_db = 0
 mic = 0
 
 [[word]]
-# A label for the wake head the process embeds, written on every wake line;
-# it selects nothing. One word is scored.
+# One table or more, each a word scored. The name of the pinned head the
+# word is scored by, written on every wake line: "alexa", "hey_jarvis" or
+# "hey_mycroft". No two words share a name.
 name = "hey_jarvis"
 # What a person says for the word, as text, holding a letter or a digit: a
 # grant of the word over a reply in progress cuts the reply, unless the
@@ -92,12 +93,32 @@ name = "hey_jarvis"
 phrase = "hey jarvis"
 # The detection threshold, inside (0, 1).
 threshold = 0.5
-# "command", or "address" with `route` naming the route of [[route]].
+# "address" with `route` naming a [[route]], or "command" with `channel`
+# naming the bus channel the granted command is published on.
 meaning = "address"
 route = "brain"
 # "none", or the decibels against full scale of the mean square below which
 # a claim is dropped.
 level_floor_db = "none"
+
+# A second address, to a route of its own:
+# [[word]]
+# name = "hey_mycroft"
+# phrase = "hey mycroft"
+# threshold = 0.5
+# meaning = "address"
+# route = "second"
+# level_floor_db = "none"
+
+# A command, complete in itself: its grant is published once on `channel`,
+# which no route names and which the bus server lets this device publish on.
+# [[word]]
+# name = "alexa"
+# phrase = "alexa"
+# threshold = 0.5
+# meaning = "command"
+# channel = "ephemeral:pod.command"
+# level_floor_db = "none"
 
 [deciding]
 # Claims of the word whose spans end within this many frames of the first
@@ -152,8 +173,8 @@ interruption_wait_s = 60
 mode = "mute"
 
 [[route]]
-# The one route: its name, which word.route names, and its channels on the
-# bus.
+# One table or more, each a route: its name, which a word's `route` names,
+# and its channels on the bus. No channel is named twice.
 name = "brain"
 utterances = "ephemeral:pod.utterances"
 replies = "ephemeral:pod.replies"
@@ -164,6 +185,12 @@ replies = "ephemeral:pod.replies"
 # asked for. Set it only once the bus server declares the channel and grants
 # this device subscribe on it with a push depth of at least 1.
 # announcements = "ephemeral:pod.announcements"
+
+# A second route, for the second address above:
+# [[route]]
+# name = "second"
+# utterances = "ephemeral:pod.second.utterances"
+# replies = "ephemeral:pod.second.replies"
 
 [bus]
 # The bus's URL, with no user information.

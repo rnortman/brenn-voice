@@ -10,10 +10,12 @@ use event_lines::Lines;
 use transcript_gate::InvalidRule;
 use turn_ledger::InvalidConfig;
 use turn_lines::PipelineStarted;
+use turn_lines::{StartedRoute, StartedWord};
 use turn_pipeline::{BuildError, Config, Models, Pipeline, Word};
 use wake_arbiter::SourceId;
-use wake_policy::Meaning;
+use wake_policy::{InvalidPolicy, Meaning};
 use wake_scoring_front_end::MeaningArg;
+use wake_scoring_pipeline::ScoringError;
 
 use crate::settings::{Settings, Untranscribed};
 
@@ -31,13 +33,17 @@ pub struct Run<'a> {
 }
 
 /// The turn pipeline `settings` configure over the stream `spec` of key
-/// `captured` on `clock`, running `models`, for `run`: one word, one route.
-/// `clock` and `captured` are the captured stream's, configuration or a
-/// record's statement, never minted here; every frame count of `settings`
-/// and `run` is of that clock. `Err` is a usage error's text: the pipeline's
-/// own refusal, naming the key where one key is at fault, and for a
-/// retention under the least the least that would do; or a route the link's
-/// table refuses, naming the route's key.
+/// `captured` on `clock`, running `models`, for `run`: every word, word `i`
+/// scored by the models' head `i`, and every route, with each command
+/// word's channel in the link's table. `clock` and `captured` are the
+/// captured stream's, configuration or a record's statement, never minted
+/// here; every frame count of `settings` and `run` is of that clock. `Err`
+/// is a usage error's text: the pipeline's own refusal, naming the key
+/// where one key is at fault, and for a retention under the least the least
+/// that would do; a route or a command the link's table refuses, naming its
+/// key; or a phrase Barge refuses, naming its word's key. A key names the
+/// index of the table at fault; a name stated twice is named at its second
+/// statement.
 pub fn build(
     settings: &Settings,
     captured: StreamKey,
@@ -48,28 +54,50 @@ pub fn build(
 ) -> Result<Pipeline, String> {
     let angles = settings.front.beam_angles_rad();
     let front = aec_beams_front_end::pipeline_config(&settings.front, captured, clock, &angles)?;
-    let route = &settings.route;
-    let routes = Routes::new(vec![(route.name.clone(), route.channels.clone())])
-        .map_err(|e| route_refusal(&e))?;
-    let words = [Word {
-        name: &settings.wake.word,
-        threshold: settings.wake.threshold,
-        meaning: match &settings.deciding.meaning {
-            MeaningArg::Command => Meaning::Command,
-            MeaningArg::Address(route) => Meaning::Address { route },
-        },
-        level_floor: settings.deciding.level_floor(),
-    }];
+    let keys = Keys(settings);
+    let words = &settings.wake.words;
+    let phrases: Vec<barge::Phrase<'_>> = words
+        .iter()
+        .map(|w| barge::Phrase {
+            word: &w.name,
+            phrase: &w.phrase,
+        })
+        .collect();
+    // Barge refuses a name stated twice among all the words, so every name
+    // the link's table refuses is one word's.
+    let barge = barge::Config::new(&phrases).map_err(|e| keys.barge_refusal(&e))?;
+    let routes = Routes::new(
+        settings
+            .routes
+            .iter()
+            .map(|r| (r.name.clone(), r.channels.clone()))
+            .collect(),
+        words
+            .iter()
+            .filter_map(|w| match &w.meaning {
+                MeaningArg::Command(channel) => Some((w.name.clone(), channel.clone())),
+                MeaningArg::Address(_) => None,
+            })
+            .collect(),
+    )
+    .map_err(|e| keys.route_refusal(&e))?;
+    let pipeline_words: Vec<Word<'_>> = words
+        .iter()
+        .map(|w| Word {
+            name: &w.name,
+            threshold: w.threshold,
+            meaning: match &w.meaning {
+                MeaningArg::Command(_) => Meaning::Command,
+                MeaningArg::Address(route) => Meaning::Address { route },
+            },
+            level_floor: w.level_floor(),
+        })
+        .collect();
     let turn = &settings.turn;
-    let barge = barge::Config::new(&[barge::Phrase {
-        word: &settings.wake.word,
-        phrase: &turn.wake_phrase,
-    }])
-    .map_err(|e| format!("word[0].phrase: {e}"))?;
     let config = Config {
         front,
         longest_block: run.longest_block,
-        words: &words,
+        words: &pipeline_words,
         wake_gain: settings.wake.gain(),
         mic: settings.wake.mic,
         saying_frames: settings.deciding.saying_frames,
@@ -97,7 +125,7 @@ pub fn build(
         announcements: announcements::Config::new(announcements::PORTED_WAITING)
             .expect("the ported bound is above zero"),
     };
-    Pipeline::new(config, spec, models).map_err(|e| refusal(&e))
+    Pipeline::new(config, spec, models).map_err(|e| keys.refusal(&e))
 }
 
 // The server pushes no more announcements in one burst than the stage keeps
@@ -113,70 +141,133 @@ fn own_playback_figures(mode: own_playback::Mode) -> own_playback::Figures {
     }
 }
 
-/// `error` as a usage error's text, naming the key at fault where there is
-/// one, by its path in the statement.
-fn refusal(error: &BuildError) -> String {
-    let key = match error {
-        BuildError::Gate(InvalidRule::NoSpeechMax(_)) => "gate.no_speech_max",
-        BuildError::Gate(InvalidRule::AvgLogprobMin(_)) => "gate.avg_logprob_min",
-        BuildError::Ledger(InvalidConfig::Wait { field }) => match *field {
-            "response_wait" => "turn.response_wait_ms",
-            "continuation_wait" => "turn.continuation_wait_s",
-            "audible_wait" => "turn.audible_wait_ms",
-            "interruption_wait" => "turn.interruption_wait_s",
-            _ => return error.to_string(),
-        },
-        BuildError::Ledger(InvalidConfig::QuietFrames) => "turn.quiet_frames",
-        BuildError::Rate { .. } => "card.rate_hz",
-        BuildError::ListenGain { .. } => "listening.gain_db",
-        BuildError::RouteName { .. } | BuildError::UnknownRoute { .. } => "word[0].route",
-        BuildError::ContinuationWait { .. } => "turn.continuation_wait_s",
-        BuildError::ReferenceBlock { .. } => "front_end.reference_block_frames",
-        BuildError::Retention {
-            retain_frames,
-            least,
-        } => {
-            return format!(
-                "front_end.retain_frames {retain_frames} is below the least that would do, {least}"
-            );
-        }
-        _ => return error.to_string(),
-    };
-    format!("{key}: {error}")
-}
+/// The paths of the words' and the routes' keys in the statement `settings`
+/// was read from, found by the names the refusals carry.
+#[derive(Clone, Copy)]
+struct Keys<'s>(&'s Settings);
 
-/// `error` as a usage error's text, naming the route's keys at fault. A
-/// refusal of no one key, or of a channel field this does not know, is
-/// named as the table's.
-fn route_refusal(error: &InvalidRoutes) -> String {
-    let keys = match error {
-        InvalidRoutes::EmptyName => Some("route[0].name".to_owned()),
-        InvalidRoutes::Channel { field, .. } => channel_key(field).map(str::to_owned),
-        InvalidRoutes::ChannelTwice {
-            first_field,
-            second_field,
-            ..
-        } => channel_key(first_field)
-            .zip(channel_key(second_field))
-            .map(|(first, second)| format!("{first} and {second}")),
-        _ => None,
-    };
-    match keys {
-        Some(keys) => format!("{keys}: {error}"),
-        None => format!("[[route]]: {error}"),
+impl Keys<'_> {
+    /// The index of the `nth` word named `name`, counting from zero.
+    fn word(&self, name: &str, nth: usize) -> Option<usize> {
+        let words = self.0.wake.words.iter().enumerate();
+        words
+            .filter(|(_, w)| w.name == name)
+            .nth(nth)
+            .map(|(i, _)| i)
     }
-}
 
-/// The key of a route's channel, by the field `brain_link` names it.
-fn channel_key(field: &str) -> Option<&'static str> {
-    Some(match field {
-        "utterances" => "route[0].utterances",
-        "replies" => "route[0].replies",
-        "wake" => "route[0].wake",
-        "contract" => "route[0].contract",
-        "announcements" => "route[0].announcements",
-        _ => return None,
-    })
+    /// The index of the `nth` route named `name`, counting from zero.
+    fn route(&self, name: &str, nth: usize) -> Option<usize> {
+        let routes = self.0.routes.iter().enumerate();
+        routes
+            .filter(|(_, r)| r.name == name)
+            .nth(nth)
+            .map(|(i, _)| i)
+    }
+
+    /// The key of `field` of the route named `route`, by the field
+    /// `brain_link` names it.
+    fn channel(&self, route: &str, field: &str) -> Option<String> {
+        if !matches!(
+            field,
+            "utterances" | "replies" | "wake" | "contract" | "announcements"
+        ) {
+            return None;
+        }
+        Some(format!("route[{}].{field}", self.route(route, 0)?))
+    }
+
+    /// `error` as a usage error's text, naming the key at fault where there
+    /// is one, by its path in the statement.
+    fn refusal(&self, error: &BuildError) -> String {
+        let key = match error {
+            BuildError::Gate(InvalidRule::NoSpeechMax(_)) => "gate.no_speech_max".to_owned(),
+            BuildError::Gate(InvalidRule::AvgLogprobMin(_)) => "gate.avg_logprob_min".to_owned(),
+            BuildError::Ledger(InvalidConfig::Wait { field }) => match *field {
+                "response_wait" => "turn.response_wait_ms".to_owned(),
+                "continuation_wait" => "turn.continuation_wait_s".to_owned(),
+                "audible_wait" => "turn.audible_wait_ms".to_owned(),
+                "interruption_wait" => "turn.interruption_wait_s".to_owned(),
+                _ => return error.to_string(),
+            },
+            BuildError::Ledger(InvalidConfig::QuietFrames) => "turn.quiet_frames".to_owned(),
+            BuildError::Rate { .. } => "card.rate_hz".to_owned(),
+            BuildError::ListenGain { .. } => "listening.gain_db".to_owned(),
+            BuildError::RouteName { word, .. } | BuildError::UnknownRoute { word, .. } => {
+                match self.word(word, 0) {
+                    Some(index) => format!("word[{index}].route"),
+                    None => return error.to_string(),
+                }
+            }
+            BuildError::Policy(InvalidPolicy::DuplicateWord { index })
+            | BuildError::Scoring(ScoringError::DuplicateWord { index }) => {
+                format!("word[{index}].name")
+            }
+            BuildError::ContinuationWait { .. } => "turn.continuation_wait_s".to_owned(),
+            BuildError::ReferenceBlock { .. } => "front_end.reference_block_frames".to_owned(),
+            BuildError::Retention {
+                retain_frames,
+                least,
+            } => {
+                return format!(
+                    "front_end.retain_frames {retain_frames} is below the least that would do, \
+                     {least}"
+                );
+            }
+            _ => return error.to_string(),
+        };
+        format!("{key}: {error}")
+    }
+
+    /// `error` as a usage error's text, naming the keys at fault: a
+    /// route's, or a command word's, found by its name, which no other word
+    /// states. A refusal of no one key, or of a channel field this does not
+    /// know, is named as the table's.
+    fn route_refusal(&self, error: &InvalidRoutes) -> String {
+        let keys = match error {
+            InvalidRoutes::EmptyName => self.route("", 0).map(|i| format!("route[{i}].name")),
+            InvalidRoutes::NamedTwice { route } => {
+                self.route(route, 1).map(|i| format!("route[{i}].name"))
+            }
+            InvalidRoutes::Channel { route, field, .. } => self.channel(route, field),
+            InvalidRoutes::ChannelTwice {
+                first_route,
+                first_field,
+                second_route,
+                second_field,
+                ..
+            } => self
+                .channel(first_route, first_field)
+                .zip(self.channel(second_route, second_field))
+                .map(|(first, second)| format!("{first} and {second}")),
+            InvalidRoutes::CommandChannel { word, .. } => {
+                self.word(word, 0).map(|i| format!("word[{i}].channel"))
+            }
+            InvalidRoutes::CommandOnRoute {
+                word, route, field, ..
+            } => self
+                .word(word, 0)
+                .zip(self.channel(route, field))
+                .map(|(i, route)| format!("word[{i}].channel and {route}")),
+            _ => None,
+        };
+        match keys {
+            Some(keys) => format!("{keys}: {error}"),
+            None => format!("[[route]]: {error}"),
+        }
+    }
+
+    /// `error`, Barge's refusal of the words' phrases, as a usage error's
+    /// text naming the word's key.
+    fn barge_refusal(&self, error: &barge::InvalidConfig) -> String {
+        match error {
+            barge::InvalidConfig::DuplicateWord { index } => format!("word[{index}].name: {error}"),
+            barge::InvalidConfig::NoWordInPhrase { index } => {
+                format!("word[{index}].phrase: {error}")
+            }
+            barge::InvalidConfig::NoWords => format!("[[word]]: {error}"),
+        }
+    }
 }
 
 /// `turn_pipeline_started` on `lines`: every figure of `settings`, the
@@ -204,17 +295,43 @@ pub fn pipeline_started<W: Write>(
         transcribing,
         gate,
         turn,
-        route,
+        routes,
         bus,
         speech,
         volume,
         record,
         alerts,
     } = settings;
-    let meaning = match &deciding.meaning {
-        MeaningArg::Command => "command".to_owned(),
-        MeaningArg::Address(route) => format!("address:{route}"),
-    };
+    let words: Vec<StartedWord<'_>> = wake
+        .words
+        .iter()
+        .map(|w| {
+            let (meaning, route, channel) = match &w.meaning {
+                MeaningArg::Command(channel) => ("command", None, Some(channel.as_str())),
+                MeaningArg::Address(route) => ("address", Some(route.as_str()), None),
+            };
+            StartedWord {
+                name: &w.name,
+                threshold: w.threshold,
+                meaning,
+                route,
+                channel,
+                level_floor_db: w.level_floor_db,
+                phrase: &w.phrase,
+            }
+        })
+        .collect();
+    let routes: Vec<StartedRoute<'_>> = routes
+        .iter()
+        .map(|r| StartedRoute {
+            name: &r.name,
+            utterances: &r.channels.utterances,
+            replies: &r.channels.replies,
+            wake: r.channels.wake.as_deref(),
+            contract: r.channels.contract.as_deref(),
+            announcements: r.channels.announcements.as_deref(),
+        })
+        .collect();
     turn_lines::pipeline_started(
         lines,
         &PipelineStarted {
@@ -236,13 +353,10 @@ pub fn pipeline_started<W: Write>(
             retain_frames: front.retain_frames as u64,
             reference_block_frames: front.reference_block_frames as u64,
             reference_floor: front.reference_floor,
-            wake_word: &wake.word,
-            wake_threshold: wake.threshold,
+            words: &words,
             wake_gain_db: wake.gain_db,
             wake_mic: wake.mic as u64,
-            wake_meaning: &meaning,
             wake_saying_frames: deciding.saying_frames,
-            wake_level_floor_db: deciding.level_floor_db,
             wake_source: deciding.source,
             listen_gain_db: listening.gain_db,
             listen_wake_tail_frames: listening.wake_tail_frames,
@@ -257,15 +371,9 @@ pub fn pipeline_started<W: Write>(
             quiet_frames: turn.quiet_frames,
             audible_wait_ms: turn.audible_wait.as_millis() as u64,
             interruption_wait_s: turn.interruption_wait.as_secs(),
-            wake_phrase: &turn.wake_phrase,
             own_playback: turn.own_playback.name(),
             own_playback_tail_frames: own_playback_figures(turn.own_playback).tail_frames,
-            route_name: &route.name,
-            route_utterances: &route.channels.utterances,
-            route_replies: &route.channels.replies,
-            route_wake: route.channels.wake.as_deref(),
-            route_contract: route.channels.contract.as_deref(),
-            route_announcements: route.channels.announcements.as_deref(),
+            routes: &routes,
             bus_url: &bus.url,
             bus_token_file: &bus.token_file,
             bus_ident: &bus.ident,

@@ -244,7 +244,8 @@ fn say(given: &mut Given) -> Result<Say, String> {
         announcements: None,
     };
     let wakes = channels.wake.is_some();
-    let routes = Routes::new(vec![(route.clone(), channels)]).map_err(|e| e.to_string())?;
+    let routes =
+        Routes::new(vec![(route.clone(), channels)], Vec::new()).map_err(|e| e.to_string())?;
     let pod = given.required("--pod")?;
     let room = given.required("--room")?;
     let token = given.required("--turn")?;

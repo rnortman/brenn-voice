@@ -118,7 +118,7 @@ fn read(
     mut statement: Statement,
 ) -> Result<(FrontArgs, Option<WakeConfig>, Option<TranscribeArgs>), String> {
     let front = aec_beams_front_end::read(&mut statement)?;
-    let wake = wake_scoring_front_end::read(&mut statement)?.map(|read| read.config);
+    let wake = wake_scoring_front_end::read(&mut statement)?;
     let listening = wake.as_ref().is_some_and(|w| w.listening.is_some());
     let transcribe = wake_scoring_front_end::read_transcribing(&mut statement, listening)?;
     statement.finish()?;
@@ -129,7 +129,7 @@ fn read(
 pub(crate) mod tests {
     use settings::quoted;
     use statement_text::{added, cut, restated, written};
-    use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs};
+    use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WordArgs};
 
     use super::*;
 
@@ -275,8 +275,13 @@ pub(crate) mod tests {
         assert_eq!(
             wake.scoring,
             WakeArgs {
-                word: "hey_jarvis".to_owned(),
-                threshold: 0.5,
+                words: vec![WordArgs {
+                    name: "hey_jarvis".to_owned(),
+                    threshold: 0.5,
+                    meaning: MeaningArg::Address("assistant".to_owned()),
+                    level_floor_db: None,
+                    phrase: "hey jarvis".to_owned(),
+                }],
                 gain_db: 0.0,
                 mic: 0,
             }
@@ -284,9 +289,7 @@ pub(crate) mod tests {
         assert_eq!(
             wake.deciding,
             Some(DecideArgs {
-                meaning: MeaningArg::Address("assistant".to_owned()),
                 saying_frames: 6_400,
-                level_floor_db: None,
                 source: 1,
             })
         );

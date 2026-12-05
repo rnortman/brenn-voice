@@ -486,6 +486,61 @@ fn the_opening_lines_state_the_front_end_then_the_scoring() {
     assert_eq!(started["streams"][1]["stream_key"], CAPTURED);
 }
 
+/// A second `[[word]]` named `name`: a command on `pod.command`.
+fn second_word(name: &str) -> String {
+    format!(
+        "\n[[word]]\nname = \"{name}\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
+         meaning = \"command\"\nchannel = \"pod.command\"\nlevel_floor_db = \"none\"\n"
+    )
+}
+
+#[test]
+fn a_word_naming_no_pinned_head_is_a_usage_error_naming_its_key() {
+    let dir = written(&script(&[]));
+    let text = format!(
+        "{}{}",
+        given_statement(Given::Wake),
+        second_word("hey_alexa")
+    );
+    let r = replay_given(&text, &[&dir.path()]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.out.is_empty());
+    assert!(r.front.is_none());
+    assert!(
+        r.err.starts_with("aec_beams_replay: word[1].name: "),
+        "{}",
+        r.err
+    );
+    for name in openwakeword_graphs::HEADS {
+        assert!(r.err.contains(name), "{}", r.err);
+    }
+    assert!(r.err.ends_with(&format!("{}\n", cli::usage())), "{}", r.err);
+}
+
+#[test]
+fn each_word_is_scored_by_the_head_its_name_names() {
+    let dir = written(&script(&[]));
+    let text = format!("{}{}", given_statement(Given::Wake), second_word("alexa"));
+    let r = replay_given(&text, &[&dir.path()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let started = r.out_of("wake_scoring_started")[0];
+    let words: Vec<&str> = started["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["word"].as_str().unwrap())
+        .collect();
+    assert_eq!(words, ["hey_jarvis", "alexa"]);
+    let scores = of(r.front(), "wake_score");
+    for word in ["hey_jarvis", "alexa"] {
+        assert!(scores.iter().any(|l| l["word"] == word), "{word}");
+    }
+    // The phrase is "Hey Jarvis": only its word claims.
+    let claims = of(r.front(), "wake_claim");
+    assert!(!claims.is_empty());
+    assert!(claims.iter().all(|l| l["word"] == "hey_jarvis"));
+}
+
 #[test]
 fn a_retention_that_takes_no_block_with_the_wake_sections_is_a_usage_error() {
     let mut c = Capture::new(&ROLES);

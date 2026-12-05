@@ -36,8 +36,10 @@
 //! `front_end_lines.out` is opened for appending and created if absent, as
 //! `flex_capture` opens it: a comparison with a live run uses a fresh file.
 //!
-//! The binary embeds openWakeWord's three graphs, which are under CC
-//! BY-NC-SA 4.0 (see `//sansio/openwakeword`'s `README.md`).
+//! The binary embeds openWakeWord's five pinned graphs through
+//! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
+//! `//sansio/openwakeword`'s `README.md`), and scores each `[[word]]` with
+//! the front and the pinned head its `name` names.
 //!
 //! **Wake lines.** With the wake sections, `wake_scoring_started` follows
 //! `front_end_started` on stdout, and `front_end_lines.out` carries
@@ -148,7 +150,8 @@
 //! stderr as `aec_beams_replay: stdout: …` or
 //! `aec_beams_replay: front_end_lines.out: …`, naming the writer whose
 //! lines stop there. 2 for a command line, a statement or a
-//! selection of files this does not understand, for a transcriber
+//! selection of files this does not understand, for a word whose `name` is
+//! no pinned head (naming `word[<i>].name` and the pinned heads), for a transcriber
 //! `[transcription]` does not build, for a front end the
 //! pipeline refuses over the recorded stream, and for a wake configuration
 //! the scoring or the policy refuses over it. A transcription that failed is
@@ -174,18 +177,16 @@ use aec_beams_front_end::replay::{ReplayEnd, replay, replay_with};
 use event_lines::Lines;
 use http_transcriber::{Budgets, HttpTranscriber, Params};
 use openai_transcription::Hints;
-use openwakeword::{OwwGraphs, OwwModels};
-use wake_scoring_front_end::Transcribing;
+use openwakeword::OwwModels;
+use openwakeword_graphs::GraphsError;
+use wake_scoring_front_end::{Transcribing, WordArgs};
 
-/// openWakeWord's three graphs, embedded: loaded only with the wake sections.
-// TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
-// and its `compile_data`/`rustc_env` stanza are also in `wake_score`,
-// `flex_capture`, `flex_assistant` and `oww_test_data`.
-const GRAPHS: OwwGraphs<'static> = OwwGraphs {
-    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
-    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
-    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
-};
+/// openWakeWord's front and, for word `i` of `words`, the pinned head its
+/// `name` names: loaded only with the wake sections.
+fn wake_models(words: &[WordArgs]) -> Result<OwwModels, GraphsError> {
+    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
+    openwakeword_graphs::models(&names)
+}
 
 const PROGRAM: &str = "aec_beams_replay";
 /// The names the two writers of lines give in a note of a failed write.
@@ -233,10 +234,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
     };
     let wake = match args.wake {
         None => None,
-        Some(wake) => match OwwModels::from_bytes(&GRAPHS) {
+        Some(wake) => match wake_models(&wake.scoring.words) {
             Ok(models) => Some((wake, models)),
+            Err(e @ GraphsError::UnknownHead { index, .. }) => {
+                let _ = writeln!(err, "{PROGRAM}: word[{index}].name: {e}\n{}", cli::usage());
+                return EXIT_USAGE;
+            }
             Err(e) => {
-                let _ = writeln!(err, "{PROGRAM}: loading the graphs: {e}");
+                let _ = writeln!(err, "{PROGRAM}: {e}");
                 return EXIT_FAILED;
             }
         },

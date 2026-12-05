@@ -177,10 +177,11 @@ runs `cargo`.
   (`//third_party/onnxruntime:defs.bzl`), which supplies a pinned C++ runtime;
   one that also opens a PCM, through `alsa_rust_test` with
   `rule = onnxruntime_rust_test`. `ort`'s API feature, the jar's version and the C++ runtime package move
-  together. openWakeWord's three graphs are fetched by checksum as
+  together. openWakeWord's five graphs are fetched by checksum as
   repositories declared in `MODULE.bazel` and are never committed; their
   licence is stated in `sansio/openwakeword/README.md`. A target takes them
-  from `//sansio/openwakeword`'s filegroups.
+  from `//sansio/openwakeword`'s filegroups, and a binary embeds them
+  through `//sansio/openwakeword_graphs`.
 - Crates: one hub, `brenn_voice_crates`, pinned by
   `third_party/crates/Cargo.lock` and `third_party/crates/cargo-bazel-lock.json`.
   Every `crate.spec` and `crate.annotation` carries `repositories`: without it

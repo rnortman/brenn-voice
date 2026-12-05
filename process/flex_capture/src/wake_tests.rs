@@ -39,7 +39,7 @@ use openwakeword::{OwwModels, WAKE_READINESS_SAMPLES};
 use recorded_series::{of, parsed};
 use serde_json::Value;
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
-use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig};
+use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig, WordArgs};
 use wire_frames::wide::StreamEndReason;
 
 use crate::front::{Behind, Front};
@@ -107,22 +107,26 @@ fn listen_args() -> ListenArgs {
     }
 }
 
-/// Threshold 0.5, no gain, microphone 0 scored.
+/// `hey_jarvis` at threshold 0.5, an address to `assistant` with no floor;
+/// no gain, microphone 0 scored.
 fn wake_args() -> WakeArgs {
     WakeArgs {
-        word: "hey_jarvis".to_owned(),
-        threshold: 0.5,
+        words: vec![WordArgs {
+            name: "hey_jarvis".to_owned(),
+            threshold: 0.5,
+            meaning: MeaningArg::Address("assistant".to_owned()),
+            level_floor_db: None,
+            phrase: "hey jarvis".to_owned(),
+        }],
         gain_db: 0.0,
         mic: 0,
     }
 }
 
-/// An address to `assistant`, a saying of 6 400 frames, no floor, source 1.
+/// A saying of 6 400 frames, source 1.
 fn deciding_args() -> DecideArgs {
     DecideArgs {
-        meaning: MeaningArg::Address("assistant".to_owned()),
         saying_frames: 6_400,
-        level_floor_db: None,
         source: 1,
     }
 }

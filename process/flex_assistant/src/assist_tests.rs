@@ -48,6 +48,7 @@ use statement_text::{added, restated, written};
 
 use super::*;
 use crate::cli::tests::whole;
+use crate::main_tests::pinned_models;
 
 /// The capture's rate, and one period at it, in frames.
 const RATE: u32 = 16_000;
@@ -112,7 +113,18 @@ enum Ending {
     /// [`ANNOUNCEMENTS`], and raises the stop once the announcement has
     /// ended. The route states the channel.
     Announce,
+    /// The statement states a second word, [`COMMAND_WORD`], a command on
+    /// [`COMMANDS`], and the stream says it [`GAP`] frames before the
+    /// phrase; the test raises the stop once the turn has ended.
+    Commanded,
 }
+
+/// The command word of a run that ends [`Ending::Commanded`], the channel
+/// its grant is published on, and the silence between its clip and the
+/// phrase, in frames.
+const COMMAND_WORD: &str = "alexa";
+const COMMANDS: &str = "ephemeral:pod.command";
+const GAP: usize = 16_000;
 
 /// The route's announcements channel, stated in a run that ends
 /// [`Ending::Announce`], and the announcement published on it.
@@ -150,13 +162,23 @@ fn wav(sample: i16, frames: usize) -> Vec<u8> {
 
 /// The phrase, then the command [`PAUSE`] frames after it, from 60 degrees,
 /// with [`BEFORE`] and [`AFTER`] around them, in whole periods: interleaved
-/// frames of [`ROLES`], the reference silent.
-fn phrase_and_command() -> Vec<i16> {
+/// frames of [`ROLES`], the reference silent. With `word_first`, the
+/// "Alexa" clip from the same angle at [`BEFORE`] and the phrase [`GAP`]
+/// frames after it.
+fn phrase_and_command(word_first: bool) -> Vec<i16> {
     let phrase = oww_test_data::phrase_s16();
     let command = oww_test_data::command_s16();
-    let at = BEFORE + phrase.len() + PAUSE;
+    let word = oww_test_data::alexa_s16();
+    let mut clips = Vec::new();
+    let mut phrase_at = BEFORE;
+    if word_first {
+        clips.push((BEFORE, word));
+        phrase_at += word.len() + GAP;
+    }
+    let at = phrase_at + phrase.len() + PAUSE;
+    clips.extend([(phrase_at, phrase), (at, command)]);
     let frames = (at + command.len() + ACROSS + AFTER).div_ceil(PERIOD as usize) * PERIOD as usize;
-    oww_test_data::across_two_mics(&[(BEFORE, phrase), (at, command)], ACROSS, frames)
+    oww_test_data::across_two_mics(&clips, ACROSS, frames)
 }
 
 /// The turn record's writer: every line to the series and to a copy the
@@ -289,7 +311,7 @@ fn least_retain(text: &str) -> String {
         card.stream_key(),
         card.clock(),
         card.spec(),
-        models(&GRAPHS).unwrap(),
+        pinned_models(&args),
         &run(card, CHECK_TAG),
     )
     .unwrap();
@@ -375,7 +397,7 @@ impl Watch {
         if first(&record, "turn_ended").is_some() {
             self.ended = true;
             match self.ending {
-                Ending::Stop => self.stop.store(true, Ordering::Release),
+                Ending::Stop | Ending::Commanded => self.stop.store(true, Ordering::Release),
                 Ending::BusRejects => {
                     self.bus.reject_from_now(401);
                     self.bus.drop_connections();
@@ -436,6 +458,12 @@ fn run_over(
                 "[[route]]",
                 &format!("announcements = {}", quoted(ANNOUNCEMENTS)),
             ),
+            Ending::Commanded => format!(
+                "{text}\n[[word]]\nname = {}\nphrase = \"alexa\"\nthreshold = 0.5\n\
+                 level_floor_db = \"none\"\nmeaning = \"command\"\nchannel = {}\n",
+                quoted(COMMAND_WORD),
+                quoted(COMMANDS)
+            ),
             _ => text,
         };
         match limits {
@@ -455,7 +483,7 @@ fn run_over(
 
     let stop = stop_flag();
     let pace = Pace::open();
-    let wave = phrase_and_command();
+    let wave = phrase_and_command(ending == Ending::Commanded);
     let periods = wave.len() / ROLES.len() / PERIOD as usize;
     let copy = Shared::default();
     let written = copy.clone();
@@ -501,7 +529,11 @@ fn run_over(
         copy,
         lines_left: match ending {
             Ending::RecordFailsAfter(lines) => Some(lines),
-            Ending::Stop | Ending::BusRejects | Ending::StopOnceHeard | Ending::Announce => None,
+            Ending::Stop
+            | Ending::BusRejects
+            | Ending::StopOnceHeard
+            | Ending::Announce
+            | Ending::Commanded => None,
         },
     };
     let out = SharedOut::default();
@@ -517,7 +549,7 @@ fn run_over(
     let Running { beside, front } = assist(
         &args,
         &facts,
-        models(&GRAPHS).unwrap(),
+        pinned_models(&args),
         clients,
         Arc::clone(&attachment),
         out.clone(),
@@ -639,7 +671,7 @@ fn assert_replays(ran: &Ran) {
                 card.stream_key(),
                 card.clock(),
                 recorded.spec,
-                models(&GRAPHS)?,
+                pinned_models(args),
                 &run(card, &header.turn_tag),
             )?;
             Ok((
@@ -720,6 +752,64 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
 }
 
 #[test]
+fn a_command_word_s_grant_is_published_once_on_its_channel_and_the_address_after_it_is_answered() {
+    let ran = whole_run(Ending::Commanded, Record::Kept);
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+
+    let body = brain_codec::Command {
+        pod: ran.args.card.record.pod_id.clone(),
+        room: ran.args.settings.turn.room.clone(),
+        word: COMMAND_WORD.to_owned(),
+    };
+    let publishes: Vec<Read> = ran
+        .bus
+        .reads()
+        .into_iter()
+        .filter(|read| matches!(read, Read::Publish { channel, .. } if channel == COMMANDS))
+        .collect();
+    assert_eq!(
+        publishes,
+        [Read::Publish {
+            channel: COMMANDS.to_owned(),
+            text: body.render(),
+            urgency: bus::Urgency::High,
+        }]
+    );
+
+    let record = &ran.record;
+    let commanded = |l: &Value| l["event"] == "wake_grant" && l["word"] == COMMAND_WORD;
+    let addressed = |l: &Value| l["event"] == "wake_grant" && l["word"] == "hey_jarvis";
+    let command_published = |l: &Value| {
+        l["event"] == "publish_asked"
+            && l["purpose"] == "command"
+            && l["word"] == COMMAND_WORD
+            && l["channel"] == COMMANDS
+    };
+    in_order(
+        record,
+        &[
+            ("the command's grant", &commanded),
+            ("the command", &event("turn_command")),
+            ("the command's publish", &command_published),
+            ("the address's grant", &addressed),
+            ("the utterance sent", &event("brenn_utterance_sent")),
+            ("the turn's end", &event("turn_ended")),
+        ],
+    );
+    assert_eq!(
+        record
+            .iter()
+            .filter(|l| l["event"] == "turn_started")
+            .count(),
+        1,
+        "the command starts no turn"
+    );
+    assert!(first(record, "brenn_command_publish_failed").is_none());
+
+    assert_replays(&ran);
+}
+
+#[test]
 fn a_replys_volume_marker_reaches_the_played_samples_and_its_record_replays() {
     let ran = marked_run(Ending::Stop, Record::Kept, MARKED);
     assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
@@ -774,7 +864,10 @@ fn an_announcement_with_no_turn_open_is_synthesised_and_played_and_its_record_re
     let ended = first(record, "announcement_ended").unwrap();
     assert_eq!(ended["how"], "played", "{ended}");
     let started = first(&ran.out, "turn_pipeline_started").unwrap();
-    assert_eq!(started["route_announcements"], ANNOUNCEMENTS, "{started}");
+    assert_eq!(
+        started["routes"][0]["announcements"], ANNOUNCEMENTS,
+        "{started}"
+    );
 
     // The reply's frames and then the announcement's, on both channels, at
     // the standing gain.
@@ -1185,7 +1278,7 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
             timebase: &timebase,
             record_id: RECORD_ID,
         },
-        models(&GRAPHS).unwrap(),
+        pinned_models(&args),
         Clients::new(&args).unwrap(),
         attachment,
         SharedOut::default(),

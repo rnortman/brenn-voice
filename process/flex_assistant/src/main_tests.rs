@@ -69,8 +69,13 @@ fn dialled(listener: &TcpListener) -> bool {
 /// lines.
 fn run_with(args: &[OsString]) -> (u8, Vec<u8>) {
     let mut out = Vec::new();
-    let status = main_with(args, &mut out, Path::new(PROC), &GRAPHS);
+    let status = main_with(args, &mut out, Path::new(PROC), openwakeword_graphs::models);
     (status, out)
+}
+
+/// The scorers' models for `args`' words, from the pinned graphs.
+pub(crate) fn pinned_models(args: &Args) -> Models {
+    models(openwakeword_graphs::models, &args.settings.wake.words).unwrap()
 }
 
 #[test]
@@ -136,6 +141,72 @@ fn a_command_line_or_a_statement_it_does_not_understand_exits_2_before_anything_
     assert!(!dialled(&listener));
 }
 
+/// A second `[[word]]`, an address on the statement's route, named `name`.
+fn second_word(name: &str) -> String {
+    format!(
+        "\n[[word]]\nname = \"{name}\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
+         level_floor_db = \"none\"\nmeaning = \"address\"\nroute = \"brain\"\n"
+    )
+}
+
+#[test]
+fn a_word_naming_no_pinned_head_exits_2_naming_its_key_before_the_bus_is_dialled() {
+    let dirs = Dirs::new();
+    let (listener, url) = unanswered_bus();
+    let statement = format!("{}{}", dirs.statement(&url), second_word("hey_alexa"));
+    let line = written(&statement);
+    let (status, out) = run_with(&line.line);
+    assert_eq!(status, USAGE_ERROR);
+    assert!(out.is_empty());
+    assert!(dirs.untouched());
+    assert!(!dialled(&listener));
+
+    let args = cli::parse(&line.line).unwrap();
+    let Err(Unloaded::Usage(why)) = models(openwakeword_graphs::models, &args.settings.wake.words)
+    else {
+        panic!("a name that is no pinned head was not a usage error");
+    };
+    assert!(why.starts_with("word[1].name: "), "{why}");
+    for name in openwakeword_graphs::HEADS {
+        assert!(why.contains(name), "{why}");
+    }
+}
+
+#[test]
+fn each_word_is_scored_by_the_head_its_name_names() {
+    let dirs = Dirs::new();
+    let statement = format!(
+        "{}{}",
+        dirs.statement("ws://127.0.0.1:9/bus"),
+        second_word("alexa")
+    );
+    let line = written(&statement);
+    let args = cli::parse(&line.line).unwrap();
+    let models = pinned_models(&args);
+    assert_eq!(models.wake.heads(), 2);
+    check(&args, models).unwrap();
+}
+
+#[test]
+fn graphs_that_will_not_load_exit_1_before_the_bus_is_dialled() {
+    let dirs = Dirs::new();
+    let (listener, url) = unanswered_bus();
+    let line = dirs.line(&url);
+    let mut out = Vec::new();
+    let status = main_with(&line.line, &mut out, Path::new(PROC), |_| {
+        OwwModels::from_bytes(&openwakeword::OwwGraphs {
+            melspectrogram: b"not a graph",
+            embedding: openwakeword_graphs::EMBEDDING,
+            wake_heads: &[openwakeword_graphs::EMBEDDING],
+        })
+        .map_err(GraphsError::Load)
+    });
+    assert_eq!(status, flex_card::FAILED);
+    assert!(out.is_empty());
+    assert!(dirs.untouched());
+    assert!(!dialled(&listener));
+}
+
 #[test]
 fn a_configuration_the_pipeline_refuses_exits_2_before_the_bus_is_dialled() {
     let dirs = Dirs::new();
@@ -163,14 +234,14 @@ fn the_whole_statement_s_configuration_is_one_the_pipeline_takes() {
     let dirs = Dirs::new();
     let line = dirs.line("ws://127.0.0.1:9/bus");
     let args = cli::parse(&line.line).unwrap();
-    check(&args, models(&GRAPHS).unwrap()).unwrap();
+    check(&args, pinned_models(&args)).unwrap();
 }
 
 #[test]
 fn the_example_statement_is_read_and_its_configuration_is_one_the_pipeline_takes() {
     let line = written(EXAMPLE);
     let args = cli::parse(&line.line).unwrap();
-    check(&args, models(&GRAPHS).unwrap()).unwrap();
+    check(&args, pinned_models(&args)).unwrap();
     assert_eq!(args.card.record.dir, "recordings");
 }
 

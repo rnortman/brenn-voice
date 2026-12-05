@@ -2,17 +2,20 @@
 //! frame log and print every score.
 //!
 //! ```text
-//! wake_score --log <PATH> --channel <NAME> --threshold <T> [--gain-db <DB>]
+//! wake_score --log <PATH> --channel <NAME> --word <NAME> --threshold <T> [--gain-db <DB>]
 //! ```
 //!
 //! The recording must be at the scorer's 16 kHz, in 16-bit samples, with its
-//! channels named; `--channel` picks one by name. `--threshold`, inside
+//! channels named; `--channel` picks one by name. `--word` names the pinned
+//! head the channel is scored by, one of `openwakeword_graphs::HEADS`, and
+//! has no default: a threshold is tuned for one head. `--threshold`, inside
 //! (0, 1), is handed to the scorer's fire step on every chunk. `--gain-db`
 //! multiplies every sample by `10^(dB/20)` before it is scored, rounded to
 //! nearest and saturated to the 16-bit range; it is a measurement's knob, and
 //! absent the samples are scored as recorded. A `--gain-db` whose factor is
-//! not finite and above zero is refused. The process embeds the chain's
-//! three graphs, `hey_jarvis_v0.1` as the wake head.
+//! not finite and above zero is refused. The process embeds openWakeWord's
+//! five pinned graphs through `//sansio/openwakeword_graphs` and scores with
+//! the front and the head `--word` names.
 //!
 //! The recording's header must state its `timebase`: the scored channel is
 //! keyed with the recorded stream's key, and its frames keep the recording's
@@ -49,7 +52,8 @@
 //! line, whatever the tail's verdict; 1, with the reason on stderr, for a
 //! recording the scorer cannot take, a channel the recording does not name, a
 //! recording whose header states no `timebase`, or a failed read, write or
-//! inference; 2 for a command line this does not understand.
+//! inference; 2 for a command line this does not understand, a `--word` that
+//! names no pinned head included.
 //!
 //! A loss of known length and a loss of unknown length (a break of the
 //! recorded clock) each reset the scorer: to it each is a discontinuity. One
@@ -66,7 +70,7 @@ use brenn_stage::{
     ClockId, ClockSpec, EpochId, FrameSource, Message, Planar, StreamClocks, StreamKey,
 };
 use frame_log::{AudioStep, Step, Walk};
-use openwakeword::{ChunkScore, OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels, OwwStream};
+use openwakeword::{ChunkScore, HeadScore, OWW_SAMPLE_RATE_HZ, OwwModels, OwwStream};
 use serde::Serialize;
 use wire_frames::wide::LossCause;
 use wire_frames::wire::{ChannelSource, Codec, Hello};
@@ -74,12 +78,6 @@ use wire_frames::wire::{ChannelSource, Codec, Hello};
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
-
-const GRAPHS: OwwGraphs<'static> = OwwGraphs {
-    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
-    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
-    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
-};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -167,7 +165,9 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
             .id_bits()
             .expect("the reader refuses a header whose epoch is not 16 hex digits"),
     );
-    let models = OwwModels::from_bytes(&GRAPHS).map_err(|e| format!("loading the graphs: {e}"))?;
+    // The command line refused a word that is no pinned head.
+    let models = openwakeword_graphs::models(&[&args.word]).map_err(|e| e.to_string())?;
+    let stream = OwwStream::new(models.heads());
     let mut scorer = Scorer {
         models,
         threshold: args.threshold,
@@ -176,7 +176,7 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         channels,
         channel,
         key,
-        stream: OwwStream::new(),
+        stream,
         next_frame: None,
         samples: Vec::new(),
         messages: Vec::new(),
@@ -337,7 +337,7 @@ struct Scorer<W: Write> {
     /// The scored channel's samples of the current audio step, reused.
     samples: Vec<i16>,
     /// The scorer's messages for the current audio step, reused.
-    messages: Vec<Message<ChunkScore>>,
+    messages: Vec<Message<HeadScore>>,
     /// Unscored chunks since the last start or reset, not yet printed.
     warmup: Option<WarmupRun>,
     chunks_scored: u64,
@@ -431,7 +431,7 @@ impl<W: Write> Scorer<W> {
         self.next_frame = Some(span.end());
         self.messages.clear();
         let messages = &mut self.messages;
-        let mut sink = |m: Message<ChunkScore>| messages.push(m);
+        let mut sink = |m: Message<HeadScore>| messages.push(m);
         self.stream
             .score(&mut self.models, &source, span, &mut sink)
             .map_err(|e| format!("scoring: {e}"))?;
@@ -441,9 +441,9 @@ impl<W: Write> Scorer<W> {
         printed
     }
 
-    fn message(&mut self, message: &Message<ChunkScore>) -> Result<(), String> {
+    fn message(&mut self, message: &Message<HeadScore>) -> Result<(), String> {
         let end = message.span.end();
-        let score = match message.body {
+        let score = match message.body.score {
             ChunkScore::Warmup => {
                 self.warmup = Some(match self.warmup {
                     Some(before) => WarmupRun {
@@ -473,7 +473,10 @@ impl<W: Write> Scorer<W> {
         if self.max.is_none_or(|(max, _)| score > max) {
             self.max = Some((score, end));
         }
-        if let Some(fire) = self.stream.arm(message.span, score, self.threshold) {
+        if let Some(fire) = self
+            .stream
+            .arm(message.body.head, message.span, score, self.threshold)
+        {
             self.fires += 1;
             self.line(
                 "fire",
@@ -719,10 +722,11 @@ mod tests {
         }
     }
 
-    /// Every line of the run, asserting it exited 0, began with a `stream`
-    /// line and ended with a summary.
+    /// Every line of the run scoring `hey_jarvis`, asserting it exited 0,
+    /// began with a `stream` line and ended with a summary.
     fn all_lines_of(log: &Path, extra: &[&str]) -> Vec<Value> {
-        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"--log", &log];
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"--log", &log, &"--word", &"hey_jarvis"];
         for a in extra {
             args.push(a);
         }
@@ -1183,6 +1187,47 @@ mod tests {
         assert_eq!(summary["max_score_end_frame"], Value::Null);
     }
 
+    /// `--word` selects the head that scores: `alexa` scores the same chunks
+    /// as `hey_jarvis` on the phrase, with other scores, and does not fire.
+    #[test]
+    fn the_word_selects_its_head() {
+        let (_dir, log) = whole();
+        let run = |word: &str| {
+            let ran = wake_score(&[
+                &"--log",
+                &log,
+                &"--channel",
+                &"reference",
+                &"--word",
+                &word,
+                &"--threshold",
+                &"0.5",
+            ]);
+            assert_eq!(ran.code, 0, "{}", ran.err);
+            let lines: Vec<Value> = ran
+                .out
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            lines
+        };
+        let jarvis = run("hey_jarvis");
+        let alexa = run("alexa");
+        let ends = |lines: &[Value]| -> Vec<Value> {
+            events(lines, "score")
+                .iter()
+                .map(|l| l["end_frame"].clone())
+                .collect()
+        };
+        assert_eq!(ends(&jarvis), ends(&alexa));
+        assert_eq!(events(&jarvis, "fire").len(), 1);
+        assert!(events(&alexa, "fire").is_empty());
+        assert_ne!(
+            events(&jarvis, "summary")[0]["max_score"],
+            events(&alexa, "summary")[0]["max_score"]
+        );
+    }
+
     #[test]
     fn a_torn_log_still_exits_0() {
         let (_dir, log) = whole();
@@ -1200,6 +1245,8 @@ mod tests {
             &log,
             &"--channel",
             &channel,
+            &"--word",
+            &"hey_jarvis",
             &"--threshold",
             &"0.5",
         ]);
@@ -1498,14 +1545,16 @@ mod tests {
     fn a_command_line_it_does_not_understand_exits_2() {
         for line in [
             "",
-            "--log a --channel mic0",
-            "--log a --log b --channel mic0 --threshold 0.5",
-            "--log a --channel mic0 --threshold 0.5 --verbose",
-            "--log a --channel mic0 --threshold 1.5",
-            "--log a --channel mic0 --threshold half",
-            "--log a --channel mic0 --threshold 0.5 --gain-db inf",
-            "--log a --channel mic0 --threshold 0.5 --gain-db 7000",
-            "--log a --channel mic0 --threshold 0.5 --gain-db -7000",
+            "--log a --channel mic0 --word hey_jarvis",
+            "--log a --channel mic0 --threshold 0.5",
+            "--log a --channel mic0 --word hey_reachy --threshold 0.5",
+            "--log a --log b --channel mic0 --word hey_jarvis --threshold 0.5",
+            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --verbose",
+            "--log a --channel mic0 --word hey_jarvis --threshold 1.5",
+            "--log a --channel mic0 --word hey_jarvis --threshold half",
+            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --gain-db inf",
+            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --gain-db 7000",
+            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --gain-db -7000",
         ] {
             let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             let args: Vec<&dyn AsRef<std::ffi::OsStr>> = words
@@ -1567,12 +1616,17 @@ mod tests {
             },
         };
         let wake = wake_scoring_front_end::WakeArgs {
-            word: "hey_jarvis".to_owned(),
-            threshold: 0.5,
+            words: vec![wake_scoring_front_end::WordArgs {
+                name: "hey_jarvis".to_owned(),
+                threshold: 0.5,
+                meaning: wake_scoring_front_end::MeaningArg::Address("assistant".to_owned()),
+                level_floor_db: None,
+                phrase: "hey jarvis".to_owned(),
+            }],
             gain_db: gain_db.parse().unwrap(),
             mic: 0,
         };
-        let models = OwwModels::from_bytes(&GRAPHS).unwrap();
+        let models = openwakeword_graphs::models(&["hey_jarvis"]).unwrap();
         let written = recorded_series::Shared::default();
         let front_lines = event_lines::Lines::new("front", written.clone());
         let mut out = event_lines::Lines::new("out", Vec::new());

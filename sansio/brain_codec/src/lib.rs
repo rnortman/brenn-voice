@@ -2,7 +2,8 @@
 //!
 //! The two directions are deliberately asymmetric. **Outbound** bodies are
 //! composed by code, so they are strict JSON built from serde structs:
-//! [`Utterance`], [`Wake`] and [`Interruption`], and the [`contract`] document
+//! [`Utterance`], [`Wake`], [`Interruption`] and [`Command`], and the
+//! [`contract`] document
 //! that tells the brain what to send back. **Inbound** bodies are composed by
 //! a language model with no harness code stamping envelopes, so strict parsing
 //! would fail routinely: a body is the speech itself, with control
@@ -39,8 +40,8 @@ mod reply;
 
 pub use contract::{ContractChannels, ContractLevels, ContractTerms, ContractVolume, contract};
 pub use outbound::{
-    Ambient, Interrupted, Interruption, Level, LevelAdmission, LevelSource, RoomSurvey, Utterance,
-    VolumeState, Wake, heard_prefix,
+    Ambient, Command, Interrupted, Interruption, Level, LevelAdmission, LevelSource, RoomSurvey,
+    Utterance, VolumeState, Wake, heard_prefix,
 };
 pub use reply::{Answers, Cue, CueKind, Mark, Placed, Reply, VolumeMark, read_reply};
 

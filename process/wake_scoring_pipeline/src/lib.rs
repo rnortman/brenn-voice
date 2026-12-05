@@ -5,10 +5,12 @@
 //! [`Scoring`] is glue in the sense of `brenn_stage`'s documentation: it holds
 //! one scorer's state per scored channel, calls them in a fixed order, and
 //! gives every message it passes on its full address. It holds no decision:
-//! the threshold is given to [`OwwStream::arm`], the level is
-//! [`mean_square`]'s, and the gain is applied by [`f32_to_s16`]. Every beam
-//! that fires claims; nothing picks among them. The single-microphone detector
-//! is scored and logged, and never claims.
+//! each word's threshold is given to [`OwwStream::arm`], the level is
+//! [`mean_square`]'s, and the gain is applied by [`f32_to_s16`]. One word or
+//! more are scored on every scored channel, word `i` by the models' head `i`,
+//! over one shared front per channel. Every beam that fires claims, under the
+//! word that fired; nothing picks among beams or among words. The
+//! single-microphone detector is scored and logged, and never claims.
 //!
 //! It is shown the streams through [`FrameSource<f32>`], whoever holds them,
 //! with [`Scoring::score`], and is told of what the sources do not show with
@@ -28,7 +30,9 @@
 //!
 //! - **Does not depend on the cut.** For one scored channel taken alone: its
 //!   [`Said::Score`], [`Said::Claim`] and [`Said::Crossing`] messages, their
-//!   addresses and bodies, in their order; for one stream, its [`Said::Reset`]
+//!   addresses and bodies, in their order, which is chunk by chunk and,
+//!   within a chunk, word by word, each word's score followed directly by its
+//!   claim or crossing if it fired; for one stream, its [`Said::Reset`]
 //!   messages and where they fall among each of its channels' scores; and the
 //!   count of samples saturated on one channel between two discontinuities,
 //!   the sum of its [`Said::Clipped`] messages' `samples`. Every scored chunk
@@ -67,7 +71,8 @@ use brenn_stage::{
     MessageSink, Planar, Span, SpanError, StreamClocks, StreamKey, Timing, chunks,
 };
 use openwakeword::{
-    ChunkScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwError, OwwModels, OwwStream, WakeDetected,
+    ChunkScore, HeadScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwError, OwwModels, OwwStream,
+    WakeDetected,
 };
 use wake_claim::{Direction, WakeClaim};
 
@@ -109,10 +114,12 @@ pub fn channel_to_s16(
     Ok(saturated)
 }
 
-/// A word scored, and the threshold its scores are armed at.
+/// A word scored, and the threshold its scores are armed at. Word `i` of a
+/// [`Config`] is scored by head `i` of the models.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Word<'a> {
-    /// The word's name: a label every message about it carries.
+    /// The word's name: a label every message about it carries. Two words of
+    /// one [`Config`] have two names.
     pub name: &'a str,
     /// The threshold given to the scorer's `arm` on every scored chunk. On no
     /// clock.
@@ -126,7 +133,7 @@ pub struct Word<'a> {
 /// clock.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
-    /// The words scored. Exactly one is built today.
+    /// The words scored, one or more, in the order of the models' heads.
     pub words: &'a [Word<'a>],
     /// The factor every scored sample is multiplied by on its way to 16 bits.
     pub gain: f64,
@@ -213,12 +220,18 @@ pub enum Said<'w> {
 /// clock's stated epoch.
 #[derive(Debug, thiserror::Error)]
 pub enum ScoringError {
-    /// Not exactly one word: one wake head is loaded.
-    #[error("{got} words where one is scored")]
-    Words { got: usize },
+    /// No word is scored.
+    #[error("no word is scored")]
+    NoWords,
     /// A word's name is empty.
     #[error("a word's name is empty")]
     EmptyWord,
+    /// Word `index` of [`Config::words`] has the name of an earlier word.
+    #[error("word {index} is named by an earlier entry")]
+    DuplicateWord { index: usize },
+    /// The models hold another count of heads than there are words.
+    #[error("{words} words scored by {heads} wake heads")]
+    Heads { words: usize, heads: usize },
     /// No beam's direction was given.
     #[error("no beam is scored")]
     NoBeams,
@@ -321,6 +334,12 @@ pub enum ScoringError {
     Unusable,
 }
 
+/// A word scored: its name, and the threshold its head's scores are armed at.
+struct WordState {
+    name: Box<str>,
+    threshold: f32,
+}
+
 /// One scored channel: its scorer's state, and where it listens if it claims.
 #[derive(Clone)]
 struct Scorer {
@@ -366,8 +385,8 @@ const STREAMS: usize = 2;
 /// [`ScoringError::Unusable`].
 pub struct Scoring {
     models: OwwModels,
-    word: Box<str>,
-    threshold: f32,
+    /// In head order.
+    words: Box<[WordState]>,
     gain: f64,
     clocks: StreamClocks<STREAMS>,
     epochs: ClockEpochs<STREAMS>,
@@ -375,27 +394,38 @@ pub struct Scoring {
     /// One channel's new frames, converted, for the scorer to read.
     samples: Vec<i16>,
     /// The scorer's messages of one channel in one call.
-    chunks: Vec<Message<ChunkScore>>,
+    chunks: Vec<Message<HeadScore>>,
     usable: bool,
 }
 
 impl Scoring {
     /// Scorers over `config`'s streams, on `models`; no epoch stated.
     ///
-    /// Refuses, before anything is built: other than one word
-    /// ([`ScoringError::Words`]); a word with an empty name; no beam; a
+    /// Refuses, before anything is built: no word; a word with an empty name;
+    /// a name stated twice ([`ScoringError::DuplicateWord`]); models whose
+    /// count of heads is not the count of words ([`ScoringError::Heads`]); no
+    /// beam; a
     /// microphone not below the microphones' channels; a clock whose nominal
     /// rate is not [`OWW_SAMPLE_RATE_HZ`]; equal keys, or one clock offered at
     /// two rates ([`ScoringError::Clock`]); a gain that is not finite or not
     /// above zero.
     pub fn new(config: Config<'_>, models: OwwModels) -> Result<Scoring, ScoringError> {
-        let [word] = config.words else {
-            return Err(ScoringError::Words {
-                got: config.words.len(),
+        if config.words.is_empty() {
+            return Err(ScoringError::NoWords);
+        }
+        for (i, word) in config.words.iter().enumerate() {
+            if word.name.is_empty() {
+                return Err(ScoringError::EmptyWord);
+            }
+            if config.words[..i].iter().any(|w| w.name == word.name) {
+                return Err(ScoringError::DuplicateWord { index: i });
+            }
+        }
+        if models.heads() != config.words.len() {
+            return Err(ScoringError::Heads {
+                words: config.words.len(),
+                heads: models.heads(),
             });
-        };
-        if word.name.is_empty() {
-            return Err(ScoringError::EmptyWord);
         }
         if config.beam_directions.is_empty() {
             return Err(ScoringError::NoBeams);
@@ -433,7 +463,7 @@ impl Scoring {
                 .enumerate()
                 .map(|(channel, &direction)| Scorer {
                     channel,
-                    stream: OwwStream::new(),
+                    stream: OwwStream::new(config.words.len()),
                     direction: Some(direction),
                 })
                 .collect(),
@@ -445,7 +475,7 @@ impl Scoring {
             channels: config.mics_channels,
             scorers: Box::new([Scorer {
                 channel: config.mic,
-                stream: OwwStream::new(),
+                stream: OwwStream::new(config.words.len()),
                 direction: None,
             }]),
             read_to: None,
@@ -453,8 +483,14 @@ impl Scoring {
         };
         Ok(Scoring {
             models,
-            word: word.name.into(),
-            threshold: word.threshold,
+            words: config
+                .words
+                .iter()
+                .map(|w| WordState {
+                    name: w.name.into(),
+                    threshold: w.threshold,
+                })
+                .collect(),
             gain: config.gain,
             clocks,
             epochs: ClockEpochs::new(),
@@ -600,8 +636,9 @@ impl Scoring {
     /// changes nothing. For each scored channel, in channel order: the frames
     /// are converted to 16 bits at the gain, with one [`Said::Clipped`]
     /// addressed to the span read if any saturated; scored; each chunk the
-    /// span completes is said as a [`Said::Score`] in order, and each scored
-    /// chunk armed at the word's threshold. A beam's fire is one
+    /// span completes is said, word by word in word order, as a
+    /// [`Said::Score`] of the word, and each scored chunk armed at that word's
+    /// threshold, its fire said directly after its score. A beam's fire is one
     /// [`Said::Claim`] addressed to the audio the firing score read, carrying
     /// the channel's level over that span and its configured direction; the
     /// microphone's fire is one [`Said::Crossing`] addressed the same way.
@@ -664,15 +701,13 @@ impl Scoring {
         self.usable = false;
         let Scoring {
             models,
-            word,
-            threshold,
+            words,
             gain,
             streams,
             samples,
             chunks: messages,
             ..
         } = self;
-        let word: &str = word;
         let scored = &mut streams[index];
         for scorer in &mut scored.scorers {
             let channel = scorer.channel;
@@ -711,6 +746,8 @@ impl Scoring {
                     error,
                 })?;
             for m in messages.iter() {
+                let word = &words[m.body.head];
+                let name: &str = &word.name;
                 said.emit(Said::Score(Addressed {
                     address: Address {
                         stream,
@@ -718,18 +755,21 @@ impl Scoring {
                         span: m.span,
                     },
                     body: Scored {
-                        word,
+                        word: name,
                         channel,
-                        score: m.body,
+                        score: m.body.score,
                     },
                 }));
-                let ChunkScore::Score(score) = m.body else {
+                let ChunkScore::Score(score) = m.body.score else {
                     continue;
                 };
-                let Some(fire) = scorer.stream.arm(m.span, score, *threshold) else {
+                let Some(fire) = scorer
+                    .stream
+                    .arm(m.body.head, m.span, score, word.threshold)
+                else {
                     continue;
                 };
-                said.emit(fired(source, scorer, fire, word, stream, epoch)?);
+                said.emit(fired(source, scorer, fire, name, stream, epoch)?);
             }
         }
         scored.read_to = Some(span.end());

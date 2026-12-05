@@ -1,8 +1,9 @@
-//! openWakeWord's three graphs, the "Hey Jarvis" test phrase and the "What
-//! time is it?" test command, embedded, for tests that score audio.
+//! openWakeWord's pinned graphs, from `//sansio/openwakeword_graphs`, and the
+//! test clips: the "Hey Jarvis" phrase, the "What time is it?" command, and
+//! the "Alexa" and "Hey Mycroft" clips of the two other pinned heads, for
+//! tests that score audio.
 //!
-//! **Clocks:** the phrase and the command are frames of no stream; their
-//! samples are in the
+//! **Clocks:** the clips are frames of no stream; their samples are in the
 //! order they were recorded at [`OWW_SAMPLE_RATE_HZ`], and placing them at an
 //! index of a clock is the caller's.
 
@@ -12,31 +13,47 @@ use std::sync::OnceLock;
 use audio_input::{ChannelRole, InputBlock, SampleFormat, StreamSpec};
 use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels};
 
-const GRAPHS: OwwGraphs<'static> = OwwGraphs {
-    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
-    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
-    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
-};
-
 const PHRASE_WAV: &[u8] = include_bytes!(env!("WAKE_PHRASE_WAV"));
+const ALEXA_WAV: &[u8] = include_bytes!(env!("ALEXA_WAV"));
+const HEY_MYCROFT_WAV: &[u8] = include_bytes!(env!("HEY_MYCROFT_WAV"));
 
-/// The pinned graphs, loaded: one wake head, "hey jarvis".
+/// The pinned graphs, loaded: one wake head, `hey_jarvis`.
 pub fn models() -> OwwModels {
-    OwwModels::from_bytes(&GRAPHS).expect("load the pinned openWakeWord graphs")
+    models_of(&["hey_jarvis"])
 }
 
-/// The pinned graphs with the embedding graph loaded in the wake head's
-/// place: loading takes it, as a wake head's shape is not checked at load,
-/// and the first chunk the head runs on fails inference.
+/// The pinned front and the pinned heads named in `heads`, in that order.
+/// Panics on a name that is no pinned head.
+pub fn models_of(heads: &[&str]) -> OwwModels {
+    openwakeword_graphs::models(heads)
+        .unwrap_or_else(|e| panic!("load the pinned openWakeWord graphs: {e}"))
+}
+
+/// The pinned front with the embedding graph loaded as the one wake head:
+/// loading takes it, as a wake head's shape is not checked at load, and the
+/// first chunk the head runs on fails inference.
 pub fn models_with_a_broken_wake_head() -> OwwModels {
     OwwModels::from_bytes(&OwwGraphs {
-        wake_head: GRAPHS.embedding,
-        ..GRAPHS
+        melspectrogram: openwakeword_graphs::MELSPECTROGRAM,
+        embedding: openwakeword_graphs::EMBEDDING,
+        wake_heads: &[openwakeword_graphs::EMBEDDING],
     })
     .expect("load the pinned graphs with the embedding graph as the wake head")
 }
 
 const COMMAND_WAV: &[u8] = include_bytes!(env!("COMMAND_PHRASE_WAV"));
+
+/// The "Alexa" clip as recorded: mono S16 at [`OWW_SAMPLE_RATE_HZ`].
+pub fn alexa_s16() -> &'static [i16] {
+    static CLIP: OnceLock<Vec<i16>> = OnceLock::new();
+    CLIP.get_or_init(|| read_s16(ALEXA_WAV, "the Alexa clip"))
+}
+
+/// The "Hey Mycroft" clip as recorded: mono S16 at [`OWW_SAMPLE_RATE_HZ`].
+pub fn hey_mycroft_s16() -> &'static [i16] {
+    static CLIP: OnceLock<Vec<i16>> = OnceLock::new();
+    CLIP.get_or_init(|| read_s16(HEY_MYCROFT_WAV, "the Hey Mycroft clip"))
+}
 
 /// The command's audible end: one past the last frame of [`command_s16`]
 /// whose sample has a magnitude of 100 or more. What follows it is the
@@ -214,6 +231,13 @@ mod tests {
 
     #[test]
     fn the_graphs_load() {
-        models();
+        assert_eq!(models().heads(), 1);
+        assert_eq!(models_of(&["alexa", "hey_mycroft"]).heads(), 2);
+    }
+
+    #[test]
+    fn the_two_head_clips_are_the_committed_clips() {
+        assert_eq!(alexa_s16().len(), 13_653);
+        assert_eq!(hey_mycroft_s16().len(), 15_360);
     }
 }

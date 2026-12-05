@@ -98,6 +98,8 @@
 //!   complete policy.
 //! - The statement keeps sixteen runs. A claim whose word ended before the
 //!   oldest run kept is dropped as sounding, under `Mute`.
+//! - Words are decided apart: one sound that fires two words' scorers makes
+//!   two requests, one of each word, and no rule picks between them.
 //!
 //! # Allocation
 //!

@@ -19,8 +19,8 @@ statement read through //io/settings_file, every section of which is a
 library's: the card's, the recording's and the relay's
 //process/flex_card's, the front end's //process/aec_beams_front_end's, the
 wake scoring's //process/wake_scoring_front_end's, and the turn's nine
-//process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's three
-graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
+//process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's five
+pinned graphs, through //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
 README.md): the built binary carries them. It links ONNX Runtime, so it
 starts only where libonnxruntime.so.1 is found through its runfiles and a
 C++ runtime is installed. It carries no run-time library and loads the
@@ -46,17 +46,7 @@ rust_binary(
         "src/main.rs",
         "src/main_tests.rs",
     ],
-    compile_data = [
-        "//sansio/openwakeword:embedding_model",
-        "//sansio/openwakeword:hey_jarvis",
-        "//sansio/openwakeword:melspectrogram",
-    ],
     edition = "2024",
-    rustc_env = {
-        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
-        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
-        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
-    },
     visibility = ["//visibility:public"],
     deps = [
         "//io/alert_bus",
@@ -84,6 +74,7 @@ rust_binary(
         "//sansio/frame_log",
         "//sansio/openai_transcription",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_graphs",
         "//sansio/settings",
         "//sansio/silero_vad",
         "//sansio/synthesis",
@@ -105,6 +96,7 @@ alsa_rust_test(
     rule = onnxruntime_rust_test,
     deps = [
         "//io/frame_log_file",
+        "//sansio/brain_codec",
         "//sansio/bus",
         "//sansio/own_playback",
         "//tools/loopback_bus",

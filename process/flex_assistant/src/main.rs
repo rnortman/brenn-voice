@@ -85,8 +85,11 @@
 //! configuration the pipeline or a client refuses, before anything is
 //! opened.
 //!
-//! The binary embeds openWakeWord's three graphs, which are under CC
-//! BY-NC-SA 4.0 (see `//sansio/openwakeword`'s `README.md`), and links ONNX
+//! The binary embeds openWakeWord's five pinned graphs through
+//! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
+//! `//sansio/openwakeword`'s `README.md`), and scores each `[[word]]` with
+//! the front and the pinned head its `name` names; a name that is no pinned
+//! head is a usage error naming `word[<i>].name` and the pinned heads. It links ONNX
 //! Runtime, so it starts only where `libonnxruntime.so.1` is found through
 //! its runfiles and a C++ runtime is installed.
 //!
@@ -130,7 +133,8 @@ use http_synthesiser::{HttpSynthesiser, Params as SynthParams};
 use http_transcriber::{Budgets as HttpBudgets, HttpTranscriber, Params as TranscribeParams};
 use line_series::{LineSeries, Name};
 use openai_transcription::Hints;
-use openwakeword::{OwwGraphs, OwwModels};
+use openwakeword::OwwModels;
+use openwakeword_graphs::GraphsError;
 use playback_lines::Device;
 use silero_vad::SileroModel;
 use synthesis::Synthesiser;
@@ -138,21 +142,15 @@ use transcript::Transcriber;
 use turn_front_end::{Live, Replies, Run, Services, Settings, Workers, serve};
 use turn_lines::{Started, Stopping};
 use turn_pipeline::Models;
+use wake_scoring_front_end::WordArgs;
 use xvf_routing::NotRestored;
 
 use cli::Args;
 
 const PROGRAM: &str = "flex_assistant";
 
-/// openWakeWord's three graphs, embedded.
-// TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
-// and its `compile_data`/`rustc_env` stanza are also in `flex_capture`,
-// `wake_score`, `aec_beams_replay` and `oww_test_data`.
-const GRAPHS: OwwGraphs<'static> = OwwGraphs {
-    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
-    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
-    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
-};
+/// Loads openWakeWord's front and the heads named, head `i` the `i`th name.
+type LoadHeads = fn(&[&str]) -> Result<OwwModels, GraphsError>;
 
 /// Exit status for a command line or a statement not understood or a
 /// configuration refused.
@@ -183,21 +181,22 @@ fn main() -> ExitCode {
         &args,
         std::io::stdout(),
         Path::new(PROC),
-        &GRAPHS,
+        openwakeword_graphs::models,
     ))
 }
 
 /// The whole process: `args` without the program name, event lines on `out`,
-/// the host's boot identity read under `proc_root`, and `graphs` the wake
-/// word's. Returns the exit status.
-fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &OwwGraphs<'_>) -> u8 {
+/// the host's boot identity read under `proc_root`, and the words' heads
+/// loaded by `load`. Returns the exit status.
+fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHeads) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => return usage_error(&why),
     };
-    let checked = match models(graphs) {
+    let checked = match models(load, &args.settings.wake.words) {
         Ok(models) => models,
-        Err(why) => {
+        Err(Unloaded::Usage(why)) => return usage_error(&why),
+        Err(Unloaded::Failed(why)) => {
             note(PROGRAM, format_args!("{why}"));
             return flex_card::FAILED;
         }
@@ -247,7 +246,8 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
                 .playback
                 .ok_or("the card's playback device was not opened")?;
             let device = Device::from(playback.opened());
-            let models = models(graphs)?;
+            let models =
+                models(load, &args.settings.wake.words).map_err(|unloaded| unloaded.why())?;
             let record = open_record(
                 opening.dir,
                 opening.run,
@@ -355,12 +355,37 @@ fn usage_error(why: &str) -> u8 {
     USAGE_ERROR
 }
 
-/// The two scorers' models: openWakeWord's from `graphs`, Silero's own.
-fn models(graphs: &OwwGraphs<'_>) -> Result<Models, String> {
+/// Why the scorers' models were not loaded.
+#[derive(Debug)]
+enum Unloaded {
+    /// A word's name is no pinned head: a usage error's text.
+    Usage(String),
+    /// A graph would not load.
+    Failed(String),
+}
+
+impl Unloaded {
+    fn why(self) -> String {
+        match self {
+            Unloaded::Usage(why) | Unloaded::Failed(why) => why,
+        }
+    }
+}
+
+/// The two scorers' models: openWakeWord's front and, for word `i` of
+/// `words`, the head its `name` names, loaded by `load`; Silero's own.
+fn models(load: LoadHeads, words: &[WordArgs]) -> Result<Models, Unloaded> {
+    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
+    let wake = load(&names).map_err(|e| match e {
+        GraphsError::UnknownHead { index, .. } => {
+            Unloaded::Usage(format!("word[{index}].name: {e}"))
+        }
+        GraphsError::Load(_) => Unloaded::Failed(e.to_string()),
+    })?;
     Ok(Models {
-        wake: OwwModels::from_bytes(graphs).map_err(|e| format!("loading the graphs: {e}"))?,
+        wake,
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
-            .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
+            .map_err(|e| Unloaded::Failed(format!("loading the speech scorer's graph: {e}")))?,
     })
 }
 

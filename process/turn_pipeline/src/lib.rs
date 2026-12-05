@@ -184,7 +184,8 @@ pub struct Config<'a> {
     /// The volume state at start. The pipeline hands it no level of the
     /// room, and its contract says that the room is not measured.
     pub volume: reply_volume::Config,
-    /// The brain link's routes.
+    /// The brain link's table: its routes, and a channel for every command
+    /// word of `words` and for nothing else.
     pub routes: Routes,
     /// Barge's phrases: one for every word of `words`.
     pub barge: barge::Config,
@@ -219,23 +220,25 @@ const _: fn() = || {
     send::<Pipeline>();
 };
 
-/// The most claims the policy can hold pending when `beams` beams claim,
-/// with a saying of `saying_frames`, the scorer's `lag`, and a beams' ring
-/// whose end advances by at most `advance` between two showings, all frames
-/// of the capture's clock.
+/// The most claims the policy can hold pending when `words` words are
+/// scored on each of `beams` beams, with a saying of `saying_frames`, the
+/// scorer's `lag`, and a beams' ring whose end advances by at most `advance`
+/// between two showings, all frames of the capture's clock.
 ///
 /// After a bound `b`, a claim is pending only if its saying's first claim
 /// ends after `b - saying_frames`; the next bound is stated once the claims
 /// ending at or before the ring's next end are handed in, at most
 /// `b + lag + advance`. So every claim pending at once ends in a stretch of
-/// `saying_frames + lag + advance` frames, and one beam's claims end at
-/// least [`REFRACTORY_SAMPLES`] apart. A discontinuity decides every claim
-/// pending, so none is held across one.
+/// `saying_frames + lag + advance` frames, and one word's claims on one beam
+/// end at least [`REFRACTORY_SAMPLES`] apart. A discontinuity decides every
+/// claim pending, so none is held across one.
 // TODO(bench-consumer-repeats-the-turn-pipeline): the bench consumer holds
 // the same bound, the same capacity and the same reach back.
-fn most_pending(beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
+fn most_pending(words: u64, beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
     let stretch = saying_frames.saturating_add(lag).saturating_add(advance);
-    beams.saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
+    words
+        .saturating_mul(beams)
+        .saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
 }
 
 impl Pipeline {
@@ -249,7 +252,8 @@ impl Pipeline {
     /// microphones and a `wake_gain` whose factor is not finite and above
     /// zero; a capture clock not at the scorers' 16 kHz; a `listen_gain`
     /// whose factor is not finite and above zero; a word whose route `routes` does not hold or capture does
-    /// not take; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
+    /// not take; a command word `routes` holds no channel for, and a command
+    /// of `routes` that is no command word; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
     /// configuration under which more claims could pend than the policy
     /// holds; an `own_playback` the rule refuses; a `front.reference_block`
     /// above the wake scorer's lag plus the beams' lag plus one, under which
@@ -334,18 +338,39 @@ impl Pipeline {
         .map_err(BuildError::Scoring)?;
 
         for word in config.words {
-            if let Meaning::Address { route } = word.meaning {
-                utterance_capture::Route::new(route).map_err(|error| BuildError::RouteName {
-                    word: word.name.to_owned(),
-                    error,
-                })?;
-                if !config.routes.iter().any(|(name, _)| name == route) {
-                    return Err(BuildError::UnknownRoute {
-                        word: word.name.to_owned(),
-                        route: route.to_owned(),
-                    });
+            match word.meaning {
+                Meaning::Address { route } => {
+                    utterance_capture::Route::new(route).map_err(|error| {
+                        BuildError::RouteName {
+                            word: word.name.to_owned(),
+                            error,
+                        }
+                    })?;
+                    if !config.routes.iter().any(|(name, _)| name == route) {
+                        return Err(BuildError::UnknownRoute {
+                            word: word.name.to_owned(),
+                            route: route.to_owned(),
+                        });
+                    }
+                }
+                Meaning::Command => {
+                    if config.routes.command_channel(word.name).is_none() {
+                        return Err(BuildError::NoCommandChannel {
+                            word: word.name.to_owned(),
+                        });
+                    }
                 }
             }
+        }
+        if let Some((word, _)) = config.routes.commands().find(|(command, _)| {
+            !config
+                .words
+                .iter()
+                .any(|w| w.name == *command && w.meaning == Meaning::Command)
+        }) {
+            return Err(BuildError::NotACommand {
+                word: word.to_owned(),
+            });
         }
         if let Some(word) = config.words.iter().find(|w| !config.barge.knows(w.name)) {
             return Err(BuildError::NoPhrase {
@@ -361,6 +386,7 @@ impl Pipeline {
         let lags = front.canceller_timing().lag + front.beams_timing().lag;
         let advance = config.longest_block.saturating_add(lags);
         let most = most_pending(
+            config.words.len() as u64,
             directions.len() as u64,
             config.saying_frames,
             scoring.timing().lag,
@@ -369,6 +395,7 @@ impl Pipeline {
         if most > PENDING_CLAIMS as u64 {
             return Err(BuildError::Pending {
                 most,
+                words: config.words.len(),
                 capacity: PENDING_CLAIMS,
             });
         }

@@ -19,7 +19,8 @@ transcript gate's decision, its lines among the rest.
 A process: it wires //io/frame_log_file's selection and walk of a recording
 to //process/aec_beams_front_end's replay, and to
 //process/wake_scoring_front_end's consumer with the wake sections, and owns
-the command line. It embeds openWakeWord's three graphs, which are under
+the command line. It embeds openWakeWord's five pinned graphs, through
+//sansio/openwakeword_graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
 carries them. Started with `bazel run //process/aec_beams_replay -- <args>`
 or from bazel-bin.
@@ -36,17 +37,7 @@ rust_binary(
         "src/tests.rs",
         "src/wake_tests.rs",
     ],
-    compile_data = [
-        "//sansio/openwakeword:embedding_model",
-        "//sansio/openwakeword:hey_jarvis",
-        "//sansio/openwakeword:melspectrogram",
-    ],
     edition = "2024",
-    rustc_env = {
-        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
-        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
-        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
-    },
     visibility = ["//visibility:public"],
     deps = [
         "//io/event_lines",
@@ -59,6 +50,7 @@ rust_binary(
         "//sansio/flag_words",
         "//sansio/openai_transcription",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_graphs",
         "//sansio/settings",
     ],
 )

@@ -1,9 +1,9 @@
-"""openWakeWord's three graphs, the "Hey Jarvis" test phrase and the "What
-time is it?" test command, for tests.
+"""openWakeWord's pinned graphs, the "Hey Jarvis" test phrase, the "What
+time is it?" test command and the "Alexa" and "Hey Mycroft" clips, for tests.
 
 Test-only: a test outside //sansio/openwakeword that scores audio takes its
-models, its phrase and its command here in place of a loader of its own. The
-graphs and both clips are embedded in the library. //sansio/openwakeword's own tests
+models and its clips here in place of a loader of its own. The graphs come
+from //sansio/openwakeword_graphs and the clips are embedded in the library. //sansio/openwakeword's own tests
 cannot: a crate's unit tests do not share types with a library built on that
 crate.
 
@@ -20,24 +20,23 @@ rust_library(
     testonly = True,
     srcs = ["src/lib.rs"],
     compile_data = [
-        "//sansio/openwakeword:embedding_model",
-        "//sansio/openwakeword:hey_jarvis",
-        "//sansio/openwakeword:melspectrogram",
+        "//sansio/openwakeword:testdata/alexa.wav",
+        "//sansio/openwakeword:testdata/hey-mycroft.wav",
         "//sansio/silero_vad:testdata/command-phrase.wav",
         "//sansio/silero_vad:testdata/wake-phrase.wav",
     ],
     edition = "2024",
     rustc_env = {
+        "ALEXA_WAV": "$(execpath //sansio/openwakeword:testdata/alexa.wav)",
         "COMMAND_PHRASE_WAV": "$(execpath //sansio/silero_vad:testdata/command-phrase.wav)",
-        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
-        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
-        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
+        "HEY_MYCROFT_WAV": "$(execpath //sansio/openwakeword:testdata/hey-mycroft.wav)",
         "WAKE_PHRASE_WAV": "$(execpath //sansio/silero_vad:testdata/wake-phrase.wav)",
     },
     visibility = ["//visibility:public"],
     deps = [
         "//sansio/audio_input",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_graphs",
         "@brenn_voice_crates//:hound",
     ],
 )

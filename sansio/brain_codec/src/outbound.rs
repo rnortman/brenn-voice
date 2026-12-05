@@ -28,6 +28,37 @@ impl Wake {
     }
 }
 
+/// A granted command word: `word` was said on `pod` in `room`, and the word is
+/// complete in itself. It names no turn; no reply is expected or accepted for
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub pod: String,
+    pub room: String,
+    pub word: String,
+}
+
+#[derive(Serialize)]
+struct CommandWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    pod: &'a str,
+    room: &'a str,
+    word: &'a str,
+}
+
+impl Command {
+    /// `{"type":"command","pod":…,"room":…,"word":…}`.
+    pub fn render(&self) -> String {
+        render(&CommandWire {
+            kind: "command",
+            pod: &self.pod,
+            room: &self.room,
+            word: &self.word,
+        })
+    }
+}
+
 /// The estimate of where an interrupted reply was cut, as it appears on the
 /// wire. One shape for both the `interrupted` field of an utterance and the
 /// standalone [`Interruption`], so the peer has a single schema to learn.

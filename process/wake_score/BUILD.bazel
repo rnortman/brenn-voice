@@ -1,6 +1,6 @@
-"""wake_score runs the openWakeWord scorer over one channel of a recorded
-frame log and prints every score, every fire and every reset as event lines on
-stdout.
+"""wake_score runs the openWakeWord scorer, with the pinned head its --word
+names, over one channel of a recorded frame log and prints every score, every
+fire and every reset as event lines on stdout.
 
 A process and glue on brenn-acoustics' brenn_stage protocol: it wires
 //io/frame_log_file, //sansio/frame_log, //sansio/openwakeword,
@@ -9,7 +9,8 @@ reading its threshold and gain through //process/wake_scoring_front_end's
 parses, whose checks its sections' readers make too. It retains one buffer of
 the chosen channel's samples, holds the scorer's state, calls the scorer over
 each audio step's span and prints its messages.
-It embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see
+It embeds openWakeWord's five pinned graphs through
+//sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
 //sansio/openwakeword's README.md): the built binary carries them. Started
 with `bazel run //process/wake_score -- <args>` or from bazel-bin.
 """
@@ -23,17 +24,7 @@ rust_binary(
         "src/cli.rs",
         "src/main.rs",
     ],
-    compile_data = [
-        "//sansio/openwakeword:embedding_model",
-        "//sansio/openwakeword:hey_jarvis",
-        "//sansio/openwakeword:melspectrogram",
-    ],
     edition = "2024",
-    rustc_env = {
-        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
-        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
-        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
-    },
     visibility = ["//visibility:public"],
     deps = [
         "//io/event_lines",
@@ -42,6 +33,7 @@ rust_binary(
         "//sansio/audio_input",
         "//sansio/frame_log",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_graphs",
         "//sansio/wire_frames",
         "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde",

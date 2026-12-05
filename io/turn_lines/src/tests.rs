@@ -180,8 +180,15 @@ fn publish_asked_states_the_publish_and_its_purpose() {
             },
             json!({"purpose": "contract", "route": "r"}),
         ),
+        (
+            Purpose::Command {
+                word: "w".to_owned(),
+            },
+            json!({"purpose": "command", "word": "w"}),
+        ),
     ];
-    for ((urgency, urgency_name), (purpose, purpose_fields)) in urgencies.into_iter().zip(purposes)
+    for ((urgency, urgency_name), (purpose, purpose_fields)) in
+        urgencies.into_iter().cycle().zip(purposes)
     {
         let publish = Publish {
             channel: "brenn:in".to_owned(),
@@ -266,13 +273,29 @@ fn configured() -> PipelineStarted<'static> {
         retain_frames: 80_000,
         reference_block_frames: 256,
         reference_floor: 0.25,
-        wake_word: "hey_jarvis",
-        wake_threshold: 0.5,
+        words: &[
+            StartedWord {
+                name: "hey_jarvis",
+                threshold: 0.5,
+                meaning: "address",
+                route: Some("assistant"),
+                channel: None,
+                level_floor_db: None,
+                phrase: "hey jarvis",
+            },
+            StartedWord {
+                name: "hey_mycroft",
+                threshold: 0.25,
+                meaning: "command",
+                route: None,
+                channel: Some("pod.lights_off"),
+                level_floor_db: Some(-55.0),
+                phrase: "hey mycroft",
+            },
+        ],
         wake_gain_db: 20.0,
         wake_mic: 0,
-        wake_meaning: "address:assistant",
         wake_saying_frames: 9_600,
-        wake_level_floor_db: None,
         wake_source: 3,
         listen_gain_db: 30.0,
         listen_wake_tail_frames: 4_800,
@@ -287,15 +310,26 @@ fn configured() -> PipelineStarted<'static> {
         quiet_frames: 8_000,
         audible_wait_ms: 3_000,
         interruption_wait_s: 30,
-        wake_phrase: "hey jarvis",
         own_playback: "mute",
         own_playback_tail_frames: 6_400,
-        route_name: "assistant",
-        route_utterances: "pod.utterances",
-        route_replies: "pod.replies",
-        route_wake: Some("pod.wake"),
-        route_contract: None,
-        route_announcements: Some("pod.announcements"),
+        routes: &[
+            StartedRoute {
+                name: "assistant",
+                utterances: "pod.utterances",
+                replies: "pod.replies",
+                wake: Some("pod.wake"),
+                contract: None,
+                announcements: Some("pod.announcements"),
+            },
+            StartedRoute {
+                name: "other",
+                utterances: "pod.other.utterances",
+                replies: "pod.other.replies",
+                wake: None,
+                contract: Some("pod.other.contract"),
+                announcements: None,
+            },
+        ],
         bus_url: "ws://127.0.0.1:9/attach",
         bus_token_file: "/run/token",
         bus_ident: "flex-1",
@@ -340,10 +374,20 @@ fn the_pipeline_s_start_states_every_figure() {
         "reference_block_frames": 256, "reference_floor": 0.25,
     });
     let wake = json!({
-        "wake_word": "hey_jarvis", "wake_threshold": 0.5,
+        "words": [
+            {
+                "name": "hey_jarvis", "threshold": 0.5, "meaning": "address",
+                "route": "assistant", "channel": null, "level_floor_db": null,
+                "phrase": "hey jarvis",
+            },
+            {
+                "name": "hey_mycroft", "threshold": 0.25, "meaning": "command",
+                "route": null, "channel": "pod.lights_off", "level_floor_db": -55.0,
+                "phrase": "hey mycroft",
+            },
+        ],
         "wake_gain_db": 20.0, "wake_mic": 0,
-        "wake_meaning": "address:assistant", "wake_saying_frames": 9_600,
-        "wake_level_floor_db": null, "wake_source": 3,
+        "wake_saying_frames": 9_600, "wake_source": 3,
         "listen_gain_db": 30.0, "listen_wake_tail_frames": 4_800,
         "listen_command_wait_frames": 48_000,
         "transcribe_url": "http://speech.test:8000/v1",
@@ -354,11 +398,19 @@ fn the_pipeline_s_start_states_every_figure() {
         "room": "kitchen", "response_wait_ms": 8_000,
         "continuation_wait_s": 12, "quiet_frames": 8_000,
         "audible_wait_ms": 3_000, "interruption_wait_s": 30,
-        "wake_phrase": "hey jarvis",
         "own_playback": "mute", "own_playback_tail_frames": 6_400,
-        "route_name": "assistant", "route_utterances": "pod.utterances",
-        "route_replies": "pod.replies", "route_wake": "pod.wake",
-        "route_contract": null, "route_announcements": "pod.announcements",
+        "routes": [
+            {
+                "name": "assistant", "utterances": "pod.utterances",
+                "replies": "pod.replies", "wake": "pod.wake",
+                "contract": null, "announcements": "pod.announcements",
+            },
+            {
+                "name": "other", "utterances": "pod.other.utterances",
+                "replies": "pod.other.replies", "wake": null,
+                "contract": "pod.other.contract", "announcements": null,
+            },
+        ],
     });
     let services = json!({
         "bus_url": "ws://127.0.0.1:9/attach", "bus_token_file": "/run/token",
@@ -500,6 +552,9 @@ fn purposes() -> Vec<Purpose> {
         },
         Purpose::Contract {
             route: "kitchen".to_owned(),
+        },
+        Purpose::Command {
+            word: "lights_off".to_owned(),
         },
     ]
 }
@@ -1041,13 +1096,27 @@ fn reply() -> (Reply, Value) {
 }
 
 #[test]
-fn the_ledgers_nudge_and_transcribe_state_every_field() {
+fn the_ledgers_nudge_command_and_transcribe_state_every_field() {
     use turn_ledger::Said;
     assert_eq!(
         ledger_line(Said::Nudge {
             route: "kitchen".to_owned()
         }),
         json!({"event": "turn_nudge", "route": "kitchen"})
+    );
+    assert_eq!(
+        ledger_line(Said::Command {
+            body: brain_codec::Command {
+                pod: "pod".to_owned(),
+                room: "kitchen".to_owned(),
+                word: "lights_off".to_owned(),
+            }
+        }),
+        json!({
+            "event": "turn_command",
+            "word": "lights_off",
+            "body": {"type": "command", "pod": "pod", "room": "kitchen", "word": "lights_off"},
+        })
     );
     assert_eq!(
         ledger_line(Said::Transcribe(utterance(

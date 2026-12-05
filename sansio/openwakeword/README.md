@@ -1,32 +1,36 @@
 # openWakeWord graphs
 
-`//sansio/openwakeword` runs openWakeWord's three-graph chain: raw audio → mel
-spectrogram → embedding → wake score. It is a stage on brenn-acoustics'
-`brenn_stage` protocol: it reads a span of a one-channel stream through a
-`FrameSource` and emits a message per 1280-sample chunk, warm-up or score,
-stamped with the stream and the chunk's span. The library is given the graphs
-as bytes and names no wake phrase; this file is about the graphs this
-repository pins.
+`//sansio/openwakeword` runs openWakeWord's chain: raw audio → mel
+spectrogram → embedding → a wake score from each head. It is a stage on
+brenn-acoustics' `brenn_stage` protocol: it reads a span of a one-channel
+stream through a `FrameSource` and emits a message per 1280-sample chunk and
+head, warm-up or score, stamped with the stream and the chunk's span. The
+library is given the graphs as bytes and names no wake phrase; this file is
+about the graphs this repository pins.
 
-**None of the three files is committed to this repository.** `MODULE.bazel`
+**None of the five files is committed to this repository.** `MODULE.bazel`
 declares each as a repository Bazel fetches from upstream's release and checks
 against the digest below; `BUILD.bazel` here offers them as the filegroups
-`:melspectrogram`, `:embedding_model`, `:hey_jarvis` and `:models` (all three).
-Bazel fetches them only when a target that needs them is built, so a dependant
-that links the library and brings its own graphs fetches nothing.
+`:melspectrogram`, `:embedding_model`, `:alexa`, `:hey_jarvis`, `:hey_mycroft`
+and `:models` (all five). Bazel fetches them only when a target that needs
+them is built, so a dependant that links the library and brings its own
+graphs fetches nothing. `//sansio/openwakeword_graphs` embeds the five once,
+with each head by name, for a binary that scores with them.
 
 - Source: https://github.com/dscripka/openWakeWord, release `v0.5.1`, download
   base `https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/`.
 - Licence: openWakeWord's code is Apache-2.0, but its pre-trained models,
-  these three files among them, are under Creative Commons
+  these five files among them, are under Creative Commons
   Attribution-NonCommercial-ShareAlike 4.0 (CC BY-NC-SA 4.0). The
   NonCommercial term is incompatible with this repository's Apache-2.0
   licence, so the files are fetched from upstream and not committed here.
   Whoever runs the library with them takes on that licence's terms.
 - A binary that embeds them carries them: handing such a binary to someone
-  else is redistributing the graphs under their licence. `//process/wake_score`
-  is such a binary.
-- Wake phrase: `hey_jarvis_v0.1.onnx` detects "Hey Jarvis".
+  else is redistributing the graphs under their licence. Every binary that
+  depends on `//sansio/openwakeword_graphs`, `//process/wake_score` among
+  them, is such a binary.
+- Wake phrases: `alexa_v0.1.onnx` detects "Alexa", `hey_jarvis_v0.1.onnx`
+  "Hey Jarvis" and `hey_mycroft_v0.1.onnx` "Hey Mycroft".
   `melspectrogram.onnx` and `embedding_model.onnx` are phrase-independent and
   serve any openWakeWord wake head.
 
@@ -34,7 +38,9 @@ that links the library and brings its own graphs fetches nothing.
 |---|---|---|
 | `melspectrogram.onnx` | `ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f` | 1087958 |
 | `embedding_model.onnx` | `70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f` | 1326578 |
+| `alexa_v0.1.onnx` | `6ff566a01d12670e8d9e3c59da32651db1575d17272a601b7f8a39283dfbae3e` | 854246 |
 | `hey_jarvis_v0.1.onnx` | `94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb` | 1271370 |
+| `hey_mycroft_v0.1.onnx` | `c2a311e8fa1338de89c31b3b46dc4dffd4af2f9a8d6ddead48893c2d301b1f18` | 857691 |
 
 ## The graphs as the library drives them
 
@@ -44,7 +50,10 @@ that links the library and brings its own graphs fetches nothing.
   `(n - 640) / 160 + 1` frames for `n >= 640`, none below.
 - `embedding_model.onnx`: input f32 `[1, 76, 32, 1]`, a window of 76 mel
   frames; output read as one 96-dimensional embedding.
-- The wake head, here `hey_jarvis_v0.1.onnx`: input f32 `[1, 16, 96]`, a
-  window of 16 embeddings; output read as one sigmoid score.
+- Each wake head, here `alexa_v0.1.onnx`, `hey_jarvis_v0.1.onnx` and
+  `hey_mycroft_v0.1.onnx`: input f32 `[1, 16, 96]`, a window of 16
+  embeddings; output read as one sigmoid score. Every head runs on the same
+  window, so a head scores the same whichever heads are loaded beside it.
 
-The recipe for the score tables the tests pin is in `testdata/README.md`.
+The recipe for the score tables the tests pin, and the provenance of the
+"Alexa" and "Hey Mycroft" test clips, are in `testdata/README.md`.

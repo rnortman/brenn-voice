@@ -323,12 +323,21 @@ pub enum BuildError {
     },
     /// A word's route the link's routes do not hold.
     UnknownRoute { word: String, route: String },
+    /// A command word the link's table holds no channel for.
+    NoCommandChannel { word: String },
+    /// A command in the link's table that is no command word of the words.
+    NotACommand { word: String },
     /// A word Barge's configuration has no phrase for.
     NoPhrase { word: String },
     /// `ledger.continuation_wait` is not a whole number of seconds.
     ContinuationWait { wait: Duration },
-    /// More claims could pend than the policy holds.
-    Pending { most: u64, capacity: usize },
+    /// More claims could pend than the policy holds: `most`, counted for
+    /// each of `words` words on each beam.
+    Pending {
+        most: u64,
+        words: usize,
+        capacity: usize,
+    },
     /// `front.reference_block` is `frames`, above `most`, the wake scorer's
     /// lag plus the beams' lag plus one: the statement could fall behind a
     /// claim decided.
@@ -362,6 +371,14 @@ impl fmt::Display for BuildError {
                     "word {word:?} names route {route:?}, which routes does not hold"
                 )
             }
+            Self::NoCommandChannel { word } => write!(
+                f,
+                "command word {word:?} has no channel in the link's table"
+            ),
+            Self::NotACommand { word } => write!(
+                f,
+                "the link's table has a channel for {word:?}, which is no command word"
+            ),
             Self::NoPhrase { word } => {
                 write!(f, "word {word:?} has no phrase in barge's configuration")
             }
@@ -369,9 +386,14 @@ impl fmt::Display for BuildError {
                 f,
                 "ledger.continuation_wait {wait:?} is not a whole number of seconds"
             ),
-            Self::Pending { most, capacity } => write!(
+            Self::Pending {
+                most,
+                words,
+                capacity,
+            } => write!(
                 f,
-                "{most} claims could pend, more than the wake policy's {capacity}"
+                "{most} claims of {words} word(s) could pend, more than the wake policy's \
+                 {capacity}"
             ),
             Self::ReferenceBlock { frames, most } => write!(
                 f,

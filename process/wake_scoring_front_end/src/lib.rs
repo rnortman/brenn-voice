@@ -1,6 +1,6 @@
 //! The glue every process that runs the wake scoring behind the front end
 //! shares: the wake scoring's sections of a settings statement, `[wake]`,
-//! the word's table, `[deciding]`, `[listening]` and `[transcription]`, read
+//! the words' tables, `[deciding]`, `[listening]` and `[transcription]`, read
 //! by [`read`] and [`read_transcribing`]; and the consumer that runs
 //! `aec_beams_front_end`'s front end with `wake_scoring_pipeline`'s scoring
 //! over its rings, writing the scoring's lines among the front end's. With
@@ -49,7 +49,7 @@ mod settings;
 mod wake;
 
 pub use self::settings::{
-    DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, WakeRead,
+    DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, WordArgs,
     gain_factor, parse_gain_db, parse_threshold, read, read_transcribing,
 };
 pub use wake::{Announcement, Built, Transcribing, WakeError, WakeFrontEnd, build, said_line};

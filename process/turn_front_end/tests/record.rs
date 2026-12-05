@@ -83,6 +83,7 @@ fn event(rec: &Rec) -> String {
         Rec::Gate(_) => "transcript_gate".into(),
         Rec::Turn(t) => match t {
             turn_ledger::Said::Nudge { .. } => "turn_nudge",
+            turn_ledger::Said::Command { .. } => "turn_command",
             turn_ledger::Said::Transcribe(_) => "turn_transcribe",
             turn_ledger::Said::Dispatch { .. } => "turn_dispatch",
             turn_ledger::Said::Say { .. } => "turn_say",
@@ -360,8 +361,9 @@ fn each_input_reads_back_as_it_was_taken() {
 
 /// The messages the scripted run never says: a crossing, a clipping, a
 /// drop, a refusal, a speech clipping, Barge's cut and sparing, and a cut
-/// asked, all at one address of the captured stream in [`EPOCH`]; and an
-/// announcement dropped, cut and interrupted.
+/// asked, all at one address of the captured stream in [`EPOCH`]; an
+/// announcement dropped, cut and interrupted; and a granted command and its
+/// failed publish.
 fn unreached() -> Vec<Said<'static>> {
     let span = Span::new(14_400, 46_240).unwrap();
     let address = Address {
@@ -465,6 +467,18 @@ fn unreached() -> Vec<Said<'static>> {
             announcement,
             by: announcements::By::Turn,
         }),
+        Said::Turn(turn_ledger::Said::Command {
+            body: brain_codec::Command {
+                pod: "pod".to_owned(),
+                room: "kitchen".to_owned(),
+                word: "alexa".to_owned(),
+            },
+        }),
+        Said::Link(brain_link::Said::CommandFailed {
+            word: "alexa".to_owned(),
+            channel: "brenn:pod.commands".to_owned(),
+            failure: bus::CallFailure::NotAttached,
+        }),
     ]
 }
 
@@ -494,6 +508,8 @@ fn unreached_lines() -> Vec<Value> {
             Said::Barge(b) => turn_lines::barge(&mut lines, &b),
             Said::Cut { owner } => turn_lines::cut_asked(&mut lines, &owner),
             Said::Announcements(a) => turn_lines::announcements(&mut lines, &a),
+            Said::Turn(t) => turn_lines::ledger(&mut lines, &t),
+            Said::Link(l) => brain_lines::emit(&mut lines, &l),
             other => panic!("not one of the unreached: {other:?}"),
         }
     }
@@ -518,6 +534,8 @@ fn the_messages_no_run_says_are_their_lines() {
             "announcement_dropped",
             "announcement_cut",
             "announcement_interrupted",
+            "turn_command",
+            "brenn_command_publish_failed",
         ]
     );
     for detail in [Detail::Everything, Detail::Decisions] {

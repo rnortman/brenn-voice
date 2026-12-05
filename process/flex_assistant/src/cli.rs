@@ -101,14 +101,14 @@ pub(crate) mod tests {
         assert_eq!(args.queue_blocks, 64);
         let s = &args.settings;
         assert_eq!(s.front.retain_frames, 1_200_000);
-        assert_eq!(s.wake.word, "hey_jarvis");
+        assert_eq!(s.wake.words[0].name, "hey_jarvis");
         assert_eq!(s.deciding.saying_frames, 8000);
         assert_eq!(s.listening.command_wait_frames, 48_000);
         assert_eq!(s.transcribing.model, "whisper");
         assert_eq!(s.turn.room, "bench");
         assert_eq!(s.turn.own_playback, own_playback::Mode::Mute);
-        assert_eq!(s.route.name, "brain");
-        assert_eq!(s.route.channels.wake, None);
+        assert_eq!(s.routes[0].name, "brain");
+        assert_eq!(s.routes[0].channels.wake, None);
         assert_eq!(s.bus.ident, "flex-bench");
         assert_eq!(s.bus.ca_file, None);
         assert_eq!(s.speech.voice, "af_heart");
@@ -141,7 +141,10 @@ pub(crate) mod tests {
             s.speech.notices.unsent.as_deref(),
             Some("I could not reach brenn.")
         );
-        assert_eq!(s.route.channels.wake.as_deref(), Some("ephemeral:pod.wake"));
+        assert_eq!(
+            s.routes[0].channels.wake.as_deref(),
+            Some("ephemeral:pod.wake")
+        );
         assert_eq!(s.bus.ca_file.as_deref(), Some("/scratch/ca.pem"));
     }
 

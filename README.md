@@ -75,11 +75,20 @@ Fifty-eight libraries and six processes:
   is for.
 - `//sansio/openwakeword`, a sans-I/O library: the openWakeWord wake-word
   chain on ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is
-  given its three graphs as bytes and a span of a one-channel stream of
-  samples, and emits a message per 1280-sample chunk, warm-up or score,
-  stamped with the chunk's span; as a separate step given a threshold, a score
+  given its graphs as bytes, the front's two and one wake head or more, and
+  a span of a one-channel stream of samples, and emits a message per
+  1280-sample chunk and head, warm-up or score, stamped with the chunk's
+  span; as a separate step given a threshold, a score
   becomes a fire, which states where the word ends and the span of audio the
   firing score read. The graphs are fetched, not bundled.
+- `//sansio/openwakeword_graphs`, a sans-I/O library: the graphs of
+  openWakeWord's release this repository pins, embedded once, the front's
+  two and the wake heads `alexa`, `hey_jarvis` and `hey_mycroft` by name,
+  and the models of the front and the heads named, in the order named. A
+  name that is no pinned head is refused with its place in the list. A
+  binary that depends on it carries the graphs and their CC BY-NC-SA 4.0
+  licence; a dependant that brings its own graphs depends on
+  `//sansio/openwakeword` alone.
 - `//sansio/wake_claim`, a sans-I/O library: a wake claim, one scorer's
   statement that a word was heard on one channel of a stream, with its score,
   the channel's level over the claim's span, where the channel listens and
@@ -499,9 +508,10 @@ Fifty-eight libraries and six processes:
   `front_end_reference` per block of the reference's go to the file
   `front_end_lines.out` names, appended to. A front end that fails
   or stalls leaves the capture and its record running and makes the exit
-  status 1. Given `[wake]` and one `[[word]]` too, together and only with
-  the front end's sections, it scores every beam and microphone `wake.mic` for the
-  wake word through `//process/wake_scoring_front_end`, on the front end's
+  status 1. Given `[wake]` and one `[[word]]` or more too, together and only with
+  the front end's sections, it scores every beam and microphone `wake.mic` for
+  each word, by the pinned head the word's `name` names (any other name exits
+  2, naming `word[<i>].name`), through `//process/wake_scoring_front_end`, on the front end's
   thread: `wake_scoring_started` follows `front_end_started` on stdout, and
   `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped` and
   `wake_reset` go to the lines file among the front end's lines, at the point
@@ -533,7 +543,8 @@ Fifty-eight libraries and six processes:
   says. It reads no `[transcription]`. Its own flags, `--play`,
   `--play-at`, `--say`, `--say-url`, `--say-model`, `--say-voice` and
   `--say-at`, stay on its command line; `process/flex_capture/settings.example.toml`
-  is a whole statement, commented key by key. The binary embeds openWakeWord's three graphs and links ONNX
+  is a whole statement, commented key by key. The binary embeds openWakeWord's five pinned graphs through
+  `//sansio/openwakeword_graphs` and links ONNX
   Runtime, so it starts only where `libonnxruntime.so.1` is found through
   its runfiles and a C++ runtime is installed, with or without the wake
   sections. Its account
@@ -572,6 +583,8 @@ Fifty-eight libraries and six processes:
   recording holds, read across its files.
 - `//process/wake_score`, a process: runs `//sansio/openwakeword` over one
   named channel of a recorded 16 kHz, 16-bit frame log, optionally at a gain,
+  scored by the one pinned head its required `--word <NAME>` names
+  (`alexa`, `hey_jarvis` or `hey_mycroft`; any other name, or none, exits 2),
   and prints as event lines every score, every fire at the threshold it is
   given, every restart of the scorer at a loss or a jump, and a summary, each
   position a frame index of the recording. Its first line, `stream`, states
@@ -581,7 +594,8 @@ Fifty-eight libraries and six processes:
   threshold and gain are read by the checks the wake sections' reader
   makes, so a gain
   whose factor is not finite and above zero is refused, and its samples are
-  gained by `//sansio/audio_input`. It embeds the three openWakeWord graphs.
+  gained by `//sansio/audio_input`. It embeds the five pinned openWakeWord
+  graphs through `//sansio/openwakeword_graphs`.
 - `//process/aec_beams_replay`, a process: replays a recording
   `flex_capture` made through the front end, given a statement with
   `--settings <FILE>`, `[--run <N>]` and the recording as
@@ -612,9 +626,10 @@ Fifty-eight libraries and six processes:
   discontinuity after the replay's first audio, for the same reason, and
   are the live run's whole from it on. Such a replay is compared with its
   live run on its discontinuity lines, and on its reference lines from that
-  discontinuity. With `[wake]` and one `[[word]]` of
+  discontinuity. With `[wake]` and one `[[word]]` or more of
   `//process/wake_scoring_front_end`, given together, it scores every beam
-  and one captured microphone for the wake word: `wake_scoring_started`
+  and one captured microphone for each word, by the pinned head the word's
+  `name` names (any other name exits 2, naming `word[<i>].name`): `wake_scoring_started`
   follows `front_end_started` on stdout, and the wake lines go among the
   front end's, each `front_end_discontinuity` followed by one `wake_reset`
   per scored stream. A beam's fire is a `wake_claim`, the microphone's a
@@ -668,7 +683,10 @@ Fifty-eight libraries and six processes:
   over every channel of a stream of beams and over one channel of a stream
   of microphones, the single-microphone detector, on one set of loaded
   graphs, shown the streams through any `FrameSource<f32>` and converted to
-  16 bits at a gain. Every chunk's score, every saturation, every reset at a
+  16 bits at a gain. It scores one word or more, word `i` by head `i` of the
+  graphs, each armed at its own threshold, over one front per channel; a
+  word named twice, or a count of heads unlike the count of words, is
+  refused. Every chunk's score of each word, every saturation, every reset at a
   discontinuity or a new epoch, a `//sansio/wake_claim` claim for each fire
   on a beam (with the beam's direction and its level over the audio the
   score read) and a crossing for each fire on the microphone, which never
@@ -720,10 +738,11 @@ Fifty-eight libraries and six processes:
 - `//process/wake_scoring_front_end`, glue as a library: what every process
   that runs the wake scoring behind the front end shares. The reader of the
   wake sections: `[wake]`, `gain_db` and `mic` (the microphone the
-  single-microphone detector scores), and one `[[word]]`, `name` (a label
-  for the embedded wake head, selecting nothing), `phrase`, `threshold`,
-  `meaning` (`"command"`, or `"address"` with a `route` that is not
-  empty) and `level_floor_db` (`"none"`, or the decibels against full scale
+  single-microphone detector scores), and one `[[word]]` or more, `name`
+  (not empty; the process that loads the models takes it as the name of
+  the head the word is scored by, and the reader names no graph), `phrase`, `threshold`,
+  `meaning` (`"address"` with a `route` that is not empty, or `"command"`
+  with a `channel` that is not empty) and `level_floor_db` (`"none"`, or the decibels against full scale
   of the mean square below which a claim is dropped), given together; the
   threshold and decibel parses and the decibel factor `wake_score` shares;
   `[deciding]`, only with `[wake]`, `saying_frames` (above zero, frames of
@@ -790,13 +809,15 @@ Fifty-eight libraries and six processes:
   allocates. `//process/flex_assistant` runs it.
 - `//process/turn_front_end`, glue as a library: the turn's configuration
   and its record. `Settings::read` reads a live turn's sections: nine no
-  other package has, `[gate]`, `[turn]`, `[own_playback]`, one `[[route]]`,
+  other package has, `[gate]`, `[turn]`, `[own_playback]`, one `[[route]]` or more,
   `[bus]`, `[speech]`, `[volume]`, `[turn_record]` and `[alerts]`, with the front end's
   and the wake scoring's, each of them required, into `Settings`;
   `Notices::load` reads a failed wake's clip, where one is stated, into
   frames for the playback stream; `build` makes the pipeline from them,
-  one word and one route, the gate's `notice_failed_wake` set from whether
-  `[speech]` states a failed wake's notice, each refusal naming its key,
+  every word and every route, the link's table holding each command word's
+  channel, the gate's `notice_failed_wake` set from whether
+  `[speech]` states a failed wake's notice, each refusal naming its key
+  with the index of the table at fault (`word[2].route`, `route[1].replies`),
   and `pipeline_started` writes them as one line.
   `Record` writes a header and then every message `//process/turn_pipeline`
   says as its event line, in the order said, through the line functions of
@@ -889,14 +910,14 @@ The rules of the statement, the same for every section:
 | `[relay]` | `queue_blocks` | `//process/flex_card` |
 | `[front_end]` | `cancelled_stream_key` `beams_stream_key` `canceller_partitions` `canceller_drift` `array_mics` `array_spacing_frames` `beam_angles_deg` (array) `retain_frames` `reference_block_frames` `reference_floor` | `//process/aec_beams_front_end` |
 | `[wake]` | `gain_db` `mic` | `//process/wake_scoring_front_end` |
-| `[[word]]`, one | `name` `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
+| `[[word]]`, one or more | `name` (`"alexa"`, `"hey_jarvis"` or `"hey_mycroft"`) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
 | `[deciding]` | `saying_frames` `source` | `//process/wake_scoring_front_end` |
 | `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` | `//process/wake_scoring_front_end` |
 | `[transcription]` | `url` `model` | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
 | `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` | `//process/turn_front_end` |
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) | `//process/turn_front_end` |
-| `[[route]]`, one | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
+| `[[route]]`, one or more | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
 | `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` `[notice_untranscribed]` `[notice_untranscribed_clip]` (at most one of the last two) | `//process/turn_front_end` |
 | `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
@@ -904,9 +925,15 @@ The rules of the statement, the same for every section:
 | `[alerts]` | `repeat_after_ms` | `//process/turn_front_end` |
 
 Bracketed keys are optional. The form states words and routes as arrays of
-tables, and a run takes one of each: any other number is refused. A word
-whose `meaning` is `"address"` names in `route` the route `route[0].name`
-names. `front_end.retain_frames` below what the pipeline needs is refused
+tables, and a run takes one or more of each: none is refused. Each word is
+scored by the pinned head its `name` names, any other name being refused
+at start, and no two words share a name. A word whose `meaning` is
+`"address"` names in `route` the `name` of one `[[route]]`, and two words
+may name one route; a word whose `meaning` is `"command"` names in
+`channel` the bus channel its grant is published on, which no route names.
+No channel is named twice among the routes. `[listening]` is refused where
+no word is an address. A refusal names the key with the index of its table,
+`word[1].name` or `route[1].replies`. `front_end.retain_frames` below what the pipeline needs is refused
 with the least it takes. `turn.interruption_wait_s`, whole seconds above zero, is how long the
 estimate of a reply cut off waits for a decision to carry it before it is
 sent alone; it must exceed the longest a command can take from the wake to
@@ -923,7 +950,7 @@ reply, unless the reply's own words have said the phrase.
 `front_end.reference_block_frames` above the wake scorer's lag plus the
 beams' lag plus one, 1 299 with four microphones, is refused.
 
-`route[0].announcements` names the channel the brain publishes
+A route's `announcements` names the channel the brain publishes
 announcements on, speech nobody asked for; a route that does not state it
 subscribes none, and the assistant only answers. The brenn server the
 device attaches to must provide three things before the key is set: the
@@ -947,6 +974,33 @@ server replays the newest retained rows to each subscribe, and such rows
 are written `brenn_delivery_dropped` with the reason `replayed`, or
 `hold_not_open` for one that reached the device before the subscribe's
 answer.
+
+A command word's `channel` is where its grant is published: once for each
+grant, at high urgency, whether a turn is open or not, and never again,
+since a publish lost between the socket and its answer may still have
+landed and a command carried out twice is worse than one lost. What
+arrives there is one JSON object, `{"type":"command","pod":…,"room":…,"word":…}`:
+`type` is always `"command"`, `pod` is `recording.pod_id`, `room` is
+`turn.room`, and `word` is the granted word's `name`. It names no turn,
+and nothing is read back for it. No route's contract document mentions
+commands: what carries them out is told the body here and by
+`//sansio/brain_codec`'s `Command`. The brenn server the device attaches
+to must provide two things before such a word is stated: the channel
+exists, declared in the server's configuration, and the device's remote
+may publish on it; whatever carries commands out subscribes to it. A
+publish the server refuses is written `brenn_command_publish_failed`, with
+the word, the channel, `may_have_landed` and `detail`, is said to nobody
+and is not asked again. A channel the remote may not publish on is a
+violation to the server, which ends the session: the device writes the
+line with `may_have_landed` true, loses its replies channel with the
+connection, and attaches again, and a turn waiting on the brain then loses
+its answer. This happens each time the command is said, and the device
+cannot tell it from a network drop. A channel granted by a pattern and not
+declared is answered failed and the connection kept: the same line, with
+`may_have_landed` false. A command granted while the bus is detached is
+written the same way and is not kept for later. A channel that retains
+messages replays old commands to a consumer that subscribes with a retain
+depth; dropping them is that consumer's.
 
 `own_playback.mode`, which has no default, says what the device does with
 sound heard over its own playback, as the reference channel states it.

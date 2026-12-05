@@ -1697,6 +1697,23 @@ fn each_configuration_new_refuses_names_what_it_refused() {
         |e| matches!(e, BuildError::UnknownRoute { route, .. } if route == "kitchen"),
     );
 
+    static COMMAND: [Word<'static>; 1] = [Word {
+        meaning: Meaning::Command,
+        ..JARVIS
+    }];
+    let mut c = base();
+    c.words = &COMMAND;
+    expect(
+        c,
+        |e| matches!(e, BuildError::NoCommandChannel { word } if word == JARVIS.name),
+    );
+    let mut c = base();
+    c.routes = commanding_routes(JARVIS.name);
+    expect(
+        c,
+        |e| matches!(e, BuildError::NotACommand { word } if word == JARVIS.name),
+    );
+
     let mut c = base();
     c.ledger.continuation_wait = Duration::from_millis(12_500);
     expect(c, |e| matches!(e, BuildError::ContinuationWait { .. }));
@@ -1707,6 +1724,438 @@ fn each_configuration_new_refuses_names_what_it_refused() {
     c.front.retain_frames = least as usize;
     expect(c, |e| matches!(e, BuildError::Pending { capacity: 64, .. }));
 }
+
+/// The bound on claims pending counts each word on each beam: a saying
+/// whose claims fit the policy with one word is refused with two, and two
+/// words build where they fit.
+#[test]
+fn claims_pending_are_counted_for_every_word() {
+    static TWO: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: "alexa",
+            ..JARVIS
+        },
+    ];
+    let two_words = |mut c: Config<'static>| {
+        c.words = &TWO;
+        c.barge = barge::Config::new(&[
+            barge::Phrase {
+                word: JARVIS.name,
+                phrase: turn_script::PHRASE,
+            },
+            barge::Phrase {
+                word: "alexa",
+                phrase: "alexa",
+            },
+        ])
+        .unwrap();
+        c
+    };
+    let two_models = || Models {
+        wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]),
+        ..models()
+    };
+    Pipeline::new(two_words(config(Mode::Wake)), spec(), two_models())
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    // A saying under which every claim pending ends in a stretch of twenty
+    // refractories: 2 beams × 20 for one word, 2 words × 2 beams × 20 for two.
+    let mut c = config(Mode::Wake);
+    let front = aec_beams_pipeline::Pipeline::new(c.front, spec()).unwrap();
+    let advance = c.longest_block + front.canceller_timing().lag + front.beams_timing().lag;
+    c.saying_frames =
+        20 * openwakeword::REFRACTORY_SAMPLES - openwakeword::OWW_TIMING.lag - advance;
+    c.front.retain_frames = least(&c) as usize;
+    Pipeline::new(c.clone(), spec(), models()).unwrap_or_else(|e| panic!("{e}"));
+    let got = Pipeline::new(two_words(c), spec(), two_models())
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(
+            got,
+            BuildError::Pending {
+                most: 80,
+                words: 2,
+                capacity: 64
+            }
+        ),
+        "{got:?}"
+    );
+    assert_eq!(
+        got.to_string(),
+        "80 claims of 2 word(s) could pend, more than the wake policy's 64"
+    );
+}
+
+/// The channel every command word of a test is published on.
+const COMMANDS: &str = "brenn:pod.commands";
+
+/// The standard route's table with `word` a command on [`COMMANDS`].
+fn commanding_routes(word: &str) -> Routes {
+    let (name, channels) = turn_script::routes()
+        .iter()
+        .map(|(name, channels)| (name.to_owned(), channels.clone()))
+        .next()
+        .expect("the standard table has a route");
+    Routes::new(
+        vec![(name, channels)],
+        vec![(word.to_owned(), COMMANDS.to_owned())],
+    )
+    .unwrap()
+}
+
+/// Two words over one run: "Alexa" a command, said first, and "Hey Jarvis"
+/// the standard address, said after it with the command that follows. The
+/// command is published on its channel at high urgency and opens no window;
+/// the address then opens its window as it does alone.
+#[test]
+fn a_granted_command_is_published_and_opens_no_window_and_an_address_after_it_opens_one() {
+    const ALEXA: &str = "alexa";
+    static WORDS: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: ALEXA,
+            meaning: Meaning::Command,
+            ..JARVIS
+        },
+    ];
+    let mut c = config(Mode::Wake);
+    c.words = &WORDS;
+    c.routes = commanding_routes(ALEXA);
+    c.barge = barge::Config::new(&[
+        barge::Phrase {
+            word: JARVIS.name,
+            phrase: turn_script::PHRASE,
+        },
+        barge::Phrase {
+            word: ALEXA,
+            phrase: "alexa",
+        },
+    ])
+    .unwrap();
+    let models = Models {
+        wake: oww_test_data::models_of(&[JARVIS.name, ALEXA]),
+        ..models()
+    };
+    let mut run = Run::built(c, models);
+    let alexa = oww_test_data::alexa_s16();
+    let phrase = oww_test_data::phrase_s16();
+    // Two seconds between the two words, beyond a saying and a refractory.
+    let jarvis_at = BEFORE + alexa.len() + 32_000;
+    run.say(BEFORE, alexa);
+    run.say(jarvis_at, phrase);
+    run.say(
+        jarvis_at + phrase.len() + PAUSE,
+        oww_test_data::command_s16(),
+    );
+
+    let asked = run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Command { .. })));
+    let expected = brain_codec::Command {
+        pod: "pod".to_owned(),
+        room: "kitchen".to_owned(),
+        word: ALEXA.to_owned(),
+    };
+    assert_eq!(
+        run.said[asked].turn(),
+        Some(&turn_ledger::Said::Command {
+            body: expected.clone()
+        })
+    );
+    let granted = run.said[..asked]
+        .iter()
+        .rposition(|r| matches!(r, Rec::Ruling { granted: true }))
+        .expect("the command was granted");
+    assert!(
+        run.said[granted..asked]
+            .iter()
+            .all(|r| r.turn().is_none() && !matches!(r, Rec::Publish { .. })),
+        "the command is the grant's first message to the ledger"
+    );
+    let Rec::Publish { publish, purpose } = &run.said[asked + 1] else {
+        panic!("{:?}", run.said[asked + 1]);
+    };
+    assert_eq!(
+        purpose,
+        &Purpose::Command {
+            word: ALEXA.to_owned()
+        }
+    );
+    assert_eq!(publish.channel, COMMANDS);
+    assert_eq!(publish.text, expected.render());
+    assert_eq!(publish.urgency, bus::Urgency::High);
+
+    let nudge = run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Nudge { .. })));
+    let opened = |r: &Rec| {
+        r.capture()
+            .is_some_and(|s| matches!(s, utterance_capture::Said::Opened(_)))
+    };
+    assert!(
+        !run.said[..nudge].iter().any(opened),
+        "a command opens no window"
+    );
+    assert!(
+        !run.said.iter().any(|r| {
+            matches!(r.turn(), Some(turn_ledger::Said::Started { .. }))
+                || matches!(r, Rec::Publish { purpose: Purpose::Command { word }, .. } if word == JARVIS.name)
+        }),
+        "a command starts no turn"
+    );
+    let commands = run
+        .said
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Rec::Publish {
+                    purpose: Purpose::Command { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(commands, 1, "one saying publishes once");
+    assert!(
+        run.said[nudge..].iter().any(opened),
+        "the address opens its window"
+    );
+}
+
+/// A run under [`Mode::Wake`] of `words`, [`JARVIS`] first and `alexa`
+/// second, on `routes`, each word with its phrase for Barge, both heads
+/// loaded.
+fn jarvis_and_alexa(words: &'static [Word<'static>; 2], routes: Routes) -> Run {
+    let mut c = config(Mode::Wake);
+    c.words = words;
+    c.routes = routes;
+    c.barge = barge::Config::new(&[
+        barge::Phrase {
+            word: JARVIS.name,
+            phrase: turn_script::PHRASE,
+        },
+        barge::Phrase {
+            word: "alexa",
+            phrase: "alexa",
+        },
+    ])
+    .unwrap();
+    let models = Models {
+        wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]),
+        ..models()
+    };
+    Run::built(c, models)
+}
+
+/// A command word said over the reply of a turn: Barge cuts the reply, and
+/// the command is published on its channel and opens no window.
+#[test]
+fn a_command_said_over_a_reply_cuts_it_and_is_published() {
+    static WORDS: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: "alexa",
+            meaning: Meaning::Command,
+            ..JARVIS
+        },
+    ];
+    let mut run = jarvis_and_alexa(&WORDS, commanding_routes("alexa"));
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/>It is noon, and the weather is fine all afternoon."
+    ))));
+    run.voice(started(1));
+
+    run.say(BEFORE, oww_test_data::alexa_s16());
+    let at = barged(&mut run, &turn, None);
+    assert!(matches!(&run.said[at + 1], Rec::Cut(Owner::Turn(t)) if *t == turn));
+    // Barge is handed the grant before the ledger: the command follows the
+    // cut.
+    let asked = first(&run.said, at, |r| {
+        matches!(r.turn(), Some(turn_ledger::Said::Command { .. }))
+    });
+    let expected = brain_codec::Command {
+        pod: "pod".to_owned(),
+        room: "kitchen".to_owned(),
+        word: "alexa".to_owned(),
+    };
+    let Rec::Publish { publish, purpose } = &run.said[asked + 1] else {
+        panic!("{:?}", run.said[asked + 1]);
+    };
+    assert_eq!(
+        purpose,
+        &Purpose::Command {
+            word: "alexa".to_owned()
+        }
+    );
+    assert_eq!(publish.channel, COMMANDS);
+    assert_eq!(publish.text, expected.render());
+    assert_eq!(publish.urgency, bus::Urgency::High);
+    assert!(
+        !run.said[at..].iter().any(|r| {
+            matches!(r.capture(), Some(utterance_capture::Said::Opened(_)))
+                || matches!(r.turn(), Some(turn_ledger::Said::Nudge { .. }))
+        }),
+        "a command opens no window and nudges no route"
+    );
+}
+
+/// The second route of [`two_addresses_on_two_routes_each_dispatch_and_hear_only_their_own`].
+const SECOND: &str = "second";
+const SECOND_UTTERANCES: &str = "brenn:second.utterances";
+const SECOND_REPLIES: &str = "brenn:second.replies";
+
+/// A delivery of `body` on `channel`, as [`reply`] makes one on
+/// [`REPLIES`].
+fn reply_on(channel: &str, body: String) -> Event {
+    let Event::Delivery(mut delivery) = reply(body) else {
+        unreachable!()
+    };
+    delivery.channel = channel.to_owned();
+    Event::Delivery(delivery)
+}
+
+/// The turn `run` last started, dispatched on `route` and its utterances
+/// `channel`, then published; a reply naming it on `other`'s replies channel
+/// is dropped for its route, and one on its own route's is taken and said.
+fn dispatched_on(run: &mut Run, route: &str, channel: &str, other: (&str, &str)) {
+    let turn = run.turn();
+    let dispatch = run
+        .said
+        .iter()
+        .rposition(|r| matches!(r.turn(), Some(turn_ledger::Said::Dispatch { .. })))
+        .expect("a dispatch");
+    assert!(
+        matches!(run.said[dispatch].turn(), Some(turn_ledger::Said::Dispatch { route: r, .. }) if r == route)
+    );
+    let Rec::Publish { publish, purpose } = &run.said[dispatch + 1] else {
+        panic!("{:?}", run.said[dispatch + 1]);
+    };
+    assert_eq!(
+        purpose,
+        &Purpose::Utterance {
+            route: route.to_owned(),
+            turn: turn.clone(),
+        }
+    );
+    assert_eq!(publish.channel, channel);
+    run.taken(Taken::Published {
+        purpose: purpose.clone(),
+        outcome: Ok(()),
+    });
+
+    let (other_route, other_replies) = other;
+    let from = run.said.len();
+    run.taken(Taken::BusEvent(reply_on(
+        other_replies,
+        format!("<reply to=\"{turn}\"/>Not from here."),
+    )));
+    assert!(
+        run.said[from..].iter().any(|r| matches!(
+            r.turn(),
+            Some(turn_ledger::Said::Dropped { route: r, reason: turn_ledger::DropReason::Route, .. })
+                if r == other_route
+        )),
+        "{:?}",
+        &run.said[from..]
+    );
+    assert!(run.said[from..].iter().all(|r| r.say().is_none()));
+
+    let replies = if route == ROUTE {
+        REPLIES
+    } else {
+        SECOND_REPLIES
+    };
+    let from = run.said.len();
+    run.taken(Taken::BusEvent(reply_on(
+        replies,
+        format!("<reply to=\"{turn}\"/>It is noon."),
+    )));
+    assert!(
+        run.said[from..].iter().any(|r| r.say().is_some()),
+        "{:?}",
+        &run.said[from..]
+    );
+}
+
+/// Two addresses, each to its own route: "Alexa" to a second route and,
+/// once its turn has ended, "Hey Jarvis" to the standard one. Each is
+/// nudged and dispatched on its own route, and a reply naming its turn on
+/// the other route is dropped.
+#[test]
+fn two_addresses_on_two_routes_each_dispatch_and_hear_only_their_own() {
+    static WORDS: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: "alexa",
+            meaning: Meaning::Address { route: SECOND },
+            ..JARVIS
+        },
+    ];
+    let routes = Routes::new(
+        vec![
+            (
+                ROUTE.to_owned(),
+                turn_script::routes()
+                    .iter()
+                    .find_map(|(name, channels)| (name == ROUTE).then(|| channels.clone()))
+                    .expect("the standard table has the route"),
+            ),
+            (
+                SECOND.to_owned(),
+                RouteChannels {
+                    utterances: SECOND_UTTERANCES.to_owned(),
+                    replies: SECOND_REPLIES.to_owned(),
+                    wake: Some("brenn:second.wake".to_owned()),
+                    contract: None,
+                    announcements: None,
+                },
+            ),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    let mut run = jarvis_and_alexa(&WORDS, routes);
+    let nudged_on = |said: &[Rec]| -> Vec<String> {
+        said.iter()
+            .filter_map(|r| match r.turn() {
+                Some(turn_ledger::Said::Nudge { route }) => Some(route.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let alexa = oww_test_data::alexa_s16();
+    run.say(BEFORE, alexa);
+    run.say(BEFORE + alexa.len() + PAUSE, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    run.transcript("what time is it");
+    assert_eq!(nudged_on(&run.said), [SECOND]);
+    dispatched_on(&mut run, SECOND, SECOND_UTTERANCES, (ROUTE, REPLIES));
+    run.voice(started(1));
+    run.sound(3_200);
+    run.feed(3_200);
+    run.now = s(3);
+    run.voice(Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+
+    let from = run.said.len();
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.transcript("what time is it");
+    assert_eq!(nudged_on(&run.said[from..]), [ROUTE]);
+    dispatched_on(&mut run, ROUTE, UTTERANCES, (SECOND, SECOND_REPLIES));
+}
+
 /// Each gain resolved for a thing said in `said`, in order.
 fn gains(said: &[Rec]) -> Vec<(f32, AutoStatus)> {
     said.iter()
@@ -1911,16 +2360,19 @@ fn a_notice_resolves_at_the_standing_volume() {
 #[test]
 fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() {
     let mut c = config(Mode::Wake);
-    c.routes = Routes::new(vec![(
-        ROUTE.to_owned(),
-        RouteChannels {
-            utterances: UTTERANCES.to_owned(),
-            replies: REPLIES.to_owned(),
-            wake: Some(WAKE.to_owned()),
-            contract: Some("brenn:pod.contract".to_owned()),
-            announcements: None,
-        },
-    )])
+    c.routes = Routes::new(
+        vec![(
+            ROUTE.to_owned(),
+            RouteChannels {
+                utterances: UTTERANCES.to_owned(),
+                replies: REPLIES.to_owned(),
+                wake: Some(WAKE.to_owned()),
+                contract: Some("brenn:pod.contract".to_owned()),
+                announcements: None,
+            },
+        )],
+        Vec::new(),
+    )
     .unwrap();
     let mut run = Run::with(c);
     let said = run.taken(Taken::BusEvent(Event::Attached(Facts {

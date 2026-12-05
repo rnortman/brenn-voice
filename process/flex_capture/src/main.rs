@@ -101,9 +101,12 @@
 //! does not reach back as far as the listening reads, and a read that finds
 //! its frames gone fails the front end.
 //!
-//! The binary embeds openWakeWord's three graphs, which are under CC BY-NC-SA 4.0 (see `//sansio/openwakeword`'s
-//! `README.md`), and loads them only with the wake sections, before the
-//! directory is checked; it links ONNX Runtime either way, so it starts only
+//! The binary embeds openWakeWord's five pinned graphs through
+//! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
+//! `//sansio/openwakeword`'s `README.md`), and loads the front and, for each
+//! `[[word]]`, the pinned head its `name` names, only with the wake sections,
+//! before the directory is checked; a name that is no pinned head is a usage
+//! error naming `word[<i>].name` and the pinned heads. It links ONNX Runtime either way, so it starts only
 //! where `libonnxruntime.so.1` is found through its runfiles and a C++
 //! runtime is installed.
 //!
@@ -245,22 +248,18 @@ use capture_lines::{CaptureLines, FailReason};
 use event_lines::{Lines, note};
 use flex_card::{Running, Session};
 use http_synthesiser::{Budgets, HttpSynthesiser, Params as SynthParams};
-use openwakeword::{OwwGraphs, OwwModels};
+use openwakeword::OwwModels;
+use openwakeword_graphs::GraphsError;
 use play::{Plays, Schedule};
 use playback_lines::FailReason as PlaybackFail;
+use wake_scoring_front_end::WordArgs;
 use xvf_routing::NotRestored;
 
 const PROGRAM: &str = "flex_capture";
 
-/// openWakeWord's three graphs, embedded: loaded only with the wake sections.
-// TODO(reuse-embedded-graphs-const-copied-into-a-second-binary): this const
-// and its `compile_data`/`rustc_env` stanza are also in `wake_score`,
-// `aec_beams_replay`, `flex_assistant` and `oww_test_data`.
-const GRAPHS: OwwGraphs<'static> = OwwGraphs {
-    melspectrogram: include_bytes!(env!("OWW_MELSPECTROGRAM")),
-    embedding: include_bytes!(env!("OWW_EMBEDDING_MODEL")),
-    wake_head: include_bytes!(env!("OWW_HEY_JARVIS")),
-};
+/// Loads openWakeWord's front and the heads named, head `i` the `i`th name:
+/// called only with the wake sections.
+type LoadHeads = fn(&[&str]) -> Result<OwwModels, GraphsError>;
 
 /// Exit status for a command line not understood.
 const USAGE_ERROR: u8 = 2;
@@ -271,14 +270,15 @@ fn main() -> ExitCode {
         &args,
         std::io::stdout(),
         Path::new(PROC),
-        &GRAPHS,
+        openwakeword_graphs::models,
     ))
 }
 
 /// The whole process: `args` without the program name, event lines on `out`,
-/// the host's boot identity read under `proc_root`, and `graphs` loaded when
-/// the wake sections are stated. Returns the exit status.
-fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &OwwGraphs<'_>) -> u8 {
+/// the host's boot identity read under `proc_root`, and the words' heads
+/// loaded by `load` when the wake sections are stated. Returns the exit
+/// status.
+fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHeads) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => {
@@ -291,11 +291,11 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
         Some(f) => {
             let wake = match &f.wake {
                 None => None,
-                Some(wake) => match OwwModels::from_bytes(graphs) {
+                Some(wake) => match wake_models(load, &wake.scoring.words) {
                     Ok(models) => Some((wake, models)),
-                    Err(e) => {
-                        note(PROGRAM, format_args!("loading the graphs: {e}"));
-                        return flex_card::FAILED;
+                    Err((status, why)) => {
+                        note(PROGRAM, format_args!("{why}"));
+                        return status;
                     }
                 },
             };
@@ -382,6 +382,22 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
     })
 }
 
+/// openWakeWord's front and, for word `i` of `words`, the head its `name`
+/// names, loaded by `load`. `Err` is the exit status and its reason:
+/// [`USAGE_ERROR`] with the usage for a name that is no pinned head, naming
+/// `word[i].name` and the pinned heads; [`flex_card::FAILED`] for graphs
+/// that will not load.
+fn wake_models(load: LoadHeads, words: &[WordArgs]) -> Result<OwwModels, (u8, String)> {
+    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
+    load(&names).map_err(|e| match e {
+        GraphsError::UnknownHead { index, .. } => (
+            USAGE_ERROR,
+            format!("word[{index}].name: {e}\n{}", cli::usage()),
+        ),
+        GraphsError::Load(_) => (flex_card::FAILED, e.to_string()),
+    })
+}
+
 /// `playback_failed` for a file or a text refused before the capture
 /// started; the exit status [`flex_card::FAILED`].
 fn playback_failed<W: Write>(
@@ -434,14 +450,11 @@ mod tests {
     /// The chip's six channels as found.
     const FOUND_ROLES: &str = "beam0,beam1,mic0,mic1,mic2,mic3";
 
-    /// The process over `args`, its event lines read back.
-    fn ran(
-        args: &[OsString],
-        proc_root: &Path,
-        graphs: &OwwGraphs<'_>,
-    ) -> (u8, Vec<serde_json::Value>) {
+    /// The process over `args` with the pinned graphs, its event lines read
+    /// back.
+    fn ran(args: &[OsString], proc_root: &Path) -> (u8, Vec<serde_json::Value>) {
         let mut written = Vec::new();
-        let status = main_with(args, &mut written, proc_root, graphs);
+        let status = main_with(args, &mut written, proc_root, openwakeword_graphs::models);
         let lines = std::str::from_utf8(&written)
             .unwrap()
             .lines()
@@ -485,7 +498,7 @@ mod tests {
         for args in unstated.iter().chain(stated.iter().map(|w| &w.line)) {
             let mut out = Vec::new();
             assert_eq!(
-                main_with(args, &mut out, Path::new(PROC), &GRAPHS),
+                main_with(args, &mut out, Path::new(PROC), openwakeword_graphs::models),
                 USAGE_ERROR,
                 "{args:?}"
             );
@@ -529,7 +542,12 @@ mod tests {
             let written = written(text);
             let mut out = Vec::new();
             assert_eq!(
-                main_with(&written.line, &mut out, Path::new(PROC), &GRAPHS),
+                main_with(
+                    &written.line,
+                    &mut out,
+                    Path::new(PROC),
+                    openwakeword_graphs::models
+                ),
                 USAGE_ERROR,
                 "{text}"
             );
@@ -552,7 +570,7 @@ mod tests {
     /// [`recorded_to`] with the boot identity read under `proc_root`.
     fn recorded_under(dir: &Path, proc_root: &Path) -> (u8, Vec<serde_json::Value>) {
         let written = written(&card_statement(dir, FOUND_ROLES));
-        ran(&written.line, proc_root, &GRAPHS)
+        ran(&written.line, proc_root)
     }
 
     #[test]
@@ -651,7 +669,7 @@ mod tests {
         }
         let statement = card_statement(wav.parent().unwrap(), FOUND_ROLES);
         let written = written(&statement).with(extra);
-        ran(&written.line, Path::new(PROC), &GRAPHS)
+        ran(&written.line, Path::new(PROC))
     }
 
     fn wav(path: &Path, rate: u32, channels: u16, frames: usize) {
@@ -750,7 +768,7 @@ mod tests {
             "--say-voice",
             "af_heart",
         ]);
-        ran(&written.line, Path::new(PROC), &GRAPHS)
+        ran(&written.line, Path::new(PROC))
     }
 
     #[test]
@@ -893,7 +911,12 @@ mod tests {
             let written = written(&fronted(dir.path(), roles, key, value));
             let mut out = Vec::new();
             assert_eq!(
-                main_with(&written.line, &mut out, Path::new(PROC), &GRAPHS),
+                main_with(
+                    &written.line,
+                    &mut out,
+                    Path::new(PROC),
+                    openwakeword_graphs::models
+                ),
                 USAGE_ERROR,
                 "{why}"
             );
@@ -918,7 +941,7 @@ mod tests {
             "retain_frames",
             "275",
         ));
-        let (status, lines) = ran(&written.line, Path::new(PROC), &GRAPHS);
+        let (status, lines) = ran(&written.line, Path::new(PROC));
         assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");
@@ -932,12 +955,12 @@ mod tests {
     }
 
     /// `[wake]` and its word: the word, threshold 0.5, 0 dB, microphone
-    /// `mic`, a command.
+    /// `mic`, a command on `pod.command`.
     fn wake_sections(mic: &str) -> String {
         format!(
             "\n[wake]\ngain_db = 0\nmic = {mic}\n\n[[word]]\nname = \"hey_jarvis\"\n\
              phrase = \"hey jarvis\"\nthreshold = 0.5\nmeaning = \"command\"\n\
-             level_floor_db = \"none\"\n"
+             channel = \"pod.command\"\nlevel_floor_db = \"none\"\n"
         )
     }
 
@@ -955,7 +978,12 @@ mod tests {
         let written = written(text);
         let mut out = Vec::new();
         assert_eq!(
-            main_with(&written.line, &mut out, Path::new(PROC), &GRAPHS),
+            main_with(
+                &written.line,
+                &mut out,
+                Path::new(PROC),
+                openwakeword_graphs::models
+            ),
             USAGE_ERROR,
             "{why}"
         );
@@ -1029,7 +1057,7 @@ mod tests {
             wake_sections("3")
         );
         let written = written(&text);
-        let (status, lines) = ran(&written.line, Path::new(PROC), &GRAPHS);
+        let (status, lines) = ran(&written.line, Path::new(PROC));
         assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");
@@ -1046,17 +1074,82 @@ mod tests {
             wake_sections("0")
         );
         let stated = written(&text);
-        let broken = OwwGraphs {
-            melspectrogram: b"not a graph",
-            ..GRAPHS
-        };
+        let mut out = Vec::new();
+        let status = main_with(&stated.line, &mut out, Path::new(PROC), |_| {
+            OwwModels::from_bytes(&openwakeword::OwwGraphs {
+                melspectrogram: b"not a graph",
+                embedding: openwakeword_graphs::EMBEDDING,
+                wake_heads: &[openwakeword_graphs::EMBEDDING],
+            })
+            .map_err(GraphsError::Load)
+        });
+        assert_eq!(status, flex_card::FAILED);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A second `[[word]]` named `name`: a command on `pod.command`.
+    fn second_word(name: &str) -> String {
+        format!(
+            "\n[[word]]\nname = \"{name}\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
+             meaning = \"command\"\nchannel = \"pod.command\"\nlevel_floor_db = \"none\"\n"
+        )
+    }
+
+    #[test]
+    fn a_word_naming_no_pinned_head_exits_2_naming_its_key_before_anything_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{}{}{}",
+            fronted(dir.path(), REFERENCE_ROLES, "", ""),
+            wake_sections("0"),
+            second_word("hey_alexa")
+        );
+        let stated = written(&text);
         let mut out = Vec::new();
         assert_eq!(
-            main_with(&stated.line, &mut out, Path::new(PROC), &broken),
-            flex_card::FAILED
+            main_with(
+                &stated.line,
+                &mut out,
+                Path::new(PROC),
+                openwakeword_graphs::models
+            ),
+            USAGE_ERROR
         );
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let args = cli::parse(&stated.line).unwrap();
+        let words = &args.front.unwrap().wake.unwrap().scoring.words;
+        let Err((status, why)) = wake_models(openwakeword_graphs::models, words) else {
+            panic!("a name that is no pinned head loaded");
+        };
+        assert_eq!(status, USAGE_ERROR);
+        assert!(why.starts_with("word[1].name: "), "{why}");
+        for name in openwakeword_graphs::HEADS {
+            assert!(why.contains(name), "{why}");
+        }
+    }
+
+    #[test]
+    fn each_word_is_scored_by_the_head_its_name_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let least = (WAKE_LAGS + PERIOD_16K).to_string();
+        let text = format!(
+            "{}{}{}",
+            fronted(dir.path(), REFERENCE_ROLES, "retain_frames", &least),
+            wake_sections("0"),
+            second_word("alexa")
+        );
+        let stated = written(&text);
+        let args = cli::parse(&stated.line).unwrap();
+        let front = args.front.as_ref().unwrap();
+        let wake = front.wake.as_ref().unwrap();
+        let models = wake_models(openwakeword_graphs::models, &wake.scoring.words).unwrap();
+        assert_eq!(models.heads(), 2);
+        if let Err(why) = front::build(&args.card, &front.args, Some((wake, models))) {
+            panic!("{why}");
+        }
     }
 
     #[test]
@@ -1069,7 +1162,7 @@ mod tests {
             &quoted(dir.path().to_str().unwrap()),
         );
         let written = written(&text);
-        let (status, lines) = ran(&written.line, Path::new(PROC), &GRAPHS);
+        let (status, lines) = ran(&written.line, Path::new(PROC));
         assert_eq!(status, flex_card::FAILED);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");

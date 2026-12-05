@@ -5,7 +5,9 @@
 //! `[turn]`, `[own_playback]`, `[[route]]`, `[bus]`, `[speech]`, `[volume]`,
 //! `[turn_record]` and `[alerts]`.
 //!
-//! Every key is required but `route[0].wake`, `route[0].contract`,
+//! One `[[word]]` or more and one `[[route]]` or more are taken. Every key
+//! is required but a word's `route` or `channel`, which its meaning decides,
+//! a route's `wake`, `contract` and `announcements`,
 //! `bus.ca_file` and the five `speech.notice_*`, each absent saying what it
 //! says at [`RouteArgs`], [`BusArgs`] and [`Notices`]; a key a section does
 //! not have is refused by the statement, naming its path. The gate's
@@ -30,13 +32,10 @@ use brain_link::RouteChannels;
 use bus_attachment::{Params, ParamsError};
 use line_series::Limits;
 use turn_lines::Detail;
-use wake_scoring_front_end::{
-    DecideArgs, ListenArgs, TranscribeArgs, WakeArgs, WakeConfig, WakeRead,
-};
+use wake_scoring_front_end::{DecideArgs, ListenArgs, TranscribeArgs, WakeArgs, WakeConfig};
 
-/// The turn's figures, `[turn]`'s keys with the word's phrase and
-/// `[own_playback]`'s mode. The ledger refuses a zero wait or count when
-/// the pipeline is built.
+/// The turn's figures, `[turn]`'s keys with `[own_playback]`'s mode. The
+/// ledger refuses a zero wait or count when the pipeline is built.
 ///
 /// **Clocks.** `quiet_frames` is frames of the captured stream's clock; the
 /// four waits are durations on the host's monotonic clock.
@@ -50,14 +49,12 @@ pub struct TurnArgs {
     pub audible_wait: Duration,
     /// Whole seconds.
     pub interruption_wait: Duration,
-    /// What a person says for the wake word; it holds a letter or a digit.
-    pub wake_phrase: String,
     /// What the device does with sound heard over its own playback.
     pub own_playback: own_playback::Mode,
 }
 
-/// The one route: its name and its channels. The link's table refuses a
-/// channel it cannot carry when the pipeline is built.
+/// One route: its name and its channels. The link's table refuses a name
+/// or a channel it cannot carry when the pipeline is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteArgs {
     pub name: String,
@@ -148,6 +145,7 @@ pub struct AlertArgs {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub front: PipelineArgs,
+    /// One word or more; each word's phrase holds a letter or a digit.
     pub wake: WakeArgs,
     pub deciding: DecideArgs,
     pub listening: ListenArgs,
@@ -156,7 +154,8 @@ pub struct Settings {
     /// setting it from `speech`.
     pub gate: transcript_gate::Figures,
     pub turn: TurnArgs,
-    pub route: RouteArgs,
+    /// One route or more, in the order stated.
+    pub routes: Vec<RouteArgs>,
     pub bus: BusArgs,
     pub speech: SpeechArgs,
     /// The volume state at start, as `reply_volume` accepts it. On no clock.
@@ -168,32 +167,31 @@ pub struct Settings {
 impl Settings {
     /// Every section a live turn pipeline runs, read. `Err` names the
     /// section missing or the key at fault, in the order `[front_end]`, the
-    /// wake scoring's sections, `word[0].phrase`, `[gate]`,
+    /// wake scoring's sections, each word's `phrase`, `[gate]`,
     /// `[own_playback]`, `[turn]`, `[[route]]`, `[bus]`, `[speech]`,
-    /// `[volume]`, `[turn_record]`, `[alerts]`; more or fewer routes than one are
-    /// refused. The caller calls [`Statement::finish`] after its own
-    /// sections. The pipeline and the clients refuse what they cannot take
-    /// when they are built.
+    /// `[volume]`, `[turn_record]`, `[alerts]`; no route is refused. The
+    /// caller calls [`Statement::finish`] after its own sections. The
+    /// pipeline and the clients refuse what they cannot take when they are
+    /// built: a name stated twice, a channel stated twice and a word's route
+    /// that no route names among them.
     pub fn read(statement: &mut Statement) -> Result<Settings, String> {
         let front = aec_beams_front_end::read_pipeline(statement)?;
-        let WakeRead {
-            config:
-                WakeConfig {
-                    scoring,
-                    deciding,
-                    listening,
-                },
-            phrase,
+        let WakeConfig {
+            scoring,
+            deciding,
+            listening,
         } = wake_scoring_front_end::read(statement)?.ok_or("[wake] is required")?;
         let deciding = deciding.ok_or("[deciding] is required")?;
         let listening = listening.ok_or("[listening] is required")?;
         let transcribing = wake_scoring_front_end::read_transcribing(statement, true)?
             .ok_or("[transcription] is required")?;
-        if !barge::holds_a_word(&phrase) {
-            return Err(format!(
-                "word[0].phrase {} holds no letter or digit",
-                quoted(&phrase)
-            ));
+        for (index, word) in scoring.words.iter().enumerate() {
+            if !barge::holds_a_word(&word.phrase) {
+                return Err(format!(
+                    "word[{index}].phrase {} holds no letter or digit",
+                    quoted(&word.phrase)
+                ));
+            }
         }
         let gate = statement.section("gate", read_gate)?;
         let own_playback = statement.section("own_playback", |own| {
@@ -201,15 +199,11 @@ impl Settings {
             mode.parse::<own_playback::Mode>()
                 .map_err(|e| format!("{} {} is {e}", own.name("mode"), quoted(&mode)))
         })?;
-        let turn = statement.section("turn", |turn| read_turn(turn, phrase, own_playback))?;
-        let mut routes = statement.sections("route", read_route)?;
-        if routes.len() != 1 {
-            return Err(format!(
-                "[[route]]: {} routes are stated and one is attached",
-                routes.len()
-            ));
+        let turn = statement.section("turn", |turn| read_turn(turn, own_playback))?;
+        let routes = statement.sections("route", read_route)?;
+        if routes.is_empty() {
+            return Err("[[route]] states no route: one or more is attached".to_owned());
         }
-        let route = routes.pop().expect("one route");
         let bus = statement.section("bus", read_bus)?;
         let speech = statement.section("speech", read_speech)?;
         Ok(Settings {
@@ -220,7 +214,7 @@ impl Settings {
             transcribing,
             gate,
             turn,
-            route,
+            routes,
             bus,
             speech,
             volume: statement.section("volume", read_volume)?,
@@ -243,12 +237,8 @@ fn read_gate(gate: &mut Section) -> Result<transcript_gate::Figures, String> {
 }
 
 /// `[turn]`: `room`, not empty, then the waits in milliseconds and whole
-/// seconds and the quiet frames, with the word's phrase and the mode.
-fn read_turn(
-    turn: &mut Section,
-    wake_phrase: String,
-    own_playback: own_playback::Mode,
-) -> Result<TurnArgs, String> {
+/// seconds and the quiet frames, with the mode.
+fn read_turn(turn: &mut Section, own_playback: own_playback::Mode) -> Result<TurnArgs, String> {
     let room = turn.text("room")?;
     if room.is_empty() {
         return Err(format!("{} is empty", turn.name("room")));
@@ -260,7 +250,6 @@ fn read_turn(
         quiet_frames: turn.count("quiet_frames")?,
         audible_wait: Duration::from_millis(turn.count("audible_wait_ms")?),
         interruption_wait: Duration::from_secs(turn.count("interruption_wait_s")?),
-        wake_phrase,
         own_playback,
     })
 }
@@ -460,7 +449,7 @@ fn read_alerts(alerts: &mut Section) -> Result<AlertArgs, String> {
 #[cfg(test)]
 mod tests {
     use statement_text::{added, cut, restated, without};
-    use wake_scoring_front_end::MeaningArg;
+    use wake_scoring_front_end::{MeaningArg, WordArgs};
 
     use super::*;
 
@@ -598,15 +587,18 @@ repeat_after_ms = 900000
                     reference_floor: 1e-6,
                 },
                 wake: WakeArgs {
-                    word: "hey_jarvis".to_owned(),
-                    threshold: 0.5,
+                    words: vec![WordArgs {
+                        name: "hey_jarvis".to_owned(),
+                        threshold: 0.5,
+                        meaning: MeaningArg::Address("assistant".to_owned()),
+                        level_floor_db: None,
+                        phrase: "hey jarvis".to_owned(),
+                    }],
                     gain_db: 20.0,
                     mic: 0,
                 },
                 deciding: DecideArgs {
-                    meaning: MeaningArg::Address("assistant".to_owned()),
                     saying_frames: 9_600,
-                    level_floor_db: None,
                     source: 3,
                 },
                 listening: ListenArgs {
@@ -630,10 +622,9 @@ repeat_after_ms = 900000
                     quiet_frames: 8_000,
                     audible_wait: Duration::from_secs(3),
                     interruption_wait: Duration::from_secs(30),
-                    wake_phrase: "hey jarvis".to_owned(),
                     own_playback: own_playback::Mode::Wake,
                 },
-                route: RouteArgs {
+                routes: vec![RouteArgs {
                     name: "assistant".to_owned(),
                     channels: RouteChannels {
                         utterances: "pod.u".to_owned(),
@@ -642,7 +633,7 @@ repeat_after_ms = 900000
                         contract: None,
                         announcements: None,
                     },
-                },
+                }],
                 bus: BusArgs {
                     url: "ws://127.0.0.1:9/a".to_owned(),
                     token_file: "/run/token".to_owned(),
@@ -769,7 +760,7 @@ repeat_after_ms = 900000
 
     #[test]
     fn a_route_s_optional_channels_are_none_when_not_stated() {
-        let route = settings(WHOLE).unwrap().route;
+        let route = settings(WHOLE).unwrap().routes.remove(0);
         assert_eq!(
             (
                 route.channels.wake,
@@ -787,26 +778,57 @@ repeat_after_ms = 900000
             "[[route]]",
             "announcements = \"pod.a\"",
         );
-        let all = settings(&all).unwrap().route;
+        let all = settings(&all).unwrap().routes.remove(0);
         assert_eq!(all.channels.wake.as_deref(), Some("pod.w"));
         assert_eq!(all.channels.contract.as_deref(), Some("pod.c"));
         assert_eq!(all.channels.announcements.as_deref(), Some("pod.a"));
     }
 
     #[test]
-    fn one_route_is_attached() {
+    fn one_route_or_more_is_attached() {
         assert_eq!(
             settings(&cut(WHOLE, "[[route]]")).unwrap_err(),
-            "[[route]]: 0 routes are stated and one is attached"
+            "[[route]] states no route: one or more is attached"
         );
         let second = "[[route]]\nname = \"radio\"\nutterances = \"r.u\"\nreplies = \"r.r\"\n";
+        let two = settings(&format!("{WHOLE}\n{second}")).unwrap();
         assert_eq!(
-            settings(&format!("{WHOLE}\n{second}")).unwrap_err(),
-            "[[route]]: 2 routes are stated and one is attached"
+            two.routes
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["assistant", "radio"]
         );
+        assert_eq!(two.routes[1].channels.replies, "r.r");
         assert_eq!(
             settings(&format!("{WHOLE}\n{}", second.replace("replies", "replys"))).unwrap_err(),
             "route[1].replies is required"
+        );
+    }
+
+    #[test]
+    fn one_word_or_more_is_read_and_each_phrase_holds_a_word() {
+        let address = "[[word]]\nname = \"alexa\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
+                       meaning = \"address\"\nroute = \"radio\"\nlevel_floor_db = \"none\"\n";
+        let command = "[[word]]\nname = \"hey_mycroft\"\nphrase = \"hey mycroft\"\n\
+                       threshold = 0.5\nmeaning = \"command\"\nchannel = \"pod.lights_off\"\n\
+                       level_floor_db = \"none\"\n";
+        let three = settings(&format!("{WHOLE}\n{address}\n{command}")).unwrap();
+        let words = &three.wake.words;
+        assert_eq!(
+            words.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["hey_jarvis", "alexa", "hey_mycroft"]
+        );
+        assert_eq!(words[1].meaning, MeaningArg::Address("radio".to_owned()));
+        assert_eq!(
+            words[2].meaning,
+            MeaningArg::Command("pod.lights_off".to_owned())
+        );
+        assert_eq!(words[2].phrase, "hey mycroft");
+        let mute = command.replace("\"hey mycroft\"", "\"?\"");
+        assert_eq!(
+            settings(&format!("{WHOLE}\n{address}\n{mute}")).unwrap_err(),
+            "word[2].phrase \"?\" holds no letter or digit"
         );
     }
 

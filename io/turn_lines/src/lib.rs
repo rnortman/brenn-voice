@@ -747,10 +747,9 @@ pub fn gain<W: Write>(lines: &mut Lines<W>, owner: &Owner, said: u32, gain: &Res
 /// own, as `wake_mic` holds `wake.mic`, but `[speech]`'s notices, which are
 /// `notice_unsent`, `notice_unanswered`, `notice_unfinished`,
 /// `notice_untranscribed` and `notice_untranscribed_clip`, each `null` when
-/// not stated; the word's
-/// `name`, `threshold`, `level_floor_db` and `phrase` as `wake_word`,
-/// `wake_threshold`, `wake_level_floor_db` and `wake_phrase`, and its
-/// `meaning` and `route` together as `wake_meaning`; `[deciding]`'s keys as
+/// not stated; every `[[word]]` in `words` and every `[[route]]` in
+/// `routes`, in the order stated, each table's keys under their own names
+/// ([`StartedWord`], [`StartedRoute`]); `[deciding]`'s keys as
 /// `wake_saying_frames` and `wake_source`; `[listening]`'s as `listen_` and
 /// the key; `[transcription]`'s as `transcribe_url` and `transcribe_model`;
 /// `own_playback.mode` as `own_playback`. `own_playback_tail_frames` is a
@@ -784,14 +783,10 @@ pub struct PipelineStarted<'a> {
     pub retain_frames: u64,
     pub reference_block_frames: u64,
     pub reference_floor: f32,
-    pub wake_word: &'a str,
-    pub wake_threshold: f32,
+    pub words: &'a [StartedWord<'a>],
     pub wake_gain_db: f64,
     pub wake_mic: u64,
-    /// `command`, or `address:` and the route.
-    pub wake_meaning: &'a str,
     pub wake_saying_frames: u64,
-    pub wake_level_floor_db: Option<f64>,
     pub wake_source: u32,
     pub listen_gain_db: f64,
     pub listen_wake_tail_frames: u64,
@@ -806,18 +801,12 @@ pub struct PipelineStarted<'a> {
     pub quiet_frames: u64,
     pub audible_wait_ms: u64,
     pub interruption_wait_s: u64,
-    pub wake_phrase: &'a str,
     /// The mode's name, as `own_playback::Mode::name` writes it.
     pub own_playback: &'a str,
     /// The tail after the device's own playback in frames, a fixed
     /// figure of the mode and no setting's.
     pub own_playback_tail_frames: u64,
-    pub route_name: &'a str,
-    pub route_utterances: &'a str,
-    pub route_replies: &'a str,
-    pub route_wake: Option<&'a str>,
-    pub route_contract: Option<&'a str>,
-    pub route_announcements: Option<&'a str>,
+    pub routes: &'a [StartedRoute<'a>],
     pub bus_url: &'a str,
     /// The file's path; the token is never written.
     pub bus_token_file: &'a str,
@@ -847,6 +836,33 @@ pub struct PipelineStarted<'a> {
     pub turn_record_budget_bytes: u64,
     pub turn_record_file_bytes: u64,
     pub alerts_repeat_after_ms: u64,
+}
+
+/// One `[[word]]` as `turn_pipeline_started` states it: every key under its
+/// own name, `route` and `channel` each `null` where the word's meaning
+/// takes none. A threshold, a floor and a name are on no clock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StartedWord<'a> {
+    pub name: &'a str,
+    pub threshold: f32,
+    /// `command` or `address`.
+    pub meaning: &'a str,
+    pub route: Option<&'a str>,
+    pub channel: Option<&'a str>,
+    pub level_floor_db: Option<f64>,
+    pub phrase: &'a str,
+}
+
+/// One `[[route]]` as `turn_pipeline_started` states it: every key under its
+/// own name, each optional channel `null` where not stated. On no clock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StartedRoute<'a> {
+    pub name: &'a str,
+    pub utterances: &'a str,
+    pub replies: &'a str,
+    pub wake: Option<&'a str>,
+    pub contract: Option<&'a str>,
+    pub announcements: Option<&'a str>,
 }
 
 /// `turn_pipeline_started`: `s`, every field, as given.
@@ -895,6 +911,12 @@ struct RouteLine<'a> {
 #[derive(Serialize)]
 struct DispatchLine<'a> {
     route: &'a str,
+    body: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct CommandLine<'a> {
+    word: &'a str,
     body: serde_json::Value,
 }
 
@@ -1023,6 +1045,7 @@ struct DroppedLine<'a> {
 /// dispatch's body as the object it publishes.
 ///
 /// - `turn_nudge`: `route`.
+/// - `turn_command`: `word`, and `body`, the command body published.
 /// - `turn_transcribe`: the utterance's address and body.
 /// - `turn_dispatch`: `route`, and `body`, the utterance body published.
 /// - `turn_say`: `turn`, `said`, the count of things the turn has asked,
@@ -1054,6 +1077,13 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
     use turn_ledger::Said;
     match said {
         Said::Nudge { route } => lines.emit("turn_nudge", &RouteLine { route }),
+        Said::Command { body } => lines.emit(
+            "turn_command",
+            &CommandLine {
+                word: &body.word,
+                body: serde_json::from_str(&body.render()).expect("a command body renders as JSON"),
+            },
+        ),
         Said::Transcribe(utterance) => lines.emit("turn_transcribe", &utterance_fields(utterance)),
         Said::Dispatch { route, body } => lines.emit(
             "turn_dispatch",

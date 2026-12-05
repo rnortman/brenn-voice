@@ -251,7 +251,8 @@ onnxruntime_jar(
 )
 
 # --- openWakeWord graphs --------------------------------------------------
-# The three graphs of openWakeWord's v0.5.1 release, fetched from upstream by
+# Five graphs of openWakeWord's v0.5.1 release, the front's two and three
+# wake heads, fetched from upstream by
 # checksum and never committed or redistributed here. They are under
 # CC BY-NC-SA 4.0, not this repository's licence; see
 # sansio/openwakeword/README.md. //sansio/openwakeword offers them as
@@ -278,6 +279,20 @@ http_file(
     downloaded_file_path = "hey_jarvis_v0.1.onnx",
     sha256 = "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb",
     urls = ["https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx"],
+)
+
+http_file(
+    name = "openwakeword_alexa",
+    downloaded_file_path = "alexa_v0.1.onnx",
+    sha256 = "6ff566a01d12670e8d9e3c59da32651db1575d17272a601b7f8a39283dfbae3e",
+    urls = ["https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/alexa_v0.1.onnx"],
+)
+
+http_file(
+    name = "openwakeword_hey_mycroft",
+    downloaded_file_path = "hey_mycroft_v0.1.onnx",
+    sha256 = "c2a311e8fa1338de89c31b3b46dc4dffd4af2f9a8d6ddead48893c2d301b1f18",
+    urls = ["https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_mycroft_v0.1.onnx"],
 )
 
 # --- Run-time libraries for tests -----------------------------------------

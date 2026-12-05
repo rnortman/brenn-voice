@@ -361,6 +361,33 @@ fn an_utterance_sent_and_one_failed_render_the_turn_and_whether_it_may_have_land
 }
 
 #[test]
+fn a_failed_command_names_its_word_and_channel_and_whether_it_may_have_landed() {
+    for (failure, landed) in [
+        (CallFailure::TimedOut, true),
+        (CallFailure::NotAttached, false),
+    ] {
+        let detail = failure.to_string();
+        let said = Said::CommandFailed {
+            word: "lights_off".to_owned(),
+            channel: "brenn:pod.commands".to_owned(),
+            failure,
+        };
+        assert_eq!(
+            rendered(&said),
+            (
+                "brenn_command_publish_failed",
+                json!({
+                    "word": "lights_off",
+                    "channel": "brenn:pod.commands",
+                    "may_have_landed": landed,
+                    "detail": detail,
+                })
+            )
+        );
+    }
+}
+
+#[test]
 fn a_refused_wake_nudge_reports_the_wake_failure_line() {
     let said = Said::NoticeFailed {
         route: ROUTE.to_owned(),

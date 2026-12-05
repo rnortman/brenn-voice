@@ -98,16 +98,19 @@ pub fn spec() -> StreamSpec<'static> {
 }
 
 pub fn routes() -> Routes {
-    Routes::new(vec![(
-        ROUTE.to_owned(),
-        RouteChannels {
-            utterances: UTTERANCES.to_owned(),
-            replies: REPLIES.to_owned(),
-            wake: Some(WAKE.to_owned()),
-            contract: None,
-            announcements: Some(ANNOUNCEMENTS.to_owned()),
-        },
-    )])
+    Routes::new(
+        vec![(
+            ROUTE.to_owned(),
+            RouteChannels {
+                utterances: UTTERANCES.to_owned(),
+                replies: REPLIES.to_owned(),
+                wake: Some(WAKE.to_owned()),
+                contract: None,
+                announcements: Some(ANNOUNCEMENTS.to_owned()),
+            },
+        )],
+        Vec::new(),
+    )
     .unwrap()
 }
 

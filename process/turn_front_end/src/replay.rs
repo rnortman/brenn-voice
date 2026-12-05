@@ -77,9 +77,11 @@ use crate::record::borrowed;
 /// and a turn's play's fate each apply their reading as the clock's does, so
 /// either may end the replay's own turn by its deadline. Likewise, under a
 /// changed configuration, a recorded outcome of a publish the replay's
-/// pipeline did not make is refused only where its purpose names a route, or
-/// a wake or contract channel, the pipeline's table does not hold, and is
-/// otherwise taken.
+/// pipeline did not make is refused only where its purpose names a route, a
+/// wake or contract channel, or a command word the pipeline's table does not
+/// hold, and is otherwise taken. A recorded outcome of a command's publish is
+/// said by the link as the run's was, nothing where accepted and
+/// `brenn_command_publish_failed` where not, and asks for nothing again.
 ///
 /// **Announcements.** An announcement is named by its number, which no tag
 /// changes. A recorded play's start naming an announcement is taken whatever

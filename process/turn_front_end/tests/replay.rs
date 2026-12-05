@@ -68,6 +68,11 @@ struct Live {
 
 impl Live {
     fn new(mode: Mode) -> Live {
+        Live::built(turn_script::config(mode), turn_script::models())
+    }
+
+    /// A run of `config` and `models`, written as [`Live::new`] writes one.
+    fn built(config: turn_pipeline::Config<'static>, models: turn_pipeline::Models) -> Live {
         let everything = Shared::default();
         let decisions = Shared::default();
         let records: Records = Rc::new(RefCell::new(vec![
@@ -76,8 +81,8 @@ impl Live {
         ]));
         let tee = records.clone();
         let run = Run::built_in(
-            turn_script::config(mode),
-            turn_script::models(),
+            config,
+            models,
             EPOCH,
             Some(Box::new(move |said| {
                 for record in tee.borrow_mut().iter_mut() {
@@ -511,16 +516,19 @@ fn a_recorded_announcement_fate_the_replay_does_not_hold_ends_the_replay_refused
         |recorded, header| {
             let mut config = turn_script::config(Mode::Wake);
             config.ledger.tag = header.turn_tag.clone();
-            config.routes = brain_link::Routes::new(vec![(
-                turn_script::ROUTE.to_owned(),
-                brain_link::RouteChannels {
-                    utterances: turn_script::UTTERANCES.to_owned(),
-                    replies: turn_script::REPLIES.to_owned(),
-                    wake: Some(turn_script::WAKE.to_owned()),
-                    contract: None,
-                    announcements: None,
-                },
-            )])
+            config.routes = brain_link::Routes::new(
+                vec![(
+                    turn_script::ROUTE.to_owned(),
+                    brain_link::RouteChannels {
+                        utterances: turn_script::UTTERANCES.to_owned(),
+                        replies: turn_script::REPLIES.to_owned(),
+                        wake: Some(turn_script::WAKE.to_owned()),
+                        contract: None,
+                        announcements: None,
+                    },
+                )],
+                Vec::new(),
+            )
             .unwrap();
             let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
                 .map_err(|e| e.to_string())?;
@@ -544,6 +552,204 @@ fn a_recorded_announcement_fate_the_replay_does_not_hold_ends_the_replay_refused
     assert!(
         !replayed.iter().any(|l| event_of(l) == "announcement_taken"),
         "{replayed:?}"
+    );
+}
+
+/// The command word of [`commanding`], and the channel it is published on.
+const COMMAND_WORD: &str = "alexa";
+const COMMANDS: &str = "brenn:pod.commands";
+
+/// `turn_script`'s configuration under [`Mode::Wake`] with [`COMMAND_WORD`]
+/// a command on [`COMMANDS`] beside the standard address, and its models.
+fn commanding() -> (turn_pipeline::Config<'static>, turn_pipeline::Models) {
+    static WORDS: [turn_pipeline::Word<'static>; 2] = [
+        turn_script::JARVIS,
+        turn_pipeline::Word {
+            name: COMMAND_WORD,
+            meaning: wake_policy::Meaning::Command,
+            ..turn_script::JARVIS
+        },
+    ];
+    let mut config = turn_script::config(Mode::Wake);
+    config.words = &WORDS;
+    let routes = turn_script::routes()
+        .iter()
+        .map(|(name, channels)| (name.to_owned(), channels.clone()))
+        .collect();
+    config.routes =
+        brain_link::Routes::new(routes, vec![(COMMAND_WORD.to_owned(), COMMANDS.to_owned())])
+            .unwrap();
+    config.barge = barge::Config::new(&[
+        barge::Phrase {
+            word: turn_script::JARVIS.name,
+            phrase: turn_script::PHRASE,
+        },
+        barge::Phrase {
+            word: COMMAND_WORD,
+            phrase: "alexa",
+        },
+    ])
+    .unwrap();
+    let models = turn_pipeline::Models {
+        wake: oww_test_data::models_of(&[turn_script::JARVIS.name, COMMAND_WORD]),
+        ..turn_script::models()
+    };
+    (config, models)
+}
+
+/// `files` replayed with `record`'s lines through a pipeline of what
+/// `configured` gives, under the header's tag, its record of `detail`.
+fn replayed_under(
+    files: &[(String, Vec<u8>)],
+    record: Vec<String>,
+    detail: Detail,
+    configured: fn() -> (turn_pipeline::Config<'static>, turn_pipeline::Models),
+) -> Replayed {
+    let out = Shared::default();
+    let lines = Shared::default();
+    let given = lines.clone();
+    let end = replay(
+        walk_of(files),
+        record.into_iter().map(Ok),
+        &mut Lines::new("test", out.clone()),
+        |recorded, header| {
+            let (mut config, models) = configured();
+            config.ledger.tag = header.turn_tag.clone();
+            let pipeline =
+                Pipeline::new(config, recorded.spec, models).map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", given), detail))
+        },
+    );
+    Replayed {
+        end,
+        out: out.lines(),
+        record: lines.lines(),
+    }
+}
+
+/// A run in which the command word is said twice and granted twice, its
+/// first publish's outcome accepted and its second's failed.
+fn commanded_twice() -> Live {
+    let (config, models) = commanding();
+    let mut live = Live::built(config, models);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.taken(attached());
+    let alexa = oww_test_data::alexa_s16();
+    run.say(BEFORE, alexa);
+    // Two seconds later, beyond a saying and a refractory.
+    run.say(BEFORE + alexa.len() + 32_000, alexa);
+    let purpose = brain_link::Purpose::Command {
+        word: COMMAND_WORD.to_owned(),
+    };
+    let is_command = |r: &Rec| {
+        matches!(
+            r,
+            Rec::Publish {
+                purpose: brain_link::Purpose::Command { .. },
+                ..
+            }
+        )
+    };
+    run.until(is_command);
+    run.now = s(2);
+    run.taken(Taken::Published {
+        purpose: purpose.clone(),
+        outcome: Ok(()),
+    });
+    run.until(is_command);
+    run.now = s(3);
+    run.taken(Taken::Published {
+        purpose,
+        outcome: Err(bus::CallFailure::NotAttached),
+    });
+    run.now = s(4);
+    run.taken(Taken::BusEnded(End::Closed));
+    live
+}
+
+/// The positions in `record` of the recorded outcomes of a command's
+/// publish.
+fn command_outcomes(record: &[Value]) -> Vec<usize> {
+    record
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            event_of(l) == turn_lines::INPUT_EVENT
+                && l["input"]["kind"] == "published"
+                && l["input"]["purpose"]["purpose"] == "command"
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn a_granted_command_and_its_recorded_outcomes_replay_as_recorded() {
+    let live = commanded_twice();
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        let count = |event: &str| wrote.iter().filter(|l| event_of(l) == event).count();
+        assert_eq!(count("turn_command"), 2, "{detail:?}");
+        assert_eq!(count("brenn_command_publish_failed"), 1, "{detail:?}");
+        assert_eq!(count("turn_started"), 0, "{detail:?}");
+        let asked: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "publish_asked")
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(
+            asked.iter().all(|l| l["purpose"] == "command"
+                && l["word"] == COMMAND_WORD
+                && l["channel"] == COMMANDS),
+            "{asked:?}"
+        );
+        let outcomes = command_outcomes(&wrote);
+        assert_eq!(outcomes.len(), 2, "{detail:?}");
+        assert!(
+            outcomes
+                .iter()
+                .all(|&i| wrote[i]["input"]["purpose"]["word"] == COMMAND_WORD),
+            "{wrote:?}"
+        );
+
+        let replay = replayed_under(&files, record, detail, commanding);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
+    }
+}
+
+/// Under a configuration whose table holds no command word, the first
+/// recorded outcome of a command's publish ends the replay refused at its
+/// line.
+#[test]
+fn a_recorded_command_outcome_the_replay_does_not_hold_ends_the_replay_refused_at_its_line() {
+    let live = commanded_twice();
+    let files = live.recording();
+    let record = live.record(Detail::Decisions);
+    let at = 1 + command_outcomes(&parsed(&record))[0];
+    let replay = replayed_under(&files, record, Detail::Decisions, || {
+        (turn_script::config(Mode::Wake), turn_script::models())
+    });
+    let text = assert_refused(&replay.end);
+    assert!(
+        text.starts_with(&format!(
+            "the turn replay refused: line {at} of the turn record: "
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("an outcome names command word \"alexa\", which the link does not hold"),
+        "{text}"
+    );
+    assert!(
+        !replay
+            .record
+            .iter()
+            .any(|l| event_of(l) == "turn_command" || event_of(l) == "brenn_command_publish_failed"),
+        "{:?}",
+        replay.record
     );
 }
 

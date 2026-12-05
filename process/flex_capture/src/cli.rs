@@ -197,7 +197,7 @@ fn read(mut statement: Statement) -> Result<(CardArgs, Option<FrontFlags>), Stri
         }
         let args = aec_beams_front_end::read(&mut statement)?;
         let queue_blocks = flex_card::read_queue(&mut statement)?;
-        let wake = wake_scoring_front_end::read(&mut statement)?.map(|read| read.config);
+        let wake = wake_scoring_front_end::read(&mut statement)?;
         Some(FrontFlags {
             args,
             queue_blocks,
@@ -235,7 +235,7 @@ pub(crate) mod tests {
     use front_end_lines::Detail;
     use settings::quoted;
     use statement_text::{added, cut, restated, without, written};
-    use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs};
+    use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WordArgs};
 
     use super::*;
 
@@ -681,8 +681,13 @@ pub(crate) mod tests {
         assert_eq!(
             wake.scoring,
             WakeArgs {
-                word: "hey_jarvis".to_owned(),
-                threshold: 0.5,
+                words: vec![WordArgs {
+                    name: "hey_jarvis".to_owned(),
+                    threshold: 0.5,
+                    meaning: MeaningArg::Address("assistant".to_owned()),
+                    level_floor_db: None,
+                    phrase: "hey jarvis".to_owned(),
+                }],
                 gain_db: 6.0,
                 mic: 1,
             }
@@ -690,9 +695,7 @@ pub(crate) mod tests {
         assert_eq!(
             wake.deciding,
             Some(DecideArgs {
-                meaning: MeaningArg::Address("assistant".to_owned()),
                 saying_frames: 9_600,
-                level_floor_db: None,
                 source: 2,
             })
         );

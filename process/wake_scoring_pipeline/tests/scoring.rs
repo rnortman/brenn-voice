@@ -9,8 +9,8 @@ use brenn_stage::{
     Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message, Planar, Span,
     StreamKey,
 };
-use openwakeword::{ChunkScore, OwwStream};
-use oww_test_data::{models, phrase_f32};
+use openwakeword::{HeadScore, OwwStream};
+use oww_test_data::{alexa_s16, models, models_of, phrase_f32};
 use wake_claim::Direction;
 use wake_scoring_pipeline::{Config, Said, Scoring, ScoringError, Word, channel_to_s16};
 
@@ -56,6 +56,16 @@ fn beam_signals() -> Vec<Vec<f32>> {
     vec![tone, with_phrase(1.0), with_phrase(0.5)]
 }
 
+/// The beams of the two-word tests: [`beam_signals`] with the `alexa` clip
+/// from [`LEAD`] on beam 0, before its tone.
+fn two_word_beam_signals() -> Vec<Vec<f32>> {
+    let mut beams = beam_signals();
+    for (i, &x) in alexa_s16().iter().enumerate() {
+        beams[0][LEAD + i] = f32::from(x) / 32_768.0;
+    }
+    beams
+}
+
 /// The microphones: silence, and the phrase on channel 1, which is scored.
 fn mic_signals() -> Vec<Vec<f32>> {
     vec![vec![0.0; FRAMES], with_phrase(1.0)]
@@ -80,19 +90,47 @@ const WORDS: [Word<'static>; 1] = [Word {
     threshold: THRESHOLD,
 }];
 
+/// The two-word tests' words, `hey_jarvis` and then `alexa`, scored by the
+/// models of [`two_word_models`].
+const TWO_WORDS: [Word<'static>; 2] = [
+    Word {
+        name: WORD,
+        threshold: THRESHOLD,
+    },
+    Word {
+        name: ALEXA,
+        threshold: THRESHOLD,
+    },
+];
+
+fn two_word_models() -> openwakeword::OwwModels {
+    models_of(&[WORD, ALEXA])
+}
+
 fn scoring(gain: f64) -> Scoring {
-    let mut scoring = Scoring::new(config(&WORDS, gain), models()).expect("build");
+    scoring_of(&WORDS, models(), gain)
+}
+
+/// A scoring of `words` on `models`, its clock's epoch stated.
+fn scoring_of(words: &[Word<'_>], models: openwakeword::OwwModels, gain: f64) -> Scoring {
+    let mut scoring = Scoring::new(config(words, gain), models).expect("build");
     scoring
         .epoch_began(CLOCK.id, EPOCH, &mut |_: Said<'_>| panic!("nothing said"))
         .unwrap();
     scoring
 }
 
-/// `said` with its word checked and made static, so it can be kept.
+/// The second word of the two-word tests, scored by the `alexa` head.
+const ALEXA: &str = "alexa";
+
+/// `said` with its word checked to be one of the tests' words and made
+/// static, so it can be kept.
 fn own(said: Said<'_>) -> Said<'static> {
     let word = |w: &str| {
-        assert_eq!(w, WORD);
-        WORD
+        *[WORD, ALEXA]
+            .iter()
+            .find(|&&known| known == w)
+            .unwrap_or_else(|| panic!("an unknown word {w:?}"))
     };
     match said {
         Said::Score(m) => Said::Score(Addressed {
@@ -200,14 +238,18 @@ fn clipped_sums(said: &[Said<'static>], stream: StreamKey, channel: usize) -> Ve
 /// the frames cut at `ends`, each stream shown up to each end in turn, beams
 /// first. Checks that every `Clipped` is addressed to the span its call read.
 fn run_cut(ends: &[u64], gain: f64) -> Vec<Said<'static>> {
-    let beams = beam_signals();
+    run_cut_of(ends, scoring(gain), &beam_signals())
+}
+
+/// [`run_cut`] on `scoring`, its epoch stated and nothing read, with `beams`
+/// as the beams.
+fn run_cut_of(ends: &[u64], mut scoring: Scoring, beams: &[Vec<f32>]) -> Vec<Said<'static>> {
     let mics = mic_signals();
-    let mut scoring = scoring(gain);
     let mut said = Vec::new();
     let mut first = 0;
     let mut read_to = [0, 0];
     for &end in ends {
-        for (i, (stream, signals)) in [(BEAMS, &beams), (MICS, &mics)].into_iter().enumerate() {
+        for (i, (stream, signals)) in [(BEAMS, beams), (MICS, &mics[..])].into_iter().enumerate() {
             let before = said.len();
             show(&mut scoring, stream, signals, first, end, &mut said).unwrap();
             for s in &said[before..] {
@@ -290,6 +332,148 @@ fn the_cut_changes_nothing_said_of_one_channel() {
     assert_eq!(first_call.last(), Some(&2));
 }
 
+/// With two words, the same frames cut into calls three ways still say the
+/// same of each channel taken alone: both words' scores, claims and
+/// crossings, in their order.
+#[test]
+fn the_cut_changes_nothing_said_of_one_channel_with_two_words() {
+    const GAIN: f64 = 1.5;
+    let beams = two_word_beam_signals();
+    let run = |ends: &[u64]| {
+        run_cut_of(
+            ends,
+            scoring_of(&TWO_WORDS, two_word_models(), GAIN),
+            &beams,
+        )
+    };
+    let whole = run(&[BREAK_AT, LOSS.0, FRAMES as u64]);
+    let by_chunk = run(&cut_every(1_280));
+    let ragged = run(&cut_every(997));
+
+    for (stream, channel) in SCORED {
+        let view = channel_view(&whole, stream, channel);
+        for word in [WORD, ALEXA] {
+            assert!(
+                view.iter()
+                    .any(|s| matches!(s, Said::Score(m) if m.body.word == word))
+            );
+        }
+        assert_eq!(view, channel_view(&by_chunk, stream, channel));
+        assert_eq!(view, channel_view(&ragged, stream, channel));
+    }
+    for word in [WORD, ALEXA] {
+        assert!(
+            whole
+                .iter()
+                .any(|s| matches!(s, Said::Claim(m) if m.body.word == word)),
+            "{word} claims"
+        );
+    }
+}
+
+/// The name of the word a score, claim or crossing is of.
+fn word_of(said: &Said<'static>) -> Option<&'static str> {
+    match said {
+        Said::Score(m) => Some(m.body.word),
+        Said::Claim(m) => Some(m.body.word),
+        Said::Crossing(m) => Some(m.body.word),
+        Said::Clipped(_) | Said::Reset(_) => None,
+    }
+}
+
+/// Every scored channel scores both words on every chunk, in word order; a
+/// fire follows its own word's score of the chunk directly and is said under
+/// that word's name, armed at that word's threshold.
+#[test]
+fn two_words_score_in_word_order_and_claim_under_their_own_names() {
+    let beams = two_word_beam_signals();
+    let mics = mic_signals();
+    let run = |words: &[Word<'_>]| {
+        let mut scoring = scoring_of(words, two_word_models(), 1.0);
+        let mut said = Vec::new();
+        show(&mut scoring, BEAMS, &beams, 0, FRAMES as u64, &mut said).unwrap();
+        show(&mut scoring, MICS, &mics, 0, FRAMES as u64, &mut said).unwrap();
+        said
+    };
+
+    let said = run(&TWO_WORDS);
+    for (stream, channel) in SCORED {
+        let view = channel_view(&said, stream, channel);
+        let scores: Vec<(&str, Span)> = view
+            .iter()
+            .filter_map(|s| match s {
+                Said::Score(m) => Some((m.body.word, m.address.span)),
+                _ => None,
+            })
+            .collect();
+        assert!(!scores.is_empty());
+        for pair in scores.chunks(2) {
+            let [(first, at), (second, also_at)] = pair else {
+                panic!("a chunk's scores come in pairs: {pair:?}");
+            };
+            assert_eq!((*first, *second), (WORD, ALEXA), "word order");
+            assert_eq!(at, also_at, "one chunk");
+        }
+        for (i, s) in view.iter().enumerate() {
+            let (word, score, heard) = match s {
+                Said::Claim(m) => (m.body.word, m.body.score, m.address.span),
+                Said::Crossing(m) => (m.body.word, m.body.score, m.address.span),
+                _ => continue,
+            };
+            let Said::Score(before) = view[i - 1] else {
+                panic!("a fire follows a score: {:?}", view[i - 1]);
+            };
+            assert_eq!(before.body.word, word);
+            assert_eq!(before.body.score, openwakeword::ChunkScore::Score(score));
+            assert_eq!(before.address.span.end(), heard.end());
+            assert!(score > THRESHOLD);
+        }
+    }
+    let claimed = |said: &[Said<'static>], word: &str| -> Vec<usize> {
+        let mut channels: Vec<usize> = said
+            .iter()
+            .filter_map(|s| match s {
+                Said::Claim(m) if m.body.word == word => Some(m.body.channel),
+                _ => None,
+            })
+            .collect();
+        channels.dedup();
+        channels
+    };
+    assert_eq!(claimed(&said, ALEXA), [0], "alexa claims on its clip only");
+    assert!(!claimed(&said, WORD).is_empty());
+    assert!(
+        !claimed(&said, WORD).contains(&0),
+        "hey_jarvis not on alexa"
+    );
+    let crossings: Vec<&str> = said
+        .iter()
+        .filter(|s| matches!(s, Said::Crossing(_)))
+        .filter_map(word_of)
+        .collect();
+    assert_eq!(crossings, [WORD]);
+
+    // With alexa's threshold out of reach, only hey_jarvis claims, and alexa
+    // is still scored on every chunk.
+    let unreachable = [
+        TWO_WORDS[0],
+        Word {
+            name: ALEXA,
+            threshold: 1.0,
+        },
+    ];
+    let held = run(&unreachable);
+    assert!(claimed(&held, ALEXA).is_empty());
+    assert_eq!(claimed(&held, WORD), claimed(&said, WORD));
+    let scores_of = |said: &[Said<'static>]| -> Vec<Said<'static>> {
+        said.iter()
+            .filter(|s| matches!(s, Said::Score(_)))
+            .copied()
+            .collect()
+    };
+    assert_eq!(scores_of(&held), scores_of(&said));
+}
+
 /// Each discontinuity says one reset per stream, addressed to its span; the
 /// grid re-anchors at the break's index and after the loss; no chunk spans
 /// either.
@@ -363,10 +547,10 @@ fn each_channel_scores_alone_and_beams_claim() {
         let one = [samples.as_slice()];
         let source = Planar::new(stream, 0, &one).unwrap();
         let mut alone = Vec::new();
-        OwwStream::new()
+        OwwStream::new(1)
             .score(&mut models, &source, source.held(), &mut |m| alone.push(m))
             .unwrap();
-        let scored: Vec<Message<ChunkScore>> = said
+        let scored: Vec<Message<HeadScore>> = said
             .iter()
             .filter_map(|s| match s {
                 Said::Score(m) if m.address.stream == stream && m.body.channel == channel => {
@@ -374,7 +558,10 @@ fn each_channel_scores_alone_and_beams_claim() {
                     Some(Message {
                         stream,
                         span: m.address.span,
-                        body: m.body.score,
+                        body: HeadScore {
+                            head: 0,
+                            score: m.body.score,
+                        },
                     })
                 }
                 _ => None,
@@ -793,7 +980,14 @@ fn calls_refuse_what_they_cannot_place() {
 /// Each refusal of `new`.
 #[test]
 fn new_refuses_what_it_cannot_score() {
-    let two = [WORDS[0], WORDS[0]];
+    let twice = [WORDS[0], WORDS[0]];
+    let two = [
+        WORDS[0],
+        Word {
+            name: ALEXA,
+            threshold: THRESHOLD,
+        },
+    ];
     let empty = [Word {
         name: "",
         threshold: THRESHOLD,
@@ -803,13 +997,18 @@ fn new_refuses_what_it_cannot_score() {
         nominal_hz: NonZeroU32::new(48_000).unwrap(),
     };
     let refused = |config: Config<'_>| Scoring::new(config, models()).err().expect("refused");
+    assert!(matches!(refused(config(&[], 1.0)), ScoringError::NoWords));
     assert!(matches!(
-        refused(config(&[], 1.0)),
-        ScoringError::Words { got: 0 }
+        Scoring::new(config(&twice, 1.0), models_of(&[WORD, WORD])).err(),
+        Some(ScoringError::DuplicateWord { index: 1 })
     ));
     assert!(matches!(
         refused(config(&two, 1.0)),
-        ScoringError::Words { got: 2 }
+        ScoringError::Heads { words: 2, heads: 1 }
+    ));
+    assert!(matches!(
+        Scoring::new(config(&WORDS, 1.0), models_of(&[WORD, ALEXA])).err(),
+        Some(ScoringError::Heads { words: 1, heads: 2 })
     ));
     assert!(matches!(
         refused(config(&empty, 1.0)),

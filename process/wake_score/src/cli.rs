@@ -1,4 +1,4 @@
-//! The command line: three flags required and one optional, each at most once,
+//! The command line: four flags required and one optional, each at most once,
 //! in any order.
 
 use std::ffi::OsString;
@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use wake_scoring_front_end::{parse_gain_db, parse_threshold};
 
-pub const USAGE: &str =
-    "usage: wake_score --log <PATH> --channel <NAME> --threshold <T> [--gain-db <DB>]";
+pub const USAGE: &str = "usage: wake_score --log <PATH> --channel <NAME> --word <NAME> \
+                         --threshold <T> [--gain-db <DB>]";
 
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +16,9 @@ pub struct Args {
     pub log: PathBuf,
     /// The name of the channel to score, as the recording's `Describe` names it.
     pub channel: String,
+    /// The word scored: the name of one of `openwakeword_graphs::HEADS`,
+    /// whose head scores the channel.
+    pub word: String,
     /// Handed to the scorer's fire step on every chunk; inside (0, 1).
     pub threshold: f32,
     /// Decibels applied to every sample before it is scored, finite and with a
@@ -31,6 +34,7 @@ pub struct Args {
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut log = None;
     let mut channel = None;
+    let mut word = None;
     let mut threshold = None;
     let mut gain_db = None;
     let mut words = args.iter();
@@ -43,6 +47,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         let slot: &mut Option<OsString> = match flag {
             "--log" => &mut log,
             "--channel" => &mut channel,
+            "--word" => &mut word,
             "--threshold" => &mut threshold,
             "--gain-db" => &mut gain_db,
             other => return Err(format!("{other:?} is not a flag this understands")),
@@ -69,6 +74,13 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     if channel.is_empty() {
         return Err("--channel is empty".to_owned());
     }
+    let word = text(required(word, "--word")?, "--word")?;
+    if openwakeword_graphs::head(&word).is_none() {
+        return Err(format!(
+            "--word {word:?} is no pinned head; the pinned heads are {}",
+            openwakeword_graphs::HEADS.join(", ")
+        ));
+    }
     let threshold = parse_threshold(
         &text(required(threshold, "--threshold")?, "--threshold")?,
         "--threshold",
@@ -80,6 +92,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
     Ok(Args {
         log,
         channel,
+        word,
         threshold,
         gain_db,
     })
@@ -93,19 +106,22 @@ mod tests {
         line.split_whitespace().map(OsString::from).collect()
     }
 
-    const FULL: &str = "--log a.framelog --channel mic0 --threshold 0.5";
+    const FULL: &str = "--log a.framelog --channel mic0 --word hey_jarvis --threshold 0.5";
 
     #[test]
     fn every_flag_in_any_order() {
         let want = Args {
             log: PathBuf::from("a.framelog"),
             channel: "mic0".to_owned(),
+            word: "hey_jarvis".to_owned(),
             threshold: 0.5,
             gain_db: None,
         };
         assert_eq!(parse(&words(FULL)), Ok(want.clone()));
         assert_eq!(
-            parse(&words("--threshold 0.5 --channel mic0 --log a.framelog")),
+            parse(&words(
+                "--threshold 0.5 --word hey_jarvis --channel mic0 --log a.framelog"
+            )),
             Ok(want.clone())
         );
         let gained = parse(&words(&format!("--gain-db -6.5 {FULL}"))).unwrap();
@@ -120,7 +136,7 @@ mod tests {
 
     #[test]
     fn each_required_flag_is_required() {
-        for flag in ["--log", "--channel", "--threshold"] {
+        for flag in ["--log", "--channel", "--word", "--threshold"] {
             let mut w = words(FULL);
             let at = w.iter().position(|x| x == flag).unwrap();
             w.drain(at..at + 2);
@@ -134,6 +150,7 @@ mod tests {
         for extra in [
             "--log b",
             "--channel mic1",
+            "--word alexa",
             "--threshold 0.6",
             "--gain-db 1 --gain-db 2",
         ] {
@@ -148,7 +165,10 @@ mod tests {
     #[test]
     fn a_flag_needs_a_value_that_is_not_a_flag() {
         assert_eq!(
-            parse(&words("--log --channel mic0 --threshold 0.5")).unwrap_err(),
+            parse(&words(
+                "--log --channel mic0 --word hey_jarvis --threshold 0.5"
+            ))
+            .unwrap_err(),
             "--log needs a value"
         );
         assert_eq!(
@@ -205,6 +225,23 @@ mod tests {
             parse(&words(&format!("{FULL} --gain-db -7000"))).unwrap_err(),
             "--gain-db -7000: a factor of 0 is not finite and above zero"
         );
+    }
+
+    #[test]
+    fn a_word_is_a_pinned_head_s_name() {
+        for name in openwakeword_graphs::HEADS {
+            let args = parse(&words(&FULL.replace("hey_jarvis", name))).unwrap();
+            assert_eq!(args.word, name);
+        }
+        for name in ["hey_reachy", "Hey_Jarvis", "hey_jarvis_v0.1"] {
+            assert_eq!(
+                parse(&words(&FULL.replace("hey_jarvis", name))).unwrap_err(),
+                format!(
+                    "--word {name:?} is no pinned head; the pinned heads are alexa, hey_jarvis, \
+                     hey_mycroft"
+                ),
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 # to the process's working directory.
 #
 # [front_end] and [front_end_lines] are required. The wake sections are
-# optional and stated in a chain: [wake] and one [[word]] together;
+# optional and stated in a chain: [wake] and one [[word]] or more together;
 # [deciding] only with them; [listening] only with [deciding];
 # [transcription] only with [listening]. With [transcription] the replay
 # makes requests of the service it names, and is as repeatable as that
@@ -52,20 +52,40 @@ gain_db = 0
 mic = 0
 
 [[word]]
-# A label for the wake head the process embeds, written on every wake line;
-# it selects nothing. One word is scored.
+# One table or more, each a word scored. The name of the pinned head the
+# word is scored by, written on every wake line: "alexa", "hey_jarvis" or
+# "hey_mycroft". No two words share a name.
 name = "hey_jarvis"
 # What a person says for the word, as text. A replay reads it and does not
 # use it.
 phrase = "hey jarvis"
 # The detection threshold, inside (0, 1).
 threshold = 0.5
-# "command", or "address" with `route` naming the route the word addresses.
+# "address" with `route` naming the route the word addresses, or "command"
+# with `channel` naming the bus channel a granted command is published on;
+# a replay reads both and uses neither.
 meaning = "address"
 route = "assistant"
 # "none", or the decibels against full scale of the mean square below which
 # a claim is dropped.
 level_floor_db = "none"
+
+# A second address and a command:
+# [[word]]
+# name = "hey_mycroft"
+# phrase = "hey mycroft"
+# threshold = 0.5
+# meaning = "address"
+# route = "second"
+# level_floor_db = "none"
+#
+# [[word]]
+# name = "alexa"
+# phrase = "alexa"
+# threshold = 0.5
+# meaning = "command"
+# channel = "ephemeral:pod.command"
+# level_floor_db = "none"
 
 [deciding]
 # Claims of the word whose spans end within this many frames of the first

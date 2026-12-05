@@ -1,21 +1,23 @@
 //! The wake scoring's sections of a settings statement: `[wake]`, every
 //! `[[word]]`, `[deciding]` and `[listening]`, read by [`read`] into a
-//! [`WakeConfig`] and the word's phrase, and `[transcription]`, read by
-//! [`read_transcribing`] into [`TranscribeArgs`].
+//! [`WakeConfig`], and `[transcription]`, read by [`read_transcribing`] into
+//! [`TranscribeArgs`].
 //!
 //! A word's table holds every property of the word: its `name` and
-//! `threshold`, which the scoring takes; its `meaning`, `route` and
-//! `level_floor_db`, which the deciding takes; and its `phrase`, which a turn
-//! takes and this package reads as a string. Each is read and checked
-//! whichever sections are stated beside it. `[wake]` holds the scoring's gain
-//! and microphone, `[deciding]` the saying's length and the source,
-//! `[listening]` its three figures.
+//! `threshold`, which the scoring takes; its `meaning`, `route`, `channel`
+//! and `level_floor_db`, which the deciding takes; and its `phrase`, which a
+//! turn takes and this package reads as a string. A command's `channel` is
+//! likewise read as a string this package does not use. Each is read and
+//! checked whichever sections are stated beside it. `[wake]` holds the
+//! scoring's gain and microphone, `[deciding]` the saying's length and the
+//! source, `[listening]` its three figures.
 //!
 //! Every key of a stated section is required but a word's `route`, which is
 //! required beside `meaning = "address"` and refused beside
-//! `meaning = "command"`; a key the section does not have is refused by the
-//! statement, naming its path. The sections are stated in a chain: `[wake]`
-//! and the one `[[word]]` together, `[deciding]` only with them,
+//! `meaning = "command"`, and its `channel`, required beside `"command"` and
+//! refused beside `"address"`; a key the section does not have is refused by
+//! the statement, naming its path. The sections are stated in a chain:
+//! `[wake]` and one `[[word]]` or more together, `[deciding]` only with them,
 //! `[listening]` only with `[deciding]`, `[transcription]` only with
 //! `[listening]`.
 //!
@@ -28,20 +30,46 @@ use ::settings::{Section, Statement, quoted};
 use aec_beams_front_end::holds_user_information;
 use utterance_capture::Figures;
 
-/// How the wake scoring is configured: what `[wake]` and the word's table
+/// How the wake scoring is configured: what `[wake]` and the words' tables
 /// could state. The scoring and the front end refuse what they cannot run
 /// when they are built.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WakeArgs {
-    /// The word's label: not empty.
-    pub word: String,
-    /// Inside (0, 1). On no clock.
-    pub threshold: f32,
+    /// One word or more, in the order stated: word `i` is scored by the
+    /// models' head `i`.
+    pub words: Vec<WordArgs>,
     /// Finite decibels whose factor, [`WakeArgs::gain`], is finite and
     /// above zero.
     pub gain_db: f64,
     /// The array microphone the single-microphone detector scores.
     pub mic: usize,
+}
+
+/// One `[[word]]`: every property of one word. The scoring, the policy and a
+/// turn refuse what they cannot take when they are built.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordArgs {
+    /// Not empty. The process that loads the models takes it as the name of
+    /// the head the word is scored by.
+    pub name: String,
+    /// Inside (0, 1). On no clock.
+    pub threshold: f32,
+    pub meaning: MeaningArg,
+    /// Finite decibels of the mean square against full scale whose floor,
+    /// [`WordArgs::level_floor`], is finite; `None` for no floor. On no
+    /// clock.
+    pub level_floor_db: Option<f64>,
+    /// What a person says for the word, as stated. Its reader checks what
+    /// it must hold.
+    pub phrase: String,
+}
+
+impl WordArgs {
+    /// The floor as a mean square, `10^(db / 10)`, at full scale 1; `None`
+    /// for no floor.
+    pub fn level_floor(&self) -> Option<f32> {
+        self.level_floor_db.map(level_floor)
+    }
 }
 
 impl WakeArgs {
@@ -100,38 +128,26 @@ pub(crate) fn checked_gain_db(db: f64, name: &str) -> Result<f64, String> {
     }
 }
 
-/// What a word means when acted on: its table's `meaning`, with its `route`
-/// beside `"address"`.
+/// What a word means when acted on: its table's `meaning`, with its
+/// `channel` beside `"command"` and its `route` beside `"address"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeaningArg {
-    /// `"command"`.
-    Command,
+    /// `"command"`, and the bus channel the granted command is published on,
+    /// not empty. The link's table refuses a channel it cannot carry.
+    Command(String),
     /// `"address"`, and the route, not empty.
     Address(String),
 }
 
-/// How the claims of the one word scored are decided: what `[deciding]` and
-/// the word's table could state. The policy refuses what it cannot take when
-/// it is built.
+/// How the claims of the words scored are decided: what `[deciding]` could
+/// state; each word's meaning and floor are its own, at [`WordArgs`]. The
+/// policy refuses what it cannot take when it is built.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecideArgs {
-    pub meaning: MeaningArg,
     /// Above zero: frames of the captured stream's clock.
     pub saying_frames: u64,
-    /// Finite decibels of the mean square against full scale whose floor,
-    /// [`DecideArgs::level_floor`], is finite; `None` for no floor. On no
-    /// clock.
-    pub level_floor_db: Option<f64>,
     /// This process's source. On no clock.
     pub source: u32,
-}
-
-impl DecideArgs {
-    /// The floor as a mean square, `10^(db / 10)`, at full scale 1; `None`
-    /// for no floor.
-    pub fn level_floor(&self) -> Option<f32> {
-        self.level_floor_db.map(level_floor)
-    }
 }
 
 /// The mean square of `db` decibels against full scale, `10^(db / 10)`. On
@@ -152,7 +168,7 @@ fn checked_level_floor(db: f64, name: &str) -> Result<f64, String> {
 }
 
 /// The wake scoring's configuration, the deciding of its claims behind it
-/// and the listening behind that: what `[wake]`, the word, `[deciding]` and
+/// and the listening behind that: what `[wake]`, the words, `[deciding]` and
 /// `[listening]` state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WakeConfig {
@@ -206,32 +222,13 @@ pub struct TranscribeArgs {
     pub model: String,
 }
 
-/// What [`read`] takes: the wake scoring's configuration and the one word's
-/// phrase, which the scoring does not use.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WakeRead {
-    pub config: WakeConfig,
-    /// What a person says for the word, as stated. Its reader checks what
-    /// it must hold.
-    pub phrase: String,
-}
-
-/// One `[[word]]` table read.
-struct Word {
-    name: String,
-    threshold: f32,
-    meaning: MeaningArg,
-    level_floor_db: Option<f64>,
-    phrase: String,
-}
-
 /// `[wake]`, every `[[word]]`, `[deciding]` and `[listening]`, read: `None`
 /// when none of the four is stated. `Err`, in this order: a section stated
-/// out of the chain, a refusal inside a word's table, a count of words but
-/// one, then the key at fault in `[wake]`, `[deciding]` and `[listening]`.
-/// The scoring and the policy refuse what they cannot take when they are
-/// built.
-pub fn read(statement: &mut Statement) -> Result<Option<WakeRead>, String> {
+/// out of the chain, a refusal inside a word's table, no word, then the key
+/// at fault in `[wake]`, `[deciding]` and `[listening]`. The scoring and the
+/// policy refuse what they cannot take when they are built, a name stated
+/// twice among them.
+pub fn read(statement: &mut Statement) -> Result<Option<WakeConfig>, String> {
     let wake = statement.holds("wake");
     let word = statement.holds("word");
     let deciding = statement.holds("deciding");
@@ -251,14 +248,10 @@ pub fn read(statement: &mut Statement) -> Result<Option<WakeRead>, String> {
     if listening && !deciding {
         return Err("[listening] is given without [deciding]".to_owned());
     }
-    let mut words = statement.sections("word", read_word)?;
-    if words.len() != 1 {
-        return Err(format!(
-            "[[word]]: {} words are stated and one is scored",
-            words.len()
-        ));
+    let words = statement.sections("word", read_word)?;
+    if words.is_empty() {
+        return Err("[[word]] states no word: one or more is scored".to_owned());
     }
-    let word = words.pop().expect("one word");
     let (gain_db, mic) = statement.section("wake", |wake| {
         let path = wake.name("gain_db");
         let gain_db = checked_gain_db(wake.finite("gain_db")?, &path)?;
@@ -271,23 +264,17 @@ pub fn read(statement: &mut Statement) -> Result<Option<WakeRead>, String> {
         ))
     })?;
     let listening = statement.optional_section("listening", read_listening)?;
-    Ok(Some(WakeRead {
-        config: WakeConfig {
-            scoring: WakeArgs {
-                word: word.name,
-                threshold: word.threshold,
-                gain_db,
-                mic,
-            },
-            deciding: deciding.map(|(saying_frames, source)| DecideArgs {
-                meaning: word.meaning,
-                saying_frames,
-                level_floor_db: word.level_floor_db,
-                source,
-            }),
-            listening,
+    Ok(Some(WakeConfig {
+        scoring: WakeArgs {
+            words,
+            gain_db,
+            mic,
         },
-        phrase: word.phrase,
+        deciding: deciding.map(|(saying_frames, source)| DecideArgs {
+            saying_frames,
+            source,
+        }),
+        listening,
     }))
 }
 
@@ -319,9 +306,9 @@ pub fn read_transcribing(
 }
 
 /// One `[[word]]`: `name`, not empty; `threshold`, inside (0, 1); `meaning`
-/// and `route`; `level_floor_db`, `"none"` or decibels whose floor is
-/// finite; `phrase`, a string.
-fn read_word(word: &mut Section) -> Result<Word, String> {
+/// with `route` or `channel`; `level_floor_db`, `"none"` or decibels whose
+/// floor is finite; `phrase`, a string.
+fn read_word(word: &mut Section) -> Result<WordArgs, String> {
     let name = word.text("name")?;
     if name.is_empty() {
         return Err(format!("{} is empty", word.name("name")));
@@ -332,7 +319,7 @@ fn read_word(word: &mut Section) -> Result<Word, String> {
         .finite_or_none("level_floor_db")?
         .map(|db| checked_level_floor(db, &word.name("level_floor_db")))
         .transpose()?;
-    Ok(Word {
+    Ok(WordArgs {
         name,
         threshold,
         meaning,
@@ -341,26 +328,39 @@ fn read_word(word: &mut Section) -> Result<Word, String> {
     })
 }
 
-/// A word's `meaning`, `"command"` or `"address"`, with its `route`: not
-/// empty and required beside `"address"`, refused beside `"command"`.
+/// A word's `meaning`, `"command"` or `"address"`: beside `"command"` its
+/// `channel`, required and not empty, and no `route`; beside `"address"`
+/// its `route`, required and not empty, and no `channel`.
 fn read_meaning(word: &mut Section) -> Result<MeaningArg, String> {
     let meaning = word.text("meaning")?;
     let route = word.optional_text("route")?;
-    let (meaning_path, route_path) = (word.name("meaning"), word.name("route"));
-    match (meaning.as_str(), route) {
-        ("command", None) => Ok(MeaningArg::Command),
-        ("command", Some(_)) => Err(format!(
-            "{route_path} is not taken with {meaning_path} \"command\""
+    let channel = word.optional_text("channel")?;
+    let meaning_path = word.name("meaning");
+    let (key, value, other) = match meaning.as_str() {
+        "command" => ("channel", channel, ("route", route)),
+        "address" => ("route", route, ("channel", channel)),
+        _ => {
+            return Err(format!(
+                "{meaning_path} {} is not command or address",
+                quoted(&meaning)
+            ));
+        }
+    };
+    let quoted_meaning = quoted(&meaning);
+    if other.1.is_some() {
+        return Err(format!(
+            "{} is not taken with {meaning_path} {quoted_meaning}",
+            word.name(other.0)
+        ));
+    }
+    let path = word.name(key);
+    match value {
+        None => Err(format!(
+            "{path} is required with {meaning_path} {quoted_meaning}"
         )),
-        ("address", None) => Err(format!(
-            "{route_path} is required with {meaning_path} \"address\""
-        )),
-        ("address", Some(route)) if route.is_empty() => Err(format!("{route_path} is empty")),
-        ("address", Some(route)) => Ok(MeaningArg::Address(route)),
-        _ => Err(format!(
-            "{meaning_path} {} is not command or address",
-            quoted(&meaning)
-        )),
+        Some(value) if value.is_empty() => Err(format!("{path} is empty")),
+        Some(value) if key == "channel" => Ok(MeaningArg::Command(value)),
+        Some(value) => Ok(MeaningArg::Address(value)),
     }
 }
 
@@ -419,21 +419,41 @@ model = "Systran/faster-whisper-small"
 
     /// What a process that takes the wake sections and `[transcription]`
     /// reads out of `text`, every section taken.
-    fn wake(text: &str) -> Result<(Option<WakeRead>, Option<TranscribeArgs>), String> {
+    fn wake(text: &str) -> Result<(Option<WakeConfig>, Option<TranscribeArgs>), String> {
         let mut statement = Statement::parse(text)?;
         let read = read(&mut statement)?;
-        let listening = read.as_ref().is_some_and(|r| r.config.listening.is_some());
+        let listening = read.as_ref().is_some_and(|r| r.listening.is_some());
         let transcribing = read_transcribing(&mut statement, listening)?;
         statement.finish()?;
         Ok((read, transcribing))
     }
 
     fn config(text: &str) -> WakeConfig {
-        wake(text).unwrap().0.unwrap().config
+        wake(text).unwrap().0.unwrap()
     }
 
     fn with(header: &str, key: &str, value: &str) -> Result<WakeConfig, String> {
-        Ok(wake(&restated(WAKE, header, key, value))?.0.unwrap().config)
+        Ok(wake(&restated(WAKE, header, key, value))?.0.unwrap())
+    }
+
+    /// The one word's table of [`WAKE`], from its header to `[deciding]`.
+    fn word_table() -> &'static str {
+        let start = WAKE.find("\n[[word]]\n").unwrap() + 1;
+        let end = WAKE.find("\n[deciding]").unwrap() + 1;
+        &WAKE[start..end]
+    }
+
+    /// [`WAKE`] with `tables` after it, each a `[[word]]` table.
+    fn and_words(tables: &[String]) -> String {
+        format!("{WAKE}\n{}", tables.join("\n"))
+    }
+
+    /// A command word's table of `name` on `channel`.
+    fn command_table(name: &str, channel: &str) -> String {
+        word_table()
+            .replace("hey_jarvis", name)
+            .replace("\"address\"", "\"command\"")
+            .replace("route = \"assistant\"", &format!("channel = \"{channel}\""))
     }
 
     #[test]
@@ -442,27 +462,27 @@ model = "Systran/faster-whisper-small"
         let read = read.unwrap();
         assert_eq!(
             read,
-            WakeRead {
-                config: WakeConfig {
-                    scoring: WakeArgs {
-                        word: "hey_jarvis".to_owned(),
+            WakeConfig {
+                scoring: WakeArgs {
+                    words: vec![WordArgs {
+                        name: "hey_jarvis".to_owned(),
                         threshold: 0.5,
-                        gain_db: 20.0,
-                        mic: 0,
-                    },
-                    deciding: Some(DecideArgs {
                         meaning: MeaningArg::Address("assistant".to_owned()),
-                        saying_frames: 9_600,
                         level_floor_db: Some(-55.0),
-                        source: 3,
-                    }),
-                    listening: Some(ListenArgs {
-                        gain_db: -6.0,
-                        wake_tail_frames: 8_000,
-                        command_wait_frames: 32_000,
-                    }),
+                        phrase: "hey jarvis".to_owned(),
+                    }],
+                    gain_db: 20.0,
+                    mic: 0,
                 },
-                phrase: "hey jarvis".to_owned(),
+                deciding: Some(DecideArgs {
+                    saying_frames: 9_600,
+                    source: 3,
+                }),
+                listening: Some(ListenArgs {
+                    gain_db: -6.0,
+                    wake_tail_frames: 8_000,
+                    command_wait_frames: 32_000,
+                }),
             }
         );
         assert_eq!(
@@ -472,10 +492,12 @@ model = "Systran/faster-whisper-small"
                 model: "Systran/faster-whisper-small".to_owned(),
             })
         );
-        let whole = read.config;
+        let whole = read;
         assert!((whole.scoring.gain() - 10.0).abs() < 1e-12);
-        let deciding = whole.deciding.unwrap();
-        assert_eq!(deciding.level_floor(), Some(10_f64.powf(-5.5) as f32));
+        assert_eq!(
+            whole.scoring.words[0].level_floor(),
+            Some(10_f64.powf(-5.5) as f32)
+        );
         let listening = whole.listening.unwrap();
         assert!((listening.gain() - gain_factor(-6.0)).abs() < 1e-12);
         assert_eq!(
@@ -489,21 +511,28 @@ model = "Systran/faster-whisper-small"
         let quiet = with("[wake]", "gain_db", "-6.5").unwrap();
         assert_eq!(quiet.scoring.gain_db, -6.5);
         assert_eq!(with("[wake]", "mic", "3").unwrap().scoring.mic, 3);
-        let command = config(&restated(
-            &without(WAKE, "[[word]]", "route"),
+        let command = config(&added(
+            &restated(
+                &without(WAKE, "[[word]]", "route"),
+                "[[word]]",
+                "meaning",
+                "\"command\"",
+            ),
             "[[word]]",
-            "meaning",
-            "\"command\"",
+            "channel = \"pod.lights_off\"",
         ));
-        assert_eq!(command.deciding.unwrap().meaning, MeaningArg::Command);
+        assert_eq!(
+            command.scoring.words[0].meaning,
+            MeaningArg::Command("pod.lights_off".to_owned())
+        );
         let none = with("[[word]]", "level_floor_db", "\"none\"").unwrap();
-        let none = none.deciding.unwrap();
+        let none = &none.scoring.words[0];
         assert_eq!((none.level_floor_db, none.level_floor()), (None, None));
         let zero = with("[[word]]", "level_floor_db", "0").unwrap();
-        assert_eq!(zero.deciding.unwrap().level_floor(), Some(1.0));
+        assert_eq!(zero.scoring.words[0].level_floor(), Some(1.0));
         let colon = with("[[word]]", "route", "\"a:b\"").unwrap();
         assert_eq!(
-            colon.deciding.unwrap().meaning,
+            colon.scoring.words[0].meaning,
             MeaningArg::Address("a:b".to_owned())
         );
         let one = with("[deciding]", "saying_frames", "1").unwrap();
@@ -677,14 +706,31 @@ model = "Systran/faster-whisper-small"
     }
 
     #[test]
-    fn a_route_is_required_with_an_address_and_refused_with_a_command() {
+    fn a_route_goes_with_an_address_and_a_channel_with_a_command() {
         assert_eq!(
             wake(&without(WAKE, "[[word]]", "route")).unwrap_err(),
             "word[0].route is required with word[0].meaning \"address\""
         );
         assert_eq!(
+            wake(&added(WAKE, "[[word]]", "channel = \"pod.c\"")).unwrap_err(),
+            "word[0].channel is not taken with word[0].meaning \"address\""
+        );
+        assert_eq!(
             with("[[word]]", "meaning", "\"command\"").unwrap_err(),
             "word[0].route is not taken with word[0].meaning \"command\""
+        );
+        let command = command_table("alexa", "pod.c");
+        assert_eq!(
+            wake(&and_words(&[command.replace("channel = \"pod.c\"\n", "")])).unwrap_err(),
+            "word[1].channel is required with word[1].meaning \"command\""
+        );
+        assert_eq!(
+            wake(&and_words(&[command.replace("\"pod.c\"", "\"\"")])).unwrap_err(),
+            "word[1].channel is empty"
+        );
+        assert_eq!(
+            wake(&and_words(&[command.replace("\"pod.c\"", "7")])).unwrap_err(),
+            "word[1].channel 7 is not a string"
         );
     }
 
@@ -703,7 +749,7 @@ model = "Systran/faster-whisper-small"
         assert_eq!(read.listening, None);
         let listening = cut(WAKE, "[transcription]");
         let (read, transcribing) = wake(&listening).unwrap();
-        assert!(read.unwrap().config.listening.is_some());
+        assert!(read.unwrap().listening.is_some());
         assert_eq!(transcribing, None);
         for (text, why) in [
             (cut(WAKE, "[[word]]"), "[wake] is given without [[word]]"),
@@ -752,25 +798,40 @@ model = "Systran/faster-whisper-small"
     }
 
     #[test]
-    fn one_word_is_scored() {
+    fn one_word_or_more_is_scored() {
         let none = cut(WAKE, "[[word]]").replace("[wake]\n", "word = []\n\n[wake]\n");
         assert_eq!(
             wake(&none).unwrap_err(),
-            "[[word]]: 0 words are stated and one is scored"
+            "[[word]] states no word: one or more is scored"
         );
-        let start = WAKE.find("\n[[word]]\n").unwrap() + 1;
-        let end = WAKE.find("\n[deciding]").unwrap() + 1;
-        let word = &WAKE[start..end];
-        let second = word.replace("hey_jarvis", "alexa");
-        let two = format!("{WAKE}\n{second}");
+        let second = word_table()
+            .replace("hey_jarvis", "alexa")
+            .replace("\"assistant\"", "\"other\"")
+            .replace("0.5", "0.6");
+        let three = config(&and_words(&[
+            second.clone(),
+            command_table("hey_mycroft", "pod.lights_off"),
+        ]));
+        let words = &three.scoring.words;
         assert_eq!(
-            wake(&two).unwrap_err(),
-            "[[word]]: 2 words are stated and one is scored"
+            words.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["hey_jarvis", "alexa", "hey_mycroft"]
         );
-        let refused = format!("{WAKE}\n{}", second.replace("0.5", "2"));
+        assert_eq!(words[1].threshold, 0.6);
+        assert_eq!(words[1].meaning, MeaningArg::Address("other".to_owned()));
+        assert_eq!(
+            words[2].meaning,
+            MeaningArg::Command("pod.lights_off".to_owned())
+        );
+        let refused = and_words(&[second.replace("0.6", "2")]);
         assert_eq!(
             wake(&refused).unwrap_err(),
             "word[1].threshold 2 is not a number inside (0, 1)"
+        );
+        let unknown = and_words(&[second, format!("{}wurd = 1\n", word_table())]);
+        assert_eq!(
+            wake(&unknown).unwrap_err(),
+            "word[2].wurd is not a key this understands"
         );
     }
 

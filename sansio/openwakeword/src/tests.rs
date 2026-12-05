@@ -31,16 +31,17 @@ struct Report {
 }
 
 impl Report {
-    /// Fold one call's messages, checking what every message must hold: the
-    /// source's key, a span of one chunk, and warm-up chunks only before
-    /// scores.
-    fn fold(messages: &[Message<ChunkScore>]) -> Report {
+    /// Fold one call's messages of a one-head stream, checking what every
+    /// message must hold: head 0, the source's key, a span of one chunk, and
+    /// warm-up chunks only before scores.
+    fn fold(messages: &[Message<HeadScore>]) -> Report {
         let mut report = Report::default();
         for message in messages {
+            assert_eq!(message.body.head, 0, "a one-head stream speaks for head 0");
             assert_eq!(message.stream, KEY, "stamped with the source's stream");
             assert_eq!(message.span.len(), CHUNK as u64, "a message is one chunk");
             let end = message.span.end();
-            match message.body {
+            match message.body.score {
                 ChunkScore::Warmup => {
                     assert!(report.scored.is_empty(), "warm-up chunks lead");
                     report.unscored = Some(match report.unscored {
@@ -72,9 +73,9 @@ fn score_into(
     models: &mut OwwModels,
     source: &(impl FrameSource<i16> + ?Sized),
     span: Span,
-) -> Result<Vec<Message<ChunkScore>>, OwwError> {
+) -> Result<Vec<Message<HeadScore>>, OwwError> {
     let mut messages = Vec::new();
-    let mut sink = |m: Message<ChunkScore>| messages.push(m);
+    let mut sink = |m: Message<HeadScore>| messages.push(m);
     stream.score(models, source, span, &mut sink)?;
     Ok(messages)
 }
@@ -84,7 +85,7 @@ fn span(start: u64, end: u64) -> Span {
     Span::new(start, end).expect("an ordered span")
 }
 
-/// A stream and the frame its next span starts at: each `push` scores the
+/// A one-head stream and the frame its next span starts at: each `push` scores the
 /// whole of a one-channel [`Planar`] over `pcm` from that frame, and folds
 /// its messages into a [`Report`].
 #[derive(Clone)]
@@ -97,7 +98,7 @@ impl Fed {
     /// A fresh stream whose first span will start at `start`.
     fn new(start: u64) -> Fed {
         Fed {
-            stream: OwwStream::new(),
+            stream: OwwStream::new(1),
             next: start,
         }
     }
@@ -113,7 +114,7 @@ impl Fed {
 
     fn flush(&mut self, models: &mut OwwModels) -> Result<Report, OwwError> {
         let mut messages = Vec::new();
-        let mut sink = |m: Message<ChunkScore>| messages.push(m);
+        let mut sink = |m: Message<HeadScore>| messages.push(m);
         self.stream.flush(models, KEY, &mut sink)?;
         Ok(Report::fold(&messages))
     }
@@ -126,7 +127,7 @@ impl Fed {
 
     fn arm(&mut self, chunk: &ScoredChunk, threshold: f32) -> Option<WakeDetected> {
         let chunk_span = span(chunk.end_sample - CHUNK as u64, chunk.end_sample);
-        self.stream.arm(chunk_span, chunk.score, threshold)
+        self.stream.arm(0, chunk_span, chunk.score, threshold)
     }
 
     fn chunks_processed(&self) -> u64 {
@@ -144,35 +145,71 @@ fn data_path(var: &str) -> String {
     std::env::var(var).unwrap_or_else(|_| panic!("{var} is set by the test target"))
 }
 
-/// The three graphs' bytes as the test target supplies them, read once per
-/// process.
-fn graph_bytes() -> &'static (Vec<u8>, Vec<u8>, Vec<u8>) {
-    static GRAPHS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+/// The five pinned graphs' bytes as the test target supplies them.
+struct GraphBytes {
+    melspectrogram: Vec<u8>,
+    embedding: Vec<u8>,
+    alexa: Vec<u8>,
+    hey_jarvis: Vec<u8>,
+    hey_mycroft: Vec<u8>,
+}
+
+/// The pinned graphs' bytes, read once per process.
+fn graph_bytes() -> &'static GraphBytes {
+    static GRAPHS: OnceLock<GraphBytes> = OnceLock::new();
     GRAPHS.get_or_init(|| {
         let read = |var: &str| {
             let path = data_path(var);
             std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
         };
-        (
-            read("OWW_MELSPECTROGRAM"),
-            read("OWW_EMBEDDING_MODEL"),
-            read("OWW_HEY_JARVIS"),
-        )
+        GraphBytes {
+            melspectrogram: read("OWW_MELSPECTROGRAM"),
+            embedding: read("OWW_EMBEDDING_MODEL"),
+            alexa: read("OWW_ALEXA"),
+            hey_jarvis: read("OWW_HEY_JARVIS"),
+            hey_mycroft: read("OWW_HEY_MYCROFT"),
+        }
     })
 }
 
-/// The three graphs, by name.
-fn graphs() -> OwwGraphs<'static> {
-    let (melspectrogram, embedding, wake_head) = graph_bytes();
+/// The pinned `hey_jarvis` head's bytes.
+fn hey_jarvis() -> &'static [u8] {
+    &graph_bytes().hey_jarvis
+}
+
+/// The pinned `alexa` head's bytes.
+fn alexa() -> &'static [u8] {
+    &graph_bytes().alexa
+}
+
+/// The pinned `hey_mycroft` head's bytes.
+fn hey_mycroft() -> &'static [u8] {
+    &graph_bytes().hey_mycroft
+}
+
+/// The front's two graphs and `heads`.
+fn graphs_with<'a>(heads: &'a [&'a [u8]]) -> OwwGraphs<'a> {
+    let graphs = graph_bytes();
     OwwGraphs {
-        melspectrogram,
-        embedding,
-        wake_head,
+        melspectrogram: &graphs.melspectrogram,
+        embedding: &graphs.embedding,
+        wake_heads: heads,
     }
+}
+
+/// The front's two graphs and `hey_jarvis` as the one head.
+fn graphs() -> OwwGraphs<'static> {
+    static ONE_HEAD: OnceLock<[&'static [u8]; 1]> = OnceLock::new();
+    graphs_with(ONE_HEAD.get_or_init(|| [hey_jarvis()]))
 }
 
 fn test_models() -> OwwModels {
     OwwModels::from_bytes(&graphs()).expect("load the pinned openWakeWord graphs")
+}
+
+/// Models of the front and `heads`.
+fn models_of(heads: &[&[u8]]) -> OwwModels {
+    OwwModels::from_bytes(&graphs_with(heads)).expect("load the openWakeWord graphs")
 }
 
 /// The 16 kHz mono S16 "Hey Jarvis" synthetic test phrase as PCM. The spec
@@ -182,19 +219,36 @@ fn test_models() -> OwwModels {
 /// re-reading it per call is a file read inside every one of them.
 fn wake_phrase_pcm() -> Vec<i16> {
     static CLIP: OnceLock<Vec<i16>> = OnceLock::new();
-    CLIP.get_or_init(|| {
-        let path = data_path("WAKE_PHRASE_WAV");
-        let mut reader = hound::WavReader::open(&path).expect("open wake-phrase fixture");
-        let spec = reader.spec();
-        assert_eq!(spec.channels, 1, "fixture must be mono");
-        assert_eq!(
-            spec.sample_rate, OWW_SAMPLE_RATE_HZ,
-            "fixture must be at the scorer's rate"
-        );
-        assert_eq!(spec.bits_per_sample, 16, "fixture must be S16");
-        reader.samples::<i16>().map(|s| s.unwrap()).collect()
-    })
-    .clone()
+    CLIP.get_or_init(|| read_clip("WAKE_PHRASE_WAV")).clone()
+}
+
+/// The 16 kHz mono S16 synthetic "Alexa" as PCM, decoded once per process.
+fn alexa_pcm() -> Vec<i16> {
+    static CLIP: OnceLock<Vec<i16>> = OnceLock::new();
+    CLIP.get_or_init(|| read_clip("ALEXA_WAV")).clone()
+}
+
+/// The 16 kHz mono S16 synthetic "Hey Mycroft" as PCM, decoded once per
+/// process.
+fn hey_mycroft_pcm() -> Vec<i16> {
+    static CLIP: OnceLock<Vec<i16>> = OnceLock::new();
+    CLIP.get_or_init(|| read_clip("HEY_MYCROFT_WAV")).clone()
+}
+
+/// The samples of the clip the test target names in `var`, which must be
+/// mono S16 at the scorer's rate.
+fn read_clip(var: &str) -> Vec<i16> {
+    let path = data_path(var);
+    let mut reader =
+        hound::WavReader::open(&path).unwrap_or_else(|e| panic!("open fixture {path}: {e}"));
+    let spec = reader.spec();
+    assert_eq!(spec.channels, 1, "{path} must be mono");
+    assert_eq!(
+        spec.sample_rate, OWW_SAMPLE_RATE_HZ,
+        "{path} must be at the scorer's rate"
+    );
+    assert_eq!(spec.bits_per_sample, 16, "{path} must be S16");
+    reader.samples::<i16>().map(|s| s.unwrap()).collect()
 }
 
 /// Samples in the quiet-noise stand-in: 4 s at [`OWW_SAMPLE_RATE_HZ`].
@@ -342,7 +396,7 @@ fn whole_segment_max(models: &mut OwwModels, pcm: &[i16]) -> Option<f32> {
             emb_window.push_back(emb);
             embeddings += 1;
             if embeddings > WARMUP_CHUNKS {
-                let score = models.run_wake(&emb_window).unwrap();
+                let score = models.run_wake(0, &emb_window).unwrap();
                 best = Some(best.map_or(score, |b| b.max(score)));
             }
         }
@@ -1247,21 +1301,25 @@ fn a_refractory_near_the_top_of_the_index_saturates() {
     );
 }
 
-/// Bytes that are no graph, in each of the three slots in turn with the other
-/// two real, are a load error naming that slot's graph.
+/// Bytes that are no graph, in each slot in turn with the others real, are a
+/// load error naming that slot's graph; a head is named by its index.
 #[test]
 fn bytes_that_are_no_graph_are_a_load_error_naming_the_graph() {
     let not_a_graph: &[u8] = b"these bytes are not an ONNX graph";
+    let first_bad = [not_a_graph, hey_jarvis()];
+    let second_bad = [hey_jarvis(), not_a_graph];
     for graph in [
         OwwGraph::Melspectrogram,
         OwwGraph::Embedding,
-        OwwGraph::WakeHead,
+        OwwGraph::WakeHead { index: 0 },
+        OwwGraph::WakeHead { index: 1 },
     ] {
         let mut slots = graphs();
         match graph {
             OwwGraph::Melspectrogram => slots.melspectrogram = not_a_graph,
             OwwGraph::Embedding => slots.embedding = not_a_graph,
-            OwwGraph::WakeHead => slots.wake_head = not_a_graph,
+            OwwGraph::WakeHead { index: 0 } => slots.wake_heads = &first_bad,
+            OwwGraph::WakeHead { .. } => slots.wake_heads = &second_bad,
         }
         match OwwModels::from_bytes(&slots) {
             Err(OwwError::Load { graph: named, .. }) => {
@@ -1286,8 +1344,33 @@ fn wake_error_display_names_the_cause() {
             .to_string()
             .contains("session run")
     );
-    assert!(OwwError::NonFiniteScore.to_string().contains("non-finite"));
+    let non_finite = OwwError::NonFiniteScore { head: 2 }.to_string();
+    assert!(non_finite.contains("non-finite") && non_finite.contains('2'));
     assert!(OwwError::Failed.to_string().contains("reset"));
+    let heads = OwwError::Heads {
+        stream: 3,
+        models: 1,
+    }
+    .to_string();
+    assert!(heads.contains('3') && heads.contains('1'), "{heads}");
+    assert!(
+        OwwError::Load {
+            graph: OwwGraph::WakeHead { index: 4 },
+            detail: String::new()
+        }
+        .to_string()
+        .contains("wake head 4")
+    );
+}
+
+/// Models of no head are refused before anything loads.
+#[test]
+fn no_head_is_refused() {
+    match OwwModels::from_bytes(&graphs_with(&[])) {
+        Err(OwwError::NoHeads) => {}
+        Err(other) => panic!("expected NoHeads, got {other:?}"),
+        Ok(_) => panic!("models of no head loaded"),
+    }
 }
 
 /// The same audio through a stream started at 0 and one started at
@@ -1456,9 +1539,7 @@ fn refused_spans_change_nothing() {
 /// Models whose wake head is the embedding graph: they load, seed and run the
 /// five warm-up chunks, and fail in the wake head on the first chunk scored.
 fn models_failing_at_the_first_score() -> OwwModels {
-    let mut slots = graphs();
-    slots.wake_head = slots.embedding;
-    OwwModels::from_bytes(&slots).expect("the embedding graph loads in the wake head's slot")
+    models_of(&[graph_bytes().embedding.as_slice()])
 }
 
 /// Score `span` of `source`, returning the call's result and every message
@@ -1468,9 +1549,9 @@ fn score_keeping(
     models: &mut OwwModels,
     source: &(impl FrameSource<i16> + ?Sized),
     span: Span,
-) -> (Result<(), OwwError>, Vec<Message<ChunkScore>>) {
+) -> (Result<(), OwwError>, Vec<Message<HeadScore>>) {
     let mut messages = Vec::new();
-    let mut sink = |m: Message<ChunkScore>| messages.push(m);
+    let mut sink = |m: Message<HeadScore>| messages.push(m);
     let result = stream.score(models, source, span, &mut sink);
     (result, messages)
 }
@@ -1482,7 +1563,7 @@ fn score_keeping(
 #[test]
 fn an_inference_failure_stops_the_stream_until_reset() {
     let mut models = models_failing_at_the_first_score();
-    let mut stream = OwwStream::new();
+    let mut stream = OwwStream::new(1);
     let start = 3_000;
     let audio = seeded_noise(30, 8 * CHUNK + 100);
     let channels = [audio.as_slice()];
@@ -1496,7 +1577,7 @@ fn an_inference_failure_stops_the_stream_until_reset() {
         span(start, start + 7 * chunk),
     );
     match result {
-        Err(OwwError::Inference(_)) => {}
+        Err(OwwError::Inference(detail)) => assert!(detail.starts_with("wake[0]"), "{detail}"),
         other => panic!("the wake head fails on the first chunk scored: {other:?}"),
     }
     assert_eq!(
@@ -1504,7 +1585,10 @@ fn an_inference_failure_stops_the_stream_until_reset() {
         (0..WARMUP_CHUNKS)
             .map(|n| (
                 span(start + n * chunk, start + (n + 1) * chunk),
-                ChunkScore::Warmup
+                HeadScore {
+                    head: 0,
+                    score: ChunkScore::Warmup
+                }
             ))
             .collect::<Vec<_>>(),
         "the warm-up messages emitted before the failure stand"
@@ -1518,7 +1602,7 @@ fn an_inference_failure_stops_the_stream_until_reset() {
     }
     assert!(emitted.is_empty());
     let mut flushed = Vec::new();
-    match stream.flush(&mut models, KEY, &mut |m: Message<ChunkScore>| {
+    match stream.flush(&mut models, KEY, &mut |m: Message<HeadScore>| {
         flushed.push(m)
     }) {
         Err(OwwError::Failed) => {}
@@ -1630,11 +1714,11 @@ fn a_source_in_small_pieces_gives_the_same_messages() {
     let whole = Planar::new(KEY, 500, &channels).unwrap();
     let held = whole.held();
 
-    let expected = score_into(&mut OwwStream::new(), &mut models, &whole, held).unwrap();
+    let expected = score_into(&mut OwwStream::new(1), &mut models, &whole, held).unwrap();
     assert_eq!(expected.len(), 8, "one message per whole chunk");
 
     let pieces = Pieces::new(Planar::new(KEY, 500, &channels).unwrap(), 7);
-    let mut stream = OwwStream::new();
+    let mut stream = OwwStream::new(1);
     let mut got = Vec::new();
     let mut start = held.start();
     while start < held.end() {
@@ -1728,10 +1812,10 @@ fn a_stream_anchored_the_context_before_a_chunk_scores_it_as_an_earlier_one() {
 
     let scores = |start: u64, models: &mut OwwModels| -> Vec<(u64, u32)> {
         let all = span(start, source.held().end());
-        score_into(&mut OwwStream::new(), models, &source, all)
+        score_into(&mut OwwStream::new(1), models, &source, all)
             .unwrap()
             .into_iter()
-            .filter_map(|m| match m.body {
+            .filter_map(|m| match m.body.score {
                 ChunkScore::Score(s) => Some((m.span.start(), s.to_bits())),
                 ChunkScore::Warmup => None,
             })
@@ -1760,4 +1844,295 @@ fn a_stream_anchored_the_context_before_a_chunk_scores_it_as_an_earlier_one() {
         late_first, early_same.1,
         "the later stream's first score still reads its start"
     );
+}
+
+/// An ONNX graph of one `Identity` node over a float `[1, 16, 96]` input:
+/// it takes a head's window and answers 1 536 values where one score is read.
+/// Its text form:
+///
+/// ```text
+/// ir_version: 8
+/// opset_import { version: 13 }
+/// graph {
+///   name: "identity"
+///   node { input: "x" output: "y" op_type: "Identity" }
+///   input { name: "x" type { tensor_type { elem_type: 1
+///     shape { dim { dim_value: 1 } dim { dim_value: 16 } dim { dim_value: 96 } } } } }
+///   output { name: "y" type { tensor_type { elem_type: 1
+///     shape { dim { dim_value: 1 } dim { dim_value: 16 } dim { dim_value: 96 } } } } }
+/// }
+/// ```
+const IDENTITY_OVER_A_WINDOW: &[u8] = &[
+    0x08, 0x08, 0x3a, 0x4e, 0x0a, 0x10, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x08, 0x49, 0x64,
+    0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x12, 0x08, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79,
+    0x5a, 0x17, 0x0a, 0x01, 0x78, 0x12, 0x12, 0x0a, 0x10, 0x08, 0x01, 0x12, 0x0c, 0x0a, 0x02, 0x08,
+    0x01, 0x0a, 0x02, 0x08, 0x10, 0x0a, 0x02, 0x08, 0x60, 0x62, 0x17, 0x0a, 0x01, 0x79, 0x12, 0x12,
+    0x0a, 0x10, 0x08, 0x01, 0x12, 0x0c, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x10, 0x0a, 0x02,
+    0x08, 0x60, 0x42, 0x02, 0x10, 0x0d,
+];
+
+/// Every message of scoring `pcm` from frame 0 through a fresh stream made
+/// for the models' head count, and the call's result.
+fn score_all(
+    models: &mut OwwModels,
+    pcm: &[i16],
+) -> (Result<(), OwwError>, Vec<Message<HeadScore>>) {
+    let channels = [pcm];
+    let source = Planar::new(KEY, 0, &channels).unwrap();
+    let mut stream = OwwStream::new(models.heads());
+    score_keeping(&mut stream, models, &source, source.held())
+}
+
+/// Three heads: each chunk says one message per head, in head order, warm-ups
+/// included, all stamped with the chunk's span; and `hey_jarvis`'s messages
+/// on its phrase are bit for bit those it says loaded alone, whichever index
+/// it is at.
+#[test]
+fn each_chunk_says_one_message_per_head_and_a_head_scores_as_it_does_alone() {
+    let mut pcm = vec![0_i16; 32_000];
+    pcm.extend(wake_phrase_pcm());
+    let (alone, alone_messages) = score_all(&mut test_models(), &pcm);
+    alone.unwrap();
+    let bits = |m: &Message<HeadScore>| match m.body.score {
+        ChunkScore::Warmup => None,
+        ChunkScore::Score(s) => Some(s.to_bits()),
+    };
+    let alone_bits: Vec<_> = alone_messages.iter().map(|m| (m.span, bits(m))).collect();
+
+    let orders: [[&[u8]; 3]; 3] = [
+        [hey_jarvis(), alexa(), hey_mycroft()],
+        [alexa(), hey_jarvis(), hey_mycroft()],
+        [alexa(), hey_mycroft(), hey_jarvis()],
+    ];
+    for (at, heads) in orders.iter().enumerate() {
+        let mut models = models_of(heads);
+        assert_eq!(models.heads(), 3);
+        let (result, messages) = score_all(&mut models, &pcm);
+        result.unwrap();
+        assert_eq!(messages.len(), 3 * alone_messages.len());
+        for (three, alone) in messages.chunks(3).zip(&alone_bits) {
+            assert_eq!(
+                three.iter().map(|m| m.body.head).collect::<Vec<_>>(),
+                [0, 1, 2],
+                "head order"
+            );
+            for m in three {
+                assert_eq!(m.stream, KEY);
+                assert_eq!(m.span, alone.0, "every head's message has the chunk's span");
+            }
+            assert_eq!(
+                (three[at].span, bits(&three[at])),
+                *alone,
+                "hey_jarvis at index {at} scores as it does alone"
+            );
+        }
+        assert_eq!(
+            messages
+                .iter()
+                .take(3 * WARMUP_CHUNKS as usize)
+                .filter(|m| m.body.score == ChunkScore::Warmup)
+                .count(),
+            3 * WARMUP_CHUNKS as usize,
+            "every head says each warm-up chunk"
+        );
+    }
+}
+
+/// The highest score each head of `models` gives `pcm` behind 2 s of
+/// silence, in head order.
+fn highest_per_head(models: &mut OwwModels, pcm: &[i16]) -> Vec<f32> {
+    let mut padded = vec![0_i16; 32_000];
+    padded.extend_from_slice(pcm);
+    padded.extend(vec![0_i16; 16_000]);
+    let (result, messages) = score_all(models, &padded);
+    result.unwrap();
+    let mut highest = vec![0.0_f32; models.heads()];
+    for m in messages {
+        if let ChunkScore::Score(s) = m.body.score {
+            highest[m.body.head] = highest[m.body.head].max(s);
+        }
+    }
+    highest
+}
+
+/// Each pinned head fires on its own clip and stays below 0.5 on the other
+/// two heads' clips and on the quiet-noise fixture.
+#[test]
+fn each_pinned_head_fires_on_its_own_clip_and_on_no_other() {
+    let mut models = models_of(&[alexa(), hey_jarvis(), hey_mycroft()]);
+    let clips = [
+        ("alexa", alexa_pcm()),
+        ("hey_jarvis", wake_phrase_pcm()),
+        ("hey_mycroft", hey_mycroft_pcm()),
+    ];
+    for (own, (name, clip)) in clips.iter().enumerate() {
+        let highest = highest_per_head(&mut models, clip);
+        for (head, score) in highest.iter().enumerate() {
+            if head == own {
+                assert!(*score > 0.5, "{name}'s head on its own clip: {score}");
+            } else {
+                assert!(*score < 0.5, "head {head} on {name}'s clip: {score}");
+            }
+        }
+    }
+    let highest = highest_per_head(&mut models, &quiet_noise_pcm());
+    for (head, score) in highest.iter().enumerate() {
+        assert!(*score < 0.5, "head {head} on quiet noise: {score}");
+    }
+}
+
+/// The refractory is per head: a fire of one head does not suppress another,
+/// and does suppress itself.
+#[test]
+fn the_refractory_is_per_head() {
+    let mut stream = OwwStream::new(2);
+    let chunk = |n: u64| span((n - 1) * CHUNK as u64, n * CHUNK as u64);
+    assert!(stream.arm(0, chunk(7), 0.9, 0.5).is_some());
+    assert!(
+        stream.arm(1, chunk(7), 0.9, 0.5).is_some(),
+        "head 0's fire does not hold head 1 off"
+    );
+    assert_eq!(
+        stream.arm(0, chunk(8), 0.9, 0.5),
+        None,
+        "head 0 holds itself off"
+    );
+    assert_eq!(stream.arm(1, chunk(8), 0.9, 0.5), None);
+    let past = 7 + REFRACTORY_SAMPLES / CHUNK as u64;
+    assert!(stream.arm(1, chunk(past), 0.9, 0.5).is_some());
+}
+
+/// `arm` on a head the stream was not made for panics, as an index does.
+#[test]
+#[should_panic]
+fn arm_on_a_head_the_stream_was_not_made_for_panics() {
+    OwwStream::new(1).arm(1, span(0, CHUNK as u64), 0.9, 0.5);
+}
+
+/// A stream handed models of another head count is refused, by `score` and
+/// `flush`, after `Ended` and `Failed` and before `Channels`, and changes
+/// nothing: the stream then scores as a clone taken before the refusals. A
+/// reset keeps the head count.
+#[test]
+fn models_of_another_head_count_are_refused_and_change_nothing() {
+    let mut one = test_models();
+    let mut two = models_of(&[hey_jarvis(), hey_jarvis()]);
+    let audio = seeded_noise(40, 8 * CHUNK + 100);
+    let channels = [audio.as_slice()];
+    let doubled = [audio.as_slice(), audio.as_slice()];
+    let source = Planar::new(KEY, 0, &channels).unwrap();
+    let stereo = Planar::new(KEY, CHUNK as u64 + 10, &doubled).unwrap();
+
+    let mut stream = OwwStream::new(2);
+    let first = span(0, CHUNK as u64 + 10);
+    score_into(&mut stream, &mut two, &source, first).unwrap();
+    let mut before = stream.clone();
+
+    match score_into(&mut stream, &mut one, &stereo, stereo.held()) {
+        Err(OwwError::Heads {
+            stream: 2,
+            models: 1,
+        }) => {}
+        other => panic!("one head's models and two channels: {other:?}"),
+    }
+    match stream.flush(&mut one, KEY, &mut |_: Message<HeadScore>| {
+        panic!("a refused flush emits nothing")
+    }) {
+        Err(OwwError::Heads {
+            stream: 2,
+            models: 1,
+        }) => {}
+        other => panic!("a flush with one head's models: {other:?}"),
+    }
+
+    let rest = span(first.end(), source.held().end());
+    let a = score_into(&mut stream, &mut two, &source, rest).unwrap();
+    let b = score_into(&mut before, &mut two, &source, rest).unwrap();
+    assert!(!a.is_empty());
+    assert_eq!(a, b, "as the clone taken before the refusals");
+
+    // Ended outranks the head count.
+    stream
+        .flush(&mut two, KEY, &mut |_: Message<HeadScore>| {})
+        .unwrap();
+    match stream.flush(&mut one, KEY, &mut |_: Message<HeadScore>| {}) {
+        Err(OwwError::Ended) => {}
+        other => panic!("ended, with one head's models: {other:?}"),
+    }
+
+    // Failed outranks the head count.
+    let mut failing = models_of(&[hey_jarvis(), graph_bytes().embedding.as_slice()]);
+    let mut stopped = OwwStream::new(2);
+    let seven = span(0, 7 * CHUNK as u64);
+    assert!(score_into(&mut stopped, &mut failing, &source, seven).is_err());
+    match score_into(
+        &mut stopped,
+        &mut one,
+        &source,
+        span(seven.end(), source.held().end()),
+    ) {
+        Err(OwwError::Failed) => {}
+        other => panic!("stopped, with one head's models: {other:?}"),
+    }
+
+    // A reset keeps the count.
+    stopped.reset();
+    match score_into(&mut stopped, &mut one, &source, source.held()) {
+        Err(OwwError::Heads {
+            stream: 2,
+            models: 1,
+        }) => {}
+        other => panic!("a reset stream with one head's models: {other:?}"),
+    }
+    assert_eq!(
+        score_into(&mut stopped, &mut two, &source, span(0, CHUNK as u64))
+            .unwrap()
+            .len(),
+        2,
+        "a reset stream still speaks for two heads"
+    );
+}
+
+/// The embedding graph as the second of two heads: the models load, the
+/// warm-up chunks say both heads' messages, and the first chunk scored fails
+/// tagged `wake[1]`, says nothing for either head and stops the stream.
+#[test]
+fn a_second_head_that_fails_says_nothing_for_either_and_stops_the_stream() {
+    let mut models = models_of(&[hey_jarvis(), graph_bytes().embedding.as_slice()]);
+    let audio = seeded_noise(41, 8 * CHUNK);
+    let (result, messages) = score_all(&mut models, &audio);
+    match result {
+        Err(OwwError::Inference(detail)) => assert!(detail.starts_with("wake[1]"), "{detail}"),
+        other => panic!("the second head fails at the first score: {other:?}"),
+    }
+    assert_eq!(
+        messages.iter().map(|m| m.body).collect::<Vec<_>>(),
+        (0..WARMUP_CHUNKS)
+            .flat_map(|_| {
+                (0..2).map(|head| HeadScore {
+                    head,
+                    score: ChunkScore::Warmup,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "the warm-ups of both heads and nothing for the failing chunk"
+    );
+}
+
+/// A head that takes the window and answers with more than one value fails at
+/// the first chunk scored, tagged with its index, and is not read at its first
+/// value.
+#[test]
+fn a_head_answering_more_than_one_value_fails_at_the_first_score() {
+    let mut models = models_of(&[hey_jarvis(), IDENTITY_OVER_A_WINDOW]);
+    let audio = seeded_noise(42, 7 * CHUNK);
+    let (result, messages) = score_all(&mut models, &audio);
+    match result {
+        Err(OwwError::Inference(detail)) => {
+            assert!(detail.starts_with("wake[1]"), "{detail}");
+            assert!(detail.contains("1536 values"), "{detail}");
+        }
+        other => panic!("a head of 1 536 values: {other:?}"),
+    }
+    assert_eq!(messages.len(), 2 * WARMUP_CHUNKS as usize);
 }

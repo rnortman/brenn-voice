@@ -8,11 +8,14 @@
 //! [`SpeechProbability`], what `utterance_capture` says, a [`Transcript`] or
 //! a [`Failure`], or the transcript gate's [`Decision`], under its address.
 //!
-//! - `wake_scoring_started`: the scoring's configuration, once.
-//! - `wake_score`: one chunk of one channel, its score or `null` for a
-//!   warm-up chunk.
-//! - `wake_claim`: a beam fired; the claim.
-//! - `wake_crossing`: the single microphone fired; logged, and never a claim.
+//! - `wake_scoring_started`: the scoring's configuration, every word scored
+//!   with its threshold, once.
+//! - `wake_score`: one chunk of one channel for one word, its score or
+//!   `null` for a warm-up chunk. A run of several words writes one per word
+//!   for each chunk of each channel.
+//! - `wake_claim`: a beam fired for a word; the claim, which names it.
+//! - `wake_crossing`: the single microphone fired for a word; logged, and
+//!   never a claim.
 //! - `wake_clipped`: samples of one channel saturated under the gain, in the
 //!   span one call of the scoring read.
 //! - `wake_reset`: a scored stream's scorers were told of a discontinuity.
@@ -20,7 +23,8 @@
 //!   own-playback rule (`null` for none, or the mode and the tail), and the
 //!   source its requests are from, once.
 //! - `wake_request`: a saying's request, the claim kept and what its word
-//!   means.
+//!   means: an address with its route, or a command. Each word's sayings are
+//!   decided apart, so one sound that fires two words is two requests.
 //! - `wake_dropped`: a claim not acted on, and why: `own_playback`, `level`
 //!   (with the floor), `same_saying` or `late`.
 //! - `wake_grant`, `wake_refusal`: an arbiter's ruling on a request, with

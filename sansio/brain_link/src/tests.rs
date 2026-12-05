@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use brain_codec::{
-    Answers, ContractTerms, Interrupted, Interruption, Mark, TurnRef, Utterance, Wake,
+    Answers, Command, ContractTerms, Interrupted, Interruption, Mark, TurnRef, Utterance, Wake,
 };
 use bus::{
     Body, CallFailure, Delivery, End, Event, Facts, Gap, Hold, Publish, Refusal, Resume,
@@ -124,6 +124,20 @@ fn replies_hold(channel: &str) -> Hold {
     }
 }
 
+fn owned_routes(routes: Vec<(&str, RouteChannels)>) -> Vec<(String, RouteChannels)> {
+    routes
+        .into_iter()
+        .map(|(name, channels)| (name.to_owned(), channels))
+        .collect()
+}
+
+fn owned_commands(commands: Vec<(&str, &str)>) -> Vec<(String, String)> {
+    commands
+        .into_iter()
+        .map(|(word, channel)| (word.to_owned(), channel.to_owned()))
+        .collect()
+}
+
 /// A link with what it asked for and what it said since the last `take`.
 struct Run {
     link: Link,
@@ -133,13 +147,12 @@ struct Run {
 
 impl Run {
     fn new(routes: Vec<(&str, RouteChannels)>) -> Self {
-        let routes = Routes::new(
-            routes
-                .into_iter()
-                .map(|(name, channels)| (name.to_owned(), channels))
-                .collect(),
-        )
-        .expect("a valid table");
+        Self::with_commands(routes, vec![])
+    }
+
+    fn with_commands(routes: Vec<(&str, RouteChannels)>, commands: Vec<(&str, &str)>) -> Self {
+        let routes =
+            Routes::new(owned_routes(routes), owned_commands(commands)).expect("a valid table");
         Self {
             link: Link::new(routes, &terms()),
             actions: Vec::new(),
@@ -631,13 +644,219 @@ fn a_detach_is_reported_with_what_the_loss_said() {
 }
 
 fn refused(table: Vec<(&str, RouteChannels)>) -> InvalidRoutes {
+    Routes::new(owned_routes(table), Vec::new()).expect_err("an invalid table")
+}
+
+/// The refusal of the route [`ROUTE`] with every channel beside `commands`.
+fn commands_refused(commands: Vec<(&str, &str)>) -> InvalidRoutes {
     Routes::new(
-        table
-            .into_iter()
-            .map(|(name, channels)| (name.to_owned(), channels))
-            .collect(),
+        owned_routes(vec![(ROUTE, channels(true, true))]),
+        owned_commands(commands),
     )
     .expect_err("an invalid table")
+}
+
+const LIGHTS: &str = "lights_off";
+const TIMER: &str = "stop_timer";
+const COMMANDS: &str = "brenn:pod.commands";
+
+#[test]
+fn the_table_refuses_each_invalid_command() {
+    assert_eq!(
+        commands_refused(vec![("", COMMANDS)]),
+        InvalidRoutes::EmptyWord
+    );
+    let twice = commands_refused(vec![(LIGHTS, COMMANDS), (LIGHTS, "brenn:pod.other")]);
+    assert_eq!(
+        twice,
+        InvalidRoutes::WordTwice {
+            word: LIGHTS.to_owned()
+        }
+    );
+    assert!(twice.to_string().contains(LIGHTS), "{twice}");
+
+    let bad = "pod.commands";
+    let error = commands_refused(vec![(LIGHTS, bad)]);
+    assert_eq!(
+        error,
+        InvalidRoutes::CommandChannel {
+            word: LIGHTS.to_owned(),
+            detail: bus::check_channel(bad).expect_err("a refused channel"),
+        }
+    );
+    assert!(error.to_string().contains(LIGHTS), "{error}");
+
+    for (field, channel) in [
+        ("utterances", UTTERANCES),
+        ("replies", REPLIES),
+        ("wake", WAKE),
+        ("contract", HELP),
+    ] {
+        let error = commands_refused(vec![(LIGHTS, COMMANDS), (TIMER, channel)]);
+        assert_eq!(
+            error,
+            InvalidRoutes::CommandOnRoute {
+                word: TIMER.to_owned(),
+                channel: channel.to_owned(),
+                route: ROUTE.to_owned(),
+                field,
+            }
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(TIMER) && message.contains(channel) && message.contains(field),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn two_command_words_may_share_a_channel_and_no_command_is_whole() {
+    let routes = Routes::new(
+        owned_routes(vec![(ROUTE, channels(true, true))]),
+        owned_commands(vec![(LIGHTS, COMMANDS), (TIMER, COMMANDS)]),
+    )
+    .expect("two words on one channel");
+    assert_eq!(
+        routes.commands().collect::<Vec<_>>(),
+        vec![(LIGHTS, COMMANDS), (TIMER, COMMANDS)]
+    );
+    assert_eq!(routes.command_channel(TIMER), Some(COMMANDS));
+    assert_eq!(routes.command_channel(ROUTE), None);
+
+    let routes = Routes::new(
+        owned_routes(vec![(ROUTE, channels(true, true))]),
+        Vec::new(),
+    )
+    .expect("no command");
+    assert_eq!(routes.commands().count(), 0);
+}
+
+fn command(word: &str) -> Command {
+    Command {
+        pod: "pod".to_owned(),
+        room: "kitchen".to_owned(),
+        word: word.to_owned(),
+    }
+}
+
+fn commanding() -> Run {
+    Run::with_commands(
+        vec![(ROUTE, channels(true, true))],
+        vec![(LIGHTS, COMMANDS), (TIMER, "brenn:pod.timer")],
+    )
+}
+
+#[test]
+fn a_command_asks_for_one_high_publish_on_its_words_channel_attached_or_not() {
+    for attached in [false, true] {
+        let mut run = commanding();
+        if attached {
+            run.attach(s(0));
+            run.take();
+        }
+        let body = command(TIMER);
+        let (actions, said) = (&mut run.actions, &mut run.said);
+        run.link
+            .command(&body, &mut |action| actions.push(action))
+            .expect("a command the table holds");
+        assert!(said.is_empty());
+        let (publish, purpose) = only_publish(run.take_actions());
+        assert_eq!(
+            publish,
+            Publish {
+                channel: "brenn:pod.timer".to_owned(),
+                text: body.render(),
+                urgency: Urgency::High,
+            },
+            "attached: {attached}"
+        );
+        assert_eq!(
+            purpose,
+            Purpose::Command {
+                word: TIMER.to_owned()
+            }
+        );
+        assert_eq!(purpose.route(), None);
+    }
+}
+
+#[test]
+fn a_command_the_table_does_not_hold_is_refused_and_asks_nothing() {
+    let mut run = commanding();
+    let actions = &mut run.actions;
+    assert_eq!(
+        run.link
+            .command(&command(ROUTE), &mut |action| actions.push(action)),
+        Err(UnknownCommand {
+            word: ROUTE.to_owned()
+        })
+    );
+    assert_eq!(run.take(), (Vec::new(), Vec::new()));
+    assert!(
+        UnknownCommand {
+            word: ROUTE.to_owned()
+        }
+        .to_string()
+        .contains("\"pod\"")
+    );
+}
+
+#[test]
+fn a_commands_outcome_says_nothing_accepted_and_its_failure_refused_and_asks_nothing_again() {
+    let mut run = commanding();
+    run.attach(s(0));
+    run.take();
+    let purpose = Purpose::Command {
+        word: LIGHTS.to_owned(),
+    };
+    run.published(purpose.clone(), Ok(()));
+    assert_eq!(run.take(), (Vec::new(), Vec::new()));
+
+    for failure in [
+        CallFailure::Refused(Refusal::Failed),
+        CallFailure::Lost {
+            detail: "transport closed".to_owned(),
+        },
+    ] {
+        run.published(purpose.clone(), Err(failure.clone()));
+        assert_eq!(
+            run.take(),
+            (
+                Vec::new(),
+                vec![Said::CommandFailed {
+                    word: LIGHTS.to_owned(),
+                    channel: COMMANDS.to_owned(),
+                    failure,
+                }]
+            )
+        );
+    }
+}
+
+#[test]
+fn a_commands_outcome_naming_a_word_the_table_lacks_is_refused() {
+    for outcome in outcomes() {
+        let mut run = commanding();
+        assert_eq!(
+            run.try_published(
+                Purpose::Command {
+                    word: ROUTE.to_owned()
+                },
+                outcome.clone()
+            ),
+            Err(UnaskedPurpose::Command {
+                word: ROUTE.to_owned()
+            }),
+            "{outcome:?}"
+        );
+        assert_eq!(run.take(), (Vec::new(), Vec::new()));
+    }
+    let message = UnaskedPurpose::Command {
+        word: LIGHTS.to_owned(),
+    }
+    .to_string();
+    assert!(message.contains(LIGHTS), "{message}");
 }
 
 #[test]

@@ -10,7 +10,9 @@
 //! an announcement is read and handed on whenever it arrives, and a failed
 //! utterance publish is reported, not retried, since one lost between the
 //! socket and its answer may still have landed, and a second copy would have
-//! the peer answer twice.
+//! the peer answer twice. A granted command is published once on its word's
+//! channel, which no route names, and a failed publish of it is reported and
+//! not retried for the same reason.
 //!
 //! A route holds one or two inbound channels: its replies channel and, where
 //! it names one, its announcements channel. Each is a hold of its own, asked
@@ -54,7 +56,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use brain_codec::{ContractChannels, ContractTerms, Interruption, TurnRef, Utterance, Wake};
+use brain_codec::{
+    Command, ContractChannels, ContractTerms, Interruption, TurnRef, Utterance, Wake,
+};
 use bus::{Body, CallFailure, End, Event, Facts, Gap, Hold, Publish, Resume, Subscribed, Urgency};
 
 mod routes;
@@ -111,20 +115,35 @@ pub enum Outbound<'a> {
 /// [`Link::published`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
-    Utterance { route: String, turn: TurnRef },
-    Interruption { route: String },
-    Wake { route: String },
-    Contract { route: String },
+    Utterance {
+        route: String,
+        turn: TurnRef,
+    },
+    Interruption {
+        route: String,
+    },
+    Wake {
+        route: String,
+    },
+    Contract {
+        route: String,
+    },
+    /// A granted command word's message, on that word's channel.
+    Command {
+        word: String,
+    },
 }
 
 impl Purpose {
-    /// The route the publish was on.
-    pub fn route(&self) -> &str {
+    /// The route the publish was on; `None` for a command, which is on no
+    /// route.
+    pub fn route(&self) -> Option<&str> {
         match self {
             Purpose::Utterance { route, .. }
             | Purpose::Interruption { route }
             | Purpose::Wake { route }
-            | Purpose::Contract { route } => route,
+            | Purpose::Contract { route } => Some(route),
+            Purpose::Command { .. } => None,
         }
     }
 }
@@ -245,6 +264,14 @@ pub enum Said {
         notice: Notice,
         failure: CallFailure,
     },
+    /// A command's publish failed. [`CallFailure::may_have_landed`] says
+    /// whether it may have been stored; the link does not retry it, since a
+    /// command carried out twice is worse than one lost.
+    CommandFailed {
+        word: String,
+        channel: String,
+        failure: CallFailure,
+    },
     /// The contract document was accepted; it is not published again.
     ContractPublished {
         route: String,
@@ -273,6 +300,20 @@ impl fmt::Display for UnknownRoute {
 
 impl std::error::Error for UnknownRoute {}
 
+/// A command naming a word the table holds no channel for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownCommand {
+    pub word: String,
+}
+
+impl fmt::Display for UnknownCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no command word is named {:?}", self.word)
+    }
+}
+
+impl std::error::Error for UnknownCommand {}
+
 /// An outcome handed to [`Link::published`] with a purpose the link could not
 /// have asked with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +324,8 @@ pub enum UnaskedPurpose {
     /// `"wake"` for [`Purpose::Wake`] and `"contract"` for
     /// [`Purpose::Contract`].
     Channel { route: String, field: &'static str },
+    /// The purpose names a command word the table does not hold.
+    Command { word: String },
 }
 
 impl fmt::Display for UnaskedPurpose {
@@ -295,6 +338,10 @@ impl fmt::Display for UnaskedPurpose {
             UnaskedPurpose::Channel { route, field } => write!(
                 f,
                 "an outcome names the {field} channel of route {route:?}, which has none"
+            ),
+            UnaskedPurpose::Command { word } => write!(
+                f,
+                "an outcome names command word {word:?}, which the link does not hold"
             ),
         }
     }
@@ -470,6 +517,34 @@ impl Link {
         Ok(())
     }
 
+    /// Publish a granted command once, on its word's channel at
+    /// [`Urgency::High`]: asks for the publish, whose failure is said when its
+    /// outcome is handed to [`Link::published`]. It is asked for whether or
+    /// not the link is attached, and never asked again.
+    pub fn command(
+        &mut self,
+        body: &Command,
+        act: &mut impl FnMut(Action),
+    ) -> Result<(), UnknownCommand> {
+        let channel = self
+            .routes
+            .command_channel(&body.word)
+            .ok_or_else(|| UnknownCommand {
+                word: body.word.clone(),
+            })?;
+        act(Action::Publish {
+            publish: Publish {
+                channel: channel.to_owned(),
+                text: body.render(),
+                urgency: Urgency::High,
+            },
+            purpose: Purpose::Command {
+                word: body.word.clone(),
+            },
+        });
+        Ok(())
+    }
+
     /// One event read from the attachment. `now` is on the link's clock.
     pub fn event(
         &mut self,
@@ -610,9 +685,12 @@ impl Link {
     /// The outcome of a publish the link asked for, with the purpose it was
     /// asked with.
     ///
-    /// A purpose the link could not have asked with, one naming a route the
-    /// table does not hold or a wake or contract channel the route does not
-    /// have, is refused as [`UnaskedPurpose`] whatever the outcome: nothing
+    /// A command's outcome says nothing when accepted and
+    /// [`Said::CommandFailed`] when not, and nothing is asked again.
+    ///
+    /// A purpose the link could not have asked with, one naming a route or a
+    /// command word the table does not hold or a wake or contract channel the
+    /// route does not have, is refused as [`UnaskedPurpose`] whatever the outcome: nothing
     /// is said, nothing is asked for and the link is unchanged.
     ///
     /// Not detected: an outcome handed back twice, or one for an ask the link
@@ -629,35 +707,46 @@ impl Link {
         act: &mut impl FnMut(Action),
         said: &mut impl FnMut(Said),
     ) -> Result<(), UnaskedPurpose> {
-        let index = self
-            .routes
-            .index_of(purpose.route())
-            .ok_or_else(|| UnaskedPurpose::Route {
-                route: purpose.route().to_owned(),
-            })?;
-        let channels = self.routes.channels(index);
         match purpose {
-            Purpose::Utterance { route, turn } => match outcome {
-                Ok(()) => said(Said::Sent { route, turn }),
-                Err(failure) => said(Said::SendFailed {
-                    route,
-                    channel: channels.utterances.clone(),
-                    turn,
-                    failure,
-                }),
-            },
+            Purpose::Command { word } => {
+                let channel = self
+                    .routes
+                    .command_channel(&word)
+                    .ok_or_else(|| UnaskedPurpose::Command { word: word.clone() })?
+                    .to_owned();
+                if let Err(failure) = outcome {
+                    said(Said::CommandFailed {
+                        word,
+                        channel,
+                        failure,
+                    });
+                }
+            }
+            Purpose::Utterance { route, turn } => {
+                let channel = self.channels_of(&route)?.utterances.clone();
+                match outcome {
+                    Ok(()) => said(Said::Sent { route, turn }),
+                    Err(failure) => said(Said::SendFailed {
+                        route,
+                        channel,
+                        turn,
+                        failure,
+                    }),
+                }
+            }
             Purpose::Interruption { route } => {
+                let channel = self.channels_of(&route)?.utterances.clone();
                 if let Err(failure) = outcome {
                     said(Said::NoticeFailed {
                         route,
-                        channel: channels.utterances.clone(),
+                        channel,
                         notice: Notice::Interruption,
                         failure,
                     });
                 }
             }
             Purpose::Wake { route } => {
-                let Some(channel) = channels.wake.clone() else {
+                let Some(channel) = self.channels_of(&route)?.wake.clone() else {
                     return Err(UnaskedPurpose::Channel {
                         route,
                         field: "wake",
@@ -673,6 +762,7 @@ impl Link {
                 }
             }
             Purpose::Contract { route } => {
+                let index = self.asked_route(&route)?;
                 let attachments = self.attachments;
                 let attached = self.attached;
                 let Some(contract) = self.contracts[index].as_mut() else {
@@ -702,6 +792,22 @@ impl Link {
             }
         }
         Ok(())
+    }
+
+    /// The table's index of `route`; a route it does not hold is
+    /// [`UnaskedPurpose::Route`].
+    fn asked_route(&self, route: &str) -> Result<usize, UnaskedPurpose> {
+        self.routes
+            .index_of(route)
+            .ok_or_else(|| UnaskedPurpose::Route {
+                route: route.to_owned(),
+            })
+    }
+
+    /// The channels of `route`; a route the table does not hold is
+    /// [`UnaskedPurpose::Route`].
+    fn channels_of(&self, route: &str) -> Result<&RouteChannels, UnaskedPurpose> {
+        Ok(self.routes.channels(self.asked_route(route)?))
     }
 
     /// The attachment is over for good.

@@ -1,26 +1,30 @@
 //! openWakeWord: a streaming wake-word scorer over 16 kHz mono audio, a stage
 //! on the `brenn_stage` protocol.
 //!
-//! The caller hands over the chain's three ONNX graphs as bytes
-//! ([`OwwModels::from_bytes`]) and audio as a span of a one-channel stream of
-//! 16-bit samples, read through a [`FrameSource`] ([`OwwStream::score`]). For
-//! every 1 280-sample chunk the span completes the stream emits one
-//! [`Message`], stamped with the source's stream and the chunk's span:
-//! [`ChunkScore::Warmup`] for the five chunks after a start or a reset,
-//! [`ChunkScore::Score`] after. Deciding that a score is a wake is a separate
-//! step ([`OwwStream::arm`]), given a threshold on every call. The library
-//! opens no file, device or socket.
+//! The caller hands over the front's two ONNX graphs and one wake head or more
+//! as bytes ([`OwwModels::from_bytes`]) and audio as a span of a one-channel
+//! stream of 16-bit samples, read through a [`FrameSource`]
+//! ([`OwwStream::score`]). Every 1 280-sample chunk runs one mel pass and one
+//! embedding, and then every head on the same sixteen-embedding window. For
+//! every chunk the span completes the stream emits one [`Message`] per head,
+//! in head order, each stamped with the source's stream and the chunk's span
+//! and carrying a [`HeadScore`]: [`ChunkScore::Warmup`] for the five chunks
+//! after a start or a reset, [`ChunkScore::Score`] after. A head's scores
+//! depend on the embedding window alone, so they are the same whichever heads
+//! are loaded beside it. Deciding that a score is a wake is a separate step
+//! ([`OwwStream::arm`]), given a head and a threshold on every call. The
+//! library opens no file, device or socket.
 //!
 //! Two pieces, split so one set of loaded graphs serves any number of streams
 //! while the rolling windows stay per stream:
 //!
-//! - [`OwwModels`] owns the three ONNX sessions (mel, embedding, wake). Loaded
-//!   once. `run` needs `&mut`, so one owner drives them, one stream at a time.
-//!   It is a resource passed in on every call, not state.
+//! - [`OwwModels`] owns the ONNX sessions (mel, embedding, and one per wake
+//!   head). Loaded once. `run` needs `&mut`, so one owner drives them, one
+//!   stream at a time. It is a resource passed in on every call, not state.
 //! - [`OwwStream`] is the stage's state, owned by the caller: the raw-PCM mel
 //!   lookback, the persistent 76-frame mel window, the 16-embedding window,
-//!   the chunk cursor, the next frame expected, and the wake refractory. It is
-//!   `Clone`, and a clone continues exactly as the original would.
+//!   the chunk cursor, the next frame expected, and one wake refractory per
+//!   head. It is `Clone`, and a clone continues exactly as the original would.
 //!
 //! **Spans.** The first span after [`OwwStream::new`] or [`OwwStream::reset`]
 //! anchors the stream: its chunk grid starts at that span's first frame. Every
@@ -81,7 +85,8 @@
 //! **Clocks.** One input stream, so one clock, in one epoch: every span is
 //! frames of the source's stream's clock in one epoch, and every message is
 //! stamped with the source's stream and the chunk's span and names no epoch,
-//! which the glue holding the stream holds. The library reads no clock and no
+//! which the glue holding the stream holds. A head index and a score are on
+//! no clock. The library reads no clock and no
 //! rate: the stream's clock must have a nominal rate of
 //! [`OWW_SAMPLE_RATE_HZ`], which the caller checks. Every length here is in
 //! frames, and each figure in seconds or milliseconds is at that nominal
@@ -147,9 +152,10 @@ const _: () = assert!(MEL_LOOKBACK_SAMPLES < MEL_STFT_WINDOW);
 const MEL_COLD_FILL: f32 = 1.0;
 
 /// Frames after a detection's chunk end during which an [`OwwStream`]'s
-/// further detections are suppressed, so one spoken phrase fires once, not
-/// repeatedly: frames of the scored stream's clock, 2 s at a nominal 16 kHz.
-/// Two detections of one [`OwwStream`] end at least this far apart.
+/// further detections of the same head are suppressed, so one spoken phrase
+/// fires once, not repeatedly: frames of the scored stream's clock, 2 s at a
+/// nominal 16 kHz. Two detections of one head of one [`OwwStream`] end at
+/// least this far apart; detections of different heads are not held apart.
 pub const REFRACTORY_SAMPLES: u64 = 32_000;
 
 /// Samples subtracted from a scored chunk's end to place a detection's
@@ -285,24 +291,25 @@ fn mel_frame_count(n: usize) -> usize {
     }
 }
 
-/// One of the chain's three graphs, as an error names it.
+/// One of the chain's graphs, as an error names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwwGraph {
     /// The mel spectrogram, `melspectrogram.onnx` in upstream's release.
     Melspectrogram,
     /// The embedding model, `embedding_model.onnx` in upstream's release.
     Embedding,
-    /// The wake head, such as `hey_jarvis_v0.1.onnx`.
-    WakeHead,
+    /// A wake head, such as `hey_jarvis_v0.1.onnx`, by its index in
+    /// [`OwwGraphs::wake_heads`].
+    WakeHead { index: usize },
 }
 
 impl fmt::Display for OwwGraph {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            OwwGraph::Melspectrogram => "melspectrogram",
-            OwwGraph::Embedding => "embedding",
-            OwwGraph::WakeHead => "wake head",
-        })
+        match self {
+            OwwGraph::Melspectrogram => f.write_str("melspectrogram"),
+            OwwGraph::Embedding => f.write_str("embedding"),
+            OwwGraph::WakeHead { index } => write!(f, "wake head {index}"),
+        }
     }
 }
 
@@ -311,19 +318,27 @@ impl fmt::Display for OwwGraph {
 #[derive(Debug, thiserror::Error)]
 pub enum OwwError {
     /// A graph's bytes could not be loaded into an ONNX Runtime session. Names
-    /// which of the three it was and ONNX Runtime's reason; the library is
+    /// which graph it was and ONNX Runtime's reason; the library is
     /// never told where the bytes came from, and naming the source is the job
     /// of the code that read them.
     #[error("failed to load the openWakeWord {graph} graph: {detail}")]
     Load { graph: OwwGraph, detail: String },
-    /// Inference failed, or an output had an unexpected shape. Tagged with the
-    /// stage (`mel`, `embedding`, `wake`) that produced it.
+    /// [`OwwGraphs::wake_heads`] was empty: models score one head or more.
+    #[error("no openWakeWord wake head was given; one or more is needed")]
+    NoHeads,
+    /// Inference failed, or an output had an unexpected shape, including a
+    /// head that answers with other than one value. Tagged with the stage
+    /// (`mel`, `embedding`, `wake[<index>]`) that produced it.
     #[error("openWakeWord inference failed: {0}")]
     Inference(String),
-    /// The wake head produced a non-finite (e.g. NaN) score, reported as an
+    /// A wake head produced a non-finite (e.g. NaN) score, reported as an
     /// error rather than left to compare false against a threshold.
-    #[error("the openWakeWord wake head produced a non-finite score")]
-    NonFiniteScore,
+    #[error("openWakeWord wake head {head} produced a non-finite score")]
+    NonFiniteScore { head: usize },
+    /// The stream keeps refractories for `stream` heads and the models hold
+    /// `models`.
+    #[error("the stream was made for {stream} wake heads and the models hold {models}")]
+    Heads { stream: usize, models: usize },
     /// The source does not have the one channel the scorer reads.
     #[error("the openWakeWord scorer reads a one-channel source, and this one has {got}")]
     Channels { got: usize },
@@ -346,27 +361,37 @@ pub enum OwwError {
     Failed,
 }
 
-/// What the scorer says of one chunk, the body of the [`Message`] stamped with
-/// that chunk's span. The span is frames of the scored stream's clock in one
-/// epoch; the message names no epoch.
+/// What one head says of one chunk.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChunkScore {
     /// One of the five chunks after a start or a reset, which are not scored.
     Warmup,
-    /// The wake head's score of the audio through the chunk's end, in `[0, 1]`.
+    /// The head's score of the audio through the chunk's end, in `[0, 1]`.
     Score(f32),
 }
 
-/// The bytes of the chain's three graphs, by name: three byte slices in a row
-/// could be swapped without the compiler noticing.
+/// The body of the [`Message`] stamped with a chunk's span: one head's
+/// [`ChunkScore`] of that chunk. The span is frames of the scored stream's
+/// clock in one epoch; the message names no epoch. The head index is on no
+/// clock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadScore {
+    /// The head's index in [`OwwGraphs::wake_heads`].
+    pub head: usize,
+    /// What the head says of the chunk.
+    pub score: ChunkScore,
+}
+
+/// The bytes of the chain's graphs, by name: byte slices in a row could be
+/// swapped without the compiler noticing.
 #[derive(Debug, Clone, Copy)]
 pub struct OwwGraphs<'a> {
     /// The mel spectrogram graph.
     pub melspectrogram: &'a [u8],
     /// The embedding graph.
     pub embedding: &'a [u8],
-    /// The wake head graph.
-    pub wake_head: &'a [u8],
+    /// The wake heads, in the order their scores are numbered: one or more.
+    pub wake_heads: &'a [&'a [u8]],
 }
 
 /// A threshold-crossing wake, fired outside the refractory window.
@@ -389,13 +414,14 @@ pub struct WakeDetected {
     pub heard: Span,
 }
 
-/// The three openWakeWord ONNX sessions, loaded once. The rolling state that
-/// makes scoring incremental lives in [`OwwStream`], not here, so one
-/// `OwwModels` drives any number of streams.
+/// The openWakeWord ONNX sessions, loaded once: the front's two and one per
+/// wake head. The rolling state that makes scoring incremental lives in
+/// [`OwwStream`], not here, so one `OwwModels` drives any number of streams.
 pub struct OwwModels {
     mel: Session,
     embedding: Session,
-    wake: Session,
+    /// One session per head, in head order; never empty.
+    wakes: Vec<Session>,
     /// Embedding history a cold [`OwwStream`] starts from: the last
     /// [`WAKE_WINDOW`] embeddings of [`cold_seed_noise`], computed at load.
     /// Derived from the models rather than committed as a tensor, so a model
@@ -404,25 +430,43 @@ pub struct OwwModels {
 }
 
 impl OwwModels {
-    /// Load the three graphs from their bytes and compute the cold embedding
-    /// history. Fails with [`OwwError::Load`] naming the graph whose bytes did
+    /// Load the graphs from their bytes and compute the cold embedding
+    /// history. No head is refused ([`OwwError::NoHeads`]) before anything is
+    /// loaded. Fails with [`OwwError::Load`] naming the graph whose bytes did
     /// not load and ONNX Runtime's reason; bytes that are not a loadable graph
     /// are an error, never a detector that answers wrongly. A seeding failure
     /// (a mel or embedding graph of the wrong shape) is [`OwwError::Inference`]:
     /// a stream is never left un-seeded.
+    ///
+    /// A head's shape is not checked here and no head is run: a head that
+    /// loads and does not take a `[1, 16, 96]` window and answer one value
+    /// fails inference at the first chunk it scores.
     pub fn from_bytes(graphs: &OwwGraphs<'_>) -> Result<OwwModels, OwwError> {
+        if graphs.wake_heads.is_empty() {
+            return Err(OwwError::NoHeads);
+        }
         let mut mel = load_session(graphs.melspectrogram, OwwGraph::Melspectrogram)?;
         let mut embedding = load_session(graphs.embedding, OwwGraph::Embedding)?;
-        let wake = load_session(graphs.wake_head, OwwGraph::WakeHead)?;
+        let wakes = graphs
+            .wake_heads
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| load_session(bytes, OwwGraph::WakeHead { index }))
+            .collect::<Result<Vec<_>, _>>()?;
         // Seeded before the struct exists, so there is no moment at which
         // `cold_history` holds the placeholder the seeding replaces.
         let cold_history = compute_cold_history(&mut mel, &mut embedding)?;
         Ok(OwwModels {
             mel,
             embedding,
-            wake,
+            wakes,
             cold_history,
         })
+    }
+
+    /// How many wake heads are loaded: one or more.
+    pub fn heads(&self) -> usize {
+        self.wakes.len()
     }
 
     /// Run the mel model over the given raw f32 samples, returning the scaled mel
@@ -564,30 +608,42 @@ fn run_embedding_session(
 }
 
 impl OwwModels {
-    /// Run the wake model over the current 16-embedding window → one sigmoid
-    /// score. A non-finite score is an error, never a silent below-threshold.
-    fn run_wake(&mut self, emb_window: &VecDeque<[f32; EMB_DIM]>) -> Result<f32, OwwError> {
+    /// Run wake head `head` over the current 16-embedding window → one sigmoid
+    /// score. A head that answers with other than one value is
+    /// [`OwwError::Inference`], and a non-finite score is an error, never a
+    /// silent below-threshold. Both name the head's index.
+    fn run_wake(
+        &mut self,
+        head: usize,
+        emb_window: &VecDeque<[f32; EMB_DIM]>,
+    ) -> Result<f32, OwwError> {
+        let stage = || format!("wake[{head}]");
         let mut flat = Vec::with_capacity(WAKE_WINDOW * EMB_DIM);
         for emb in emb_window {
             flat.extend_from_slice(emb);
         }
         let tensor = Tensor::from_array((vec![1_i64, WAKE_WINDOW as i64, EMB_DIM as i64], flat))
-            .map_err(|e| inference("wake", e))?;
-        let outputs = self
-            .wake
+            .map_err(|e| inference(&stage(), e))?;
+        let outputs = self.wakes[head]
             .run(ort::inputs![tensor])
-            .map_err(|e| inference("wake", e))?;
+            .map_err(|e| inference(&stage(), e))?;
         if outputs.len() == 0 {
-            return Err(inference("wake", "model produced no outputs"));
+            return Err(inference(&stage(), "model produced no outputs"));
         }
         let (_shape, data) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| inference("wake", e))?;
-        let Some(&score) = data.first() else {
-            return Err(inference("wake", "model produced an empty score tensor"));
+            .map_err(|e| inference(&stage(), e))?;
+        let &[score] = data else {
+            return Err(inference(
+                &stage(),
+                format!(
+                    "model produced {} values where one score is read",
+                    data.len()
+                ),
+            ));
         };
         if !score.is_finite() {
-            return Err(OwwError::NonFiniteScore);
+            return Err(OwwError::NonFiniteScore { head });
         }
         Ok(score)
     }
@@ -613,6 +669,9 @@ impl OwwModels {
 /// window is a state the type never enters, and
 /// [`run_wake`](OwwModels::run_wake) is reached only from
 /// [`step`](OwwStream::step), after that install.
+///
+/// A stream is made for a count of heads and keeps one refractory per head;
+/// it is driven only with models of that many heads.
 #[derive(Clone)]
 pub struct OwwStream {
     /// Last `MEL_LOOKBACK_SAMPLES` raw samples, prepended to the next chunk for
@@ -635,8 +694,9 @@ pub struct OwwStream {
     cursor: Cursor,
     /// Number of complete audio chunks processed since the last start or reset.
     total_chunks: u64,
-    /// No detection fires while a chunk's end is below this.
-    refractory_until: u64,
+    /// Per head: no detection of that head fires while a chunk's end is below
+    /// this. Its length is the head count the stream was made for.
+    refractory_until: Vec<u64>,
     /// Set by a `flush` that scored a padded chunk: the windows then hold audio
     /// the caller's stream does not, and only `reset` clears it.
     ended: bool,
@@ -646,17 +706,13 @@ pub struct OwwStream {
     failed: bool,
 }
 
-impl Default for OwwStream {
-    fn default() -> OwwStream {
-        OwwStream::new()
-    }
-}
-
 impl OwwStream {
     /// A fresh stream with cold rolling state, anchored by the first span it
-    /// is given. Takes no models: the embedding history is installed by the
-    /// first [`step`](OwwStream::step), which already holds them.
-    pub fn new() -> OwwStream {
+    /// is given, keeping a refractory for each of `heads` heads. Takes no
+    /// models: the embedding history is installed by the first
+    /// [`step`](OwwStream::step), which already holds them, and models of
+    /// another head count are refused by `score` and `flush`.
+    pub fn new(heads: usize) -> OwwStream {
         OwwStream {
             lookback: Vec::new(),
             pending: VecDeque::new(),
@@ -665,7 +721,7 @@ impl OwwStream {
             start: 0,
             cursor: Cursor::new(),
             total_chunks: 0,
-            refractory_until: 0,
+            refractory_until: vec![0; heads],
             ended: false,
             failed: false,
         }
@@ -676,6 +732,7 @@ impl OwwStream {
     /// `flush` or an inference failure, and the embedding window, so the next
     /// step re-installs the seed history and the warm-up starts over. The next
     /// span anchors the stream wherever it starts, below the last included.
+    /// The head count is kept.
     ///
     /// A caller that loses frames, or whose next span does not start where the
     /// last one ended, resets the stream; without the reset such a span is
@@ -688,26 +745,29 @@ impl OwwStream {
     /// added to `OwwStream` cannot then be initialised in one place and
     /// forgotten in the other, which would leak state across a re-anchor.
     pub fn reset(&mut self) {
-        *self = OwwStream::new();
+        *self = OwwStream::new(self.refractory_until.len());
     }
 
-    /// Consume `span` of channel 0 of `audio`. Emits one message per chunk the
-    /// span completes, in order, stamped with `audio.stream()` and the chunk's
-    /// span: [`ChunkScore::Warmup`] for the first [`WARMUP_CHUNKS`] chunks
-    /// after a start or a reset, [`ChunkScore::Score`] after. A trailing
-    /// partial chunk stays buffered for the next span or a `flush`.
+    /// Consume `span` of channel 0 of `audio`. For each chunk the span
+    /// completes, in order, emits one message per head, in head order, each
+    /// stamped with `audio.stream()` and the chunk's span:
+    /// [`ChunkScore::Warmup`] for the first [`WARMUP_CHUNKS`] chunks after a
+    /// start or a reset, [`ChunkScore::Score`] after. A trailing partial chunk
+    /// stays buffered for the next span or a `flush`.
     ///
     /// A span of no frames returns `Ok` at once, checks nothing and emits
     /// nothing. Otherwise refused before anything changes, in this order: a
     /// stream ended by a padded `flush` ([`OwwError::Ended`]); a stream stopped
-    /// by an inference failure ([`OwwError::Failed`]); a source of other than
+    /// by an inference failure ([`OwwError::Failed`]); models of another head
+    /// count than the stream's ([`OwwError::Heads`]); a source of other than
     /// one channel ([`OwwError::Channels`]); a span that does not start where
     /// the last ended ([`SpanError::NotContinuous`]); a source that does not
     /// hold the span ([`SpanError::NotHeld`]); both wrapped in
     /// [`OwwError::Span`].
     ///
     /// An inference failure part-way through the span returns that error and
-    /// stops the stream: the messages already emitted stand, and until
+    /// stops the stream: the chunk it failed on says nothing for any head, the
+    /// messages of the chunks before it stand, and until
     /// [`reset`](OwwStream::reset) every span that is not empty and every
     /// `flush` is refused with [`OwwError::Failed`].
     pub fn score(
@@ -715,7 +775,7 @@ impl OwwStream {
         models: &mut OwwModels,
         audio: &(impl FrameSource<i16> + ?Sized),
         span: Span,
-        messages: &mut impl MessageSink<Message<ChunkScore>>,
+        messages: &mut impl MessageSink<Message<HeadScore>>,
     ) -> Result<(), OwwError> {
         if span.is_empty() {
             return Ok(());
@@ -726,6 +786,7 @@ impl OwwStream {
         if self.failed {
             return Err(OwwError::Failed);
         }
+        self.check_heads(models)?;
         if audio.channels() != 1 {
             return Err(OwwError::Channels {
                 got: audio.channels(),
@@ -748,13 +809,25 @@ impl OwwStream {
         Ok(())
     }
 
+    /// Refuse models of another head count than the stream was made for.
+    fn check_heads(&self, models: &OwwModels) -> Result<(), OwwError> {
+        if models.heads() == self.refractory_until.len() {
+            Ok(())
+        } else {
+            Err(OwwError::Heads {
+                stream: self.refractory_until.len(),
+                models: models.heads(),
+            })
+        }
+    }
+
     /// [`step_inner`](OwwStream::step_inner), stopping the stream if it fails.
     fn step(
         &mut self,
         models: &mut OwwModels,
         chunk: &[f32],
         stream: StreamKey,
-        messages: &mut impl MessageSink<Message<ChunkScore>>,
+        messages: &mut impl MessageSink<Message<HeadScore>>,
     ) -> Result<(), OwwError> {
         let stepped = self.step_inner(models, chunk, stream, messages);
         if stepped.is_err() {
@@ -780,7 +853,8 @@ impl OwwStream {
 
     /// Score a clip's trailing partial chunk, zero-padded up to a whole chunk,
     /// as upstream's chunked `predict` does at the end of a clip, and emit its
-    /// message stamped with `stream` and the padded chunk's span, which ends
+    /// messages, one per head in head order, stamped with `stream` and the
+    /// padded chunk's span, which ends
     /// past the audio given. A caller scoring a continuous stream never calls
     /// it: the padding is audio its stream does not hold.
     ///
@@ -793,7 +867,8 @@ impl OwwStream {
     /// empty and `flush` refuses, both with [`OwwError::Ended`]. That refusal
     /// is checked first, then the refusal of a stream stopped by an inference
     /// failure ([`OwwError::Failed`]), so a `flush` of such a stream is
-    /// refused although nothing waits. On a stream neither ended nor stopped,
+    /// refused although nothing waits, then models of another head count
+    /// ([`OwwError::Heads`]). Otherwise
     /// a `flush` with no partial chunk waiting emits nothing and changes
     /// nothing. An inference failure in the padded chunk stops the stream as
     /// one in `score` does.
@@ -803,7 +878,7 @@ impl OwwStream {
         &mut self,
         models: &mut OwwModels,
         stream: StreamKey,
-        messages: &mut impl MessageSink<Message<ChunkScore>>,
+        messages: &mut impl MessageSink<Message<HeadScore>>,
     ) -> Result<(), OwwError> {
         if self.ended {
             return Err(OwwError::Ended);
@@ -811,6 +886,7 @@ impl OwwStream {
         if self.failed {
             return Err(OwwError::Failed);
         }
+        self.check_heads(models)?;
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -820,8 +896,10 @@ impl OwwStream {
         self.step(models, &chunk, stream, messages)
     }
 
-    /// Decide whether a scored chunk is a wake, at `threshold`: `chunk` and
-    /// `score` are the span and score of a [`ChunkScore::Score`] message.
+    /// Decide whether a scored chunk is a wake of head `head`, at `threshold`:
+    /// `head`, `chunk` and `score` are the head, span and score of a message
+    /// whose body holds a [`ChunkScore::Score`]. `chunk` is a span of the
+    /// scored stream's clock.
     ///
     /// This is where a caller applies what it knows from elsewhere: it chooses
     /// the threshold for this chunk, and may choose a different one for the
@@ -830,7 +908,8 @@ impl OwwStream {
     /// or more never fires, a negative one fires on any scored chunk outside the
     /// refractory, and NaN never fires; the value is not range-checked.
     ///
-    /// A fire starts the refractory, `REFRACTORY_SAMPLES` (32 000 frames of
+    /// The refractory is per head: a fire of one head suppresses that head and
+    /// no other. A fire starts it, `REFRACTORY_SAMPLES` (32 000 frames of
     /// the scored stream's clock, 2 s at a nominal 16 kHz) from the
     /// firing chunk's end and saturating at `u64::MAX`, whatever thresholds
     /// later calls are given; the detection is placed one chunk before the end
@@ -840,10 +919,19 @@ impl OwwStream {
     /// Readiness is not re-checked here. [`step`](OwwStream::step) is the single
     /// gate: a warm-up chunk's message carries no score, so a second guard on
     /// this side could only ever disagree with the first.
-    pub fn arm(&mut self, chunk: Span, score: f32, threshold: f32) -> Option<WakeDetected> {
+    ///
+    /// Panics if `head` is not below the head count the stream was made for.
+    pub fn arm(
+        &mut self,
+        head: usize,
+        chunk: Span,
+        score: f32,
+        threshold: f32,
+    ) -> Option<WakeDetected> {
         let end = chunk.end();
-        if score > threshold && end >= self.refractory_until {
-            self.refractory_until = end.saturating_add(REFRACTORY_SAMPLES);
+        let until = &mut self.refractory_until[head];
+        if score > threshold && end >= *until {
+            *until = end.saturating_add(REFRACTORY_SAMPLES);
             let from = end.saturating_sub(WAKE_HEARD_SAMPLES).max(self.start);
             Some(WakeDetected {
                 score,
@@ -857,8 +945,9 @@ impl OwwStream {
 
     /// One chunk step: install the seed embedding history if this is the first
     /// step since a start or reset, mel over (lookback + chunk), append every
-    /// frame the pass produced, and drive the embedding/wake windows once per
-    /// processed chunk.
+    /// frame the pass produced, and drive the embedding window and every head
+    /// once per processed chunk. The chunk's messages are emitted once every
+    /// head has scored it: a chunk on which any head fails emits nothing.
     ///
     /// Every frame is new: the lookback is shorter than [`MEL_STFT_WINDOW`], so
     /// it contributes no complete frame of its own and only supplies left
@@ -869,7 +958,7 @@ impl OwwStream {
         models: &mut OwwModels,
         chunk: &[f32],
         stream: StreamKey,
-        messages: &mut impl MessageSink<Message<ChunkScore>>,
+        messages: &mut impl MessageSink<Message<HeadScore>>,
     ) -> Result<(), OwwError> {
         debug_assert_eq!(chunk.len(), CHUNK);
         if self.emb_window.is_empty() {
@@ -894,15 +983,23 @@ impl OwwStream {
             .expect("a chunk starts within the frame index");
         let span =
             Span::from_len(chunk_start, CHUNK as u64).expect("a chunk ends within the frame index");
-        let body = if self.total_chunks > WARMUP_CHUNKS {
-            ChunkScore::Score(models.run_wake(&self.emb_window)?)
+        let scores = if self.total_chunks > WARMUP_CHUNKS {
+            (0..models.heads())
+                .map(|head| Ok(ChunkScore::Score(models.run_wake(head, &self.emb_window)?)))
+                .collect::<Result<Vec<_>, OwwError>>()?
         } else {
-            ChunkScore::Warmup
+            vec![ChunkScore::Warmup; models.heads()]
         };
 
         let keep = input.len().min(MEL_LOOKBACK_SAMPLES);
         self.lookback = input[input.len() - keep..].to_vec();
-        messages.emit(Message { stream, span, body });
+        for (head, score) in scores.into_iter().enumerate() {
+            messages.emit(Message {
+                stream,
+                span,
+                body: HeadScore { head, score },
+            });
+        }
         Ok(())
     }
 }
@@ -925,7 +1022,7 @@ fn load_session(bytes: &[u8], graph: OwwGraph) -> Result<Session, OwwError> {
 
 /// Map a runtime `ort` failure — or an unexpected output shape — during scoring
 /// to [`OwwError::Inference`], tagged with the model stage (`mel`/`embedding`/
-/// `wake`) that produced it. A shape surprise fails closed rather than
+/// `wake[<index>]`) that produced it. A shape surprise fails closed rather than
 /// panicking.
 fn inference(stage: &str, e: impl std::fmt::Display) -> OwwError {
     OwwError::Inference(format!("{stage}: {e}"))

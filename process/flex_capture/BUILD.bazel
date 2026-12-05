@@ -35,7 +35,8 @@ chip's routing, the capture loop, the recording header) and card sections
 //process/flex_card's, and owns the command line and the statement, but for the front
 end's sections, which are //process/aec_beams_front_end's, the wake
 sections, which are //process/wake_scoring_front_end's, and what the log's
-header states. It embeds openWakeWord's three graphs, which are under
+header states. It embeds openWakeWord's five pinned graphs, through
+//sansio/openwakeword_graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
 carries them. It links ONNX Runtime, so it starts only where
 libonnxruntime.so.1 is found through its runfiles and a C++ runtime is
@@ -68,17 +69,7 @@ rust_binary(
         "src/scripted.rs",
         "src/wake_tests.rs",
     ],
-    compile_data = [
-        "//sansio/openwakeword:embedding_model",
-        "//sansio/openwakeword:hey_jarvis",
-        "//sansio/openwakeword:melspectrogram",
-    ],
     edition = "2024",
-    rustc_env = {
-        "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
-        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
-        "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
-    },
     visibility = ["//visibility:public"],
     deps = [
         "//io/alsa_pcm",
@@ -97,6 +88,7 @@ rust_binary(
         "//sansio/audio_output",
         "//sansio/flag_words",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_graphs",
         "//sansio/reply_playback",
         "//sansio/settings",
         "//sansio/synthesis",

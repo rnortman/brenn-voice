@@ -308,7 +308,7 @@ fn tokens_are_the_tag_and_a_count_from_one() {
 }
 
 #[test]
-fn a_wake_nudges_the_peer_and_a_command_says_nothing() {
+fn a_wake_nudges_the_peer_and_a_command_asks_for_its_message() {
     let grant = |meaning| Sourced {
         source: SourceId(1),
         request: Addressed {
@@ -341,9 +341,18 @@ fn a_wake_nudges_the_peer_and_a_command_says_nothing() {
         .granted(&grant(Meaning::Command), &mut |s| out.push(s));
     assert_eq!(
         out,
-        vec![Said::Nudge {
-            route: ROUTE.into()
-        }]
+        vec![
+            Said::Nudge {
+                route: ROUTE.into()
+            },
+            Said::Command {
+                body: brain_codec::Command {
+                    pod: "kitchen-pod".into(),
+                    room: "kitchen".into(),
+                    word: "hey_brenn".into(),
+                },
+            },
+        ]
     );
     assert_eq!(bench.ledger.open(), Some(&token("r7-1")));
 }

@@ -44,6 +44,8 @@
 //!   and `may_have_landed`.
 //! - `brenn_wake_publish_failed`, `brenn_interruption_publish_failed`: a
 //!   notice's publish failed; `channel` and `detail`.
+//! - `brenn_command_publish_failed`: a granted command's publish failed;
+//!   `word`, `channel`, `may_have_landed` and `detail`. It names no route.
 //! - `brenn_contract_published`, `brenn_contract_publish_failed`: the
 //!   contract document's publish was accepted, or failed with `detail`.
 //!
@@ -130,6 +132,12 @@ enum Inner<'a> {
     Failed {
         route: &'a str,
         channel: &'a str,
+        detail: String,
+    },
+    CommandFailed {
+        word: &'a str,
+        channel: &'a str,
+        may_have_landed: bool,
         detail: String,
     },
     Published {
@@ -496,6 +504,19 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
             Inner::Failed {
                 route,
                 channel,
+                detail: failure.to_string(),
+            },
+        ),
+        Said::CommandFailed {
+            word,
+            channel,
+            failure,
+        } => (
+            "brenn_command_publish_failed",
+            Inner::CommandFailed {
+                word,
+                channel,
+                may_have_landed: failure.may_have_landed(),
                 detail: failure.to_string(),
             },
         ),

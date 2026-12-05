@@ -71,6 +71,28 @@ fn wake_body_names_the_pod() {
 }
 
 #[test]
+fn command_body_is_rendered_byte_for_byte() {
+    let command = Command {
+        pod: "pod-x".into(),
+        room: "kitchen".into(),
+        word: "hey_mycroft".into(),
+    };
+    assert_eq!(
+        command.render(),
+        r#"{"type":"command","pod":"pod-x","room":"kitchen","word":"hey_mycroft"}"#
+    );
+    let quoted = Command {
+        pod: "p\"1".into(),
+        room: "r\\2".into(),
+        word: "w\n3".into(),
+    };
+    assert_eq!(
+        parsed(&quoted.render()),
+        json!({ "type": "command", "pod": "p\"1", "room": "r\\2", "word": "w\n3" })
+    );
+}
+
+#[test]
 fn utterance_body_carries_the_turn_and_omits_an_unknown_speaker() {
     let u = test_utterance("what is the weather")
         .with_volume(volume_state())

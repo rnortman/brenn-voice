@@ -26,7 +26,8 @@ use wake_scoring_pipeline::{
 
 use crate::listen::{Listening, Transcribe};
 use crate::settings::{
-    DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, checked_gain_db,
+    DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, WordArgs,
+    checked_gain_db,
 };
 
 /// Claims the wake policy holds pending at most. [`build`] refuses a deciding
@@ -131,7 +132,8 @@ impl std::error::Error for WakeError {}
 
 /// The front end `front` configures over the captured stream `spec` of key
 /// `captured` on `clock`, and the wake scoring `wake.scoring` configures
-/// over its rings on `models`: every beam scored and claiming, and
+/// over its rings on `models`, word `i` scored by head `i`: every word on
+/// every beam scored and claiming, and
 /// microphone `wake.scoring.mic` of the captured microphones scored and not
 /// claiming. Built
 /// before anything is opened; [`Built::start`] makes the consumer.
@@ -145,8 +147,8 @@ impl std::error::Error for WakeError {}
 /// `clock` are the captured stream's, configuration or a record's statement,
 /// never minted here.
 ///
-/// With `wake.deciding`, every claim is handed to a wake policy of the one
-/// word `wake.scoring.word` names, as `wake.deciding` describes it, and
+/// With `wake.deciding`, every claim is handed to a wake policy of the
+/// words `wake.scoring.words` states, as `wake.deciding` describes it, and
 /// every request it says to the arbiter for its source; without it, claims
 /// are written and nothing is decided. With `wake.listening` as well, every
 /// granted address opens a window of utterance capture on the granted beam,
@@ -160,11 +162,12 @@ impl std::error::Error for WakeError {}
 /// `wake.mic` not below `front_end.array_mics`; a captured rate other than the
 /// scorer's; whatever the front end refuses to build; a `front_end.retain_frames`
 /// not above the stages' lags plus the reach back of [`reach`], under which
-/// no block could be taken; whatever the scoring refuses; whatever the
-/// policy refuses; a deciding under which the policy could be handed more
-/// claims pending than it holds ([`most_pending`]); the listening without
-/// the deciding or with a command, under which no window could open; a
-/// route utterance capture does not take; a listening gain whose factor is
+/// no block could be taken; whatever the scoring refuses, a name stated
+/// twice naming the second's key; whatever the policy refuses; a deciding
+/// under which the policy could be handed more claims pending than it holds
+/// ([`most_pending`]); the listening without the deciding or with no word
+/// an address, under which no window could open; a route utterance capture
+/// does not take, naming its word's key; a listening gain whose factor is
 /// not finite and above zero; and a rule capture refuses.
 pub fn build(
     front: &FrontArgs,
@@ -214,7 +217,7 @@ pub fn build(
     });
     let listen = listening
         .as_ref()
-        .map(|l| Listen::of(l, deciding.as_ref()))
+        .map(|l| Listen::of(l, deciding.as_ref(), &wake.words))
         .transpose()?;
     let front_built = aec_beams_front_end::build(front, captured, clock, spec)?;
     let lags = front_built.lags();
@@ -243,11 +246,16 @@ pub fn build(
         .map(|&angle| Direction::FixedBeam { angle })
         .collect();
     let beams = StreamKey(front.pipeline.beams_stream_key);
+    let words: Vec<Word<'_>> = wake
+        .words
+        .iter()
+        .map(|w| Word {
+            name: &w.name,
+            threshold: w.threshold,
+        })
+        .collect();
     let config = Config {
-        words: &[Word {
-            name: &wake.word,
-            threshold: wake.threshold,
-        }],
+        words: &words,
         gain: wake.gain(),
         beams,
         beams_clock: clock,
@@ -257,10 +265,11 @@ pub fn build(
         mics_channels: front.pipeline.array_mics,
         mic: wake.mic,
     };
-    let scoring = Scoring::new(config, models).map_err(|e| format!("the wake scoring: {e}"))?;
+    let scoring = Scoring::new(config, models).map_err(|e| scoring_refusal(&e))?;
     let decide = deciding.as_ref().map(|d| Decide::of(wake, d)).transpose()?;
     if let Some(decide) = &decide {
         let most = most_pending(
+            config.words.len() as u64,
             directions.len() as u64,
             decide.saying_frames,
             scoring.timing().lag,
@@ -268,10 +277,11 @@ pub fn build(
         );
         if most > PENDING_CLAIMS as u64 {
             return Err(format!(
-                "deciding.saying_frames {} with {} beams and front_end.retain_frames {retain_frames} \
-                 could leave {most} claims pending, more than the wake policy's \
+                "deciding.saying_frames {} with {} [[word]] on {} beams and front_end.retain_frames \
+                 {retain_frames} could leave {most} claims pending, more than the wake policy's \
                  {PENDING_CLAIMS}",
                 decide.saying_frames,
+                config.words.len(),
                 directions.len(),
             ));
         }
@@ -292,6 +302,17 @@ pub fn build(
         lags,
         reach,
     })
+}
+
+/// `error`, the scoring's refusal, as a usage error's text: a name stated
+/// twice is named by the key of its second statement.
+fn scoring_refusal(error: &ScoringError) -> String {
+    match error {
+        ScoringError::DuplicateWord { index } => {
+            format!("word[{index}].name: the wake scoring: {error}")
+        }
+        _ => format!("the wake scoring: {error}"),
+    }
 }
 
 /// How far behind a showing's ring end a read reaches, in frames of the
@@ -325,24 +346,31 @@ struct Listen {
 }
 
 impl Listen {
-    /// The listening `listening` describes behind `deciding`. `Err` is a
-    /// usage error's text: no deciding; a deciding whose word is a command;
-    /// a route utterance capture does not take; a gain whose factor is not
-    /// finite and above zero; a rule capture refuses; a speech model that
-    /// does not load.
-    fn of(listening: &ListenArgs, deciding: Option<&DecideArgs>) -> Result<Self, String> {
-        let Some(deciding) = deciding else {
+    /// The listening `listening` describes behind `deciding` of `words`.
+    /// `Err` is a usage error's text: no deciding; no word an address; a
+    /// route utterance capture does not take, naming its word's key; a gain
+    /// whose factor is not finite and above zero; a rule capture refuses; a
+    /// speech model that does not load.
+    fn of(
+        listening: &ListenArgs,
+        deciding: Option<&DecideArgs>,
+        words: &[WordArgs],
+    ) -> Result<Self, String> {
+        if deciding.is_none() {
             return Err("[listening] is given without [deciding]".to_owned());
-        };
-        match &deciding.meaning {
-            MeaningArg::Command => {
-                return Err(
-                    "[listening] with word[0].meaning \"command\": no window could open".to_owned(),
-                );
+        }
+        let mut addresses = 0;
+        for (index, word) in words.iter().enumerate() {
+            if let MeaningArg::Address(route) = &word.meaning {
+                Route::new(route).map_err(|e| format!("word[{index}].route: {e}"))?;
+                addresses += 1;
             }
-            MeaningArg::Address(route) => {
-                Route::new(route).map_err(|e| format!("word[0].route: {e}"))?;
-            }
+        }
+        if addresses == 0 {
+            return Err(
+                "[listening] with no word whose meaning is \"address\": no window could open"
+                    .to_owned(),
+            );
         }
         checked_gain_db(listening.gain_db, "listening.gain_db")?;
         let rule = Rule::new(listening.figures(), None)
@@ -368,21 +396,23 @@ impl Listen {
     }
 }
 
-/// The most claims the wake policy can hold pending when `beams` beams claim,
-/// with a saying of `saying_frames`, the scorer's `lag`, and a beams' ring
-/// whose end advances by at most `advance` between two showings, all frames
-/// of the captured stream's clock.
+/// The most claims the wake policy can hold pending when `words` words are
+/// scored on each of `beams` beams, with a saying of `saying_frames`, the
+/// scorer's `lag`, and a beams' ring whose end advances by at most `advance`
+/// between two showings, all frames of the captured stream's clock.
 ///
 /// After a bound `b`, a claim is pending only if its saying's first claim
 /// ends after `b - saying_frames`; the next bound is stated once the claims
 /// ending at or before the ring's next end are handed in, at most
 /// `b + lag + advance`. So every claim pending at once ends in a stretch of
-/// `saying_frames + lag + advance` frames, and one beam's claims end at
-/// least [`REFRACTORY_SAMPLES`] apart. A discontinuity decides every claim
-/// pending, so none is held across one.
-fn most_pending(beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
+/// `saying_frames + lag + advance` frames, and one word's claims on one beam
+/// end at least [`REFRACTORY_SAMPLES`] apart. A discontinuity decides every
+/// claim pending, so none is held across one.
+fn most_pending(words: u64, beams: u64, saying_frames: u64, lag: u64, advance: u64) -> u64 {
     let stretch = saying_frames.saturating_add(lag).saturating_add(advance);
-    beams.saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
+    words
+        .saturating_mul(beams)
+        .saturating_mul(stretch.div_ceil(REFRACTORY_SAMPLES))
 }
 
 /// The least `front_end.retain_frames` under which the scoring and the listening
@@ -393,28 +423,40 @@ fn least_retain_frames(lags: u64, reach: u64, frames: u64) -> u64 {
     lags.saturating_add(reach).saturating_add(frames)
 }
 
-/// The deciding's configuration: the one word's policy, owned, and the
-/// source its requests are from.
+/// The deciding's configuration: the words' policies, owned, and the source
+/// its requests are from.
 ///
 /// **Clocks.** `saying_frames` is frames of the beams' stream's clock, the
 /// captured stream's; a level floor and a source are on no clock.
 #[derive(Clone, Debug)]
 struct Decide {
-    word: String,
-    meaning: MeaningArg,
-    level_floor: Option<f32>,
+    words: Vec<DecideWord>,
     saying_frames: u64,
     source: SourceId,
 }
 
+/// One word's policy, owned. On no clock.
+#[derive(Clone, Debug)]
+struct DecideWord {
+    word: String,
+    meaning: MeaningArg,
+    level_floor: Option<f32>,
+}
+
 impl Decide {
-    /// The deciding `deciding` describes for the word `wake` names. `Err` is
-    /// a usage error's text: the policy's refusal.
+    /// The deciding `deciding` describes for the words `wake` states. `Err`
+    /// is a usage error's text: the policy's refusal.
     fn of(wake: &WakeArgs, deciding: &DecideArgs) -> Result<Self, String> {
         let decide = Self {
-            word: wake.word.clone(),
-            meaning: deciding.meaning.clone(),
-            level_floor: deciding.level_floor(),
+            words: wake
+                .words
+                .iter()
+                .map(|w| DecideWord {
+                    word: w.name.clone(),
+                    meaning: w.meaning.clone(),
+                    level_floor: w.level_floor(),
+                })
+                .collect(),
             saying_frames: deciding.saying_frames,
             source: SourceId(deciding.source),
         };
@@ -423,16 +465,19 @@ impl Decide {
         Ok(decide)
     }
 
-    /// The one word's policy, borrowed.
-    fn words(&self) -> [WordPolicy<'_>; 1] {
-        [WordPolicy {
-            word: &self.word,
-            meaning: match &self.meaning {
-                MeaningArg::Command => Meaning::Command,
-                MeaningArg::Address(route) => Meaning::Address { route },
-            },
-            level_floor: self.level_floor,
-        }]
+    /// The words' policies, borrowed, in the order stated.
+    fn words(&self) -> Vec<WordPolicy<'_>> {
+        self.words
+            .iter()
+            .map(|w| WordPolicy {
+                word: &w.word,
+                meaning: match &w.meaning {
+                    MeaningArg::Command(_) => Meaning::Command,
+                    MeaningArg::Address(route) => Meaning::Address { route },
+                },
+                level_floor: w.level_floor,
+            })
+            .collect()
     }
 }
 
@@ -585,10 +630,15 @@ impl Announcement {
     /// service, the model, the rate and the transcript gate's figures.
     pub fn started<W: Write>(&self, out: &mut Lines<W>, queue_blocks: Option<usize>) {
         front_end_lines::started(out, &self.front.started(queue_blocks));
-        let words = [wake_lines::Word {
-            name: &self.wake.word,
-            threshold: self.wake.threshold,
-        }];
+        let words: Vec<wake_lines::Word<'_>> = self
+            .wake
+            .words
+            .iter()
+            .map(|w| wake_lines::Word {
+                name: &w.name,
+                threshold: w.threshold,
+            })
+            .collect();
         let streams = [
             wake_lines::Stream {
                 key: self.beams,
@@ -1168,9 +1218,11 @@ mod tests {
     #[test]
     fn a_refused_claim_is_kept_and_no_later_claim_is_handed_in() {
         let decide = Decide {
-            word: "hey_jarvis".to_owned(),
-            meaning: MeaningArg::Command,
-            level_floor: None,
+            words: vec![DecideWord {
+                word: "hey_jarvis".to_owned(),
+                meaning: MeaningArg::Command("pod.command".to_owned()),
+                level_floor: None,
+            }],
             saying_frames: 6_400,
             source: SourceId(1),
         };

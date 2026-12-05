@@ -316,6 +316,7 @@ pub(crate) enum PurposeWire {
     Interruption { route: String },
     Wake { route: String },
     Contract { route: String },
+    Command { word: String },
 }
 
 impl From<&Purpose> for PurposeWire {
@@ -328,6 +329,7 @@ impl From<&Purpose> for PurposeWire {
             Purpose::Interruption { route } => Self::Interruption { route },
             Purpose::Wake { route } => Self::Wake { route },
             Purpose::Contract { route } => Self::Contract { route },
+            Purpose::Command { word } => Self::Command { word },
         }
     }
 }
@@ -344,6 +346,7 @@ impl TryFrom<PurposeWire> for Purpose {
             PurposeWire::Interruption { route } => Purpose::Interruption { route },
             PurposeWire::Wake { route } => Purpose::Wake { route },
             PurposeWire::Contract { route } => Purpose::Contract { route },
+            PurposeWire::Command { word } => Purpose::Command { word },
         })
     }
 }

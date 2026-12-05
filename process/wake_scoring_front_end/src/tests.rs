@@ -24,7 +24,7 @@ use wake_scoring_pipeline::ScoringError;
 use crate::listen::{Listening, Transcribe};
 use crate::{
     Built, DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, Transcribing, WakeArgs, WakeConfig,
-    WakeError, WakeFrontEnd, build, gain_factor,
+    WakeError, WakeFrontEnd, WordArgs, build, gain_factor,
 };
 
 const ROLES: [ChannelRole; 3] = [
@@ -64,16 +64,12 @@ fn build_at(
 /// [`build`] at 16 kHz with `deciding`.
 fn build_deciding(
     front: &FrontArgs,
-    deciding: &DecideArgs,
+    deciding: &Decided,
     models: OwwModels,
 ) -> Result<Built, String> {
     build(
         front,
-        &WakeConfig {
-            scoring: wake(),
-            deciding: Some(deciding.clone()),
-            listening: None,
-        },
+        &deciding.config(None),
         models,
         CAPTURED,
         clock(16_000),
@@ -82,13 +78,40 @@ fn build_deciding(
     )
 }
 
-/// An address to `assistant`, a saying of 6 400 frames, the floor of
-/// `level_floor_db`, source 5.
-fn deciding(level_floor_db: Option<f64>) -> DecideArgs {
-    DecideArgs {
-        meaning: MeaningArg::Address("assistant".to_owned()),
+/// A deciding and the words it decides: `[deciding]`'s two keys, and the
+/// words' tables, each with its own meaning and floor.
+#[derive(Clone)]
+struct Decided {
+    words: Vec<WordArgs>,
+    saying_frames: u64,
+    source: u32,
+}
+
+impl Decided {
+    /// [`wake`] with these words, this deciding and `listening`.
+    fn config(&self, listening: Option<&ListenArgs>) -> WakeConfig {
+        WakeConfig {
+            scoring: WakeArgs {
+                words: self.words.clone(),
+                ..wake()
+            },
+            deciding: Some(DecideArgs {
+                saying_frames: self.saying_frames,
+                source: self.source,
+            }),
+            listening: listening.cloned(),
+        }
+    }
+}
+
+/// [`wake`]'s word as an address to `assistant` with the floor of
+/// `level_floor_db`, a saying of 6 400 frames, source 5.
+fn deciding(level_floor_db: Option<f64>) -> Decided {
+    let mut words = wake().words;
+    words[0].level_floor_db = level_floor_db;
+    Decided {
+        words,
         saying_frames: 6_400,
-        level_floor_db,
         source: 5,
     }
 }
@@ -121,13 +144,32 @@ fn spaced(retain_frames: usize) -> FrontArgs {
     front
 }
 
+/// One word, `hey_jarvis` at 0.5, an address to `assistant` with no floor.
 fn wake() -> WakeArgs {
     WakeArgs {
-        word: "hey_jarvis".to_owned(),
-        threshold: 0.5,
+        words: vec![word("hey_jarvis", address("assistant"))],
         gain_db: 0.0,
         mic: 1,
     }
+}
+
+/// A word of `name` at threshold 0.5 meaning `meaning`, with no floor.
+fn word(name: &str, meaning: MeaningArg) -> WordArgs {
+    WordArgs {
+        name: name.to_owned(),
+        threshold: 0.5,
+        meaning,
+        level_floor_db: None,
+        phrase: name.replace('_', " "),
+    }
+}
+
+fn address(route: &str) -> MeaningArg {
+    MeaningArg::Address(route.to_owned())
+}
+
+fn command(channel: &str) -> MeaningArg {
+    MeaningArg::Command(channel.to_owned())
 }
 
 /// The two stages' lags together, as the front end of [`front`] has them.
@@ -365,6 +407,65 @@ fn the_opening_lines_are_the_front_end_s_then_the_scoring_s() {
 }
 
 #[test]
+fn several_words_are_scored_decided_and_stated_and_a_name_twice_is_refused() {
+    let mut three = deciding(None);
+    three.words = vec![
+        word("hey_jarvis", address("assistant")),
+        word("alexa", address("other")),
+        word("hey_mycroft", command("pod.lights_off")),
+    ];
+    three.words[1].threshold = 0.6;
+    let built = build_deciding(
+        &front(64_000),
+        &three,
+        oww_test_data::models_of(&["hey_jarvis", "alexa", "hey_mycroft"]),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let out = Shared::default();
+    let announcement = built
+        .start(EPOCH, Lines::new("test", Shared::default()))
+        .announcement()
+        .clone();
+    announcement.started(&mut Lines::new("test", out.clone()), None);
+    let opening = out.lines();
+    assert_eq!(opening[1]["event"], "wake_scoring_started");
+    assert_eq!(
+        opening[1]["words"],
+        serde_json::json!([
+            { "word": "hey_jarvis", "threshold": 0.5 },
+            { "word": "alexa", "threshold": 0.6 },
+            { "word": "hey_mycroft", "threshold": 0.5 },
+        ])
+    );
+    assert_eq!(opening[2]["event"], "wake_deciding_started");
+    let decided: Vec<&str> = opening[2]["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["word"].as_str().unwrap())
+        .collect();
+    assert_eq!(decided, ["hey_jarvis", "alexa", "hey_mycroft"]);
+
+    let mut twice = three.clone();
+    twice.words[2].name = "hey_jarvis".to_owned();
+    let refused = build_deciding(
+        &front(64_000),
+        &twice,
+        oww_test_data::models_of(&["hey_jarvis", "alexa", "hey_mycroft"]),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        refused.starts_with("word[2].name: the wake scoring: "),
+        "{refused}"
+    );
+    let refused = build_deciding(&front(64_000), &three, models())
+        .err()
+        .unwrap();
+    assert!(refused.starts_with("the wake scoring: "), "{refused}");
+}
+
+#[test]
 fn the_announcement_states_a_queue_where_one_is_given() {
     let consumer = built(64_000, Shared::default());
     let replayed = Shared::default();
@@ -494,7 +595,7 @@ fn phrase_front() -> FrontArgs {
 /// The test phrase from the first beam's angle, with the silence around it,
 /// handed in blocks of [`PHRASE_BLOCK`] to the consumer `deciding` builds:
 /// every line it wrote.
-fn phrase_lines(deciding: Option<&DecideArgs>) -> Vec<Value> {
+fn phrase_lines(deciding: Option<&Decided>) -> Vec<Value> {
     let phrase = oww_test_data::phrase_s16().len();
     let frames = (BEFORE + phrase + ACROSS + AFTER).div_ceil(PHRASE_BLOCK) * PHRASE_BLOCK;
     let wave = oww_test_data::phrase_across_two_mics(BEFORE, ACROSS, frames);
@@ -765,8 +866,8 @@ fn a_deciding_that_could_leave_more_claims_pending_than_the_policy_holds_is_refu
     assert_eq!(
         refused,
         format!(
-            "deciding.saying_frames {} with 2 beams and front_end.retain_frames 64000 could leave 66 \
-             claims pending, more than the wake policy's 64",
+            "deciding.saying_frames {} with 1 [[word]] on 2 beams and front_end.retain_frames 64000 \
+             could leave 66 claims pending, more than the wake policy's 64",
             most + 1
         )
     );
@@ -775,7 +876,7 @@ fn a_deciding_that_could_leave_more_claims_pending_than_the_policy_holds_is_refu
 #[test]
 fn a_deciding_the_policy_refuses_is_its_usage_text() {
     let mut empty = deciding(None);
-    empty.meaning = MeaningArg::Address(String::new());
+    empty.words[0].meaning = address("");
     let refused = build_deciding(&front(64_000), &empty, models())
         .err()
         .unwrap();
@@ -794,7 +895,7 @@ fn listening(command_wait_frames: u64) -> ListenArgs {
 /// [`build`] at 16 kHz with `deciding` and `listening`, either absent.
 fn build_listening(
     front: &FrontArgs,
-    deciding: Option<&DecideArgs>,
+    deciding: Option<&Decided>,
     listening: &ListenArgs,
 ) -> Result<Built, String> {
     build_transcribing(front, deciding, Some(listening), None)
@@ -804,18 +905,23 @@ fn build_listening(
 /// absent.
 fn build_transcribing(
     front: &FrontArgs,
-    deciding: Option<&DecideArgs>,
+    deciding: Option<&Decided>,
     listening: Option<&ListenArgs>,
     transcribing: Option<Transcribing>,
 ) -> Result<Built, String> {
-    build(
-        front,
-        &WakeConfig {
+    let config = match deciding {
+        Some(deciding) => deciding.config(listening),
+        None => WakeConfig {
             scoring: wake(),
-            deciding: deciding.cloned(),
+            deciding: None,
             listening: listening.cloned(),
         },
-        models(),
+    };
+    let models = oww_test_data::models_of(&vec!["hey_jarvis"; config.scoring.words.len()]);
+    build(
+        front,
+        &config,
+        models,
         CAPTURED,
         clock(16_000),
         spec(16_000),
@@ -850,8 +956,8 @@ fn the_pending_bound_with_the_listening_advances_by_the_block_it_leaves() {
     assert_eq!(
         refused,
         format!(
-            "deciding.saying_frames {} with 2 beams and front_end.retain_frames {} could leave 66 claims \
-             pending, more than the wake policy's 64",
+            "deciding.saying_frames {} with 1 [[word]] on 2 beams and front_end.retain_frames {} \
+             could leave 66 claims pending, more than the wake policy's 64",
             decide.saying_frames,
             retain + 1
         )
@@ -859,30 +965,41 @@ fn the_pending_bound_with_the_listening_advances_by_the_block_it_leaves() {
 }
 
 #[test]
-fn the_listening_without_the_deciding_or_with_a_command_is_refused() {
+fn the_listening_without_the_deciding_or_with_no_address_is_refused() {
     let refused = build_listening(&front(160_000), None, &listening(128_000))
         .err()
         .unwrap();
     assert_eq!(refused, "[listening] is given without [deciding]");
-    let mut command = deciding(None);
-    command.meaning = MeaningArg::Command;
-    let refused = build_listening(&front(160_000), Some(&command), &listening(128_000))
+    let mut commands = deciding(None);
+    commands.words = vec![
+        word("hey_jarvis", command("pod.a")),
+        word("alexa", command("pod.b")),
+    ];
+    let refused = build_listening(&front(160_000), Some(&commands), &listening(128_000))
         .err()
         .unwrap();
     assert_eq!(
         refused,
-        "[listening] with word[0].meaning \"command\": no window could open"
+        "[listening] with no word whose meaning is \"address\": no window could open"
     );
+    commands.words[1].meaning = address("assistant");
+    assert!(build_listening(&front(160_000), Some(&commands), &listening(128_000)).is_ok());
 }
 
 #[test]
 fn a_route_or_a_rule_capture_refuses_is_the_listening_s_usage_text() {
     let mut long = deciding(None);
-    long.meaning = MeaningArg::Address("r".repeat(65));
+    long.words[0].meaning = address(&"r".repeat(65));
     let refused = build_listening(&front(160_000), Some(&long), &listening(128_000))
         .err()
         .unwrap();
     assert_eq!(refused, "word[0].route: a route of 65 bytes, more than 64");
+    long.words[0].meaning = address("assistant");
+    long.words.push(word("alexa", address(&"r".repeat(65))));
+    let refused = build_listening(&front(160_000), Some(&long), &listening(128_000))
+        .err()
+        .unwrap();
+    assert_eq!(refused, "word[1].route: a route of 65 bytes, more than 64");
     let no_tail = ListenArgs {
         wake_tail_frames: 0,
         ..listening(128_000)
@@ -922,7 +1039,7 @@ fn a_listening_gain_whose_factor_is_not_finite_and_above_zero_is_refused() {
 
 #[test]
 fn a_saying_no_retention_holds_is_the_retention_s_refusal() {
-    let longest = DecideArgs {
+    let longest = Decided {
         saying_frames: u64::MAX,
         ..deciding(None)
     };

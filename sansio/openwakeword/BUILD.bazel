@@ -1,7 +1,7 @@
 """openWakeWord: a wake score per 1280-sample chunk of 16 kHz audio.
 
 A sans-I/O library and a stage on brenn-acoustics' brenn_stage protocol: it is
-given its three graphs as bytes and audio as a span of a stream, and opens
+given its graphs as bytes, the front's two and one wake head or more, and audio as a span of a stream, and opens
 nothing. It needs a model runtime, ONNX Runtime, so it is
 not front-end code and no front-end library depends on it.
 
@@ -11,6 +11,14 @@ link_deps, and every test that links it is an onnxruntime_rust_test.
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
 load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+exports_files(
+    [
+        "testdata/alexa.wav",
+        "testdata/hey-mycroft.wav",
+    ],
+    visibility = ["//visibility:public"],
+)
 
 rust_library(
     name = "openwakeword",
@@ -28,9 +36,9 @@ rust_library(
     ],
 )
 
-# openWakeWord's three graphs, fetched from upstream by checksum, for a
-# consumer to take as data or compile_data. They are under CC BY-NC-SA 4.0;
-# see README.md.
+# openWakeWord's five pinned graphs, the front's two and three wake heads,
+# fetched from upstream by checksum, for a consumer to take as data or
+# compile_data. They are under CC BY-NC-SA 4.0; see README.md.
 filegroup(
     name = "melspectrogram",
     srcs = ["@openwakeword_melspectrogram//file"],
@@ -50,10 +58,24 @@ filegroup(
 )
 
 filegroup(
+    name = "alexa",
+    srcs = ["@openwakeword_alexa//file"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "hey_mycroft",
+    srcs = ["@openwakeword_hey_mycroft//file"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
     name = "models",
     srcs = [
+        ":alexa",
         ":embedding_model",
         ":hey_jarvis",
+        ":hey_mycroft",
         ":melspectrogram",
     ],
     visibility = ["//visibility:public"],
@@ -64,14 +86,22 @@ onnxruntime_rust_test(
     size = "small",
     crate = ":openwakeword",
     data = [
+        "testdata/alexa.wav",
+        "testdata/hey-mycroft.wav",
+        ":alexa",
         ":embedding_model",
         ":hey_jarvis",
+        ":hey_mycroft",
         ":melspectrogram",
         "//sansio/silero_vad:testdata/wake-phrase.wav",
     ],
     env = {
+        "ALEXA_WAV": "$(rootpath testdata/alexa.wav)",
+        "HEY_MYCROFT_WAV": "$(rootpath testdata/hey-mycroft.wav)",
+        "OWW_ALEXA": "$(rootpath :alexa)",
         "OWW_EMBEDDING_MODEL": "$(rootpath :embedding_model)",
         "OWW_HEY_JARVIS": "$(rootpath :hey_jarvis)",
+        "OWW_HEY_MYCROFT": "$(rootpath :hey_mycroft)",
         "OWW_MELSPECTROGRAM": "$(rootpath :melspectrogram)",
         "WAKE_PHRASE_WAV": "$(rootpath //sansio/silero_vad:testdata/wake-phrase.wav)",
     },

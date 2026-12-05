@@ -74,9 +74,12 @@ CLAUDE.local.md
 .DS_Store
 
 # Committed, redistributable assets, each named: the Silero VAD model, under
-# its own licence beside it, and a synthetic speech clip its tests read.
+# its own licence beside it, a synthetic speech clip its tests read, and the
+# synthetic clips of the two other pinned wake heads.
 !/sansio/silero_vad/model/silero_vad.onnx
 !/sansio/silero_vad/testdata/wake-phrase.wav
+!/sansio/openwakeword/testdata/alexa.wav
+!/sansio/openwakeword/testdata/hey-mycroft.wav
 
 # allthechanges reads every entry in the fragment directories whose name does
 # not start with a dot, so git sees every such entry too: a fragment the globs

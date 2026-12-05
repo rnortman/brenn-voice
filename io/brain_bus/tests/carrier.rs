@@ -65,7 +65,8 @@ fn terms() -> ContractTerms {
 /// fed to its link.
 fn carrier(server: &Server, channels: RouteChannels, budgets: Budgets) -> Carrier {
     let attachment = Attachment::attach(params(server.url()), &mut never).expect("an attachment");
-    let routes = Routes::new(vec![(ROUTE.to_owned(), channels)]).expect("a route table");
+    let routes =
+        Routes::new(vec![(ROUTE.to_owned(), channels)], Vec::new()).expect("a route table");
     Carrier::new(Link::new(routes, &terms()), Arc::new(attachment), budgets)
 }
 
@@ -334,8 +335,8 @@ fn an_attachment_closed_under_the_carrier_ends_a_pump_after_the_end_is_said() {
     let server = Server::start(Script::default());
     let attachment =
         Arc::new(Attachment::attach(params(server.url()), &mut never).expect("an attachment"));
-    let routes =
-        Routes::new(vec![(ROUTE.to_owned(), channels(false, false))]).expect("a route table");
+    let routes = Routes::new(vec![(ROUTE.to_owned(), channels(false, false))], Vec::new())
+        .expect("a route table");
     let mut carrier = Carrier::new(
         Link::new(routes, &terms()),
         Arc::clone(&attachment),

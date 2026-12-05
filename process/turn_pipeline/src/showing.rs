@@ -302,8 +302,8 @@ impl Turn {
         Ok(())
     }
 
-    /// What the ledger said: passed on, then routed. A nudge, a dispatch and
-    /// an interruption go to the link, a transcript asked makes the utterance one waiting to
+    /// What the ledger said: passed on, then routed. A nudge, a command, a
+    /// dispatch and an interruption go to the link, a transcript asked makes the utterance one waiting to
     /// be lent with the floor as it stands, a listen request is placed, a
     /// segment's `<volume/>` mark goes to the volume state, and a thing asked
     /// to be said goes to Barge with its text and is asked again as
@@ -326,6 +326,14 @@ impl Turn {
                         pod: self.pod.clone(),
                     };
                     self.send(&route, Outbound::Wake(&wake), said);
+                }
+                turn_ledger::Said::Command { body } => {
+                    let mut out = Vec::new();
+                    self.link
+                        .command(&body, &mut |a| out.push(LinkOut::Act(a)))
+                        .expect("every command word has a channel, checked when built");
+                    self.link_out(out, None, said)
+                        .expect("a command asks and says nothing the ledger is told");
                 }
                 turn_ledger::Said::Dispatch { route, body } => {
                     self.send(&route, Outbound::Utterance(&body), said);

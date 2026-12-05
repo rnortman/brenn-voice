@@ -9,7 +9,7 @@
 //! is `Clone`, and a clone continues exactly as the original.
 //!
 //! - A granted address asks for the wake nudge ([`Said::Nudge`]); a granted
-//!   command asks for nothing.
+//!   command asks for its message to be published ([`Said::Command`]).
 //! - Capture's utterance is held until it is settled, then asked to be
 //!   transcribed ([`Said::Transcribe`]).
 //! - The gate's dispatch begins a turn: [`Said::Started`] and
@@ -88,7 +88,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use brain_codec::{Answers, Interrupted, Interruption, Reply, TurnRef, VolumeState};
+use brain_codec::{Answers, Command, Interrupted, Interruption, Reply, TurnRef, VolumeState};
 use brenn_acoustics::activity::Block;
 use brenn_stage::{Address, Addressed, Span, StreamKey};
 use transcript_gate::{Decision, Provenance, Verdict};
@@ -115,10 +115,11 @@ const _: () = assert!(MOST_TAG_BYTES + 1 + 20 <= brain_codec::MAX_TURN_REF_BYTES
 /// The ledger's configuration. No default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The pod's name, put in every utterance body. Text the caller supplies.
+    /// The pod's name, put in every utterance and command body. Text the
+    /// caller supplies.
     pub pod: String,
-    /// The room's name, put in every utterance body. Text the caller
-    /// supplies.
+    /// The room's name, put in every utterance and command body. Text the
+    /// caller supplies.
     pub room: String,
     /// This run of the ledger: a [`TurnRef`] of at most [`MOST_TAG_BYTES`]
     /// bytes. A turn's token is `<tag>-<n>`, `n`
@@ -301,6 +302,9 @@ pub enum DropReason {
 pub enum Said {
     /// For the brain link: send the wake nudge on `route`.
     Nudge { route: String },
+    /// For the brain link: publish `body`, a granted command word, on that
+    /// word's channel.
+    Command { body: Command },
     /// For the transcriber: transcribe this utterance, under its full
     /// address as capture said it.
     Transcribe(Addressed<Utterance>),
@@ -633,13 +637,21 @@ impl Ledger {
     }
 
     /// A request the arbiter granted, under its full address: for an address,
-    /// [`Said::Nudge`] on its route; for a command, nothing. An open turn is
-    /// not touched. The address is not read.
+    /// [`Said::Nudge`] on its route; for a command, [`Said::Command`] with the
+    /// configured pod and room and the granted word. An open turn is not
+    /// touched. The address is not read.
     pub fn granted(&self, grant: &Sourced<'_>, said: &mut impl FnMut(Said)) {
-        if let Meaning::Address { route } = grant.request.body.meaning {
-            said(Said::Nudge {
+        match grant.request.body.meaning {
+            Meaning::Address { route } => said(Said::Nudge {
                 route: route.to_owned(),
-            });
+            }),
+            Meaning::Command => said(Said::Command {
+                body: Command {
+                    pod: self.config.pod.clone(),
+                    room: self.config.room.clone(),
+                    word: grant.request.body.claim.word.to_owned(),
+                },
+            }),
         }
     }
 

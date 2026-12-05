@@ -256,7 +256,13 @@ pub(crate) mod tests {
         (
             "[turn_record]",
             "turn_record",
-            &["detail", "budget_bytes", "file_bytes"],
+            &[
+                "detail",
+                "budget_bytes",
+                "file_bytes",
+                "checkpoint_every_frames",
+                "checkpoint_budget_bytes",
+            ],
         ),
         ("[alerts]", "alerts", &["repeat_after_ms"]),
         ("[[word]]", "word[0]", &["route"]),

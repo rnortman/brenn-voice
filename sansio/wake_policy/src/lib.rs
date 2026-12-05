@@ -101,16 +101,25 @@
 //! - Words are decided apart: one sound that fires two words' scorers makes
 //!   two requests, one of each word, and no rule picks between them.
 //!
+//! # Saved state
+//!
+//! [`Pending::save`] and [`Pending::restore`] carry the state under
+//! `brenn_stage::saved`'s rules: the claims pending, the bound, the word
+//! count and the playback statement. The policy is configuration and is
+//! handed in again. [`save_direction`] and [`restore_direction`] write and
+//! read a claim's direction for this state and for the states built on it.
+//!
 //! # Allocation
 //!
 //! None: the state is fixed arrays, every message body is plain `Copy` data,
-//! and a word in a message is the policy's own string. [`Pending::claim`]
+//! and a word in a message is the policy's own string; a save into a vector
+//! with room allocates nothing. [`Pending::claim`]
 //! says at most one message; [`Pending::heard_through`] and
 //! [`Pending::discontinuity`] say at most `C`.
 
 use std::fmt;
 
-use brenn_stage::{Message, MessageSink, Span, SpanError, StreamKey, Timing};
+use brenn_stage::{Message, MessageSink, Span, SpanError, StreamKey, Timing, saved};
 use own_playback::{Mode, Playing, Sounding};
 use wake_claim::{Direction, WakeClaim};
 
@@ -607,6 +616,101 @@ impl<const C: usize> Pending<C> {
         }
     }
 
+    /// Appends the state to `put`: the claims pending in the order handed in,
+    /// each with its word's index in the policy, the bound last stated, the
+    /// word count it was used with, and the playback statement kept. It
+    /// allocates nothing where `put`'s vector has room.
+    ///
+    /// Clocks: the spans, `wake_end`s and bound saved are frames of the clock
+    /// every claim of this state is on, in its one epoch; each claim's stream
+    /// key is saved as handed in. The playback statement's frames are of the
+    /// same clock and epoch.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(PENDING_MARK);
+        put.usize(self.len);
+        for (_, held) in self.pending() {
+            put.usize(held.word);
+            put.stream(held.stream);
+            put.span(held.span);
+            put.usize(held.channel);
+            put.f32(held.score);
+            put.f32(held.level);
+            save_direction(put, held.direction);
+            put.u64(held.wake_end);
+        }
+        put.option(self.bound, saved::Put::u64);
+        put.option(self.words, saved::Put::usize);
+        self.sounding.save(put);
+    }
+
+    /// Restores a state [`Pending::save`] saved. Refuses, changing nothing,
+    /// another mark, more claims than `C`, a claim whose word index is not
+    /// below the saved word count, whose score is not finite or whose level
+    /// is not finite or is negative, a direction [`restore_direction`]
+    /// refuses, and bytes that end early. The policy is configuration and is
+    /// not read: a policy of another word count is refused at the next call,
+    /// as on a state used with one. A claim's word is restored as its position
+    /// in the policy's words and no word is saved, so its caller answers for
+    /// the state having been saved under a policy of the same words in the
+    /// same order.
+    ///
+    /// Clocks: its caller answers for handing it next claims, bounds and
+    /// playback of the same streams in the same epoch, the bound no lower
+    /// than the saved one, or for stating a discontinuity first.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(PENDING_MARK)?;
+        let len = ahead.usize("claim count")?;
+        if len > C {
+            return Err(saved::Refused::Value {
+                what: "claim count",
+            });
+        }
+        let mut held = [None; C];
+        for slot in &mut held[..len] {
+            let word = ahead.usize("claim's word")?;
+            let stream = ahead.stream()?;
+            let span = ahead.span()?;
+            let channel = ahead.usize("claim's channel")?;
+            let score = ahead.f32()?;
+            let level = ahead.f32()?;
+            let direction = restore_direction(&mut ahead)?;
+            let wake_end = ahead.u64()?;
+            if !(score.is_finite() && level.is_finite() && level >= 0.0) {
+                return Err(saved::Refused::Value { what: "claim" });
+            }
+            *slot = Some(Held {
+                word,
+                stream,
+                span,
+                channel,
+                score,
+                level,
+                direction,
+                wake_end,
+            });
+        }
+        let bound = ahead.option("bound", saved::Take::u64)?;
+        let words = ahead.option("word count", |take| take.usize("word count"))?;
+        let used = words.unwrap_or(0);
+        if held[..len].iter().flatten().any(|held| held.word >= used) {
+            return Err(saved::Refused::Value {
+                what: "claim's word",
+            });
+        }
+        let mut sounding = Sounding::new();
+        sounding.restore(&mut ahead)?;
+        *take = ahead;
+        *self = Self {
+            held,
+            len,
+            bound,
+            words,
+            sounding,
+        };
+        Ok(())
+    }
+
     fn check_words(&self, policy: Policy<'_>) -> Result<(), PolicyError> {
         let given = policy.words.len();
         match self.words {
@@ -715,6 +819,40 @@ impl<const C: usize> Pending<C> {
         self.held[write..self.len].fill(None);
         self.len = write;
     }
+}
+
+/// [`Pending`]'s mark in saved bytes.
+const PENDING_MARK: u32 = u32::from_le_bytes(*b"wpp1");
+
+/// Appends a claim's [`Direction`] to `put`: a tag byte, then its figures.
+/// `wake_claim` has no dependency, so the libraries that save a direction
+/// write it with this. A direction is on no clock.
+pub fn save_direction(put: &mut saved::Put<'_>, direction: Direction) {
+    match direction {
+        Direction::FixedBeam { angle } => {
+            put.u8(0);
+            put.f32(angle);
+        }
+    }
+}
+
+/// Reads a [`Direction`] [`save_direction`] wrote. Refuses, consuming
+/// nothing, a tag no direction has, an angle that is not finite, and bytes
+/// that end early.
+pub fn restore_direction(take: &mut saved::Take<'_>) -> Result<Direction, saved::Refused> {
+    let mut ahead = take.clone();
+    let direction = match ahead.u8()? {
+        0 => {
+            let angle = ahead.f32()?;
+            if !angle.is_finite() {
+                return Err(saved::Refused::Value { what: "direction" });
+            }
+            Direction::FixedBeam { angle }
+        }
+        _ => return Err(saved::Refused::Value { what: "direction" }),
+    };
+    *take = ahead;
+    Ok(direction)
 }
 
 #[cfg(test)]

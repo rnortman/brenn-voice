@@ -19,6 +19,11 @@
 //! frame. Everything is allocated in [`Pipeline::new`]; no later call
 //! allocates.
 //!
+//! Its state can be saved to bytes with [`Pipeline::save`] and restored into
+//! a pipeline built from a configuration of the same lengths and angles with
+//! [`Pipeline::restore`], which then continues exactly as the saved one
+//! would: the same messages, the same frames in its rings.
+//!
 //! # Clocks
 //!
 //! Three streams: the capture's, the cancelled microphones' and the beams'.
@@ -39,6 +44,7 @@ use brenn_acoustics::activity::{Activity, ActivityConfig, ActivityError, Block};
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::beam::{BeamError, FixedBeams};
 use brenn_acoustics::kalman_echo::{KalmanCanceller, KalmanConfig, KalmanError, Observation};
+use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{
     Address, Addressed, ClockEpochs, ClockError, ClockSpec, EpochId, FrameSink, FrameSource,
     Message, MessageSink, Span, StreamClocks, StreamKey, Timing,
@@ -224,8 +230,49 @@ pub enum PipelineError {
     Retention(RetentionError),
     /// The conversion of a block refused.
     Convert(ConvertError),
+    /// [`Pipeline::restore`] refused the saved bytes: the part that refused,
+    /// and why.
+    Restore { part: Part, refused: Refused },
     /// An earlier call failed part-way and the pipeline is unusable.
     Unusable,
+}
+
+/// A part of a [`Pipeline`]'s saved state, as [`PipelineError::Restore`]
+/// names it. No frame or clock passes through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The pipeline's own: its mark, the epochs, the index expected next, the
+    /// latest break and whether the rings restart.
+    Pipeline,
+    /// The reference's activity stage.
+    Reference,
+    /// The echo canceller.
+    Canceller,
+    /// The beams, their angles included.
+    Beams,
+    /// The captured microphones' ring.
+    CapturedMics,
+    /// The captured reference's ring.
+    CapturedReference,
+    /// The cancelled microphones' ring.
+    Cancelled,
+    /// The beams' ring.
+    BeamsRing,
+}
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pipeline => "the front end's own state",
+            Self::Reference => "the reference's activity",
+            Self::Canceller => "the canceller",
+            Self::Beams => "the beams",
+            Self::CapturedMics => "the captured microphones' ring",
+            Self::CapturedReference => "the captured reference's ring",
+            Self::Cancelled => "the cancelled microphones' ring",
+            Self::BeamsRing => "the beams' ring",
+        })
+    }
 }
 
 impl fmt::Display for PipelineError {
@@ -260,6 +307,7 @@ impl fmt::Display for PipelineError {
             Self::LossPastEnd => f.write_str("a loss that ends past the last index"),
             Self::Retention(error) => write!(f, "a ring: {error}"),
             Self::Convert(error) => write!(f, "the conversion: {error}"),
+            Self::Restore { part, refused } => write!(f, "restoring {part}: {refused}"),
             Self::Unusable => f.write_str("an earlier call failed and the pipeline is unusable"),
         }
     }
@@ -307,6 +355,9 @@ impl From<ConvertError> for PipelineError {
 /// epoch for.
 const STREAMS: usize = 3;
 
+/// [`Pipeline`]'s mark in saved bytes.
+const MARK: u32 = u32::from_le_bytes(*b"aep1");
+
 /// The echo canceller ahead of fixed beams, over a capture stream's
 /// microphones and playback reference. The [crate documentation](crate) says
 /// what it is and its clocks.
@@ -339,6 +390,8 @@ pub struct Pipeline {
     reference: Activity,
     canceller: KalmanCanceller,
     beams: FixedBeams,
+    /// The angles `beams` was built with, which a restore must not change.
+    angles: Box<[f32]>,
     captured_mics: Ring,
     captured_reference: Ring,
     cancelled: Ring,
@@ -450,6 +503,7 @@ impl Pipeline {
             reference,
             canceller,
             beams,
+            angles: config.beam_angles.into(),
             piece_frames: retain_frames - lags as usize,
             expected: None,
             restart_pending: true,
@@ -744,6 +798,109 @@ impl Pipeline {
         self.expected
     }
 
+    /// Saves the pipeline's state, as `brenn_stage::saved` states: behind its
+    /// mark, the epochs, the latest break, the index expected next, whether
+    /// the rings restart at the next block, then the reference's activity,
+    /// the canceller, the beams and the four rings, each by its own `save`.
+    /// The table of clocks, the stream's spec and the roles are configuration
+    /// and are not saved. The angles are configuration too, and are saved
+    /// within the beams' state, which [`Pipeline::restore`] refuses where they
+    /// differ from this pipeline's. Allocates nothing where `put`'s vector
+    /// has room.
+    ///
+    /// Refuses [`PipelineError::Unusable`] on a pipeline that is.
+    ///
+    /// **Clocks.** The saved indices, the rings' held spans and the stages'
+    /// cursors included, are of the capture's clock in the stated epoch,
+    /// which the saved epochs name; saving reads no clock.
+    pub fn save(&self, put: &mut Put<'_>) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        put.mark(MARK);
+        self.epochs.save(put);
+        put.option(self.last_break, Put::u64);
+        put.option(self.expected, Put::u64);
+        put.bool(self.restart_pending);
+        self.reference.save(put);
+        self.canceller.save(put);
+        self.beams.save(put);
+        for ring in self.rings_list() {
+            ring.save(put);
+        }
+        Ok(())
+    }
+
+    /// Restores a state [`Pipeline::save`] saved into this pipeline, built
+    /// from a configuration whose lengths are the saved one's: it then stands
+    /// where the saved one stood and continues exactly as it would. Figures
+    /// that shape no state (the canceller's drift, the reference's floor)
+    /// are this pipeline's own from here on.
+    ///
+    /// Refuses [`PipelineError::Restore`], naming the part: another mark or
+    /// bytes that end early; whatever a stage or a ring refuses, another
+    /// count of microphones, partitions or beams or another retention among
+    /// it; and beams whose saved angles are not the angles this pipeline was
+    /// built with, which are configuration here. A refusal of the pipeline's
+    /// own part changes nothing; a refusal of any later part leaves the
+    /// pipeline unusable, since the parts before it are restored. Refuses
+    /// [`PipelineError::Unusable`] on a pipeline that is. Allocates nothing.
+    /// Bytes left after the state are the caller's to refuse.
+    ///
+    /// **Clocks.** The restored pipeline is in the saved epoch of the
+    /// capture's clock, and its caller hands it next the capture stream from
+    /// the saved index expected, in that epoch, or states a discontinuity or
+    /// a new epoch first.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), PipelineError> {
+        self.check_usable()?;
+        let refused = |part| move |refused| PipelineError::Restore { part, refused };
+        let mut ahead = take.clone();
+        let mut epochs = ClockEpochs::new();
+        let (last_break, expected, restart_pending) = (|| {
+            ahead.mark(MARK)?;
+            epochs.restore(&mut ahead)?;
+            let last_break = ahead.option("latest break", |take| take.u64())?;
+            let expected = ahead.option("index expected", |take| take.u64())?;
+            let restart_pending = ahead.bool("restart pending")?;
+            Ok((last_break, expected, restart_pending))
+        })()
+        .map_err(refused(Part::Pipeline))?;
+
+        self.usable = false;
+        self.reference
+            .restore(&mut ahead)
+            .map_err(refused(Part::Reference))?;
+        self.canceller
+            .restore(&mut ahead)
+            .map_err(refused(Part::Canceller))?;
+        self.beams
+            .restore(&mut ahead)
+            .map_err(refused(Part::Beams))?;
+        let built = self.angles.iter().map(|a| a.to_bits());
+        if !built.eq(self.beams.angles().iter().map(|a| a.to_bits())) {
+            return Err(PipelineError::Restore {
+                part: Part::Beams,
+                refused: Refused::Value {
+                    what: "beam angles",
+                },
+            });
+        }
+        let parts = [
+            Part::CapturedMics,
+            Part::CapturedReference,
+            Part::Cancelled,
+            Part::BeamsRing,
+        ];
+        for (ring, part) in self.rings_mut().into_iter().zip(parts) {
+            ring.restore(&mut ahead).map_err(refused(part))?;
+        }
+        self.epochs = epochs;
+        self.last_break = last_break;
+        self.expected = expected;
+        self.restart_pending = restart_pending;
+        *take = ahead;
+        self.usable = true;
+        Ok(())
+    }
+
     /// Whether the pipeline takes calls: `false` once an error other than a
     /// refusal before anything changes has left it unusable, for good.
     pub fn usable(&self) -> bool {
@@ -869,6 +1026,15 @@ impl Pipeline {
             }
             _ => Ok(()),
         }
+    }
+
+    fn rings_list(&self) -> [&Ring; 4] {
+        [
+            &self.captured_mics,
+            &self.captured_reference,
+            &self.cancelled,
+            &self.beams_ring,
+        ]
     }
 
     fn rings_mut(&mut self) -> [&mut Ring; 4] {

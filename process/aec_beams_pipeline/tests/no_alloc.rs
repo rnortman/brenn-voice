@@ -2,12 +2,14 @@
 //! break, a loss not taken and a capture's loss among them, the reference's
 //! activity stage saying its blocks and one cut short, through a tap
 //! that reads the beams at each `wrote`, is counted by a global allocator
-//! that counts this thread's allocations.
+//! that counts this thread's allocations. So are a save of the pipeline into
+//! a vector with room and a restore from it.
 
 mod signals;
 
 use aec_beams_pipeline::{Config, Pipeline, Rings, Said, Tap};
 use audio_input::{Gap, InputBlock, LossCause};
+use brenn_stage::saved::{Put, Take};
 use brenn_stage::{EpochId, FrameSource, MessageSink, Span, chunks};
 use counting_alloc::{Counting, allocations};
 use signals::*;
@@ -116,6 +118,23 @@ fn a_run_with_discontinuities_allocates_nothing() {
     });
 
     assert_eq!(allocated, 0);
+
+    // A save into a vector with room and a restore from it allocate nothing.
+    let mut fresh = Pipeline::new(config, spec).unwrap();
+    let mut probe = Vec::new();
+    pipeline.save(&mut Put::new(&mut probe)).unwrap();
+    let mut saved = Vec::with_capacity(probe.len());
+    let ((), allocated) = allocations(|| {
+        pipeline.save(&mut Put::new(&mut saved)).unwrap();
+        let mut take = Take::new(&saved);
+        fresh.restore(&mut take).unwrap();
+        take.finish().unwrap();
+    });
+    assert_eq!(allocated, 0);
+    assert_eq!(saved, probe);
+    assert_eq!(fresh.expected(), pipeline.expected());
+    assert_eq!(fresh.beams().held(), pipeline.beams().held());
+
     assert_eq!(discontinuities, 3);
     assert!(sink.calls > FRAMES / BLOCK);
     assert!(sink.sum != 0.0);

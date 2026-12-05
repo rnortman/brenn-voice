@@ -40,11 +40,13 @@ use reply_playback::{ClipError, Gain, Shape};
 use scripted_card::FakeOut;
 use secret_file::{Posture, Secret};
 use serde_json::Value;
+use state_series::StateSeries;
 use synthesis::{Speech, Synthesiser, Text};
 use transcript::{Audio, Failure, FailureKind, Transcriber, Transcript};
 use turn_front_end::{
-    Live, Notices, Replies, Served, Services, SpeechArgs, Spoken, Untranscribed, Workers, replay,
-    serve,
+    CHECKPOINT_KIND, CHECKPOINT_REST_BYTES, CheckpointEvent, Checkpointer, Live, Notices, Replies,
+    Served, Services, SpeechArgs, Spoken, Untranscribed, Workers, checkpoint_pruned,
+    checkpoint_room, replay, serve,
 };
 use turn_ledger::{Notice, Voice, What};
 use turn_lines::{Detail, Input, Started};
@@ -236,6 +238,82 @@ struct Rig {
     wave: VecDeque<[i16; 3]>,
     next: u64,
     capture: Option<Capture>,
+    checkpoint_events: Receiver<CheckpointEvent>,
+    /// Held so that the checkpoints' directory lives as long as the rig.
+    _state_dir: tempfile::TempDir,
+}
+
+/// The run every rig's checkpoints are named for.
+const RUN: u32 = 1;
+
+/// Opens a rig's checkpoint series over the events' sender.
+type OpenSeries = Box<dyn FnOnce(&Sender<CheckpointEvent>) -> StateSeries>;
+
+/// How a rig takes checkpoints: into `dir`, every `every_frames`, through
+/// the series `series` opens.
+struct Checkpoints {
+    dir: tempfile::TempDir,
+    every_frames: u64,
+    series: OpenSeries,
+}
+
+impl Checkpoints {
+    /// None taken.
+    fn never() -> Checkpoints {
+        Checkpoints::every(u64::MAX, 1 << 40)
+    }
+
+    /// Every `every_frames`, under `budget_bytes`, each deletion an event.
+    fn every(every_frames: u64, budget_bytes: u64) -> Checkpoints {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        Checkpoints {
+            dir,
+            every_frames,
+            series: Box::new(move |events| {
+                StateSeries::open(
+                    &path,
+                    CHECKPOINT_KIND,
+                    RUN,
+                    budget_bytes,
+                    checkpoint_pruned(events.clone()),
+                )
+                .unwrap()
+            }),
+        }
+    }
+
+    /// Every `every_frames`, under `budget_bytes`, each deletion an event
+    /// sent only once the test has sent to the gate returned.
+    fn gated(every_frames: u64, budget_bytes: u64) -> (Checkpoints, Sender<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let (gate, waits) = mpsc::channel::<()>();
+        let checkpoints = Checkpoints {
+            dir,
+            every_frames,
+            series: Box::new(move |events| {
+                let mut pruned = checkpoint_pruned(events.clone());
+                StateSeries::open(
+                    &path,
+                    CHECKPOINT_KIND,
+                    RUN,
+                    budget_bytes,
+                    move |name, bytes| {
+                        waits.recv().unwrap();
+                        pruned(name, bytes);
+                    },
+                )
+                .unwrap()
+            }),
+        };
+        (checkpoints, gate)
+    }
+
+    /// The directory the checkpoints are written to.
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().to_owned()
+    }
 }
 
 impl Rig {
@@ -243,10 +321,22 @@ impl Rig {
         Rig::started(served, &header(), None)
     }
 
-    /// A `Live` whose record starts with `started`, over a pipeline under
-    /// its tag told its epoch; each item handed is also written to
-    /// `capture`, where one is given, in the order handed.
+    /// [`Rig::checkpointed`] taking no checkpoint: the first is due past
+    /// every index.
     fn started(served: Served, started: &Started, capture: Option<Capture>) -> Rig {
+        Rig::checkpointed(served, started, capture, Checkpoints::never()).0
+    }
+
+    /// A `Live` whose record starts with `started`, over a pipeline under
+    /// its tag told its epoch, taking checkpoints as `checkpoints` says;
+    /// each item handed is also written to `capture`, where one is given,
+    /// in the order handed. Also the pipeline's [`checkpoint_room`].
+    fn checkpointed(
+        served: Served,
+        started: &Started,
+        capture: Option<Capture>,
+        checkpoints: Checkpoints,
+    ) -> (Rig, u64) {
         let Served {
             asks,
             inbox,
@@ -264,7 +354,15 @@ impl Rig {
         let mut config = turn_script::config(turn_script::Mode::Wake);
         config.ledger.tag = started.turn_tag.clone();
         let pipeline = Pipeline::new(config, turn_script::spec(), turn_script::models()).unwrap();
+        let room = checkpoint_room(&pipeline);
         let (troubles_tx, troubles) = mpsc::channel();
+        let Checkpoints {
+            dir,
+            every_frames,
+            series,
+        } = checkpoints;
+        let (events, checkpoint_events) = mpsc::channel();
+        let checkpointer = Checkpointer::start(series(&events), events, room as usize);
         let live = Live::start(
             pipeline,
             started.epoch_id,
@@ -274,11 +372,14 @@ impl Rig {
             asks,
             troubles_tx,
             clock(),
+            checkpointer,
+            state_series::Name::first(CHECKPOINT_KIND, RUN, &started.record_id).unwrap(),
+            every_frames,
         )
         .unwrap();
         let mut wave = VecDeque::new();
         turn_script::phrase_and_command(&mut wave);
-        Rig {
+        let rig = Rig {
             live,
             record,
             broken,
@@ -290,7 +391,10 @@ impl Rig {
             wave,
             next: 0,
             capture,
-        }
+            checkpoint_events,
+            _state_dir: dir,
+        };
+        (rig, room)
     }
 
     /// One block of the wave, silence past its end.
@@ -1390,6 +1494,7 @@ fn assert_replays(run: &LiveRun, detail: Detail) {
     let end = replay(
         walk_of(&run.files),
         record.into_iter(),
+        None,
         &mut Lines::new("test", Shared::default()),
         |recorded, header| {
             let mut config = turn_script::config(turn_script::Mode::Wake);
@@ -1519,4 +1624,262 @@ fn a_whole_turn_whose_reply_marks_the_volume_replays_its_gain_and_its_state() {
         assert_eq!(gain[0]["held_db"], -9.0, "{detail:?}: {}", gain[0]);
         assert_replays(&run, detail);
     }
+}
+
+/// The interval every checkpoint test takes them at.
+const EVERY: u64 = 4 * BLOCK as u64;
+
+impl Rig {
+    /// The record's `turn_checkpoint` lines.
+    fn checkpoints(&self) -> Vec<Value> {
+        of(&self.lines(), "turn_checkpoint")
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Blocks handed until the stream stands at `frame` or past it; after
+    /// each block that took a checkpoint, its write waited for. Every
+    /// checkpoint event, in the order received.
+    fn blocks_to(&mut self, frame: u64) -> Vec<CheckpointEvent> {
+        let mut events = Vec::new();
+        while self.next < frame {
+            let taken = self.checkpoints().len();
+            self.block().unwrap();
+            if self.checkpoints().len() > taken {
+                loop {
+                    let event = self.checkpoint_events.recv_timeout(WAIT).unwrap();
+                    let written = !matches!(event, CheckpointEvent::Pruned { .. });
+                    events.push(event);
+                    if written {
+                        break;
+                    }
+                }
+            }
+        }
+        events.extend(self.checkpoint_events.try_iter());
+        events
+    }
+}
+
+/// The name of the `seq`th checkpoint of the rigs' run.
+fn checkpoint_name(seq: u32) -> String {
+    let mut name = state_series::Name::first(CHECKPOINT_KIND, RUN, &header().record_id).unwrap();
+    for _ in 0..seq {
+        name = name.next().unwrap();
+    }
+    name.to_string()
+}
+
+fn written(seq: u32, bytes: u64) -> CheckpointEvent {
+    CheckpointEvent::Written {
+        file: checkpoint_name(seq),
+        bytes,
+    }
+}
+
+/// The file `name` in `dir`, as bytes; `None` where it is absent.
+fn file_in(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    std::fs::read(dir.join(name)).ok()
+}
+
+#[test]
+fn checkpoints_are_taken_at_the_interval_each_line_before_its_call_s_inputs() {
+    let (_server, served) = quiet_services();
+    let checkpoints = Checkpoints::every(EVERY, 1 << 30);
+    let dir = checkpoints.path();
+    let (mut rig, _) = Rig::checkpointed(served, &header(), None, checkpoints);
+    assert!(rig.blocks_to(3 * BLOCK as u64).is_empty());
+    // A loss up to the index the first is due at, which is not taken at
+    // the loss: the capture does not stand at the loss's start.
+    rig.gap(BLOCK as u64).unwrap();
+    assert!(rig.checkpoints().is_empty());
+    rig.input(detached("after the checkpoint"));
+    let events = rig.blocks_to(EVERY + 1);
+
+    let lines = rig.lines();
+    let first = &rig.checkpoints()[0];
+    let input = detached_line(&lines, "after the checkpoint");
+    assert!(position(&lines, first) < position(&lines, &input));
+    let losses = of(&lines[..position(&lines, first)], "front_end_discontinuity").len();
+    assert_eq!(losses, 1, "{lines:?}");
+    let bytes = first["state_bytes"].as_u64().unwrap();
+    for (field, value) in [
+        ("seq", Value::from(0)),
+        ("file", Value::from(checkpoint_name(0))),
+        ("at_frame", Value::from(EVERY)),
+        ("discontinuities", Value::from(1)),
+        ("record_id", Value::from(header().record_id)),
+        ("turn_tag", Value::from("t")),
+        ("earlier_epochs", Value::from(0)),
+        ("detail", Value::from("decisions")),
+    ] {
+        assert_eq!(first[field], value, "{field}: {first}");
+    }
+    assert_eq!(events, [written(0, bytes)]);
+    let saved = file_in(&dir, &checkpoint_name(0)).unwrap();
+    assert_eq!(saved.len() as u64, bytes);
+
+    // The next is due an interval after the last taken, and none before.
+    assert!(rig.blocks_to(2 * EVERY - 1).is_empty());
+    assert_eq!(rig.checkpoints().len(), 1);
+    let events = rig.blocks_to(2 * EVERY + 1);
+    let second = &rig.checkpoints()[1];
+    assert_eq!(second["seq"], 1, "{second}");
+    assert_eq!(second["at_frame"], 2 * EVERY, "{second}");
+    assert_eq!(second["discontinuities"], 1, "{second}");
+    let bytes = second["state_bytes"].as_u64().unwrap();
+    assert_eq!(events, [written(1, bytes)]);
+    assert_eq!(
+        file_in(&dir, &checkpoint_name(1)).unwrap().len() as u64,
+        bytes
+    );
+}
+
+#[test]
+fn no_checkpoint_is_taken_while_the_writer_holds_the_buffer() {
+    let (_server, served) = quiet_services();
+    let (checkpoints, gate) = Checkpoints::gated(EVERY, 1 << 30);
+    let dir = checkpoints.path();
+    // An earlier run's file as long as the budget, so that the first write
+    // deletes it and waits at the gate.
+    let earlier = state_series::Name::first(CHECKPOINT_KIND, 0, &header().record_id).unwrap();
+    std::fs::File::create(dir.join(earlier.to_string()))
+        .unwrap()
+        .set_len(1 << 30)
+        .unwrap();
+    let (mut rig, _) = Rig::checkpointed(served, &header(), None, checkpoints);
+    while rig.next <= 3 * EVERY {
+        rig.block().unwrap();
+    }
+    assert_eq!(rig.checkpoints().len(), 1, "{:?}", rig.lines());
+    gate.send(()).unwrap();
+    let pruned = rig.checkpoint_events.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        pruned,
+        CheckpointEvent::Pruned {
+            file: earlier.to_string(),
+            bytes: 1 << 30,
+        }
+    );
+    let bytes = rig.checkpoints()[0]["state_bytes"].as_u64().unwrap();
+    assert_eq!(
+        rig.checkpoint_events.recv_timeout(WAIT).unwrap(),
+        written(0, bytes)
+    );
+
+    // Long overdue: taken at the first call that finds the buffer in hand.
+    let late = rig.next;
+    rig.blocks_to(late + 1);
+    let second = &rig.checkpoints()[1];
+    assert_eq!(second["seq"], 1, "{second}");
+    assert_eq!(second["at_frame"], late, "{second}");
+}
+
+#[test]
+fn a_write_that_fails_is_a_failed_event_and_the_run_goes_on() {
+    let (_server, served) = quiet_services();
+    let checkpoints = Checkpoints::every(EVERY, 1 << 30);
+    let dir = checkpoints.path();
+    // A directory under the first checkpoint's name: the series lists no
+    // directory, so it opens for the run, and the write finds the name taken.
+    std::fs::create_dir(dir.join(checkpoint_name(0))).unwrap();
+    let (mut rig, _) = Rig::checkpointed(served, &header(), None, checkpoints);
+    let events = rig.blocks_to(EVERY + 1);
+    match &events[..] {
+        [CheckpointEvent::Failed { file, detail }] => {
+            assert_eq!(*file, checkpoint_name(0));
+            assert!(detail.ends_with("already exists"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(dir.join(checkpoint_name(0)).is_dir());
+
+    let events = rig.blocks_to(2 * EVERY + 1);
+    let second = &rig.checkpoints()[1];
+    assert_eq!(second["seq"], 1, "{second}");
+    let bytes = second["state_bytes"].as_u64().unwrap();
+    assert_eq!(events, [written(1, bytes)]);
+    assert!(rig.troubles().is_empty());
+}
+
+#[test]
+fn a_save_longer_than_half_the_budget_is_not_taken_and_the_files_written_stay() {
+    let (_server, served) = quiet_services();
+    let checkpoints = Checkpoints::every(EVERY, 1_000);
+    let dir = checkpoints.path();
+    let earlier = state_series::Name::first(CHECKPOINT_KIND, 0, &header().record_id).unwrap();
+    std::fs::write(dir.join(earlier.to_string()), [1; 10]).unwrap();
+    let (mut rig, _) = Rig::checkpointed(served, &header(), None, checkpoints);
+    let events = rig.blocks_to(2 * EVERY + 1);
+    assert!(rig.checkpoints().is_empty(), "{:?}", rig.lines());
+    assert_eq!(events.len(), 2, "{events:?}");
+    for event in events {
+        let CheckpointEvent::Failed { file, detail } = event else {
+            panic!("{event:?}");
+        };
+        // The name is the next one taken's, so both name the first.
+        assert_eq!(file, checkpoint_name(0));
+        let bytes: u64 = detail
+            .strip_prefix("the saved state is ")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{detail}"));
+        assert!(bytes > 500, "{detail}");
+        assert!(
+            detail.ends_with("bytes, more than half the checkpoints' budget, 500"),
+            "{detail}"
+        );
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, [earlier.to_string()]);
+    assert_eq!(file_in(&dir, &earlier.to_string()).unwrap(), [1; 10]);
+}
+
+#[test]
+fn under_a_budget_of_two_saves_the_newest_whole_checkpoint_is_never_deleted() {
+    let (_server, served) = quiet_services();
+    let probe = checkpoint_room(
+        &Pipeline::new(
+            turn_script::config(turn_script::Mode::Wake),
+            turn_script::spec(),
+            turn_script::models(),
+        )
+        .unwrap(),
+    );
+    // Every save holds at most the rings at capacity and well under a MiB
+    // besides, so each is at most half this.
+    let half = probe - CHECKPOINT_REST_BYTES + (1 << 20);
+    let checkpoints = Checkpoints::every(EVERY, 2 * half);
+    let dir = checkpoints.path();
+    let (mut rig, room) = Rig::checkpointed(served, &header(), None, checkpoints);
+    assert_eq!(room, probe);
+    // Long enough for the rings to fill and three checkpoints more.
+    let capacity = (room - CHECKPOINT_REST_BYTES) / 4 / 7;
+    let mut newest: Option<String> = None;
+    let mut pruned = 0;
+    while rig.next < capacity + 4 * EVERY {
+        for event in rig.blocks_to(rig.next + EVERY) {
+            match event {
+                CheckpointEvent::Written { file, bytes } => {
+                    assert!(bytes <= half, "{bytes} {half}");
+                    if let Some(newest) = &newest {
+                        assert!(file_in(&dir, newest).is_some(), "{newest} deleted");
+                    }
+                    assert_eq!(file_in(&dir, &file).unwrap().len() as u64, bytes);
+                    newest = Some(file);
+                }
+                CheckpointEvent::Pruned { file, .. } => {
+                    assert_ne!(Some(&file), newest.as_ref());
+                    pruned += 1;
+                }
+                CheckpointEvent::Failed { file, detail } => panic!("{file}: {detail}"),
+            }
+        }
+    }
+    assert!(pruned > 0, "nothing was deleted to make room");
 }

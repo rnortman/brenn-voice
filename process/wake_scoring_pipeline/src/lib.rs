@@ -22,6 +22,10 @@
 //! glue's two buffers grow to the longest span read. It is in no tier and has
 //! no no-allocation test.
 //!
+//! Its state can be saved to bytes with [`Scoring::save`] and restored with
+//! [`Scoring::restore`] into glue built from the same words, beams and
+//! microphone, which then continues exactly as the saved glue would.
+//!
 //! # What it says
 //!
 //! What it says is a function of the sequence of calls and their arguments;
@@ -66,6 +70,7 @@
 
 use audio_input::{ConvertError, f32_to_s16};
 use brenn_acoustics::level::{LevelError, mean_square};
+use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{
     Address, Addressed, ClockEpochs, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message,
     MessageSink, Planar, Span, SpanError, StreamClocks, StreamKey, Timing, chunks,
@@ -329,6 +334,9 @@ pub enum ScoringError {
         span: Span,
         held: Span,
     },
+    /// [`Scoring::restore`] refused the saved bytes.
+    #[error("restoring the wake scoring: {0}")]
+    Restore(Refused),
     /// An earlier call failed part-way and the scoring is unusable.
     #[error("an earlier call failed and the wake scoring is unusable")]
     Unusable,
@@ -374,6 +382,9 @@ impl StreamState {
 
 /// The streams scored, and so the most clocks the glue holds an epoch for.
 const STREAMS: usize = 2;
+
+/// [`Scoring`]'s mark in saved bytes.
+const MARK: u32 = u32::from_le_bytes(*b"wsc1");
 
 /// Wake scorers over a stream of beams and one channel of a stream of
 /// microphones. The [crate documentation](crate) says what it says, what
@@ -505,6 +516,11 @@ impl Scoring {
     /// [`OWW_TIMING`].
     pub fn timing(&self) -> Timing {
         OWW_TIMING
+    }
+
+    /// The channel of the microphones' stream that is scored alone, as built.
+    pub fn mic(&self) -> usize {
+        self.streams[1].scorers[0].channel
     }
 
     /// States the epoch of `clock`.
@@ -774,6 +790,83 @@ impl Scoring {
         }
         scored.read_to = Some(span.end());
         scored.pending = None;
+        self.usable = true;
+        Ok(())
+    }
+
+    /// Saves the glue's state, as `brenn_stage::saved` states: behind its
+    /// mark, the epochs, then for each stream in the order the configuration
+    /// names them (the beams, then the microphones) where it read to, the
+    /// discontinuity stated since, and each scored channel's
+    /// [`OwwStream`] in channel order. The words, the gain, the table of
+    /// clocks, the channels and the directions are configuration and are not
+    /// saved; the two buffers are scratch. Allocates only where `put`'s
+    /// vector is short.
+    ///
+    /// Refuses [`ScoringError::Unusable`] on glue that is.
+    ///
+    /// **Clocks.** Each stream's indices are of its clock in the epoch the
+    /// saved epochs name for it; saving reads no clock.
+    pub fn save(&self, put: &mut Put<'_>) -> Result<(), ScoringError> {
+        self.check_usable()?;
+        put.mark(MARK);
+        self.epochs.save(put);
+        for stream in &self.streams {
+            put.option(stream.read_to, Put::u64);
+            put.option(stream.pending, Put::span);
+            for scorer in &stream.scorers {
+                scorer.stream.save(put);
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores a state [`Scoring::save`] saved into this glue, built from a
+    /// configuration of the same words, beams and microphone: it then
+    /// continues exactly as the saved glue would. Each scorer is restored by
+    /// position, a stream's channels in their order and each scorer's heads
+    /// in the models' order, and no word's name is saved or compared: its
+    /// caller answers for the state having been saved under the same words in
+    /// the same order. Nor is the microphone's channel or a clock's identity
+    /// compared: the microphones' scorer is restored onto the channel this
+    /// glue was built with, and the saved epochs are keyed by the clocks'
+    /// identities as saved, so its caller answers for the state having been
+    /// saved under the same channel and the same clocks. A word's threshold
+    /// and the gain are this glue's own from here on.
+    ///
+    /// Refuses [`ScoringError::Restore`]: another mark, bytes that end
+    /// early, and whatever a scorer's restore refuses, another count of heads
+    /// among it. A refusal of the mark or the epochs changes nothing; a
+    /// refusal of a later part leaves the glue unusable. Refuses
+    /// [`ScoringError::Unusable`] on glue that is. Bytes left after the state
+    /// are the caller's to refuse.
+    ///
+    /// **Clocks.** The restored glue is in the saved epoch of each clock, and
+    /// its caller shows it each stream next from where the saved glue would
+    /// read, in that epoch, or states a discontinuity or an epoch first.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), ScoringError> {
+        self.check_usable()?;
+        let mut ahead = take.clone();
+        let mut epochs = ClockEpochs::new();
+        ahead.mark(MARK).map_err(ScoringError::Restore)?;
+        epochs.restore(&mut ahead).map_err(ScoringError::Restore)?;
+        self.usable = false;
+        for stream in &mut self.streams {
+            stream.read_to = ahead
+                .option("read to", |take| take.u64())
+                .map_err(ScoringError::Restore)?;
+            stream.pending = ahead
+                .option("discontinuity pending", |take| take.span())
+                .map_err(ScoringError::Restore)?;
+            for scorer in &mut stream.scorers {
+                scorer
+                    .stream
+                    .restore(&mut ahead)
+                    .map_err(ScoringError::Restore)?;
+            }
+        }
+        self.epochs = epochs;
+        *take = ahead;
         self.usable = true;
         Ok(())
     }

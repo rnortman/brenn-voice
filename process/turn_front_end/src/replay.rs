@@ -8,7 +8,7 @@ use brenn_stage::{EpochId, StreamKey};
 use event_lines::Lines;
 use frame_log::{FrameLogError, FrameLogReader, LogMeta, SeriesWalk};
 use serde::Serialize;
-use turn_lines::{Detail, Input, Placed, Read, Started};
+use turn_lines::{Checkpoint, Detail, Input, Placed, Read, Started};
 use turn_pipeline::{Pipeline, Said};
 
 use crate::Record;
@@ -20,25 +20,61 @@ use crate::record::borrowed;
 /// (`replay_started`, `turn_replay_started`, `replay_limit`, `replay_ended`)
 /// on `out`.
 ///
-/// `record` is the turn record's lines in order, from its first. `start` is
-/// given the recorded stream and the record's header, and gives the
-/// pipeline, built over the stream with the header's `turn_tag` as its
+/// `record` is the turn record's lines in order, from its first present.
+/// `start` is given the recorded stream and the record's header, and gives
+/// the pipeline, built over the stream with the header's `turn_tag` as its
 /// ledger's tag, the lines the replay's record goes to and that record's
 /// detail. The replay's record states the header it read with that detail.
 ///
+/// **Where it starts.** With `from` at `None` the replay starts at the
+/// run's start: `record` opens with its header, and `start` gives a pipeline
+/// as built. With `from` at a checkpoint, the replay starts at the
+/// checkpoint's place: the header is the one the checkpoint restates;
+/// `record`'s lines up to the `turn_checkpoint` line equal to the checkpoint
+/// are read and passed over, whatever they hold; `start` gives a pipeline
+/// restored from the checkpoint's state; the recording is handed from the
+/// checkpoint's `at_frame`, as
+/// [`aec_beams_front_end::replay::replay_with`] hands it from a frame; and
+/// the count of discontinuities said and of those read both start at the
+/// checkpoint's `discontinuities`. `turn_replay_started` then states
+/// `from_frame` and the checkpoint's `seq` and `file`. A `turn_checkpoint`
+/// line met after the start is no input and no discontinuity, and is passed
+/// over; the replay takes no checkpoint and writes no such line.
+///
+/// **What it states.** Where the statement `start` builds from is the run's
+/// and the build's state layouts are the run's, the replay's record after
+/// its header is the run's record after the checkpoint's line, line for
+/// line, each without its `ts_ms` and without the run's later
+/// `turn_checkpoint` lines. The index from which that holds is the
+/// checkpoint's `at_frame`, which `turn_replay_started` states as
+/// `from_frame`, and it stops holding where a replay from the run's start
+/// does: at a `writer_backlog` loss, which `replay_limit` states.
+///
+/// TODO(turn-replay-ended-epoch-last-lines): a replay of the record of an
+/// epoch that ended stops at the recording's end, and the record's last
+/// lines, what the pipeline said when told the next epoch, are not
+/// replayed.
+///
+/// TODO(turn-replay-later-epoch-first-lines): a replay of a later epoch's
+/// record starts at that record's first checkpoint, and the lines before
+/// it, what the pipeline said at the epoch's capture calls before that
+/// checkpoint, are not replayed.
+///
 /// Ends [`ReplayEnd::NotStarted`], before anything is built or written,
-/// where the recording's first file is absent; where `record` holds no
-/// first line, cannot be read, or opens with no `turn_record_started`; where
-/// the header names another recording, stream, clock, epoch or boot than
-/// the recording's first header; where the header states earlier epochs;
-/// and where the header's rate is not the recording's, `start` not being
-/// called. Ends [`ReplayEnd::Unbuildable`], with nothing written, where
-/// `start` answers `Err`, where
-/// the pipeline refuses the recorded epoch, and where the pipeline `start`
-/// gave is found not fresh: telling it the recorded epoch ends another, or
-/// its capture then stands at an index. A pipeline handed blocks in an
-/// epoch and then told another, before `start` gave it, is not found.
-/// Otherwise as
+/// where, with no checkpoint, the recording's first file is absent, `record`
+/// holds no first line, cannot be read, or opens with no
+/// `turn_record_started`, or the header states earlier epochs; where, with a
+/// checkpoint, `record` ends or cannot be read before the checkpoint's line;
+/// where the header names another recording, stream, clock, epoch or boot
+/// than the recording's first header; and where the header's rate is not
+/// the recording's, `start` not being called. Ends
+/// [`ReplayEnd::Unbuildable`], with nothing written, where `start` answers
+/// `Err`, where the pipeline refuses the recorded epoch, and where the
+/// pipeline `start` gave is found not to stand where the replay starts:
+/// telling it the recorded epoch says anything, or its capture then stands
+/// at an index other than the checkpoint's `at_frame`, or at any index with
+/// no checkpoint. A pipeline handed blocks in an epoch and then told
+/// another, before `start` gave it, is not found. Otherwise as
 /// [`aec_beams_front_end::replay::replay_with`] ends, every refusal of the
 /// pipeline's and every record line that cannot be read ending it
 /// [`aec_beams_front_end::replay::EndKind::Refused`], stated as the turn
@@ -101,58 +137,47 @@ use crate::record::borrowed;
 ///
 /// **Clocks.** One replay is one recording and one turn record: one stream on
 /// one clock in one epoch, as both headers state them. The pipeline is told
-/// that one epoch. An input stamped in another stream or epoch ends the
-/// replay refused. A reading handed to the pipeline is the one recorded and
-/// nothing else; nothing here reads a clock.
+/// that one epoch. A checkpoint's `at_frame` is an index of that clock in
+/// that epoch, and its `discontinuities` a count on no clock. An input
+/// stamped in another stream or epoch ends the replay refused. A reading
+/// handed to the pipeline is the one recorded and nothing else; nothing here
+/// reads a clock.
 pub fn replay<R: ReadBytes, O, W: Write, F: Write + Send + 'static>(
     walk: SeriesWalk<R, O>,
     mut record: impl Iterator<Item = io::Result<String>> + Send + 'static,
+    from: Option<&Checkpoint>,
     out: &mut Lines<W>,
     start: impl FnOnce(&Recorded<'_>, &Started) -> Result<(Pipeline, Lines<F>, Detail), String>,
 ) -> ReplayEnd
 where
     O: FnMut(usize) -> Result<FrameLogReader<R>, FrameLogError>,
 {
-    // TODO(turn-replay-from-mid-run): a recording whose first file is gone,
-    // and the record of a pipeline's later epoch, are refused here.
-    if let Some(missing) = walk.missing_prefix() {
-        return ReplayEnd::NotStarted(format!(
-            "the recording's first file is absent (its first file present rolled from {}): a \
-             turn replay starts at a run's start",
-            missing.rolled_from
-        ));
-    }
-    let header = match record.next() {
-        None => return ReplayEnd::NotStarted("the turn record has no line".into()),
-        Some(Err(e)) => {
-            return ReplayEnd::NotStarted(format!("line 1 of the turn record: {e}"));
-        }
-        Some(Ok(line)) => match turn_lines::read(&line) {
-            Ok(Read::Started(header)) => header,
-            Ok(_) => {
-                return ReplayEnd::NotStarted(format!(
-                    "line 1 of the turn record is not a {}",
-                    turn_lines::STARTED_EVENT
-                ));
-            }
-            Err(e) => return ReplayEnd::NotStarted(format!("line 1 of the turn record: {e}")),
+    let (header, line) = match from {
+        None => match run_start(&walk, &mut record) {
+            Ok(header) => (header, 1),
+            Err(text) => return ReplayEnd::NotStarted(text),
+        },
+        Some(checkpoint) => match read_to(&mut record, checkpoint) {
+            Ok(line) => (checkpoint.started.clone(), line),
+            Err(text) => return ReplayEnd::NotStarted(text),
         },
     };
     if let Some(text) = mismatch(walk.meta(), &header) {
         return ReplayEnd::NotStarted(text);
     }
-    if header.earlier_epochs != 0 {
+    if from.is_none() && header.earlier_epochs != 0 {
         return ReplayEnd::NotStarted(format!(
             "the turn record is of a pipeline told {} epoch(s) before its own: a fresh pipeline \
-             is not the one that wrote it",
+             is not the one that wrote it, and a replay of it starts at a checkpoint",
             header.earlier_epochs
         ));
     }
+    let discontinuities = from.map_or(0, |c| c.discontinuities);
     // The recorded rate is the hello's, first in hand inside `replay_with`'s
     // closure; a record that disagrees with it is refused there, unbuilt, and
     // answered as not started.
     let mut rate_differs = None;
-    let end = replay_with(walk, out, |recorded| {
+    let end = replay_with(walk, out, from.map(|c| c.at_frame), |recorded| {
         let hz = recorded.clock.nominal_hz.get();
         if hz != header.nominal_rate_hz {
             let text = format!(
@@ -164,8 +189,13 @@ where
         }
         let (mut pipeline, lines, detail) = start(recorded, &header)?;
         // The epoch is told before the record starts, so that a pipeline
-        // that refuses it or says anything at it leaves nothing written.
-        let used = "the turn pipeline start gave is not fresh";
+        // that refuses it or says anything at it leaves nothing written. A
+        // restored pipeline has been told it, and telling it again says
+        // nothing.
+        let used = match from {
+            None => "the turn pipeline start gave is not fresh",
+            Some(_) => "the turn pipeline start gave does not stand at the checkpoint",
+        };
         let mut spoke = false;
         pipeline
             .epoch_began(recorded.epoch, &mut |_: Said<'_>| spoke = true)
@@ -175,8 +205,12 @@ where
                 "{used}: told the recorded epoch, it ended one it was told before"
             ));
         }
-        if let Some(at) = pipeline.front().expected() {
-            return Err(format!("{used}: its capture stands at frame {at}"));
+        let expected = pipeline.front().expected();
+        if expected != from.map(|c| c.at_frame) {
+            return Err(format!(
+                "{used}: its capture stands at {}",
+                frame_text(expected)
+            ));
         }
         let record_out = Record::start(
             lines,
@@ -189,7 +223,7 @@ where
         Ok(Replaying {
             pipeline,
             record: record_out,
-            said: 0,
+            said: discontinuities,
             stream: header.stream_key,
             epoch: header.epoch_id,
             started: ReplayStarted {
@@ -197,11 +231,16 @@ where
                 turn_tag: header.turn_tag,
                 now_origin_mono_us: header.now_origin_mono_us,
                 detail,
+                from_frame: from.map(|c| c.at_frame),
+                checkpoint: from.map(|c| CheckpointNamed {
+                    seq: c.seq,
+                    file: c.file.clone(),
+                }),
             },
             reader: RecordReader {
                 lines: record,
-                line: 1,
-                discontinuities: 0,
+                line,
+                discontinuities,
                 next: None,
             },
         })
@@ -210,6 +249,64 @@ where
         Some(text) => ReplayEnd::NotStarted(text),
         None => end,
     }
+}
+
+/// The header of a replay from the run's start: `record`'s first line, the
+/// recording's first file being present. `Err` is the refusal's text.
+fn run_start<R, O>(
+    walk: &SeriesWalk<R, O>,
+    record: &mut impl Iterator<Item = io::Result<String>>,
+) -> Result<Started, String>
+where
+    R: ReadBytes,
+    O: FnMut(usize) -> Result<FrameLogReader<R>, FrameLogError>,
+{
+    if let Some(missing) = walk.missing_prefix() {
+        return Err(format!(
+            "the recording's first file is absent (its first file present rolled from {}): a \
+             replay of such a run starts at a checkpoint",
+            missing.rolled_from
+        ));
+    }
+    match record.next() {
+        None => Err("the turn record has no line".into()),
+        Some(Err(e)) => Err(format!("line 1 of the turn record: {e}")),
+        Some(Ok(line)) => match turn_lines::read(&line) {
+            Ok(Read::Started(header)) => Ok(header),
+            Ok(_) => Err(format!(
+                "line 1 of the turn record is not a {}",
+                turn_lines::STARTED_EVENT
+            )),
+            Err(e) => Err(format!("line 1 of the turn record: {e}")),
+        },
+    }
+}
+
+/// Read `record` up to and including the `turn_checkpoint` line equal to
+/// `checkpoint`, passing over every line before it; the number of lines
+/// read. `Err` names a line that cannot be read, or that the record ends
+/// without the checkpoint's line.
+fn read_to(
+    record: &mut impl Iterator<Item = io::Result<String>>,
+    checkpoint: &Checkpoint,
+) -> Result<usize, String> {
+    let mut line = 0;
+    for item in record {
+        line += 1;
+        let text = item.map_err(|e| format!("line {line} of the turn record: {e}"))?;
+        if let Ok(Read::Checkpoint(read)) = turn_lines::read(&text)
+            && read == *checkpoint
+        {
+            return Ok(line);
+        }
+    }
+    Err(format!(
+        "the turn record holds no {} line of checkpoint {} ({}) at frame {}",
+        turn_lines::CHECKPOINT_EVENT,
+        checkpoint.seq,
+        checkpoint.file,
+        checkpoint.at_frame
+    ))
 }
 
 /// Where the header `h` and the recording's first header `meta` part, in
@@ -285,13 +382,28 @@ fn sink<'r, F: Write>(record: &'r mut Record<F>, said: &'r mut u64) -> impl FnMu
     }
 }
 
-/// `turn_replay_started`: the record replayed, and the replay's detail.
+/// `turn_replay_started`: the record replayed, the replay's detail, and
+/// where a replay from a checkpoint starts: `from_frame`, an index of the
+/// capture's clock in the record's epoch, and the checkpoint. Both are
+/// absent for a replay from the run's start.
 #[derive(Serialize)]
 struct ReplayStarted {
     record_id: String,
     turn_tag: String,
     now_origin_mono_us: u64,
     detail: Detail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_frame: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<CheckpointNamed>,
+}
+
+/// The checkpoint a replay starts from, as `turn_replay_started` names it.
+/// On no clock.
+#[derive(Serialize)]
+struct CheckpointNamed {
+    seq: u32,
+    file: String,
 }
 
 /// An input read from the record and not yet handed.
@@ -341,6 +453,8 @@ impl<I: Iterator<Item = io::Result<String>>> RecordReader<I> {
                         self.discontinuities += 1;
                     }
                 }
+                // A checkpoint is no input and no discontinuity.
+                Read::Checkpoint(_) => {}
                 Read::Started(_) => {
                     return Err(at(&format_args!("a second {}", turn_lines::STARTED_EVENT)));
                 }

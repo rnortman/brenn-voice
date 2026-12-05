@@ -30,6 +30,11 @@ pub struct Run<'a> {
     /// A turn token of at most the ledger's length, differing from run to
     /// run.
     pub tag: &'a str,
+    /// A saved pipeline's bytes, which [`build`] restores the pipeline it
+    /// built from; `None` builds a fresh one. The saved state is of the
+    /// stream, clock and epoch it was saved in, and who builds from it hands
+    /// that stream on from the index it was saved at.
+    pub resume: Option<&'a [u8]>,
 }
 
 /// The turn pipeline `settings` configure over the stream `spec` of key
@@ -43,7 +48,9 @@ pub struct Run<'a> {
 /// that would do; a route or a command the link's table refuses, naming its
 /// key; or a phrase Barge refuses, naming its word's key. A key names the
 /// index of the table at fault; a name stated twice is named at its second
-/// statement.
+/// statement. Where `run` gives a saved state, `Err` is also the
+/// pipeline's refusal of it, naming the part: the statement over this
+/// stream does not take that state.
 pub fn build(
     settings: &Settings,
     captured: StreamKey,
@@ -125,7 +132,13 @@ pub fn build(
         announcements: announcements::Config::new(announcements::PORTED_WAITING)
             .expect("the ported bound is above zero"),
     };
-    Pipeline::new(config, spec, models).map_err(|e| keys.refusal(&e))
+    let mut pipeline = Pipeline::new(config, spec, models).map_err(|e| keys.refusal(&e))?;
+    if let Some(saved) = run.resume {
+        pipeline
+            .restore(saved)
+            .map_err(|e| format!("the saved state does not suit the statement: {e}"))?;
+    }
+    Ok(pipeline)
 }
 
 // The server pushes no more announcements in one burst than the stage keeps
@@ -405,6 +418,8 @@ pub fn pipeline_started<W: Write>(
             turn_record_detail: record.detail,
             turn_record_budget_bytes: record.limits.budget_bytes(),
             turn_record_file_bytes: record.limits.file_bytes(),
+            turn_record_checkpoint_every_frames: record.checkpoint_every_frames,
+            turn_record_checkpoint_budget_bytes: record.checkpoint_budget_bytes,
             alerts_repeat_after_ms: alerts.repeat_after.as_millis() as u64,
         },
     );

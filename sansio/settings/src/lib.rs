@@ -225,6 +225,15 @@ impl Section {
         whole(&self.name(key), &value)
     }
 
+    /// A TOML integer as [`Section::count`] reads it into a `u64`, refused
+    /// where it is zero.
+    pub fn count_above_zero(&mut self, key: &str) -> Result<u64, String> {
+        match self.count(key)? {
+            0 => Err(format!("{} 0 is not above zero", self.name(key))),
+            n => Ok(n),
+        }
+    }
+
     /// An array of TOML integers, each fitting `T` (u8, i64).
     pub fn integers<T: TryFrom<i64>>(&mut self, key: &str) -> Result<Vec<T>, String> {
         let items = self.array(key, "an array of whole numbers")?;

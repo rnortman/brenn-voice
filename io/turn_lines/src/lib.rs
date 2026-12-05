@@ -18,6 +18,10 @@
 //!   call), `now_ns`, and `input`, an object tagged by `kind`:
 //!   `transcript`, `bus_event`, `bus_ended`, `subscribed`, `published`,
 //!   `voice` or `time`, carrying every field of the input.
+//! - `turn_checkpoint`: a checkpoint's place, [`Checkpoint`]: the header's
+//!   fields restated, the checkpoint's number in its run, the file its state
+//!   was handed to be written under, `at_frame`, `discontinuities` and
+//!   `state_bytes`.
 //!
 //! Written only:
 //!
@@ -50,6 +54,10 @@
 //!
 //! - `turn_record_pruned`: a file of the record deleted to keep its budget,
 //!   its name and length.
+//! - `turn_checkpoint_written`, `turn_checkpoint_pruned`: a checkpoint file
+//!   written whole, or deleted to keep the checkpoints' budget, its name and
+//!   length; `turn_checkpoint_failed`: a checkpoint not written, its name and
+//!   why.
 //! - `turn_pipeline_started`: the live pipeline's configuration,
 //!   [`PipelineStarted`]: every figure its process was given, by key, with
 //!   the token file's path and never the token, and the own-playback tail
@@ -64,7 +72,9 @@
 //! capture's clock. A `turn_input`'s `at_frame` orders it against blocks and
 //! losses only; which side of a break it was taken on is its line's place
 //! among the record's discontinuity lines, so a reader keeps the lines'
-//! order. `now_ns` and `now_origin_mono_us` are readings of the host's
+//! order. A `turn_checkpoint`'s `at_frame` is of the capture's clock in the
+//! epoch its restated header names, and its `discontinuities` counts those
+//! lines before it. `now_ns` and `now_origin_mono_us` are readings of the host's
 //! `CLOCK_MONOTONIC` in the boot the header names; nothing compares one
 //! with a frame index. `rate_hz` and `nominal_rate_hz` are the nominal rate
 //! of the capture's clock. A delivery's `published_unix_ms` is the server's
@@ -109,6 +119,9 @@ pub const STARTED_EVENT: &str = "turn_record_started";
 
 /// An outside input's event.
 pub const INPUT_EVENT: &str = "turn_input";
+
+/// A checkpoint's event.
+pub const CHECKPOINT_EVENT: &str = "turn_checkpoint";
 
 /// The clock every `now_ns` of a record reads, as its header names it.
 pub const NOW_CLOCK: &str = "CLOCK_MONOTONIC";
@@ -156,6 +169,35 @@ pub struct Started {
     /// before this record's; zero for its first epoch's record.
     pub earlier_epochs: u64,
     pub detail: Detail,
+}
+
+/// A checkpoint's place in a record: what `turn_checkpoint` states. The line
+/// is written before the file its state was handed to be written under is
+/// known to exist; a reader finds a checkpoint that cannot be used by that
+/// file's absence or its length.
+///
+/// **Clocks.** `at_frame` is an index of the capture's clock in the epoch
+/// `started` names: the index the capture stream stood at when the state was
+/// saved, which is the first frame of the capture call handed next.
+/// `discontinuities` is the number of `front_end_discontinuity` lines before
+/// this line in the record, a count on no clock. The pair is the
+/// checkpoint's place in the terms a replay places an outside input in, and
+/// every line after this one in the record was said by the pipeline at or
+/// after that place. `seq` and `state_bytes` are counts on no clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// The record's header, restated: a record whose first file is gone
+    /// states its recording, stream, clock, epoch, boot, origin, tag,
+    /// earlier epochs and detail here.
+    pub started: Started,
+    /// The checkpoint's number in its run, from 0.
+    pub seq: u32,
+    /// The file its state was handed to be written under.
+    pub file: String,
+    pub at_frame: u64,
+    pub discontinuities: u64,
+    /// The length of the saved state, in bytes.
+    pub state_bytes: u64,
 }
 
 /// Where an outside input was taken in: the plain form of the turn
@@ -227,6 +269,46 @@ struct StartedOut<'a> {
     turn_tag: &'a str,
     earlier_epochs: u64,
     detail: Detail,
+}
+
+#[derive(Serialize)]
+struct CheckpointOut<'a> {
+    #[serde(flatten)]
+    started: StartedOut<'a>,
+    seq: u32,
+    file: &'a str,
+    at_frame: u64,
+    discontinuities: u64,
+    state_bytes: u64,
+}
+
+/// A `turn_checkpoint` line: the header's fields, as [`StartedIn`] reads
+/// them, and the checkpoint's own. Listed whole, since a struct that refuses
+/// unknown fields cannot take another's flattened.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointIn {
+    #[serde(rename = "ts_ms")]
+    _ts_ms: IgnoredAny,
+    #[serde(rename = "event")]
+    _event: IgnoredAny,
+    record_id: String,
+    stream_key: u32,
+    clock_id: u32,
+    nominal_rate_hz: u32,
+    epoch_id: String,
+    epoch_first_seen_wall_us: u64,
+    host_boot_id: String,
+    now_clock: String,
+    now_origin_mono_us: u64,
+    turn_tag: String,
+    earlier_epochs: u64,
+    detail: Detail,
+    seq: u32,
+    file: String,
+    at_frame: u64,
+    discontinuities: u64,
+    state_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -422,6 +504,11 @@ fn header_fault(record_id: &str, host_boot_id: &str, turn_tag: &str) -> Result<(
 /// refused, and nothing is written.
 pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started) -> Result<(), InvalidStarted> {
     header_fault(&s.record_id, &s.host_boot_id, &s.turn_tag).map_err(InvalidStarted)?;
+    lines.emit(STARTED_EVENT, &started_out(s));
+    Ok(())
+}
+
+fn started_out(s: &Started) -> StartedOut<'_> {
     let Started {
         record_id,
         stream_key,
@@ -435,21 +522,37 @@ pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started) -> Result<(), Invali
         earlier_epochs,
         detail,
     } = s;
+    StartedOut {
+        record_id,
+        stream_key: stream_key.0,
+        clock_id: clock_id.0,
+        nominal_rate_hz: *nominal_rate_hz,
+        epoch_id: *epoch_id,
+        epoch_first_seen_wall_us: *epoch_first_seen_wall_us,
+        host_boot_id,
+        now_clock: NOW_CLOCK,
+        now_origin_mono_us: *now_origin_mono_us,
+        turn_tag,
+        earlier_epochs: *earlier_epochs,
+        detail: *detail,
+    }
+}
+
+/// `turn_checkpoint`: a checkpoint's place in the record, its header's
+/// fields flat beside its own. A checkpoint whose header [`started`] would
+/// refuse is refused, and nothing is written.
+pub fn checkpoint<W: Write>(lines: &mut Lines<W>, c: &Checkpoint) -> Result<(), InvalidStarted> {
+    let s = &c.started;
+    header_fault(&s.record_id, &s.host_boot_id, &s.turn_tag).map_err(InvalidStarted)?;
     lines.emit(
-        STARTED_EVENT,
-        &StartedOut {
-            record_id,
-            stream_key: stream_key.0,
-            clock_id: clock_id.0,
-            nominal_rate_hz: *nominal_rate_hz,
-            epoch_id: *epoch_id,
-            epoch_first_seen_wall_us: *epoch_first_seen_wall_us,
-            host_boot_id,
-            now_clock: NOW_CLOCK,
-            now_origin_mono_us: *now_origin_mono_us,
-            turn_tag,
-            earlier_epochs: *earlier_epochs,
-            detail: *detail,
+        CHECKPOINT_EVENT,
+        &CheckpointOut {
+            started: started_out(s),
+            seq: c.seq,
+            file: &c.file,
+            at_frame: c.at_frame,
+            discontinuities: c.discontinuities,
+            state_bytes: c.state_bytes,
         },
     );
     Ok(())
@@ -843,6 +946,9 @@ pub struct PipelineStarted<'a> {
     pub turn_record_detail: Detail,
     pub turn_record_budget_bytes: u64,
     pub turn_record_file_bytes: u64,
+    /// Frames of the captured stream's clock between two checkpoints.
+    pub turn_record_checkpoint_every_frames: u64,
+    pub turn_record_checkpoint_budget_bytes: u64,
     pub alerts_repeat_after_ms: u64,
 }
 
@@ -889,6 +995,31 @@ pub fn record_pruned<W: Write>(lines: &mut Lines<W>, file: &str, bytes: u64) {
 struct PrunedLine<'a> {
     file: &'a str,
     bytes: u64,
+}
+
+/// `turn_checkpoint_written`: the checkpoint file `file` was written whole,
+/// `bytes` long.
+pub fn checkpoint_written<W: Write>(lines: &mut Lines<W>, file: &str, bytes: u64) {
+    lines.emit("turn_checkpoint_written", &PrunedLine { file, bytes });
+}
+
+/// `turn_checkpoint_pruned`: the checkpoint file `file`, which held `bytes`,
+/// is gone, deleted to keep the checkpoints' budget or found already gone
+/// when it came to be deleted.
+pub fn checkpoint_pruned<W: Write>(lines: &mut Lines<W>, file: &str, bytes: u64) {
+    lines.emit("turn_checkpoint_pruned", &PrunedLine { file, bytes });
+}
+
+/// `turn_checkpoint_failed`: the checkpoint that was to be `file` was not
+/// written, and why.
+pub fn checkpoint_failed<W: Write>(lines: &mut Lines<W>, file: &str, detail: &str) {
+    lines.emit("turn_checkpoint_failed", &FailedLine { file, detail });
+}
+
+#[derive(Serialize)]
+struct FailedLine<'a> {
+    file: &'a str,
+    detail: &'a str,
 }
 
 /// Why a process that keeps a turn record stops its capture of its own
@@ -1419,6 +1550,8 @@ pub enum Read {
     Started(Started),
     /// A `turn_input`.
     Input(Placed, Input),
+    /// A `turn_checkpoint`.
+    Checkpoint(Checkpoint),
     /// A line of any other event: its name, and nothing of its body.
     Message(String),
 }
@@ -1441,40 +1574,79 @@ pub enum ReadError {
     Invalid { event: &'static str, why: String },
 }
 
-/// One line of a record, as [`started`] and [`input`] wrote it, or another
-/// event's line by its name.
+/// One line of a record, as [`started`], [`input`] and [`checkpoint`] wrote
+/// it, or another event's line by its name.
 pub fn read(line: &str) -> Result<Read, ReadError> {
     let envelope: EnvelopeIn = serde_json::from_str(line).map_err(ReadError::NotEvent)?;
     match envelope.event.as_str() {
         STARTED_EVENT => read_started(line).map(Read::Started),
         INPUT_EVENT => read_input(line).map(|(placed, input)| Read::Input(placed, input)),
+        CHECKPOINT_EVENT => read_checkpoint(line).map(Read::Checkpoint),
         _ => Ok(Read::Message(envelope.event)),
     }
 }
 
 fn read_started(line: &str) -> Result<Started, ReadError> {
-    let fields = |error| ReadError::Fields {
+    let s: StartedIn = serde_json::from_str(line).map_err(|error| ReadError::Fields {
         event: STARTED_EVENT,
         error,
-    };
-    let invalid = |why| ReadError::Invalid {
+    })?;
+    header_of(s).map_err(|why| ReadError::Invalid {
         event: STARTED_EVENT,
         why,
-    };
-    let s: StartedIn = serde_json::from_str(line).map_err(fields)?;
-    header_fault(&s.record_id, &s.host_boot_id, &s.turn_tag).map_err(invalid)?;
+    })
+}
+
+fn read_checkpoint(line: &str) -> Result<Checkpoint, ReadError> {
+    let c: CheckpointIn = serde_json::from_str(line).map_err(|error| ReadError::Fields {
+        event: CHECKPOINT_EVENT,
+        error,
+    })?;
+    let started = header_of(StartedIn {
+        _ts_ms: c._ts_ms,
+        _event: c._event,
+        record_id: c.record_id,
+        stream_key: c.stream_key,
+        clock_id: c.clock_id,
+        nominal_rate_hz: c.nominal_rate_hz,
+        epoch_id: c.epoch_id,
+        epoch_first_seen_wall_us: c.epoch_first_seen_wall_us,
+        host_boot_id: c.host_boot_id,
+        now_clock: c.now_clock,
+        now_origin_mono_us: c.now_origin_mono_us,
+        turn_tag: c.turn_tag,
+        earlier_epochs: c.earlier_epochs,
+        detail: c.detail,
+    })
+    .map_err(|why| ReadError::Invalid {
+        event: CHECKPOINT_EVENT,
+        why,
+    })?;
+    Ok(Checkpoint {
+        started,
+        seq: c.seq,
+        file: c.file,
+        at_frame: c.at_frame,
+        discontinuities: c.discontinuities,
+        state_bytes: c.state_bytes,
+    })
+}
+
+/// The header `s` states, or the fault that makes it none.
+fn header_of(s: StartedIn) -> Result<Started, String> {
+    header_fault(&s.record_id, &s.host_boot_id, &s.turn_tag)?;
     if s.now_clock != NOW_CLOCK {
-        return Err(invalid(format!(
+        return Err(format!(
             "now_clock {:?}, which is not {NOW_CLOCK}",
             s.now_clock
-        )));
+        ));
     }
     Ok(Started {
         record_id: s.record_id,
         stream_key: StreamKey(s.stream_key),
         clock_id: ClockId(s.clock_id),
         nominal_rate_hz: s.nominal_rate_hz,
-        epoch_id: epoch_of(&s.epoch_id).map_err(invalid)?,
+        epoch_id: epoch_of(&s.epoch_id)?,
         epoch_first_seen_wall_us: s.epoch_first_seen_wall_us,
         host_boot_id: s.host_boot_id,
         now_origin_mono_us: s.now_origin_mono_us,

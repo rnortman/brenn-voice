@@ -363,3 +363,110 @@ fn a_clone_continues_as_the_original() {
     clone.saying(&8, Some("x"));
     assert_eq!(barge, clone);
 }
+
+fn save_owner(owner: &u32, put: &mut saved::Put<'_>) {
+    put.u32(*owner);
+}
+
+fn restore_owner(take: &mut saved::Take<'_>) -> Result<u32, saved::Refused> {
+    take.u32()
+}
+
+fn saved_bytes(barge: &Barge<u32>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    barge.save(&mut saved::Put::new(&mut bytes), save_owner);
+    bytes
+}
+
+/// Owner 7's reply, which has said Jarvis's phrase, saved; the restored
+/// state spares Jarvis, cuts at Reachy and then hears nothing more.
+#[test]
+fn a_restored_floor_continues_as_the_saved_one() {
+    for floor in [true, false] {
+        let mut original = barge();
+        if floor {
+            original.saying(&7, Some("Say hey Jarvis."));
+        }
+        let bytes = saved_bytes(&original);
+        let mut restored = barge();
+        let mut take = saved::Take::new(&bytes);
+        restored.restore(&mut take, restore_owner).unwrap();
+        take.finish().unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(saved_bytes(&restored), bytes);
+
+        for barge in [&mut original, &mut restored] {
+            barge.saying(&7, Some("More words."));
+        }
+        for by in [
+            grant("hey_jarvis", 2_048),
+            grant("hey_reachy", 3_072),
+            grant("hey_reachy", 4_096),
+        ] {
+            assert_eq!(
+                granted(&mut restored, by, None),
+                granted(&mut original, by, None)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_floor_refused_changes_nothing() {
+    let mut saying = barge();
+    saying.saying(&7, Some("Say hey Jarvis."));
+    let bytes = saved_bytes(&saying);
+    let refused = |into: &mut Barge<u32>, bytes: &[u8]| {
+        let before = into.clone();
+        let mut take = saved::Take::new(bytes);
+        let refusal = into.restore(&mut take, restore_owner).unwrap_err();
+        assert_eq!(take.left(), bytes.len());
+        assert_eq!(*into, before);
+        refusal
+    };
+
+    let mut one_word = Barge::<u32>::new(Config::new(&[JARVIS]).unwrap());
+    one_word.saying(&3, None);
+    assert_eq!(
+        refused(&mut one_word, &bytes),
+        saved::Refused::Value { what: "words" }
+    );
+    // With no reply in progress the count is refused too.
+    assert_eq!(
+        refused(&mut one_word, &saved_bytes(&barge())),
+        saved::Refused::Value { what: "words" }
+    );
+    let by = grant("hey_jarvis", 1_024);
+    assert_eq!(granted(&mut one_word, by, None), vec![cut(3, by)]);
+
+    let mut fresh = barge();
+    let mut wrong = bytes.clone();
+    wrong[0] ^= 1;
+    assert!(matches!(
+        refused(&mut fresh, &wrong),
+        saved::Refused::Mark { .. }
+    ));
+    assert!(matches!(
+        refused(&mut fresh, &bytes[..bytes.len() - 1]),
+        saved::Refused::Short { .. }
+    ));
+    let mut take = saved::Take::new(&bytes);
+    assert_eq!(
+        fresh.restore(&mut take, |_| Err(saved::Refused::Value { what: "owner" })),
+        Err(saved::Refused::Value { what: "owner" })
+    );
+    assert_eq!(fresh, barge());
+}
+
+#[test]
+fn the_words_are_given_in_the_configuration_s_order() {
+    assert_eq!(
+        barge().words().collect::<Vec<_>>(),
+        [JARVIS.word, REACHY.word]
+    );
+    let swapped = Barge::<u32>::new(Config::new(&[REACHY, JARVIS]).unwrap());
+    assert_eq!(
+        swapped.words().collect::<Vec<_>>(),
+        [REACHY.word, JARVIS.word]
+    );
+}

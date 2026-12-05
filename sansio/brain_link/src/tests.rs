@@ -2223,3 +2223,168 @@ fn a_replies_hold_says_a_replayed_row_as_a_reply() {
         [Said::Reply { seq: 1, .. }]
     ));
 }
+
+fn saved_bytes(link: &Link) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    link.save(&mut saved::Put::new(&mut bytes));
+    bytes
+}
+
+/// Two routes: the first with a contract and an announcements channel.
+fn saving_routes() -> Vec<(&'static str, RouteChannels)> {
+    vec![
+        (
+            ROUTE,
+            RouteChannels {
+                announcements: Some(ANNOUNCE.to_owned()),
+                ..channels(false, true)
+            },
+        ),
+        (OTHER, other_channels()),
+    ]
+}
+
+/// Attached once: the first route's replies hold answered unavailable, its
+/// announcements hold open with two rows replayed, its contract's publish
+/// unanswered, and the second route's subscribe unanswered. Gives the
+/// contract's purpose.
+fn mid_way_link() -> (Run, Purpose) {
+    let mut run = Run::new(saving_routes());
+    run.attach(s(0));
+    let purpose = run
+        .take_actions()
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Publish { purpose, .. } => Some(purpose),
+            _ => None,
+        })
+        .expect("the contract's publish");
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(1));
+    run.subscribed(
+        ANNOUNCE,
+        Ok(Subscribed::Open {
+            replay_count: 2,
+            gap: None,
+        }),
+        s(1),
+    );
+    run.take();
+    (run, purpose)
+}
+
+/// Drives `run` on through retries, deliveries, answers and a second
+/// attachment, gathering what it asks and says.
+fn link_run_on(run: &mut Run, purpose: &Purpose) -> (Vec<Action>, Vec<Said>) {
+    run.time(s(30));
+    run.event(delivery(ANNOUNCE, text("Replayed."), 2, 0), s(31));
+    run.event(delivery(ANNOUNCE, text("Live."), 3, 0), s(31));
+    run.published(purpose.clone(), Ok(()));
+    run.subscribed(
+        OTHER_REPLIES,
+        Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+        s(32),
+    );
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(33),
+    );
+    run.attach(s(34));
+    run.subscribed(REPLIES, Ok(Subscribed::Unavailable), s(35));
+    run.time(s(70));
+    run.take()
+}
+
+#[test]
+fn a_restored_link_continues_as_the_saved_one() {
+    let (mut original, purpose) = mid_way_link();
+    let bytes = saved_bytes(&original.link);
+    let mut restored = Run::new(saving_routes());
+    let mut take = saved::Take::new(&bytes);
+    restored.link.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored.link), bytes);
+
+    let (actions, said) = link_run_on(&mut original, &purpose);
+    assert_eq!(
+        link_run_on(&mut restored, &purpose),
+        (actions.clone(), said.clone())
+    );
+    assert!(actions.contains(&Action::Subscribe(replies_hold(REPLIES))));
+    assert!(
+        said.iter()
+            .any(|s| matches!(s, Said::Announcement { seq: 3, .. }))
+    );
+    assert!(
+        said.iter()
+            .any(|s| matches!(s, Said::ContractPublished { .. }))
+    );
+}
+
+#[test]
+fn a_link_refused_changes_nothing() {
+    let (original, _) = mid_way_link();
+    let bytes = saved_bytes(&original.link);
+    let refused = |run: &mut Run, bytes: &[u8]| {
+        let before = saved_bytes(&run.link);
+        let mut take = saved::Take::new(bytes);
+        let refusal = run.link.restore(&mut take).unwrap_err();
+        assert_eq!(take.left(), bytes.len());
+        assert_eq!(saved_bytes(&run.link), before);
+        refusal
+    };
+
+    // One route has fewer holds and no contract.
+    let mut fewer = Run::one(other_channels());
+    assert_eq!(
+        refused(&mut fewer, &bytes),
+        saved::Refused::Value { what: "holds" }
+    );
+    fewer.attach(s(0));
+    assert_eq!(
+        fewer.take_actions(),
+        vec![Action::Subscribe(replies_hold(OTHER_REPLIES))]
+    );
+
+    // The same holds and no contract.
+    let mut uncontracted = Run::new(vec![
+        (
+            ROUTE,
+            RouteChannels {
+                announcements: Some(ANNOUNCE.to_owned()),
+                ..channels(false, false)
+            },
+        ),
+        (OTHER, other_channels()),
+    ]);
+    assert_eq!(
+        refused(&mut uncontracted, &bytes),
+        saved::Refused::Value { what: "contracts" }
+    );
+
+    let mut fresh = Run::new(saving_routes());
+    let mut wrong = bytes.clone();
+    wrong[0] ^= 1;
+    assert!(matches!(
+        refused(&mut fresh, &wrong),
+        saved::Refused::Mark { .. }
+    ));
+    assert!(matches!(
+        refused(&mut fresh, &bytes[..bytes.len() - 1]),
+        saved::Refused::Short { .. }
+    ));
+
+    // The attachment count, the last u64 before `attached`, below the one a
+    // subscribe was asked on.
+    let mut earlier = bytes.clone();
+    let at = earlier.len() - 9;
+    earlier[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        refused(&mut fresh, &earlier),
+        saved::Refused::Value { what: "attachment" }
+    );
+}

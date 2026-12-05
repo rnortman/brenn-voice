@@ -107,49 +107,16 @@ fn each_deletion_at_the_open_and_at_a_roll_reaches_the_caller_with_its_length() 
 }
 
 #[test]
-fn a_name_reads_back_as_written() {
+fn a_name_is_a_jsonl_name_and_no_other() {
     let first = Name::first("turn", 7, RECORD).unwrap();
     assert_eq!(first.to_string(), name("turn", 7, 0));
-    let next = first.next().unwrap();
-    assert_eq!(Name::parse(&next.to_string()), Some(next.clone()));
-    assert_eq!(
-        (next.run(), next.record_id(), next.seq(), next.kind()),
-        (7, RECORD, 1, "turn")
-    );
-    assert_eq!(
-        Name::parse(&name("front_end", 1, 2)).unwrap().kind(),
-        "front_end"
-    );
-}
-
-#[test]
-fn a_name_that_is_not_a_series_name_is_none() {
-    for bad in [
-        format!("0000000001-{RECORD}-0000000000.flog"),
-        format!("0000000001-{RECORD}-0000000000.turn.json"),
-        format!("0000000001-{RECORD}-0000000000..jsonl"),
-        format!("0000000001-{RECORD}-0000000000.Turn.jsonl"),
-        format!("0000000001-{RECORD}-000000000.turn.jsonl"),
-        format!("000000000x-{RECORD}-0000000000.turn.jsonl"),
-        format!("9999999999-{RECORD}-0000000000.turn.jsonl"),
-        "0000000001-0123456789ABCDEF0123456789ABCDEF-0000000000.turn.jsonl".to_owned(),
+    assert_eq!(Name::parse(&first.to_string()), Some(first));
+    for other in [
+        format!("0000000007-{RECORD}-0000000000.turn.state"),
+        format!("0000000007-{RECORD}-0000000000.flog"),
     ] {
-        assert_eq!(Name::parse(&bad), None, "{bad}");
+        assert_eq!(Name::parse(&other), None, "{other}");
     }
-    assert_eq!(
-        Name::first("", 1, RECORD),
-        Err(NameError::Kind(String::new()))
-    );
-    assert_eq!(
-        Name::first("turn-1", 1, RECORD),
-        Err(NameError::Kind("turn-1".to_owned()))
-    );
-    assert_eq!(
-        Name::first("turn", 1, "abc"),
-        Err(NameError::RecordId("abc".to_owned()))
-    );
-    let last = Name::parse(&name("turn", 1, u32::MAX)).unwrap();
-    assert_eq!(last.next(), None);
 }
 
 #[test]
@@ -444,7 +411,7 @@ fn select_names(dir: &Path, run: u32) -> Result<Vec<String>, SelectError> {
 }
 
 #[test]
-fn select_orders_by_seq_and_refuses_a_missing_first_or_between() {
+fn select_orders_by_seq_starts_at_the_first_present_and_refuses_a_missing_between() {
     let dir = tempfile::tempdir().unwrap();
     for seq in [2, 0, 1, 10] {
         fs::write(dir.path().join(name("turn", 3, seq)), "").unwrap();
@@ -468,10 +435,21 @@ fn select_orders_by_seq_and_refuses_a_missing_first_or_between() {
         select_names(dir.path(), 3).unwrap(),
         vec![name("turn", 3, 0), name("turn", 3, 1), name("turn", 3, 2)]
     );
+    assert_eq!(select(dir.path(), "turn", 3, RECORD).unwrap().first_seq, 0);
     fs::remove_file(dir.path().join(name("turn", 3, 0))).unwrap();
+    assert_eq!(
+        select_names(dir.path(), 3).unwrap(),
+        vec![name("turn", 3, 1), name("turn", 3, 2)]
+    );
+    assert_eq!(select(dir.path(), "turn", 3, RECORD).unwrap().first_seq, 1);
+    fs::remove_file(dir.path().join(name("turn", 3, 1))).unwrap();
+    fs::write(dir.path().join(name("turn", 3, 4)), "").unwrap();
     assert!(matches!(
         select_names(dir.path(), 3),
-        Err(SelectError::MissingFirst { seq: 1 })
+        Err(SelectError::MissingBetween {
+            after: 2,
+            before: 4
+        })
     ));
     assert!(matches!(
         select_names(dir.path(), 4),

@@ -232,6 +232,8 @@ struct Started<'a> {
     epoch_id: EpochId,
     host_boot_id: &'a str,
     missing_prefix: Option<&'a MissingPrefix>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_frame: Option<u64>,
 }
 
 /// `replay_limit`: from `at_frame` on the replay is not the live run's.
@@ -347,7 +349,7 @@ pub fn replay<R: Read, O, W: Write, F: Write + Send + 'static>(
 where
     O: FnMut(usize) -> Result<FrameLogReader<R>, FrameLogError>,
 {
-    replay_with(walk, out, |recorded| {
+    replay_with(walk, out, None, |recorded| {
         let built = build(front, recorded.captured, recorded.clock, recorded.spec)?;
         let (front, announcement) = built.start(recorded.epoch, front_lines);
         Ok(Announced {
@@ -376,9 +378,23 @@ where
 /// line is written: the live host's time is not the replay's. The [`Ended`]
 /// returned counts a failed write of `replay_ended` itself in
 /// `lines_failed`.
+///
+/// **From a frame.** With `from` at `Some(c)`, a frame of the recorded
+/// stream's clock in the recording's epoch, the consumer is one that already
+/// stands at `c`: every step whose frames end at or before `c` and start
+/// before it is walked and not handed, and counts in none of [`Ended`]'s
+/// `blocks`, `frames` and losses; the first step handed must start at `c`. A
+/// step that starts before `c` and ends after it, a first step with frames
+/// that starts after `c`, and a recording that ends before a step at `c`, each
+/// end the replay [`EndKind::Refused`]: the recording states no step at frame
+/// `c`. No `replay_limit` of kind `missing_prefix` is written, since the
+/// consumer was not built fresh at the first surviving index, and
+/// `replay_started` states `from_frame`. With `None` every step is handed
+/// from the recording's first.
 pub fn replay_with<R: Read, O, W: Write, K: Replayed>(
     mut walk: SeriesWalk<R, O>,
     out: &mut Lines<W>,
+    from: Option<u64>,
     start: impl FnOnce(&Recorded<'_>) -> Result<K, String>,
 ) -> ReplayEnd
 where
@@ -453,6 +469,7 @@ where
             epoch_id: epoch,
             host_boot_id: &timebase.host_boot_id,
             missing_prefix: missing_prefix.as_ref(),
+            from_frame: from,
         },
     );
     consumer.started(out);
@@ -462,6 +479,7 @@ where
         stream_key: timebase.stream_key,
         epoch,
         skip_audio: false,
+        waiting: from,
         blocks: 0,
         frames: 0,
         front_end_losses: 0,
@@ -469,8 +487,8 @@ where
         capture_gaps: 0,
     };
     // The prefix's limit is written once, before the step that states the
-    // first index is handed.
-    let mut prefix_limit = missing_prefix.is_some();
+    // first index is handed, and only for a consumer built fresh there.
+    let mut prefix_limit = missing_prefix.is_some() && from.is_none();
     let mut stop: Option<(EndKind, String)> = None;
     while let Some(step) = walk.next() {
         let step = match step {
@@ -488,6 +506,11 @@ where
             stop = Some((EndKind::Refused, refused));
             break;
         }
+    }
+    if stop.is_none()
+        && let Some(at) = replaying.waiting
+    {
+        stop = Some((EndKind::Refused, no_step_at(at)));
     }
     // TODO(errhandling-turn-replay-finish-refusal-dropped-when-walk-stops-short):
     // where the walk stopped short (a read that failed, a series refused, a
@@ -568,6 +591,11 @@ where
     walk.files().iter().find_map(|f| f.first_frame)
 }
 
+/// The refusal of a recording that states no step at frame `at`.
+fn no_step_at(at: u64) -> String {
+    format!("the recording states no step at frame {at}")
+}
+
 /// `what`, and how the walk stopped where it did.
 fn stopped<R: Read, O>(what: &str, walk: &SeriesWalk<R, O>) -> String
 where
@@ -587,6 +615,8 @@ struct Replaying<'a> {
     epoch: EpochId,
     /// A front-end loss was handed; its audio, next, is not.
     skip_audio: bool,
+    /// The frame the first step handed must start at, until one is.
+    waiting: Option<u64>,
     blocks: u64,
     frames: u64,
     front_end_losses: u64,
@@ -609,6 +639,18 @@ impl Replaying<'_> {
                 .handed(handed)
                 .map_err(|e| format!("{} refused: {e}", consumer.refuser()))
         };
+        if let Some(at) = self.waiting {
+            let Some((first, end)) = frames_of(&step) else {
+                return Ok(());
+            };
+            if first < at && end <= at {
+                return Ok(());
+            }
+            if first != at {
+                return Err(no_step_at(at));
+            }
+            self.waiting = None;
+        }
         match step {
             Step::Audio(audio) => {
                 if std::mem::take(&mut self.skip_audio) {
@@ -690,5 +732,23 @@ impl Replaying<'_> {
                 frames,
             },
         );
+    }
+}
+
+/// The first frame and the end of the frames `step` states, for a step the
+/// mapping hands something for; `None` for every other. A loss with no count
+/// states its index alone.
+fn frames_of(step: &Step) -> Option<(u64, u64)> {
+    match step {
+        Step::Audio(audio) => Some((audio.first_frame, audio.first_frame + audio.frames)),
+        Step::FrontEndLoss {
+            first_frame,
+            frames,
+            ..
+        } => Some((*first_frame, first_frame + frames)),
+        Step::Loss {
+            at_frame, samples, ..
+        } => Some((*at_frame, at_frame + samples.unwrap_or(0))),
+        _ => None,
     }
 }

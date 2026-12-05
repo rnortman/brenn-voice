@@ -270,7 +270,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
     let mut out = Lines::new(OUT_LINES, out);
     let front_lines = Lines::new(FRONT_LINES, front_lines);
     let ended = match wake {
-        Some((wake, models)) => replay_with(walk, &mut out, |recorded| {
+        Some((wake, models)) => replay_with(walk, &mut out, None, |recorded| {
             wake_scoring_front_end::build(
                 &args.front,
                 &wake,

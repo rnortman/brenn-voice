@@ -1,6 +1,7 @@
 //! The command line: `--settings <FILE>`, `--recording <DIR>` and
-//! `--record-out <FILE>`, required, and `--run <N>`, optional; each at most
-//! once and in any order, scanned by `flag_words`. No positional word.
+//! `--record-out <FILE>`, required, and `--run <N>` and `--from-frame
+//! <INDEX>`, optional; each at most once and in any order, scanned by
+//! `flag_words`. No positional word.
 //!
 //! The statement the file holds: every section of a live turn pipeline, read
 //! by `turn_front_end`'s [`Settings::read`], each required. Any other section
@@ -21,12 +22,14 @@ const RECORDING_FLAG: &str = "--recording";
 const RECORD_OUT_FLAG: &str = "--record-out";
 /// Chooses a run in the directory.
 const RUN_FLAG: &str = "--run";
+/// Asks for the latest checkpoint at or before a frame.
+const FROM_FRAME_FLAG: &str = "--from-frame";
 
 /// The usage text: one line.
 pub fn usage() -> String {
     format!(
         "usage: turn_replay {SETTINGS_FLAG} <FILE> {RECORDING_FLAG} <DIR> {RECORD_OUT_FLAG} \
-         <FILE> [{RUN_FLAG} <N>]"
+         <FILE> [{RUN_FLAG} <N>] [{FROM_FRAME_FLAG} <INDEX>]"
     )
 }
 
@@ -34,7 +37,8 @@ pub fn usage() -> String {
 ///
 /// **Clocks.** Every frame count of `settings` is of the recorded capture
 /// stream's clock; its waits are durations the recorded readings are
-/// measured against. `run` and the paths are on no clock.
+/// measured against. `from_frame` is a frame of the recording's clock in its
+/// epoch. `run` and the paths are on no clock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     /// The pipeline's configuration, and the services' a replay reads and
@@ -44,6 +48,9 @@ pub struct Args {
     pub recording: PathBuf,
     /// The run to replay of a directory holding several; `None` names none.
     pub run: Option<u32>,
+    /// The frame the replay is asked to start at or before; `None` asks for
+    /// none.
+    pub from_frame: Option<u64>,
     /// Where the replay's own turn record is written, as a new file.
     pub record_out: PathBuf,
 }
@@ -51,14 +58,21 @@ pub struct Args {
 /// Read the flags out of the arguments, which the caller has already
 /// stripped of the program name, and the statement `--settings` names.
 /// `Err` says what was not understood: a word that is no flag of these, a
-/// flag given twice, without a value or, but for `--run`, not at all; a
-/// `--run` that is not a decimal `u32`; a `--recording` that is not a
-/// directory; a file that cannot be read or is not a statement; a section
-/// missing or not read here; or a key a section's reader refuses.
+/// flag given twice, without a value or, but for `--run` and `--from-frame`,
+/// not at all; a `--run` that is not a decimal `u32`; a `--from-frame` that
+/// is not a decimal `u64`; a `--recording` that is not a directory; a file
+/// that cannot be read or is not a statement; a section missing or not read
+/// here; or a key a section's reader refuses.
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut slots = flag_words::scan(
         args,
-        &[SETTINGS_FLAG, RECORDING_FLAG, RECORD_OUT_FLAG, RUN_FLAG],
+        &[
+            SETTINGS_FLAG,
+            RECORDING_FLAG,
+            RECORD_OUT_FLAG,
+            RUN_FLAG,
+            FROM_FRAME_FLAG,
+        ],
     )?;
     let settings = flag_words::required(slots.one(SETTINGS_FLAG), SETTINGS_FLAG)?;
     let recording = PathBuf::from(flag_words::required(
@@ -78,6 +92,15 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             Some(parse_decimal(&n, RUN_FLAG, IDENTITY)?)
         }
     };
+    let from_frame = match slots.one(FROM_FRAME_FLAG) {
+        None => None,
+        Some(n) => {
+            let n = n
+                .into_string()
+                .map_err(|v| format!("{FROM_FRAME_FLAG} {v:?} is not UTF-8"))?;
+            Some(parse_decimal(&n, FROM_FRAME_FLAG, "u64")?)
+        }
+    };
     if !recording.is_dir() {
         return Err(format!(
             "{RECORDING_FLAG} {} is not a directory",
@@ -89,6 +112,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         settings,
         recording,
         run,
+        from_frame,
         record_out,
     })
 }
@@ -208,6 +232,38 @@ pub(crate) mod tests {
             with(&[&word("--run"), &word("-1")]),
             "--run \"-1\" is not a decimal u32"
         );
+        assert_eq!(
+            with(&[&word("--from-frame"), &word("1e6")]),
+            "--from-frame \"1e6\" is not a decimal u64"
+        );
+        assert_eq!(
+            with(&[
+                &word("--from-frame"),
+                &word("1"),
+                &word("--from-frame"),
+                &word("2")
+            ]),
+            "--from-frame is given more than once"
+        );
+    }
+
+    #[test]
+    fn a_from_frame_is_read_as_a_u64() {
+        let (_dir, path) = dir();
+        let out = word("/scratch/out.jsonl");
+        let line = [
+            &word("--from-frame"),
+            &word("18446744073709551615"),
+            &word("--recording"),
+            &path,
+            &word("--record-out"),
+            &out,
+        ];
+        assert_eq!(
+            parse_with(EXAMPLE, &line).unwrap().from_frame,
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_with(EXAMPLE, &line[2..]).unwrap().from_frame, None);
     }
 
     #[test]

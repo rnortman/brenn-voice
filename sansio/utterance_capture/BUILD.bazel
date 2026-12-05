@@ -19,6 +19,7 @@ rust_library(
     srcs = [
         "src/endpointer.rs",
         "src/lib.rs",
+        "src/saving.rs",
         "src/tests.rs",
     ],
     edition = "2024",

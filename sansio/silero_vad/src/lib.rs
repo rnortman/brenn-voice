@@ -17,6 +17,13 @@
 //! complete. It is `Clone`, and a clone continues exactly as the original
 //! would.
 //!
+//! **Saved state.** [`SileroVad::save`] writes the stream's state to bytes
+//! by `brenn_stage::saved`'s rules, and [`SileroVad::restore`] reads them
+//! back into a stage that then continues exactly as the saved one would,
+//! scoring with the same model. Nothing carries between calls inside the
+//! model's session: each inference is handed the recurrent state and gives
+//! the next back, so the state saved is the whole of it.
+//!
 //! **Spans.** The first span after [`SileroVad::new`] or [`SileroVad::reset`]
 //! anchors the stream: its chunk grid starts at that span's first frame. Every
 //! later span must start where the last one ended; one that does not is
@@ -72,7 +79,7 @@
 
 use brenn_stage::{
     Cursor, FrameSource, Message, MessageSink, Span, SpanError, StreamKey, Timing, check_held,
-    chunks,
+    chunks, saved,
 };
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
@@ -366,7 +373,69 @@ impl SileroVad {
         });
         Ok(())
     }
+
+    /// Appends the stream's state to `put`: the recurrent state, the carried
+    /// context, the cursor, the frames of the chunk not yet complete with the
+    /// frame they start at, and whether an inference failure stopped the
+    /// stream. The model is a resource and is not saved.
+    ///
+    /// **Clocks:** the cursor and `pending_start` are frames of the scored
+    /// stream's clock in the one epoch the stream has been in since it was
+    /// anchored; the bytes name neither stream nor epoch.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(SILERO_MARK);
+        put.f32s(&self.state);
+        put.f32s(&self.context);
+        self.cursor.save(put);
+        put.usize(self.pending.len());
+        for &sample in &self.pending {
+            put.i16(sample);
+        }
+        put.u64(self.pending_start);
+        put.bool(self.failed);
+    }
+
+    /// Restores a state [`SileroVad::save`] saved. Refuses, changing nothing,
+    /// another mark, a pending count of a whole chunk or more, and bytes that
+    /// end early.
+    ///
+    /// **Clocks:** its caller answers for handing it next the span of the
+    /// same stream, in the same epoch, that starts where the saved state's
+    /// cursor stood, or for calling [`reset`](SileroVad::reset) first.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(SILERO_MARK)?;
+        let state = ahead.f32s(SILERO_STATE_LEN)?;
+        let context = ahead.f32s(SILERO_CONTEXT)?;
+        let mut cursor = Cursor::new();
+        cursor.restore(&mut ahead)?;
+        let count = ahead.usize("pending count")?;
+        if count >= SILERO_CHUNK {
+            return Err(saved::Refused::Value {
+                what: "pending count",
+            });
+        }
+        let mut pending = Vec::with_capacity(SILERO_CHUNK);
+        for _ in 0..count {
+            pending.push(ahead.i16()?);
+        }
+        let pending_start = ahead.u64()?;
+        let failed = ahead.bool("failed")?;
+        let mut back = SileroVad::new();
+        state.copy_to(&mut back.state);
+        context.copy_to(&mut back.context);
+        back.cursor = cursor;
+        back.pending = pending;
+        back.pending_start = pending_start;
+        back.failed = failed;
+        *take = ahead;
+        *self = back;
+        Ok(())
+    }
 }
+
+/// [`SileroVad`]'s mark in saved bytes.
+const SILERO_MARK: u32 = u32::from_le_bytes(*b"svd1");
 
 /// Classify one chunk, advancing the recurrent state and the carried context,
 /// and return P(speech). Samples are normalized to `[-1, 1]` and the previous

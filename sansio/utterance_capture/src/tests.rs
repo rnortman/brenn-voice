@@ -1,4 +1,5 @@
 use super::*;
+use brenn_stage::saved;
 use wake_claim::WakeClaim;
 
 const CHUNK: u64 = 512;
@@ -2074,4 +2075,219 @@ fn a_clone_with_a_wait_spent_continues_to_the_same_messages() {
     assert!(declined.len() <= 3);
     let rest = cat(&[run(0.1, 2), run(0.9, 5), run(0.1, 7)]);
     assert_eq!(feed(&mut capture, 118, &rest), feed(&mut twin, 118, &rest));
+}
+
+fn saved_bytes(capture: &Capture) -> Vec<u8> {
+    let mut out = Vec::new();
+    capture.save(&mut saved::Put::new(&mut out));
+    out
+}
+
+/// The probabilities from chunk 90 of a grant at `W` under `Mute`: silence,
+/// a command from chunk 101 to 108, a pause, speech resuming at 112 for two
+/// chunks, then silence past the settling.
+fn command_probs() -> Vec<f32> {
+    cat(&[
+        run(0.1, 11),
+        run(0.9, 8),
+        run(0.1, 3),
+        run(0.9, 2),
+        run(0.1, 10),
+    ])
+}
+
+/// Hands `rig` the rest of a run from chunk `first`: the probabilities from
+/// `probs`, the decline of the utterance that ended the run's window, and a
+/// listen window's worth after it. Returns every message.
+fn rest_of_run(rig: &mut Rig, first: u64, probs: &[f32], declined: Span) -> Vec<(u64, Said)> {
+    let mut out = rig.feed(first, probs);
+    let next = first + probs.len() as u64;
+    out.extend(
+        decline(&mut rig.capture, declined, 0)
+            .into_iter()
+            .map(|m| (next, m)),
+    );
+    out.extend(rig.feed(next, &cat(&[run(0.9, 4), run(0.1, 10)])));
+    out
+}
+
+fn mute_rig() -> Rig {
+    let mut rig = Rig::new(Mode::Mute).play(c(80), c(85)).play(c(118), c(119));
+    rig.state(c(90));
+    rig.grant(W);
+    rig
+}
+
+#[test]
+fn a_restored_capture_says_what_the_saved_one_would_at_each_point() {
+    let probs = command_probs();
+    let mut whole = mute_rig();
+    let said = whole.feed(90, &probs);
+    let declined = said
+        .iter()
+        .rev()
+        .find_map(|(_, m)| match m {
+            Said::Utterance(u) => Some(u.span),
+            _ => None,
+        })
+        .expect("the run says an utterance");
+    assert!(
+        said.iter()
+            .any(|(_, m)| matches!(m, Said::Closed(c) if c.body.reason == Closing::Heard)),
+        "the run's window is heard"
+    );
+    // In silence, with speech begun, with an utterance unsettled, with the
+    // window closed and its wait spent.
+    for cut in [5, 13, 22, probs.len()] {
+        let mut original = mute_rig();
+        original.feed(90, &probs[..cut]);
+        let bytes = saved_bytes(&original.capture);
+        let mut back = Capture::new();
+        let mut take = saved::Take::new(&bytes);
+        back.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(saved_bytes(&back), bytes, "a second save at {cut}");
+        let mut twin = Rig {
+            rule: original.rule,
+            capture: back,
+            block: original.block,
+            stated: original.stated,
+            plays: original.plays.clone(),
+        };
+        let first = 90 + cut as u64;
+        let expected = rest_of_run(&mut original, first, &probs[cut..], declined);
+        assert_eq!(
+            rest_of_run(&mut twin, first, &probs[cut..], declined),
+            expected,
+            "after a restore at {cut}"
+        );
+        assert!(
+            expected
+                .iter()
+                .any(|(_, m)| matches!(m, Said::Opened(o) if o.body.restores.is_some())),
+            "the decline gives the wait back after a restore at {cut}"
+        );
+    }
+}
+
+#[test]
+fn restore_refuses_a_wrong_mark_and_short_bytes_changing_nothing() {
+    let mut rig = mute_rig();
+    rig.feed(90, &command_probs()[..13]);
+    let bytes = saved_bytes(&rig.capture);
+    let mut wrong_mark = bytes.clone();
+    wrong_mark[1] ^= 1;
+    let mut offered = mute_rig();
+    offered.feed(90, &command_probs()[..5]);
+    let before = saved_bytes(&offered.capture);
+    for (bad, refused) in [
+        (
+            &wrong_mark[..],
+            Some(saved::Refused::Mark {
+                expected: u32::from_le_bytes(*b"cap1"),
+                found: u32::from_le_bytes(*b"cap1") ^ 0x100,
+            }),
+        ),
+        (&bytes[..bytes.len() - 1], None),
+        (&bytes[..40], None),
+    ] {
+        let mut take = saved::Take::new(bad);
+        let got = offered.capture.restore(&mut take);
+        match refused {
+            Some(refused) => assert_eq!(got, Err(refused)),
+            None => assert!(matches!(got, Err(saved::Refused::Short { .. })), "{got:?}"),
+        }
+        assert_eq!(take.left(), bad.len(), "nothing consumed");
+        assert_eq!(saved_bytes(&offered.capture), before);
+    }
+    let mut twin = mute_rig();
+    twin.feed(90, &command_probs()[..5]);
+    let rest = &command_probs()[5..];
+    assert_eq!(offered.feed(95, rest), twin.feed(95, rest));
+}
+
+#[test]
+fn a_window_whose_read_is_before_its_from_is_refused() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let bytes = saved_bytes(&capture);
+    // The window's `read`, after the mark, the flag, what it listens on,
+    // its route and its opening.
+    let read_at = 4 + 1 + (4 + 8 + 1 + 4) + (8 + "assistant".len()) + (1 + 4 + 16 + 8) + 16;
+    let from = u64::from_le_bytes(bytes[read_at - 16..read_at - 8].try_into().unwrap());
+    let read = u64::from_le_bytes(bytes[read_at..read_at + 8].try_into().unwrap());
+    assert_eq!((from, read), (W - 10 * CHUNK, W - 10 * CHUNK));
+    let mut bad = bytes.clone();
+    bad[read_at..read_at + 8].copy_from_slice(&(from - 1).to_le_bytes());
+    let mut back = Capture::new();
+    let mut take = saved::Take::new(&bad);
+    assert_eq!(
+        back.restore(&mut take),
+        Err(saved::Refused::Value { what: "window" })
+    );
+    assert_eq!(back, Capture::new());
+}
+
+#[test]
+fn the_value_types_read_back_and_bad_ones_are_refused() {
+    let body = Utterance {
+        channel: 3,
+        direction: DIRECTION,
+        route: Route::new("kitchen").unwrap(),
+        opening: grant_opening(W),
+        end: End::Capped,
+        over_playback: Some(true),
+    };
+    let listened = Utterance {
+        opening: Opening::Listen,
+        end: End::Speech,
+        over_playback: None,
+        ..body
+    };
+    for u in [body, listened] {
+        let mut out = Vec::new();
+        u.save(&mut saved::Put::new(&mut out));
+        let mut take = saved::Take::new(&out);
+        assert_eq!(Utterance::restore(&mut take), Ok(u));
+        take.finish().unwrap();
+        let mut last = out.clone();
+        *last.last_mut().unwrap() = 3;
+        let mut take = saved::Take::new(&last);
+        assert_eq!(
+            Utterance::restore(&mut take),
+            Err(saved::Refused::Value {
+                what: "utterance's playback"
+            })
+        );
+        assert_eq!(take.left(), last.len());
+        // The end's tag is the byte before the playback's.
+        let mut end = out.clone();
+        let at = end.len() - 2;
+        end[at] = 2;
+        let mut take = saved::Take::new(&end);
+        assert_eq!(
+            Utterance::restore(&mut take),
+            Err(saved::Refused::Value {
+                what: "utterance's end"
+            })
+        );
+        assert_eq!(take.left(), end.len());
+    }
+    let long = "r".repeat(ROUTE_BYTES + 1);
+    for name in [&b""[..], &[0xff, 0xfe][..], long.as_bytes()] {
+        let mut out = Vec::new();
+        saved::Put::new(&mut out).bytes(name);
+        let mut take = saved::Take::new(&out);
+        assert_eq!(
+            Route::restore(&mut take),
+            Err(saved::Refused::Value { what: "route" })
+        );
+        assert_eq!(take.left(), out.len());
+    }
+    let mut take = saved::Take::new(&[2]);
+    assert_eq!(
+        Opening::restore(&mut take),
+        Err(saved::Refused::Value { what: "opening" })
+    );
+    assert_eq!(take.left(), 1);
 }

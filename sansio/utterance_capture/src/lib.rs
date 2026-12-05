@@ -174,10 +174,20 @@
 //! - The stage names frames and reads none. Whether an utterance's span can
 //!   still be read when it is said is the retention of whoever reads it.
 //!
+//! # Saved state
+//!
+//! [`Capture::save`] and [`Capture::restore`] carry the state under
+//! `brenn_stage::saved`'s rules: the window open with its endpointer, the
+//! wait spent and the playback statement. The rule is configuration and is
+//! handed in again. [`Route`], [`Opening`] and [`Utterance`], which other
+//! states hold, each have a `save` and a `restore` of their own, and so does
+//! the [`Endpointer`].
+//!
 //! # Allocation
 //!
 //! None: the state and every message body are plain `Copy` data, a route is
-//! held inline. One call says at most three messages.
+//! held inline, and a save into a vector with room allocates nothing. One
+//! call says at most three messages.
 
 use std::fmt;
 
@@ -188,6 +198,7 @@ use wake_claim::Direction;
 use wake_policy::{Meaning, WakeRequest};
 
 mod endpointer;
+mod saving;
 
 /// Runs of the playback statement a state keeps.
 const RUNS: usize = 16;

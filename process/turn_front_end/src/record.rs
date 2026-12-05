@@ -4,7 +4,7 @@ use std::io::Write;
 
 use brenn_stage::Addressed;
 use event_lines::Lines;
-use turn_lines::{Detail, InvalidStarted, Placed, Started, Unread};
+use turn_lines::{Checkpoint, Detail, InvalidStarted, Placed, Started, Unread};
 use turn_pipeline::{Input, Said, Stamp, Unreadable};
 use wake_scoring_pipeline::Clipped;
 
@@ -37,6 +37,9 @@ use wake_scoring_pipeline::Clipped;
 /// | `Unread` | `turn_utterance_unread` | written |
 /// | `Unplaced` | `turn_unplaced` | written |
 /// | `Outside` | `turn_input` | written |
+///
+/// [`Record::checkpoint`] writes `turn_checkpoint`, a line of the live glue's
+/// and no message of the pipeline's.
 ///
 /// `front_end_discontinuity` is written under every detail, and a replay
 /// rests on it: an outside input's place is its stamp's index and the number
@@ -142,6 +145,13 @@ impl<F: Write> Record<F> {
                 turn_lines::input(lines, &placed(stamp), &owned(*input))
             }
         }
+    }
+
+    /// `turn_checkpoint`, under every detail: `checkpoint` states this
+    /// record's header, which [`Record::start`] took, so it is not refused.
+    pub fn checkpoint(&mut self, checkpoint: &Checkpoint) {
+        turn_lines::checkpoint(&mut self.lines, checkpoint)
+            .expect("the record's own header was taken at its start");
     }
 
     /// A write to the record's lines has failed: no line after it was

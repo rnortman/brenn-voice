@@ -373,7 +373,7 @@ fn replay_with_a_follower_is_replay_and_the_follower_follows() {
     let lines = Shared::default();
     let follow = Counting::default();
     let counted = follow.counted.clone();
-    let end = replay_with(walk_of(&files), &mut out, |recorded| {
+    let end = replay_with(walk_of(&files), &mut out, None, |recorded| {
         let built = build(&args(), recorded.captured, recorded.clock, recorded.spec)?;
         let (front, announcement) = built.start(recorded.epoch, Lines::new("test", lines.clone()));
         Ok(Following {
@@ -424,7 +424,7 @@ fn replay_with_a_refused_start_is_unbuildable_and_writes_nothing() {
     let files = c.end();
     let mut out = Lines::new("test", Vec::new());
     let mut seen = None;
-    let end = replay_with(walk_of(&files), &mut out, |recorded| {
+    let end = replay_with(walk_of(&files), &mut out, None, |recorded| {
         seen = Some((recorded.captured, recorded.clock, recorded.epoch));
         Err::<Following, _>("no consumer".to_owned())
     });
@@ -447,7 +447,7 @@ fn the_recorded_stream_states_the_hello_s_pod_and_the_granted_period() {
         let files = c.end();
         let mut out = Lines::new("test", Vec::new());
         let mut seen = None;
-        let end = replay_with(walk_of(&files), &mut out, |recorded| {
+        let end = replay_with(walk_of(&files), &mut out, None, |recorded| {
             seen = Some((recorded.pod.to_owned(), recorded.period_frames));
             Err::<Following, _>("no consumer".to_owned())
         });
@@ -853,7 +853,7 @@ where
     O: FnMut(usize) -> Result<FrameLogReader<R>, frame_log::FrameLogError>,
 {
     let mut out = Lines::new("test", Vec::new());
-    let end = replay_with(walk, &mut out, |recorded| {
+    let end = replay_with(walk, &mut out, None, |recorded| {
         let built = build(&args(), recorded.captured, recorded.clock, recorded.spec)?;
         let (front, announcement) =
             built.start(recorded.epoch, Lines::new("test", Shared::default()));
@@ -1017,4 +1017,147 @@ fn a_replay_not_whole_for_two_reasons_states_both() {
     assert_eq!(ended.end, EndKind::SeriesRefused);
     let detail = ended.detail.as_deref().expect("a refusal states its text");
     assert_eq!(ended.not_whole(), [detail, "a write of the lines failed"]);
+}
+
+/// What a [`Logged`] consumer was handed: the kind and the first frame of
+/// each item, in order.
+type Log = Arc<Mutex<Vec<(&'static str, u64)>>>;
+
+/// A consumer that takes everything and logs it.
+struct Logged(Log);
+
+impl Consumer for Logged {
+    type Error = String;
+
+    fn handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
+        let item = match handed {
+            Handed::Block(block) => ("block", block.first_frame()),
+            Handed::Gap(gap) => ("gap", gap.at_frame),
+            Handed::NotTaken(span) => ("not_taken", span.start()),
+        };
+        self.0.lock().unwrap().push(item);
+        Ok(())
+    }
+
+    fn spent(&mut self, _: u64, _: u64) {}
+
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl ReplayedConsumer for Logged {
+    fn started<W: Write>(&self, _: &mut Lines<W>) {}
+
+    fn lines_failed(&self) -> bool {
+        false
+    }
+
+    fn refuser(&self) -> &'static str {
+        "the log"
+    }
+}
+
+/// `files` replayed into a [`Logged`] from `from`: the end, the replay's own
+/// lines and what was handed.
+fn logged_from(
+    files: &[(String, Vec<u8>)],
+    from: Option<u64>,
+) -> (ReplayEnd, Vec<Value>, Vec<(&'static str, u64)>) {
+    let log = Log::default();
+    let mut out = Lines::new("test", Vec::new());
+    let end = replay_with(walk_of(files), &mut out, from, |_| Ok(Logged(log.clone())));
+    let handed = log.lock().unwrap().clone();
+    (end, parsed(&out.into_inner()), handed)
+}
+
+/// A recording of blocks, a front-end loss, a counted gap, a break and the
+/// blocks after it.
+fn mixed() -> Vec<(String, Vec<u8>)> {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(3);
+    c.lost_block();
+    c.blocks(2);
+    c.gap(LossCause::Suspend, Some(100));
+    c.blocks(2);
+    c.gap(LossCause::Overrun, None);
+    c.block_at(c.position() + 500, false);
+    c.blocks(1);
+    c.end()
+}
+
+/// From the start of each item a replay from the first hands, the replay
+/// hands exactly the items from there on, counts only those, writes no
+/// limit and states the frame it started from.
+#[test]
+fn a_replay_from_a_frame_hands_and_counts_only_the_steps_from_there() {
+    let files = mixed();
+    let (whole_end, whole_out, whole) = logged_from(&files, None);
+    let ReplayEnd::Ended(whole_ended) = whole_end else {
+        panic!("{whole_end:?}")
+    };
+    assert_eq!(of(&whole_out, "replay_started")[0].get("from_frame"), None);
+    assert_eq!(whole.len(), 12, "{whole:?}");
+    for (i, &(_, at)) in whole.iter().enumerate() {
+        let (end, out, handed) = logged_from(&files, Some(at));
+        let ReplayEnd::Ended(ended) = end else {
+            panic!("from {at}: {end:?}")
+        };
+        assert!(ended.whole(), "from {at}: {ended:?}");
+        assert_eq!(handed, whole[i..], "from {at}");
+        let count = |kind: &str| handed.iter().filter(|h| h.0 == kind).count() as u64;
+        assert_eq!(ended.blocks, count("block"), "from {at}");
+        assert_eq!(ended.frames, count("block") * BLOCK, "from {at}");
+        assert_eq!(ended.front_end_losses, count("not_taken"), "from {at}");
+        assert_eq!(ended.capture_gaps, count("gap"), "from {at}");
+        assert_eq!(ended.first_frame, whole_ended.first_frame);
+        assert_eq!(ended.end_frame, whole_ended.end_frame);
+        assert_eq!(of(&out, "replay_started")[0]["from_frame"], at);
+        assert!(of(&out, "replay_limit").is_empty(), "from {at}");
+    }
+}
+
+/// A frame no step starts at ends the replay refused, having handed
+/// nothing: inside a block, inside a front-end loss, between a break and
+/// the block after it, at the recording's end and past it.
+#[test]
+fn a_replay_from_a_frame_no_step_starts_at_is_refused() {
+    let files = mixed();
+    let (_, _, whole) = logged_from(&files, None);
+    let lost = whole.iter().find(|h| h.0 == "not_taken").unwrap().1;
+    let broken = whole.iter().filter(|h| h.0 == "gap").nth(1).unwrap().1;
+    let end = whole.last().unwrap().1 + BLOCK;
+    for at in [BLOCK / 2, lost + 1, broken + 1, end, end + 1] {
+        let (replay_end, out, handed) = logged_from(&files, Some(at));
+        let ReplayEnd::Ended(ended) = replay_end else {
+            panic!("from {at}: {replay_end:?}")
+        };
+        assert_eq!(ended.end, EndKind::Refused, "from {at}");
+        assert_eq!(
+            ended.detail,
+            Some(format!("the recording states no step at frame {at}"))
+        );
+        assert!(handed.is_empty(), "from {at}: {handed:?}");
+        assert_eq!((ended.blocks, ended.capture_gaps), (0, 0));
+        assert_eq!(of(&out, "replay_ended")[0]["end"], "refused");
+    }
+}
+
+/// From a frame of a recording whose first file is gone, no prefix limit
+/// is written; from none, it is.
+#[test]
+fn a_replay_from_a_frame_writes_no_missing_prefix_limit() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(3);
+    c.roll();
+    c.blocks(3);
+    let files = c.end();
+    let (_, out, handed) = logged_from(&files[1..], Some(4 * BLOCK));
+    assert_eq!(handed, [("block", 4 * BLOCK), ("block", 5 * BLOCK)]);
+    let started = of(&out, "replay_started")[0];
+    assert_eq!(started["missing_prefix"]["rolled_from"], name(0));
+    assert_eq!(started["from_frame"], 4 * BLOCK);
+    assert!(of(&out, "replay_limit").is_empty());
+    let (_, out, _) = logged_from(&files[1..], None);
+    assert_eq!(of(&out, "replay_limit")[0]["kind"], "missing_prefix");
 }

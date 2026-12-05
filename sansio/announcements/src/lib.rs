@@ -27,6 +27,12 @@
 //! announcement's, for every piece that carries a play from here or from the
 //! turn ledger to the loudspeaker.
 //!
+//! **Saved state.** [`Announcements::save`] appends the state to bytes in
+//! `brenn_stage`'s saved layout and [`Announcements::restore`] reads them
+//! into a state built from the same bound, which then continues exactly as
+//! the saved one would. [`Owner`] and [`Id`], values other states hold, are
+//! written and read by their own `save` and `restore`.
+//!
 //! Not a `brenn_stage` stage: it reads no frame and consumes no span. It
 //! reads no clock, mints no randomness and calls nothing. It allocates, and
 //! is not in the constrained tier.
@@ -44,9 +50,13 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use brain_codec::{Reply, TurnRef, VolumeMark};
+use brenn_stage::saved;
 
 #[cfg(test)]
 mod tests;
+
+/// [`Announcements`]' mark in saved bytes.
+const ANNOUNCEMENTS_MARK: u32 = u32::from_le_bytes(*b"ann1");
 
 /// How many announcements wait beyond the one in progress in the ported
 /// configuration.
@@ -420,5 +430,121 @@ impl Announcements {
     /// [`Said::Ended`].
     pub fn in_progress(&self) -> Option<Id> {
         self.in_progress.map(|progress| progress.announcement)
+    }
+
+    /// Appends the state to `put`: the count minted, those waiting, oldest
+    /// first, each with its body whole, and the one in progress with whether
+    /// it was cut. The bound is configuration and is not saved.
+    ///
+    /// Clocks: on no clock; nothing saved is an index or a reading.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(ANNOUNCEMENTS_MARK);
+        put.u64(self.minted);
+        put.usize(self.waiting.len());
+        for waiting in &self.waiting {
+            waiting.announcement.save(put);
+            waiting.reply.save(put);
+        }
+        put.option(self.in_progress, |put, progress| {
+            progress.announcement.save(put);
+            put.bool(progress.interrupted);
+        });
+    }
+
+    /// Restores a state [`Announcements::save`] saved. Refuses, changing
+    /// nothing, another mark, more waiting than the configuration's bound,
+    /// an [`Id`] above the count minted, a body [`Reply::restore`] refuses,
+    /// and bytes that end early.
+    ///
+    /// Clocks: on no clock; the order of the calls handed next is all it
+    /// knows of time, as before.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(ANNOUNCEMENTS_MARK)?;
+        let minted = ahead.u64()?;
+        let minted_id = |take: &mut saved::Take<'_>| {
+            Id::restore(take).and_then(|id| {
+                if id.get() <= minted {
+                    Ok(id)
+                } else {
+                    Err(saved::Refused::Value {
+                        what: "announcement",
+                    })
+                }
+            })
+        };
+        let count = ahead.usize("announcements waiting")?;
+        if count > self.config.most_waiting {
+            return Err(saved::Refused::Value {
+                what: "announcements waiting",
+            });
+        }
+        let mut waiting = VecDeque::with_capacity(self.config.most_waiting);
+        for _ in 0..count {
+            waiting.push_back(Waiting {
+                announcement: minted_id(&mut ahead)?,
+                reply: Reply::restore(&mut ahead)?,
+            });
+        }
+        let in_progress = ahead.option("announcement in progress", |take| {
+            Ok(InProgress {
+                announcement: minted_id(take)?,
+                interrupted: take.bool("announcement's cut")?,
+            })
+        })?;
+        *take = ahead;
+        self.minted = minted;
+        self.waiting = waiting;
+        self.in_progress = in_progress;
+        Ok(())
+    }
+}
+
+impl Id {
+    /// Appends the count to `put`. On no clock.
+    pub fn save(self, put: &mut saved::Put<'_>) {
+        put.u64(self.get());
+    }
+
+    /// Reads an [`Id`] [`Id::save`] wrote. Refuses, consuming nothing, a
+    /// count of zero and bytes that end early.
+    pub fn restore(take: &mut saved::Take<'_>) -> Result<Id, saved::Refused> {
+        let mut ahead = take.clone();
+        let id = NonZeroU64::new(ahead.u64()?).ok_or(saved::Refused::Value {
+            what: "announcement",
+        })?;
+        *take = ahead;
+        Ok(Id(id))
+    }
+}
+
+impl Owner {
+    /// Appends the owner to `put`: a tag, then the turn's token or the
+    /// announcement's count. On no clock.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        match self {
+            Owner::Turn(turn) => {
+                put.u8(0);
+                turn.save(put);
+            }
+            Owner::Announcement(id) => {
+                put.u8(1);
+                id.save(put);
+            }
+        }
+    }
+
+    /// Reads an owner [`Owner::save`] wrote. Refuses, consuming nothing, a
+    /// tag no owner has, a token or count its reader refuses, and bytes that
+    /// end early.
+    pub fn restore(take: &mut saved::Take<'_>) -> Result<Owner, saved::Refused> {
+        let mut ahead = take.clone();
+        let owner = match ahead.u8()? {
+            0 => Owner::Turn(TurnRef::restore(&mut ahead)?),
+            1 => Owner::Announcement(Id::restore(&mut ahead)?),
+            _ => return Err(saved::Refused::Value { what: "owner" }),
+        };
+        *take = ahead;
+        Ok(owner)
     }
 }

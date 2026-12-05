@@ -634,3 +634,173 @@ fn random_markers_never_break_the_invariants() {
         }
     }
 }
+
+fn saved_bytes(v: &Volume) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    v.save(&mut saved::Put::new(&mut bytes));
+    bytes
+}
+
+/// A state a mark moved: held at −9, automatic on at 0.5 dB per dB, the
+/// reference at −40 and a swing of −3 to +3.
+fn moved() -> Volume {
+    let mut v = plain();
+    apply(
+        &mut v,
+        &VolumeMark {
+            hold_db: Some(-9.0),
+            auto: Some(true),
+            k_ambient: Some(0.5),
+            ambient_ref_dbfs: Some(-40.0),
+            auto_min_db: Some(-3.0),
+            auto_max_db: Some(3.0),
+            ..VolumeMark::default()
+        },
+    )
+    .unwrap();
+    v
+}
+
+fn restored_into(mut into: Volume, bytes: &[u8]) -> Volume {
+    let mut take = saved::Take::new(bytes);
+    into.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    into
+}
+
+#[test]
+fn a_restored_volume_continues_as_the_saved_one() {
+    let original = moved();
+    let bytes = saved_bytes(&original);
+    let restored = restored_into(plain(), &bytes);
+    assert_eq!(restored, original);
+    assert_eq!(saved_bytes(&restored), bytes);
+
+    let (mut original, mut restored) = (original, restored);
+    let lower = VolumeMark {
+        hold_db: Some(-12.0),
+        auto_max_db: Some(2.0),
+        ..VolumeMark::default()
+    };
+    assert_eq!(
+        said_by(&mut restored, &lower),
+        said_by(&mut original, &lower)
+    );
+    for level in [None, Some(room(-30.0, LevelSource::RawMic))] {
+        for db in [None, Some(4.0)] {
+            assert_eq!(
+                restored.resolve(db, level.as_ref()),
+                original.resolve(db, level.as_ref())
+            );
+        }
+    }
+}
+
+/// The movable figures are the saved ones whatever the restoring state was
+/// built with; its bounds and level source stay its own.
+#[test]
+fn a_restore_puts_the_saved_figures_in_place_of_the_configurations() {
+    let original = moved();
+    let mut other = config(-20.0, 10.0, 8.0);
+    other.auto = AutoPolicy {
+        enabled: false,
+        level_source: LevelAdmission::Any,
+        k_ambient: 2.0,
+        ambient_ref_dbfs: -70.0,
+        min_db: -1.0,
+        max_db: 1.0,
+    };
+    let restored = restored_into(Volume::new(other).unwrap(), &saved_bytes(&original));
+    let state = restored.state();
+    let saved = original.state();
+    assert_eq!(state.held_db, saved.held_db);
+    assert_eq!(state.auto, saved.auto);
+    assert_eq!(state.k_ambient, saved.k_ambient);
+    assert_eq!(state.ambient_ref_dbfs, saved.ambient_ref_dbfs);
+    assert_eq!(state.auto_min_db, saved.auto_min_db);
+    assert_eq!(state.auto_max_db, saved.auto_max_db);
+    assert_eq!((state.min_db, state.max_db), (-20.0, 10.0));
+    assert_eq!(state.level_source, LevelAdmission::Any);
+    let level = room(-30.0, LevelSource::Beam);
+    assert_eq!(
+        restored.resolve(None, Some(&level)).auto,
+        AutoStatus::Applied
+    );
+    assert_eq!(
+        original.resolve(None, Some(&level)).auto,
+        AutoStatus::SourceRejected
+    );
+}
+
+/// A reference a mark set outside the range a configuration may start with
+/// is a state, and is restored.
+#[test]
+fn a_reference_a_mark_moved_out_of_the_starting_range_is_restored() {
+    let mut original = plain();
+    apply(
+        &mut original,
+        &VolumeMark {
+            ambient_ref_dbfs: Some(12.0),
+            ..VolumeMark::default()
+        },
+    )
+    .unwrap();
+    let restored = restored_into(plain(), &saved_bytes(&original));
+    assert_eq!(restored, original);
+}
+
+#[test]
+fn a_volume_refused_changes_nothing() {
+    let bytes = saved_bytes(&moved());
+    let refused = |into: Volume, bytes: &[u8]| {
+        let mut after = into;
+        let mut take = saved::Take::new(bytes);
+        let refusal = after.restore(&mut take).unwrap_err();
+        assert_eq!(take.left(), bytes.len());
+        assert_eq!(after, into);
+        refusal
+    };
+
+    // Held at −9, outside bounds of −6 to +6.
+    assert_eq!(
+        refused(volume(-6.0, 6.0, 0.0), &bytes),
+        saved::Refused::Value {
+            what: "standing volume"
+        }
+    );
+    let mut wrong = bytes.clone();
+    wrong[0] ^= 1;
+    assert!(matches!(
+        refused(plain(), &wrong),
+        saved::Refused::Mark { .. }
+    ));
+    assert!(matches!(
+        refused(plain(), &bytes[..bytes.len() - 1]),
+        saved::Refused::Short { .. }
+    ));
+
+    let figures = |held: f32, k: f32, min: f32, max: f32| {
+        let mut bytes = Vec::new();
+        let mut put = saved::Put::new(&mut bytes);
+        put.mark(VOLUME_MARK);
+        put.f32(held);
+        put.bool(true);
+        put.f32(k);
+        put.f32(-50.0);
+        put.f32(min);
+        put.f32(max);
+        bytes
+    };
+    assert_eq!(
+        refused(plain(), &figures(0.0, f32::NAN, -3.0, 3.0)),
+        saved::Refused::Value {
+            what: "volume figure"
+        }
+    );
+    assert_eq!(
+        refused(plain(), &figures(0.0, 1.0, 3.0, -3.0)),
+        saved::Refused::Value {
+            what: "automatic swing"
+        }
+    );
+}

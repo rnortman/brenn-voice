@@ -19,6 +19,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//sansio/brain_codec",
+        "@brenn_acoustics//brenn_stage",
     ],
 )
 

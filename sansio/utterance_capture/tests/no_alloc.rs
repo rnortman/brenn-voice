@@ -2,12 +2,13 @@
 //! storage are made, a grant, a wake word alone, a command, a withdrawal, a
 //! settlement, its decline giving the wait back, a listen request the wait
 //! outlasts, a listen request closed by a play, a window muted by one, the
-//! blocks of a playback statement and a discontinuity are counted by a
+//! blocks of a playback statement, a save into reserved room with a restore
+//! from it, and a discontinuity are counted by a
 //! global allocator that counts this thread's allocations.
 
 use std::cell::Cell;
 
-use brenn_stage::{Message, Span, StreamKey};
+use brenn_stage::{Message, Span, StreamKey, saved};
 use counting_alloc::{Counting, allocations};
 use own_playback::{Mode, PORTED_TAIL_FRAMES, Playing};
 use speech_probability::SpeechProbability;
@@ -58,6 +59,8 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     };
     let mut capture = Capture::new();
     let mut said: Vec<Said> = Vec::with_capacity(1024);
+    let mut out = Vec::with_capacity(4096);
+    let mut back = Capture::new();
     // The wake word, a pause the continuation bridges, a command with a
     // pause in it longer than a release, and silence past the continuation,
     // with the device silent.
@@ -157,10 +160,17 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
             step(&mut capture, &mut sink, &mut stated, chunk, 0.9, true);
             chunk += 1;
         }
+        capture.save(&mut saved::Put::new(&mut out));
+        let mut take = saved::Take::new(&out);
+        back.restore(&mut take).unwrap();
+        take.finish().unwrap();
         capture.discontinuity(&mut sink);
     });
 
     assert_eq!(allocated, 0);
+    let mut restored = Vec::new();
+    back.discontinuity(&mut |m| restored.push(m));
+    assert_eq!(restored.as_slice(), &said[said.len() - 1..]);
     let count = |pick: fn(&Said) -> bool| said.iter().filter(|s| pick(s)).count();
     assert_eq!(count(|s| matches!(s, Said::Held(_))), 1);
     assert_eq!(count(|s| matches!(s, Said::Utterance(_))), 2);

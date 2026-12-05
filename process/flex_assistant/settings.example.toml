@@ -30,8 +30,15 @@ playback_mixer = [50, 50]
 # The directory every captured channel is recorded in, and the turn record
 # beside it.
 dir = "recordings"
-# The recording's budget in bytes: the oldest files are deleted past it.
-budget_bytes = 41943040
+# The recording's budget in bytes: the oldest files are deleted past it. A
+# turn is replayed from a checkpoint whose frame the recording still holds,
+# so the recording is sure of the frames of several checkpoint intervals:
+# budget_bytes less two files of file_bytes, over 12 bytes a frame for six
+# channels of s16_le, is 2708 seconds here, four intervals of ten minutes.
+# Lowered, it holds fewer, and with turn_record.checkpoint_every_frames
+# lowered beside it, more checkpoints are written for the same span. Below
+# the bytes of one interval it is refused.
+budget_bytes = 536870912
 # The most bytes one file of the recording holds.
 file_bytes = 8388608
 # The pod's name, written in every record and every utterance's turn.
@@ -252,6 +259,19 @@ detail = "decisions"
 # past budget_bytes, at least twice the file size.
 budget_bytes = 16777216
 file_bytes = 4194304
+# A checkpoint is the pipeline's whole state, written beside the record so
+# that a replay can start at it: mostly its retained frames, four bytes for
+# each frame of each channel of its four rings, 67.2 MB at retain_frames
+# 1200000. The process keeps a second copy of them in memory to save into.
+# The frames of the capture's clock between two checkpoints, ten minutes at
+# 16 kHz: shorter, a turn is replayed from nearer it, at a checkpoint's
+# bytes each time.
+checkpoint_every_frames = 9600000
+# The checkpoint files are kept under this, the oldest deleted first; at
+# least twice a checkpoint's room, its retained frames and 16 MiB, or it is
+# refused. Here seven checkpoints of 67.2 MB, seventy minutes of them, more
+# than the recording's span and one more.
+checkpoint_budget_bytes = 536870912
 
 [alerts]
 # The least time between two operator alerts of one kind of trouble, in

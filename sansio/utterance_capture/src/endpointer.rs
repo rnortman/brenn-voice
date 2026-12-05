@@ -25,7 +25,7 @@
 //! [`Endpointer::reset`], which drops whatever was in progress. A
 //! probability is on no clock.
 
-use brenn_stage::{Cursor, Span, SpanError};
+use brenn_stage::{Cursor, Span, SpanError, saved};
 
 use crate::Rule;
 
@@ -220,7 +220,81 @@ impl Endpointer {
         self.state = IDLE;
         self.cursor.lost();
     }
+
+    /// Appends the machine's state to `put`: which of its three states it is
+    /// in with that state's indices, and its cursor. It allocates nothing
+    /// where `put`'s vector has room.
+    ///
+    /// Clocks: the indices saved are frames of the clock of the stream it
+    /// was handed, in that epoch; the bytes name neither.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(ENDPOINTER_MARK);
+        match self.state {
+            State::Idle { onset_from } => {
+                put.u8(0);
+                put.option(onset_from, saved::Put::u64);
+            }
+            State::Speech { start, end } => {
+                put.u8(1);
+                put.u64(start);
+                put.u64(end);
+            }
+            State::Ended { start, at } => {
+                put.u8(2);
+                put.u64(start);
+                put.u64(at);
+            }
+        }
+        self.cursor.save(put);
+    }
+
+    /// Restores a state [`Endpointer::save`] saved. Refuses, changing
+    /// nothing, another mark, a state tag it has no state for, a run that
+    /// ends before it starts, and bytes that end early.
+    ///
+    /// Clocks: its caller answers for handing it next the probability of the
+    /// same stream, in the same epoch, that starts where the saved machine's
+    /// last ended, or for calling [`Endpointer::reset`] first.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(ENDPOINTER_MARK)?;
+        let run = saved::Refused::Value {
+            what: "endpointer's run",
+        };
+        let state = match ahead.u8()? {
+            0 => State::Idle {
+                onset_from: ahead.option("onset run", saved::Take::u64)?,
+            },
+            1 => {
+                let (start, end) = (ahead.u64()?, ahead.u64()?);
+                if end < start {
+                    return Err(run);
+                }
+                State::Speech { start, end }
+            }
+            2 => {
+                let (start, at) = (ahead.u64()?, ahead.u64()?);
+                if at < start {
+                    return Err(run);
+                }
+                State::Ended { start, at }
+            }
+            _ => {
+                return Err(saved::Refused::Value {
+                    what: "endpointer's state",
+                });
+            }
+        };
+        let mut cursor = Cursor::new();
+        cursor.restore(&mut ahead)?;
+        *take = ahead;
+        *self = Endpointer { state, cursor };
+        Ok(())
+    }
 }
+
+/// [`Endpointer`]'s mark in saved bytes.
+const ENDPOINTER_MARK: u32 = u32::from_le_bytes(*b"ept1");
 
 #[cfg(test)]
 mod tests {
@@ -427,5 +501,73 @@ mod tests {
                 (41, Endpoint::Final)
             ]
         );
+    }
+
+    fn saved_bytes(ep: &Endpointer) -> Vec<u8> {
+        let mut out = Vec::new();
+        ep.save(&mut saved::Put::new(&mut out));
+        out
+    }
+
+    #[test]
+    fn a_restored_machine_continues_as_the_saved_one_in_each_state() {
+        let probs = [
+            0.9, 0.1, 0.9, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1, 0.9, 0.1, 0.1, 0.1, 0.1,
+        ];
+        let mut whole = Endpointer::new();
+        let events = feed(&mut whole, &probs);
+        assert!(events.len() >= 3, "{events:?}");
+        for cut in 0..probs.len() {
+            let mut ep = Endpointer::new();
+            feed(&mut ep, &probs[..cut]);
+            let bytes = saved_bytes(&ep);
+            let mut back = Endpointer::new();
+            let mut take = saved::Take::new(&bytes);
+            back.restore(&mut take).unwrap();
+            take.finish().unwrap();
+            assert_eq!(saved_bytes(&back), bytes);
+            let rest = &probs[cut..];
+            assert_eq!(
+                feed_from(&mut back, cut as u64, rest),
+                feed_from(&mut ep, cut as u64, rest),
+                "after a restore at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_refuses_a_bad_state_and_an_inverted_run_changing_nothing() {
+        let mut ep = Endpointer::new();
+        feed(&mut ep, &[0.9, 0.9]);
+        let bytes = saved_bytes(&ep);
+        let mut tag = bytes.clone();
+        tag[4] = 3;
+        let mut inverted = bytes.clone();
+        inverted[5..13].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut ended_early = Vec::new();
+        {
+            let mut put = saved::Put::new(&mut ended_early);
+            put.mark(ENDPOINTER_MARK);
+            put.u8(2);
+            put.u64(10 * CHUNK);
+            put.u64(10 * CHUNK - 1);
+            Cursor::new().save(&mut put);
+        }
+        let mut target = Endpointer::new();
+        feed(&mut target, &[0.9]);
+        let before = target;
+        for (bad, what) in [
+            (&tag, "endpointer's state"),
+            (&inverted, "endpointer's run"),
+            (&ended_early, "endpointer's run"),
+        ] {
+            let mut take = saved::Take::new(bad);
+            assert_eq!(
+                target.restore(&mut take),
+                Err(saved::Refused::Value { what })
+            );
+            assert_eq!(take.left(), bad.len());
+            assert_eq!(target, before);
+        }
     }
 }

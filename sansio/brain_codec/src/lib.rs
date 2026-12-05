@@ -28,6 +28,12 @@
 //! as its caller states it, written into the document as a promise; the codec
 //! measures nothing against it and reads no clock. [`Placed::at`] is a byte
 //! offset into text.
+//!
+//! **Saved state.** [`TurnRef`], [`Interrupted`] and [`Reply`] are values
+//! other states hold, and each has a `save` that appends it to a
+//! `brenn_stage::saved::Put` and a `restore` that reads it back, refusing a
+//! value its constructor or [`read_reply`] would never give. They carry no
+//! mark of their own: the state that holds one marks its bytes.
 
 use std::fmt;
 use std::str::FromStr;
@@ -37,6 +43,7 @@ use serde::Serialize;
 mod contract;
 mod outbound;
 mod reply;
+mod saving;
 
 pub use contract::{ContractChannels, ContractLevels, ContractTerms, ContractVolume, contract};
 pub use outbound::{

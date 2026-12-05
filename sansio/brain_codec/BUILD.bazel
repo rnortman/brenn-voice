@@ -15,11 +15,13 @@ rust_library(
         "src/lib.rs",
         "src/outbound.rs",
         "src/reply.rs",
+        "src/saving.rs",
         "src/tests.rs",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:regex",
         "@brenn_voice_crates//:serde",
         "@brenn_voice_crates//:serde_json",

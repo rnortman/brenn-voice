@@ -272,6 +272,29 @@ pub fn walk_recording(selected: &Selected) -> Result<RecordingWalk, SeriesReadEr
     series_walk(selected.selection.clone(), opener)
 }
 
+/// The first frame index the recording `selected` names states: walked from
+/// its first surviving file until a step states one. `None` for a recording
+/// that states no index. Steps are read and dropped; nothing past the step
+/// that states the index is read.
+///
+/// **Clocks.** The index is of the recording's clock in its epoch, the first
+/// file's header's `timebase`. Where earlier files are gone it is the first
+/// index of what survives, not the capture's start.
+pub fn first_frame(selected: &Selected) -> Result<Option<u64>, SeriesReadError> {
+    let mut walk = walk_recording(selected)?;
+    loop {
+        if let Some(first) = walk.files().iter().find_map(|f| f.first_frame) {
+            return Ok(Some(first));
+        }
+        match walk.next() {
+            Some(step) => {
+                step?;
+            }
+            None => return Ok(None),
+        }
+    }
+}
+
 /// What the recording `selected` names holds. A file that will not open,
 /// first or later, is [`SummaryError::Series`].
 pub fn summarize_recording(selected: &Selected) -> Result<SeriesSummary, SummaryError> {
@@ -558,6 +581,29 @@ mod tests {
         assert_eq!(closed, ["rolled", "rolled", "ended"]);
         assert_eq!(s.tail.end, "ended");
         assert_eq!(s.missing.prefix, None);
+    }
+
+    #[test]
+    fn the_first_frame_is_the_first_surviving_file_s() {
+        let dir = tempfile::tempdir().unwrap();
+        write_run(dir.path(), 1, ID, 3);
+        let whole = select(&[dir.path().to_owned()], None).unwrap();
+        assert_eq!(first_frame(&whole).unwrap(), Some(0));
+        fs::remove_file(dir.path().join(series_name(1, ID, 0))).unwrap();
+        let rest = select(&[dir.path().to_owned()], None).unwrap();
+        assert_eq!(first_frame(&rest).unwrap(), Some(2 * 160));
+    }
+
+    #[test]
+    fn a_recording_that_states_no_index_has_no_first_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recording(ID);
+        let w = rec
+            .open(Vec::new(), 1_000_000, HostMicros(5_000_000))
+            .unwrap();
+        fs::write(dir.path().join(series_name(1, ID, 0)), w.get_ref()).unwrap();
+        let selected = select(&[dir.path().to_owned()], None).unwrap();
+        assert_eq!(first_frame(&selected).unwrap(), None);
     }
 
     #[test]

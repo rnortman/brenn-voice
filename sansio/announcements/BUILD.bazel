@@ -18,7 +18,10 @@ rust_library(
     ],
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["//sansio/brain_codec"],
+    deps = [
+        "//sansio/brain_codec",
+        "@brenn_acoustics//brenn_stage",
+    ],
 )
 
 rust_test(

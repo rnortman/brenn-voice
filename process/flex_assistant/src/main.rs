@@ -32,8 +32,16 @@
 //! pipeline is built again under the run's tag, the first eight digits of
 //! the recording's `record_id`; the turn record is opened in the
 //! recording's directory, `<run>-<record_id>-<seq>.turn.jsonl` under
-//! `turn_record.budget_bytes`; the workers are started; and the record's
-//! header is written. A directory that already holds a turn record of this
+//! `turn_record.budget_bytes`; the checkpoints' series is opened beside it,
+//! `<run>-<record_id>-<seq>.turn.state` under
+//! `turn_record.checkpoint_budget_bytes`, deleting any temporary file an
+//! earlier run left, and its writer started with a buffer of a checkpoint's
+//! room; the workers are started; and the record's header is written. Every
+//! `turn_record.checkpoint_every_frames` of the capture's clock the
+//! pipeline's whole state is saved there, its `turn_checkpoint` line in the
+//! record, so that a replay can start at it. The process holds its retained
+//! frames twice for as long as it runs: the rings, and the buffer it saves
+//! into. A directory that already holds a turn record of this
 //! or a later run, and anything else refused there, is `capture_failed`,
 //! reason `open`, before the capture starts. After the session every
 //! deletion not yet written, those of the pipeline's finish among them, is
@@ -68,7 +76,8 @@
 //! each stated on the record's `turn_gain`. Lines on
 //! stdout: the capture's, the routing's, the playback's, `front_end_failed`
 //! and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`,
-//! `assistant_stopping`, `alert_handed_off` and `alert_not_handed_off`. Prose on stderr: a command line or a statement
+//! `turn_checkpoint_written`, `turn_checkpoint_pruned`,
+//! `turn_checkpoint_failed`, `assistant_stopping`, `alert_handed_off` and `alert_not_handed_off`. Prose on stderr: a command line or a statement
 //! not understood,
 //! a failed attach, a state the chip would not give, a routing not put back.
 //!
@@ -81,9 +90,13 @@
 //! finish that failed, when the routing was not put back, when the graphs
 //! would not load, and when the bus would not attach in time; each of these
 //! once the session has begun stops the capture and ends its recording. 2
-//! for a command line or a statement it does not understand or a
-//! configuration the pipeline or a client refuses, before anything is
-//! opened.
+//! for a command line or a statement it does not understand, a
+//! configuration the pipeline or a client refuses, a
+//! `turn_record.checkpoint_budget_bytes` below twice a checkpoint's room
+//! (the pipeline's retained frames at four bytes a sample, and 16 MiB), or
+//! a `turn_record.checkpoint_every_frames` whose frames are more than
+//! `recording.budget_bytes` holds at the card's bytes a frame, before
+//! anything is opened.
 //!
 //! The binary embeds openWakeWord's five pinned graphs through
 //! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
@@ -137,9 +150,13 @@ use openwakeword::OwwModels;
 use openwakeword_graphs::GraphsError;
 use playback_lines::Device;
 use silero_vad::SileroModel;
+use state_series::StateSeries;
 use synthesis::Synthesiser;
 use transcript::Transcriber;
-use turn_front_end::{Live, Replies, Run, Services, Settings, Workers, serve};
+use turn_front_end::{
+    CHECKPOINT_KIND, CheckpointEvent, Checkpointer, Live, Replies, Run, Services, Settings,
+    Workers, checkpoint_pruned, checkpoint_room, serve,
+};
 use turn_lines::{RECORD_KIND, Started, Stopping};
 use turn_pipeline::Models;
 use wake_scoring_front_end::WordArgs;
@@ -216,6 +233,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
     let (alerting, outcomes) = alerting(&attachment, &args);
     let troubles = alerting.troubles.clone();
     let (deleting, pruned) = mpsc::channel();
+    let (checkpointing, checkpoints) = mpsc::channel();
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
     let session = Session {
         args: &args.card,
@@ -231,6 +249,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
     let waiting = Waiting {
         pruned: &pruned,
         outcomes: &outcomes,
+        checkpoints: &checkpoints,
     };
     let after = After {
         waiting,
@@ -252,6 +271,13 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
                 &args.settings,
                 deleting,
             )?;
+            let checkpoints = open_checkpoints(
+                opening.dir,
+                opening.run,
+                opening.record_id,
+                &args.settings,
+                checkpointing,
+            )?;
             let facts = Facts {
                 epoch: opening.epoch,
                 timebase: opening.timebase,
@@ -266,11 +292,20 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
                 playback,
                 device,
                 record,
+                checkpoints,
                 troubles,
                 waiting,
             )
         })
     })
+}
+
+/// Where a run's checkpoints go: the series in the recording's directory,
+/// where what becomes of each is sent, and the first's name.
+struct Checkpoints {
+    series: StateSeries,
+    events: Sender<CheckpointEvent>,
+    first: state_series::Name,
 }
 
 /// The alerts' thread and the process's own sender of troubles to it.
@@ -426,22 +461,30 @@ fn run<'a>(card: &'a CardArgs, tag: &'a str) -> Run<'a> {
         longest_block: card.period_frames(),
         pod: &card.record.pod_id,
         tag,
+        resume: None,
     }
 }
 
 /// The pipeline `args` configure, built under [`CHECK_TAG`] on `models` and
-/// dropped. `Err` is the refusal, as a usage error's text.
+/// dropped, after the checkpoints' budget is checked against it and their
+/// interval against the recording's budget at the card's bytes a frame.
+/// `Err` is the refusal, as a usage error's text.
 fn check(args: &Args, models: Models) -> Result<(), String> {
     let card = &args.card;
-    turn_front_end::build(
+    let pipeline = turn_front_end::build(
         &args.settings,
         card.stream_key(),
         card.clock(),
         card.spec(),
         models,
         &run(card, CHECK_TAG),
+    )?;
+    turn_front_end::checkpoint_budget(&args.settings, &pipeline)?;
+    turn_front_end::checkpoint_interval(
+        args.settings.record.checkpoint_every_frames,
+        card.spec().frame_bytes() as u64,
+        card.record.limits.budget_bytes(),
     )
-    .map(drop)
 }
 
 /// The bus attached as `settings` describe, its files read first, waiting at
@@ -480,6 +523,33 @@ fn open_record(
         let _ = deleting.send((name.to_string(), bytes));
     })
     .map_err(|e| format!("the turn record: {e}"))
+}
+
+/// The checkpoints' series opened in `dir` under `settings`' budget, each
+/// deletion sent down `events`, and the name of run `run`'s first
+/// checkpoint of the recording `record_id`. `Err` names what was refused.
+fn open_checkpoints(
+    dir: &Path,
+    run: u32,
+    record_id: &str,
+    settings: &Settings,
+    events: Sender<CheckpointEvent>,
+) -> Result<Checkpoints, String> {
+    let first = state_series::Name::first(CHECKPOINT_KIND, run, record_id)
+        .map_err(|e| format!("the checkpoints: {e}"))?;
+    let series = StateSeries::open(
+        dir,
+        CHECKPOINT_KIND,
+        run,
+        settings.record.checkpoint_budget_bytes,
+        checkpoint_pruned(events.clone()),
+    )
+    .map_err(|e| format!("the checkpoints: {e}"))?;
+    Ok(Checkpoints {
+        series,
+        events,
+        first,
+    })
 }
 
 /// Every outcome waiting in `outcomes`, as `alert_handed_off` or
@@ -542,6 +612,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
     out: O,
     device: Device,
     record: F,
+    checkpoints: Checkpoints,
     troubles: Sender<Trouble>,
     waiting: Waiting<'p>,
 ) -> Result<Wired<'p, O, F, impl FnMut() -> Duration + Send + 'static + use<O, F>>, String> {
@@ -570,6 +641,9 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         longest_block: run.longest_block,
         least_retain_frames: pipeline.least_retain_frames(),
     };
+    let room = usize::try_from(checkpoint_room(&pipeline))
+        .map_err(|_| "a checkpoint's room does not fit this host's memory")?;
+    let checkpointer = Checkpointer::start(checkpoints.series, checkpoints.events, room);
     let origin_us = clock_pair().mono_us;
     let now = move || Duration::from_micros(clock_pair().mono_us.saturating_sub(origin_us));
     let served = serve(
@@ -605,6 +679,9 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         served.asks,
         troubles.clone(),
         now,
+        checkpointer,
+        checkpoints.first,
+        settings.record.checkpoint_every_frames,
     )?;
     let replies = Replies::new(
         out,
@@ -659,6 +736,7 @@ impl Announce for Announcement {
                 longest_block: self.longest_block,
                 pod: &self.pod,
                 tag: &self.tag,
+                resume: None,
             },
             self.least_retain_frames,
             queue_blocks,
@@ -666,20 +744,42 @@ impl Announce for Announcement {
     }
 }
 
-/// What the capture's thread writes at each step: the alerts' outcomes and
-/// the turn record's deletions, each read here and by the process once more
-/// after the session.
+/// What the capture's thread writes at each step: the alerts' outcomes, the
+/// turn record's deletions and what became of each checkpoint, each read
+/// here and by the process once more after the session.
 #[derive(Clone, Copy)]
 struct Waiting<'p> {
     pruned: &'p Receiver<Pruned>,
     outcomes: &'p Receiver<Outcome>,
+    checkpoints: &'p Receiver<CheckpointEvent>,
 }
 
 impl Waiting<'_> {
-    /// Every outcome waiting, then every deletion.
+    /// Every outcome waiting, then every deletion, then every checkpoint's
+    /// event.
     fn write<W: Write>(&self, lines: &mut Lines<W>) {
         write_outcomes(self.outcomes, lines);
         write_pruned(self.pruned, lines);
+        write_checkpoints(self.checkpoints, lines);
+    }
+}
+
+/// Every checkpoint's event waiting in `checkpoints`, as
+/// `turn_checkpoint_written`, `turn_checkpoint_pruned` or
+/// `turn_checkpoint_failed`.
+fn write_checkpoints<W: Write>(checkpoints: &Receiver<CheckpointEvent>, lines: &mut Lines<W>) {
+    for event in checkpoints.try_iter() {
+        match event {
+            CheckpointEvent::Written { file, bytes } => {
+                turn_lines::checkpoint_written(lines, &file, bytes)
+            }
+            CheckpointEvent::Pruned { file, bytes } => {
+                turn_lines::checkpoint_pruned(lines, &file, bytes)
+            }
+            CheckpointEvent::Failed { file, detail } => {
+                turn_lines::checkpoint_failed(lines, &file, &detail)
+            }
+        }
     }
 }
 

@@ -4,7 +4,10 @@
 use std::collections::VecDeque;
 
 use audio_input::ConvertError;
-use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, MessageSink, Planar, Span};
+use brenn_stage::saved::{Put, Refused, Take};
+use brenn_stage::{
+    Address, Addressed, EpochId, FrameSource, Message, MessageSink, Planar, Span, StreamKey,
+};
 use own_playback::Playing;
 use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
@@ -12,7 +15,7 @@ use utterance_capture::{Capture, CaptureError, Decline, Heard, Listen, Rule, Sai
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::{Clipped, channel_to_s16};
 
-use crate::said::{PipelineError, Said as PipelineSaid, Unreadable};
+use crate::said::{Part, PipelineError, Said as PipelineSaid, Unreadable};
 
 /// Where the speech scorer reads while a window is open.
 ///
@@ -81,6 +84,62 @@ impl Listening {
 
     pub(crate) fn floor(&self) -> Option<u64> {
         self.floor
+    }
+
+    /// Appends the speech scorer's state, capture's, the floor and where an
+    /// open window is read: the channel, the next frame and whether the
+    /// scorer is reset before it reads. The model, the rule and the gain are
+    /// configuration; the samples are scratch.
+    ///
+    /// **Clocks.** Every index is of the listened stream's clock in the epoch
+    /// it is in.
+    pub(crate) fn save(&self, put: &mut Put<'_>) {
+        self.vad.save(put);
+        self.capture.save(put);
+        put.option(self.floor, Put::u64);
+        put.option(self.reading, |put, reading| {
+            put.usize(reading.channel);
+            put.u64(reading.next);
+            put.bool(reading.fresh);
+        });
+    }
+
+    /// Restores what [`Listening::save`] wrote: the speech scorer, then
+    /// capture, then the floor and the reading. A reading of a channel at or
+    /// past `channels`, the beams' count, is refused. A refusal names the
+    /// part; the parts before it are restored.
+    pub(crate) fn restore(
+        &mut self,
+        take: &mut Take<'_>,
+        channels: usize,
+    ) -> Result<(), (Part, Refused)> {
+        self.vad
+            .restore(take)
+            .map_err(|r| (Part::SpeechScorer, r))?;
+        self.capture.restore(take).map_err(|r| (Part::Capture, r))?;
+        let mut ahead = take.clone();
+        let floor = ahead.option("floor", |take| take.u64());
+        let reading = floor.and_then(|floor| {
+            let reading = ahead.option("reading", |take| {
+                let channel = take.usize("reading's channel")?;
+                if channel >= channels {
+                    return Err(Refused::Value {
+                        what: "reading's channel",
+                    });
+                }
+                Ok(Reading {
+                    channel,
+                    next: take.u64()?,
+                    fresh: take.bool("reading's freshness")?,
+                })
+            })?;
+            Ok((floor, reading))
+        });
+        let (floor, reading) = reading.map_err(|r| (Part::Listening, r))?;
+        *take = ahead;
+        self.floor = floor;
+        self.reading = reading;
+        Ok(())
     }
 
     pub(crate) fn gain(&self) -> f64 {
@@ -371,11 +430,77 @@ impl Lending {
     pub(crate) fn pending(&self) -> bool {
         !self.waiting.is_empty() || !self.asked.is_empty()
     }
+
+    /// Appends the utterances waiting, each under its address with the floor
+    /// it was kept with, then those asked, each under its address, each list
+    /// behind its count and in order.
+    ///
+    /// **Clocks.** Each address and floor is of its stream's clock in the
+    /// epoch the address names.
+    pub(crate) fn save(&self, put: &mut Put<'_>) {
+        put.usize(self.waiting.len());
+        for kept in &self.waiting {
+            save_utterance(put, &kept.utterance);
+            put.u64(kept.floor);
+        }
+        put.usize(self.asked.len());
+        for utterance in &self.asked {
+            save_utterance(put, utterance);
+        }
+    }
+
+    /// Restores what [`Lending::save`] wrote. Refuses, changing nothing, an
+    /// utterance its reader refuses, one of another stream than `stream`,
+    /// the beams', and bytes that end early.
+    pub(crate) fn restore(
+        &mut self,
+        take: &mut Take<'_>,
+        stream: StreamKey,
+    ) -> Result<(), Refused> {
+        let mut ahead = take.clone();
+        let mut waiting = VecDeque::new();
+        for _ in 0..ahead.usize("utterances waiting")? {
+            let utterance = restore_utterance(&mut ahead, stream)?;
+            let floor = ahead.u64()?;
+            waiting.push_back(Kept { utterance, floor });
+        }
+        let mut asked = VecDeque::new();
+        for _ in 0..ahead.usize("utterances asked")? {
+            asked.push_back(restore_utterance(&mut ahead, stream)?);
+        }
+        *take = ahead;
+        self.waiting = waiting;
+        self.asked = asked;
+        Ok(())
+    }
+}
+
+/// Appends `utterance`'s address, then its body.
+fn save_utterance(put: &mut Put<'_>, utterance: &Addressed<Utterance>) {
+    put.address(utterance.address);
+    utterance.body.save(put);
+}
+
+/// Reads what [`save_utterance`] wrote, refusing an address of another
+/// stream than `stream`.
+fn restore_utterance(
+    take: &mut Take<'_>,
+    stream: StreamKey,
+) -> Result<Addressed<Utterance>, Refused> {
+    let address = take.address()?;
+    if address.stream != stream {
+        return Err(Refused::Value {
+            what: "utterance's stream",
+        });
+    }
+    Ok(Addressed {
+        address,
+        body: Utterance::restore(take)?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use brenn_stage::StreamKey;
     use utterance_capture::{End, Opening, Route};
     use wake_claim::Direction;
 
@@ -480,6 +605,32 @@ mod tests {
         assert_eq!(out, [Some(Unreadable::EpochEnded)]);
     }
 
+    #[test]
+    fn utterances_of_another_stream_than_the_beams_are_refused_on_restore() {
+        let mut lending = Lending::default();
+        lending.wait(utterance(100, 200), 50);
+        let mut bytes = Vec::new();
+        lending.save(&mut Put::new(&mut bytes));
+
+        let mut other = Lending::default();
+        let mut take = Take::new(&bytes);
+        assert_eq!(
+            other.restore(&mut take, StreamKey(3)),
+            Err(Refused::Value {
+                what: "utterance's stream"
+            })
+        );
+        assert_eq!(take.left(), bytes.len());
+        assert!(!other.pending());
+
+        let mut take = Take::new(&bytes);
+        other.restore(&mut take, BEAMS).unwrap();
+        assert_eq!(take.left(), 0);
+        assert_eq!(other.waiting.len(), 1);
+        assert_eq!(other.waiting[0].utterance, utterance(100, 200));
+        assert_eq!(other.waiting[0].floor, 50);
+    }
+
     /// Listening with a window open on `channel`, reading from `next`, at a
     /// gain of 1.
     fn reading_from(channel: usize, next: u64) -> Listening {
@@ -526,6 +677,32 @@ mod tests {
         listening.playback(block(1_200, 2_000)).unwrap();
         assert!(listening.score(&ring).unwrap().is_some());
         assert_eq!(read_at(&listening), (1_500, false));
+    }
+
+    #[test]
+    fn a_reading_of_a_channel_the_beams_do_not_have_is_refused_on_restore() {
+        let mut bytes = Vec::new();
+        reading_from(1, 600).save(&mut Put::new(&mut bytes));
+
+        let mut restored = reading_from(0, 0);
+        restored.reading = None;
+        let refused = restored.restore(&mut Take::new(&bytes), 1).unwrap_err();
+        assert_eq!(
+            refused,
+            (
+                Part::Listening,
+                Refused::Value {
+                    what: "reading's channel"
+                }
+            )
+        );
+        assert!(restored.reading.is_none());
+
+        let mut take = Take::new(&bytes);
+        restored.restore(&mut take, 2).unwrap();
+        assert_eq!(take.left(), 0);
+        assert_eq!(read_at(&restored), (600, true));
+        assert_eq!(restored.reading.map(|r| r.channel), Some(1));
     }
 
     /// Where `listening` reads next and whether it is fresh.

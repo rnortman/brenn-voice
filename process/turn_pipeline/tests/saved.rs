@@ -1,0 +1,685 @@
+//! The turn pipeline saved and restored, on the real scorers: a scripted run
+//! saved at several points and restored into pipelines built fresh, which
+//! say what the run says from there on; and the restores a pipeline refuses.
+//!
+//! **Clocks.** Every frame index here is of the capture's clock,
+//! [`turn_script::CLOCK`], in [`turn_script::EPOCH`]; every reading is a
+//! [`Duration`] the test keeps from zero, the same origin for a run and the
+//! pipelines restored from it.
+
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
+use std::time::Duration;
+
+use announcements::Owner;
+use audio_input::{ChannelRole, SampleFormat, StreamSpec};
+use brain_link::{Purpose, RouteChannels, Routes};
+use brenn_acoustics::array::LineArray;
+use brenn_stage::{ClockId, ClockSpec, StreamKey};
+use turn_ledger::Voice;
+use turn_pipeline::{Config, Layout, Models, Part, Pipeline, RestoreError, Word};
+use turn_script::{
+    ANNOUNCEMENTS, BLOCK, CLOCK, EPOCH, JARVIS, Mode, REPLIES, ROUTE, Rec, Run, Taken, UTTERANCES,
+    WAKE, config, models, reply, s, spec, started,
+};
+use wake_policy::Meaning;
+
+/// One step of the scripted run.
+type Step = Box<dyn Fn(&mut Run)>;
+
+/// What a run held at a cut: its pipeline's saved bytes and everything the
+/// run keeps beside the pipeline.
+struct Cut {
+    name: &'static str,
+    saved: Vec<u8>,
+    said: Vec<Rec>,
+    wave: std::collections::VecDeque<[i16; 3]>,
+    next: u64,
+    now: Duration,
+    announced: u64,
+}
+
+fn debug(said: &[Rec]) -> Vec<String> {
+    said.iter().map(|r| format!("{r:?}")).collect()
+}
+
+fn saved(pipeline: &Pipeline) -> Vec<u8> {
+    let mut out = Vec::new();
+    pipeline.save(&mut out).unwrap_or_else(|e| panic!("{e}"));
+    out
+}
+
+/// The whole script: the bus attached, silence, the phrase and the command,
+/// the utterance lent and transcribed, the turn sent and answered, its reply
+/// played, then an announcement said and a second taken while it plays.
+/// Each step is named where the run is cut after it.
+fn script() -> Vec<(Option<&'static str>, Step)> {
+    vec![
+        (
+            None,
+            Box::new(|run: &mut Run| {
+                run.attached();
+            }),
+        ),
+        (
+            Some("in silence before the phrase"),
+            Box::new(|run: &mut Run| run.feed(20 * BLOCK)),
+        ),
+        (
+            Some("between the wake's grant and the utterance's end"),
+            Box::new(|run: &mut Run| {
+                run.phrase_and_command();
+                run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Opened(_))));
+            }),
+        ),
+        (
+            Some("with the utterance lent and no transcript"),
+            Box::new(|run: &mut Run| {
+                run.until(Rec::is_transcribe);
+            }),
+        ),
+        (
+            None,
+            Box::new(|run: &mut Run| {
+                run.now = s(1);
+                run.transcript("what time is it");
+            }),
+        ),
+        (
+            Some("awaiting the brain"),
+            Box::new(|run: &mut Run| {
+                let turn = run.turn();
+                run.taken(Taken::Published {
+                    purpose: Purpose::Utterance {
+                        route: ROUTE.to_owned(),
+                        turn,
+                    },
+                    outcome: Ok(()),
+                });
+                run.feed(4 * BLOCK);
+            }),
+        ),
+        (
+            Some("with a reply playing"),
+            Box::new(|run: &mut Run| {
+                run.now = s(2);
+                let turn = run.turn();
+                run.taken(Taken::BusEvent(reply(format!(
+                    "<reply to=\"{turn}\"/>It is noon."
+                ))));
+                run.voice(started(1));
+                run.sound(3_200);
+                run.feed(2_000);
+            }),
+        ),
+        (
+            Some("with an announcement in progress"),
+            Box::new(|run: &mut Run| {
+                run.feed(1_280);
+                run.voice(Voice::Played);
+                run.announce("The timer is done.");
+                run.feed(3_200);
+                run.now = s(4);
+                run.taken(Taken::Time);
+                let id = run.announcement();
+                run.voice_of(Owner::Announcement(id), started(1));
+            }),
+        ),
+        (
+            None,
+            Box::new(|run: &mut Run| {
+                run.announce("Dinner is ready.");
+                let first = announcements::Id::new(std::num::NonZeroU64::new(1).unwrap());
+                run.voice_of(Owner::Announcement(first), Voice::Played);
+                run.now = s(5);
+                run.taken(Taken::Time);
+                run.feed(4 * BLOCK);
+                run.now = s(20);
+                run.taken(Taken::Time);
+            }),
+        ),
+    ]
+}
+
+/// A pipeline of `config` and `models`, as built, with `saved` restored into
+/// it, in a run that stands where `cut` left the run it was saved from, told
+/// the saved epoch again, which says nothing.
+fn resumed(cut: &Cut, config: Config<'static>, models: Models) -> Run {
+    let mut pipeline = Pipeline::new(config, spec(), models).unwrap();
+    pipeline
+        .restore(&cut.saved)
+        .unwrap_or_else(|e| panic!("{}: {e}", cut.name));
+    let mut run = Run {
+        pipeline,
+        said: cut.said.clone(),
+        wave: cut.wave.clone(),
+        next: cut.next,
+        calls: Vec::new(),
+        now: cut.now,
+        tee: None,
+        announced: cut.announced,
+    };
+    run.epoch(EPOCH);
+    assert_eq!(run.said.len(), cut.said.len(), "{}", cut.name);
+    run
+}
+
+#[test]
+fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
+    let steps = script();
+    let mut original = Run::new(Mode::Wake);
+    let mut cuts = Vec::new();
+    for (i, (name, step)) in steps.iter().enumerate() {
+        step(&mut original);
+        if let Some(name) = name {
+            cuts.push((
+                i + 1,
+                Cut {
+                    name,
+                    saved: saved(&original.pipeline),
+                    said: original.said.clone(),
+                    wave: original.wave.clone(),
+                    next: original.next,
+                    now: original.now,
+                    announced: original.announced,
+                },
+            ));
+        }
+    }
+    // The script reaches what each cut is named for.
+    let said = &original.said;
+    let at = |what: &dyn Fn(&Rec) -> bool| said.iter().position(what).unwrap();
+    let opened = at(&|r| matches!(r.capture(), Some(utterance_capture::Said::Opened(_))));
+    let began = at(&|r| matches!(r.announcements(), Some(announcements::Said::Began { .. })));
+    assert!(opened < cuts[1].1.said.len());
+    assert!(began < cuts[5].1.said.len());
+    assert!(
+        said[cuts[5].1.said.len()..]
+            .iter()
+            .any(|r| matches!(r.announcements(), Some(announcements::Said::Ended { .. })))
+    );
+
+    for (from, cut) in &cuts {
+        let mut resumed = resumed(cut, config(Mode::Wake), models());
+        assert_eq!(saved(&resumed.pipeline), cut.saved, "{}", cut.name);
+        for (_, step) in &steps[*from..] {
+            step(&mut resumed);
+        }
+        let n = cut.said.len();
+        assert_eq!(
+            debug(&resumed.said[n..]),
+            debug(&original.said[n..]),
+            "after the cut {}",
+            cut.name
+        );
+        assert_eq!(saved(&resumed.pipeline), saved(&original.pipeline));
+    }
+}
+
+#[test]
+fn a_restore_into_a_pipeline_told_an_epoch_or_handed_anything_is_refused() {
+    let mut original = Run::new(Mode::Wake);
+    original.feed(4 * BLOCK);
+    let bytes = saved(&original.pipeline);
+
+    let mut told = Run::new(Mode::Wake);
+    assert_eq!(told.pipeline.restore(&bytes), Err(RestoreError::NotAsBuilt));
+    told.feed(4 * BLOCK);
+    assert_eq!(debug(&told.said), debug(&original.said));
+
+    let mut handed = Pipeline::new(config(Mode::Wake), spec(), models()).unwrap();
+    handed
+        .take(
+            turn_pipeline::Input::Time,
+            s(1),
+            &mut |_: turn_pipeline::Said<'_>| {},
+        )
+        .unwrap();
+    assert_eq!(handed.restore(&bytes), Err(RestoreError::NotAsBuilt));
+
+    // Bytes left over are refused once every part is restored, which
+    // leaves the pipeline unusable.
+    let mut longer = bytes.clone();
+    longer.push(0);
+    let mut fresh = Pipeline::new(config(Mode::Wake), spec(), models()).unwrap();
+    assert_eq!(
+        fresh.restore(&longer),
+        Err(RestoreError::LeftOver { bytes: 1 })
+    );
+    assert_eq!(fresh.restore(&bytes), Err(RestoreError::Unusable));
+    assert!(fresh.save(&mut Vec::new()).is_err());
+}
+
+/// A second word, addressing [`SECOND`].
+const ALEXA: Word<'static> = Word {
+    name: "alexa",
+    threshold: 0.5,
+    meaning: Meaning::Address { route: SECOND },
+    level_floor: None,
+};
+const SECOND: &str = "second";
+const RENAMED: &str = "other";
+static JARVIS_ALEXA: [Word<'static>; 2] = [JARVIS, ALEXA];
+static ALEXA_JARVIS: [Word<'static>; 2] = [ALEXA, JARVIS];
+static JARVIS_ONLY: [Word<'static>; 1] = [JARVIS];
+static JARVIS_RENAMED: [Word<'static>; 2] = [
+    JARVIS,
+    Word {
+        meaning: Meaning::Address { route: RENAMED },
+        ..ALEXA
+    },
+];
+static JARVIS_ALEXA_HIGHER: [Word<'static>; 2] = [
+    JARVIS,
+    Word {
+        threshold: 0.6,
+        ..ALEXA
+    },
+];
+
+/// The first route's channels, `announcements` and `contract` each present
+/// where asked.
+fn first_route(announcements: bool, contract: bool) -> (String, RouteChannels) {
+    (
+        ROUTE.to_owned(),
+        RouteChannels {
+            utterances: UTTERANCES.to_owned(),
+            replies: REPLIES.to_owned(),
+            wake: Some(WAKE.to_owned()),
+            contract: contract.then(|| "brenn:pod.contract".to_owned()),
+            announcements: announcements.then(|| ANNOUNCEMENTS.to_owned()),
+        },
+    )
+}
+
+/// The second route's channels under `name`, its replies on `replies`.
+fn second_route(
+    name: &str,
+    replies: &str,
+    announcements: bool,
+    contract: bool,
+) -> (String, RouteChannels) {
+    (
+        name.to_owned(),
+        RouteChannels {
+            utterances: "brenn:pod2.utterances".to_owned(),
+            replies: replies.to_owned(),
+            wake: None,
+            contract: contract.then(|| "brenn:pod2.contract".to_owned()),
+            announcements: announcements.then(|| "brenn:pod2.announcements".to_owned()),
+        },
+    )
+}
+
+fn routes(routes: Vec<(String, RouteChannels)>) -> Routes {
+    Routes::new(routes, Vec::new()).unwrap()
+}
+
+/// The layout every saved state of these tests is of: [`JARVIS`] then
+/// [`ALEXA`], Barge's phrases in that order, the first route with an
+/// announcements channel and the second with a contract.
+fn two_routes() -> Routes {
+    routes(vec![
+        first_route(true, false),
+        second_route(SECOND, "brenn:pod2.replies", false, true),
+    ])
+}
+
+fn barge_of(words: &[&'static str]) -> barge::Config {
+    let phrases: Vec<barge::Phrase<'_>> = words
+        .iter()
+        .map(|&word| barge::Phrase {
+            word,
+            phrase: if word == ALEXA.name {
+                "alexa"
+            } else {
+                turn_script::PHRASE
+            },
+        })
+        .collect();
+    barge::Config::new(&phrases).unwrap()
+}
+
+/// [`config`] under [`Mode::Wake`] with `words`, `routes` and Barge's
+/// phrases for `barge` in that order.
+fn laid_out(
+    words: &'static [Word<'static>],
+    routes: Routes,
+    barge: &[&'static str],
+) -> Config<'static> {
+    let mut c = config(Mode::Wake);
+    c.words = words;
+    c.routes = routes;
+    c.barge = barge_of(barge);
+    c
+}
+
+fn models_for(words: &[Word<'_>]) -> Models {
+    let heads: Vec<&str> = words.iter().map(|w| w.name).collect();
+    Models {
+        wake: oww_test_data::models_of(&heads),
+        ..models()
+    }
+}
+
+fn base() -> Config<'static> {
+    laid_out(&JARVIS_ALEXA, two_routes(), &[JARVIS.name, ALEXA.name])
+}
+
+/// A run of `config` through the phrase and the command, its utterance lent:
+/// what its pipeline saved there.
+fn saved_mid_turn(config: Config<'static>) -> Vec<u8> {
+    let words = config.words;
+    let mut run = Run::built(config, models_for(words));
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    saved(&run.pipeline)
+}
+
+/// A pipeline of `config` refuses `bytes` with `refused`, and is left as
+/// built: told the epoch and fed, it says what one never offered them says.
+fn refused_and_as_built(bytes: &[u8], config: Config<'static>, refused: RestoreError) {
+    let words = config.words;
+    let mut offered = Pipeline::new(config.clone(), spec(), models_for(words)).unwrap();
+    assert_eq!(offered.restore(bytes), Err(refused));
+    let mut run = Run::of(offered, EPOCH, None);
+    run.phrase_and_command();
+    run.feed(60_000);
+    let mut fresh = Run::built(config, models_for(words));
+    fresh.phrase_and_command();
+    fresh.feed(60_000);
+    assert!(!run.said.is_empty());
+    assert_eq!(debug(&run.said), debug(&fresh.said));
+}
+
+#[test]
+fn a_restore_under_words_or_routes_laid_out_otherwise_is_refused_naming_them() {
+    let bytes = saved_mid_turn(base());
+    let both = [JARVIS.name, ALEXA.name];
+    let cases = [
+        (
+            "two words exchanged",
+            laid_out(&ALEXA_JARVIS, two_routes(), &both),
+            Layout::Words,
+        ),
+        (
+            "another word count",
+            laid_out(&JARVIS_ONLY, two_routes(), &both),
+            Layout::Words,
+        ),
+        (
+            "two phrases exchanged",
+            laid_out(&JARVIS_ALEXA, two_routes(), &[ALEXA.name, JARVIS.name]),
+            Layout::BargeWords,
+        ),
+        (
+            "two routes exchanged",
+            laid_out(
+                &JARVIS_ALEXA,
+                routes(vec![
+                    second_route(SECOND, "brenn:pod2.replies", false, true),
+                    first_route(true, false),
+                ]),
+                &both,
+            ),
+            Layout::Routes,
+        ),
+        (
+            "a route renamed in place",
+            laid_out(
+                &JARVIS_RENAMED,
+                routes(vec![
+                    first_route(true, false),
+                    second_route(RENAMED, "brenn:pod2.replies", false, true),
+                ]),
+                &both,
+            ),
+            Layout::Routes,
+        ),
+        (
+            "an announcements channel moved",
+            laid_out(
+                &JARVIS_ALEXA,
+                routes(vec![
+                    first_route(false, false),
+                    second_route(SECOND, "brenn:pod2.replies", true, true),
+                ]),
+                &both,
+            ),
+            Layout::Routes,
+        ),
+        (
+            "a contract channel moved",
+            laid_out(
+                &JARVIS_ALEXA,
+                routes(vec![
+                    first_route(true, true),
+                    second_route(SECOND, "brenn:pod2.replies", false, false),
+                ]),
+                &both,
+            ),
+            Layout::Routes,
+        ),
+    ];
+    for (name, config, layout) in cases {
+        eprintln!("{name}");
+        refused_and_as_built(&bytes, config, RestoreError::Layout(layout));
+    }
+}
+
+#[test]
+fn a_restore_under_another_beams_or_cancelled_stream_key_is_refused_naming_the_streams() {
+    let bytes = saved_mid_turn(base());
+    let mut beams = base();
+    beams.front.beams = brenn_stage::StreamKey(beams.front.beams.0 + 100);
+    let mut cancelled = base();
+    cancelled.front.cancelled = brenn_stage::StreamKey(cancelled.front.cancelled.0 + 100);
+    for (name, config) in [("beams", beams), ("cancelled", cancelled)] {
+        eprintln!("{name}");
+        refused_and_as_built(&bytes, config, RestoreError::Layout(Layout::Streams));
+    }
+}
+
+#[test]
+fn a_restore_under_another_capture_key_clock_or_scored_microphone_is_refused_naming_it() {
+    let bytes = saved_mid_turn(base());
+    let mut captured = base();
+    captured.front.captured = StreamKey(captured.front.captured.0 + 100);
+    let mut clock = base();
+    clock.front.clock = ClockSpec {
+        id: ClockId(CLOCK.id.0 + 1),
+        ..CLOCK
+    };
+    let mut mic = base();
+    mic.mic = 0;
+    for (name, config, layout) in [
+        ("capture", captured, Layout::Streams),
+        ("clock", clock, Layout::Clock),
+        ("mic", mic, Layout::Mic),
+    ] {
+        eprintln!("{name}");
+        refused_and_as_built(&bytes, config, RestoreError::Layout(layout));
+    }
+}
+
+/// Room in a retention for a front end of longer lags than the saved one's.
+/// Its rings are restored after the stages each case changes, so the rings'
+/// capacity is never what refuses.
+const SLACK: usize = 4_096;
+
+static THREE_ANGLES: [f32; 3] = [FRAC_PI_3, FRAC_PI_2, 2.0 * FRAC_PI_3];
+static OTHER_ANGLES: [f32; 2] = [FRAC_PI_3, FRAC_PI_2];
+
+/// A capture of the reference and `mics` microphones at the scripted rate
+/// and format.
+fn spec_of(mics: u8) -> StreamSpec<'static> {
+    let roles: Vec<ChannelRole> = std::iter::once(ChannelRole::PlaybackReference)
+        .chain((0..mics).map(|index| ChannelRole::Microphone { index }))
+        .collect();
+    StreamSpec::new(16_000, SampleFormat::S16Le, roles.leak()).unwrap()
+}
+
+/// A pipeline of `config` over `spec` refuses `bytes` part-way, naming
+/// `part`, and is then unusable.
+fn refused_by(bytes: &[u8], config: Config<'static>, spec: StreamSpec<'static>, part: Part) {
+    let words = config.words;
+    let mut offered = Pipeline::new(config, spec, models_for(words)).unwrap();
+    let refused = offered.restore(bytes);
+    assert!(
+        matches!(refused, Err(RestoreError::Refused { part: p, .. }) if p == part),
+        "{refused:?}"
+    );
+    assert_eq!(offered.restore(bytes), Err(RestoreError::Unusable));
+}
+
+#[test]
+fn a_restore_under_another_shape_of_the_front_end_is_refused_naming_the_part() {
+    let bytes = saved_mid_turn(base());
+    let front = |part| Part::Front(part);
+    let slack = || {
+        let mut c = base();
+        c.front.retain_frames += SLACK;
+        c
+    };
+
+    let mut mics = slack();
+    mics.front.array = LineArray::new(3, 4.0).unwrap();
+    let mut partitions = slack();
+    partitions.front.canceller_partitions = 2;
+    let mut beams = slack();
+    beams.front.beam_angles = &THREE_ANGLES;
+    let mut angles = base();
+    angles.front.beam_angles = &OTHER_ANGLES;
+    // Two microphones 4 frames apart lag the beams 18 frames, and 1 frame
+    // apart 17.
+    let mut spacing = base();
+    spacing.front.array = LineArray::new(2, 1.0).unwrap();
+    for (name, config, spec, part) in [
+        (
+            "microphones",
+            mics,
+            spec_of(3),
+            aec_beams_pipeline::Part::Canceller,
+        ),
+        (
+            "partitions",
+            partitions,
+            spec(),
+            aec_beams_pipeline::Part::Canceller,
+        ),
+        ("beams", beams, spec(), aec_beams_pipeline::Part::Beams),
+        ("angles", angles, spec(), aec_beams_pipeline::Part::Beams),
+        ("spacing", spacing, spec(), aec_beams_pipeline::Part::Beams),
+    ] {
+        eprintln!("{name}");
+        refused_by(&bytes, config, spec, front(part));
+    }
+}
+
+#[test]
+fn a_restore_under_figures_the_saved_state_does_not_fit_is_refused_naming_the_part() {
+    // Three blocks of 640 frames leave the reference's block of 256 holding
+    // 128.
+    let mut run = Run::built(base(), models_for(&JARVIS_ALEXA));
+    run.feed(3 * BLOCK);
+    let bytes = saved(&run.pipeline);
+
+    let mut block = base();
+    block.front.reference_block = 128;
+    refused_by(
+        &bytes,
+        block,
+        spec(),
+        Part::Front(aec_beams_pipeline::Part::Reference),
+    );
+
+    // The saved standing volume is −3 dB.
+    let mut bounds = base();
+    bounds.volume.bounds.min_db = -2.0;
+    bounds.volume.held_db = 0.0;
+    refused_by(&bytes, bounds, spec(), Part::Volume);
+
+    // A longer block that holds the 128, and other bounds that hold −3 dB,
+    // are taken.
+    let mut block = base();
+    block.front.reference_block = 192;
+    let mut bounds = base();
+    bounds.volume.bounds.min_db = -4.0;
+    bounds.volume.held_db = -4.0;
+    for (name, config) in [("block", block), ("bounds", bounds)] {
+        let words = config.words;
+        let mut offered = Pipeline::new(config, spec(), models_for(words)).unwrap();
+        offered
+            .restore(&bytes)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn a_restore_under_another_route_count_or_retention_is_refused_naming_the_part() {
+    let bytes = saved_mid_turn(config(Mode::Wake));
+    let mut more_routes = config(Mode::Wake);
+    more_routes.routes = routes(vec![
+        first_route(true, false),
+        second_route(SECOND, "brenn:pod2.replies", false, false),
+    ]);
+    refused_and_as_built(&bytes, more_routes, RestoreError::Layout(Layout::Routes));
+
+    let mut longer = config(Mode::Wake);
+    longer.front.retain_frames += 1;
+    refused_by(
+        &bytes,
+        longer,
+        spec(),
+        Part::Front(aec_beams_pipeline::Part::CapturedMics),
+    );
+}
+
+#[test]
+fn a_restore_under_the_same_layout_and_other_figures_is_taken() {
+    let bytes = saved_mid_turn(base());
+    let figures = laid_out(
+        &JARVIS_ALEXA_HIGHER,
+        routes(vec![
+            first_route(true, false),
+            second_route(SECOND, "brenn:pod2.answers", false, true),
+        ]),
+        &[JARVIS.name, ALEXA.name],
+    );
+    let mut offered = Pipeline::new(figures, spec(), models_for(&JARVIS_ALEXA_HIGHER)).unwrap();
+    offered.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    let mut said = Vec::new();
+    offered
+        .epoch_began(EPOCH, &mut |s: turn_pipeline::Said<'_>| {
+            said.push(Rec::of(s))
+        })
+        .unwrap();
+    assert!(said.is_empty());
+    assert_eq!(saved(&offered), bytes);
+
+    // Another own-playback mode, a shorter saying and another gain, over a
+    // state saved in silence with no claim pending.
+    // Fed on, it says something, and not what the same state restored under
+    // the saved run's figures says: the new figures rule.
+    let mut quiet = Run::new(Mode::Wake);
+    quiet.feed(20 * BLOCK);
+    let cut = Cut {
+        name: "in silence under other figures",
+        saved: saved(&quiet.pipeline),
+        said: quiet.said.clone(),
+        wave: quiet.wave.clone(),
+        next: quiet.next,
+        now: quiet.now,
+        announced: quiet.announced,
+    };
+    let mut figures = config(Mode::Mute);
+    figures.saying_frames /= 2;
+    figures.wake_gain = 2.0;
+    let mut under_new = resumed(&cut, figures, models());
+    let mut under_saved = resumed(&cut, config(Mode::Wake), models());
+    for run in [&mut under_new, &mut under_saved] {
+        run.phrase_and_command();
+        run.feed(60_000);
+    }
+    assert!(under_new.said.len() > cut.said.len());
+    assert_ne!(debug(&under_new.said), debug(&under_saved.said));
+}

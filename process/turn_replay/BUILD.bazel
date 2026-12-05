@@ -11,8 +11,9 @@ the longest block the recording states and the record's tag. It asks no
 service and opens no device.
 
 A process: it wires //io/frame_log_file's selection and walk of a recording
-and //io/line_series' selection of its turn record to
-//process/turn_front_end's replay, and owns the command line. It embeds
+and //io/line_series' selection of its turn record, with //io/state_series'
+listing and reading of its checkpoints, to //process/turn_front_end's choice
+of a start and its replay, and owns the command line. It embeds
 openWakeWord's five pinned graphs, through //sansio/openwakeword_graphs,
 which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the
 built binary carries them. It links ONNX Runtime, and //io/alsa_pcm through
@@ -40,6 +41,7 @@ rust_binary(
         "//io/frame_log_file",
         "//io/line_series",
         "//io/settings_file",
+        "//io/state_series",
         "//io/turn_lines",
         "//process/aec_beams_front_end",
         "//process/turn_front_end",
@@ -64,6 +66,7 @@ alsa_rust_test(
     crate = ":turn_replay",
     rule = onnxruntime_rust_test,
     deps = [
+        "//io/front_end_lines",
         "//sansio/brain_link",
         "//sansio/bus",
         "//sansio/frame_log",

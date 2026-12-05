@@ -7,6 +7,7 @@ use aec_beams_pipeline::{PipelineError as FrontError, Said as FrontSaid};
 use announcements::Owner;
 use brain_codec::TurnRef;
 use brain_link::{Purpose, UnaskedPurpose};
+use brenn_stage::saved::Refused;
 use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink};
 use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
 use reply_volume::Resolution;
@@ -498,3 +499,133 @@ impl fmt::Display for PipelineError {
 }
 
 impl std::error::Error for PipelineError {}
+
+/// A part of a [`crate::Pipeline`]'s saved state, as [`RestoreError`] names
+/// it. No frame or clock passes through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The pipeline's own mark and its layout's bytes.
+    Pipeline,
+    /// A part of the front end's.
+    Front(aec_beams_pipeline::Part),
+    /// The wake scoring.
+    Scoring,
+    /// The wake policy's claims pending.
+    Policy,
+    /// The speech scorer.
+    SpeechScorer,
+    /// Utterance capture.
+    Capture,
+    /// The floor and where an open window is read.
+    Listening,
+    /// The utterances waiting to be lent and those lent and unanswered.
+    Lending,
+    /// Barge's floor.
+    Barge,
+    /// The turn ledger.
+    Ledger,
+    /// The announcements.
+    Announcements,
+    /// The volume state.
+    Volume,
+    /// The brain link.
+    Link,
+    /// The epochs and the beams' position.
+    Clocks,
+}
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pipeline => f.write_str("the pipeline's own state"),
+            Self::Front(part) => write!(f, "the front end's {part}"),
+            Self::Scoring => f.write_str("the wake scoring"),
+            Self::Policy => f.write_str("the wake policy"),
+            Self::SpeechScorer => f.write_str("the speech scorer"),
+            Self::Capture => f.write_str("utterance capture"),
+            Self::Listening => f.write_str("the listening"),
+            Self::Lending => f.write_str("the utterances waiting"),
+            Self::Barge => f.write_str("barge"),
+            Self::Ledger => f.write_str("the turn ledger"),
+            Self::Announcements => f.write_str("the announcements"),
+            Self::Volume => f.write_str("the volume state"),
+            Self::Link => f.write_str("the brain link"),
+            Self::Clocks => f.write_str("the epochs"),
+        }
+    }
+}
+
+/// A list of the layout a saved pipeline's positional state is counted in,
+/// as [`RestoreError::Layout`] names it. On no clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// The words, in the order of [`crate::Config::words`].
+    Words,
+    /// Barge's words, in the order of its configuration.
+    BargeWords,
+    /// The routes, in their order, each with whether it has an
+    /// announcements channel and a contract channel.
+    Routes,
+    /// The keys of the streams: the capture's, the cancelled microphones'
+    /// and the beams'.
+    Streams,
+    /// The identity of the capture's clock, by which the tables of epochs
+    /// are keyed.
+    Clock,
+    /// The channel of the microphone scored alone.
+    Mic,
+}
+
+impl fmt::Display for Layout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Words => "the words",
+            Self::BargeWords => "barge's words",
+            Self::Routes => "the routes",
+            Self::Streams => "the streams' keys",
+            Self::Clock => "the capture's clock",
+            Self::Mic => "the microphone scored alone",
+        })
+    }
+}
+
+/// Why [`crate::Pipeline::restore`] refused. No frame or clock passes
+/// through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The pipeline has been told an epoch or handed something: a restore is
+    /// taken only by a pipeline as built. Nothing changed.
+    NotAsBuilt,
+    /// The saved layout's list differs from this pipeline's in a count, a
+    /// name, the order, a flag, a key, an identity or a channel. Nothing
+    /// changed.
+    Layout(Layout),
+    /// A part refused its saved bytes.
+    Refused { part: Part, refused: Refused },
+    /// Bytes are left after the whole state.
+    LeftOver { bytes: usize },
+    /// The pipeline is unusable, from an earlier failure or a restore
+    /// refused part-way.
+    Unusable,
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAsBuilt => f.write_str(
+                "a pipeline that has been told an epoch or handed something takes no restore",
+            ),
+            Self::Layout(layout) => {
+                write!(
+                    f,
+                    "the saved state is of other {layout} than the pipeline's"
+                )
+            }
+            Self::Refused { part, refused } => write!(f, "restoring {part}: {refused}"),
+            Self::LeftOver { bytes } => write!(f, "{bytes} bytes are left after the saved state"),
+            Self::Unusable => f.write_str("an earlier call failed and the pipeline is unusable"),
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}

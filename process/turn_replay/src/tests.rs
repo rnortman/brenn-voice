@@ -3,25 +3,25 @@
 //!
 //! **Clocks.** Every recording here is of `recorded_series`' stream, clock
 //! and epoch, which are `turn_script`'s stream key and clock; the live run is
-//! told that epoch, and its readings are the [`Duration`]s it keeps from zero.
+//! told that epoch, and its readings are the `Duration`s it keeps from zero.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use brenn_stage::EpochId;
 use bus::{End, Event, Facts};
 use line_series::{Limits, LineSeries, Name};
-use recorded_series::{Capture, ROLES, of, parsed, without_ts};
+use recorded_series::{
+    Capture, ROLES, from_checkpoint, of, parsed, without_checkpoints, without_ts,
+};
 use serde_json::Value;
 use settings::{Statement, quoted};
 use statement_text::{restated, written};
 use turn_front_end::{Record, Settings};
-use turn_lines::{RECORD_KIND, Started};
+use turn_lines::{CHECKPOINT_EVENT, RECORD_KIND, Started};
 use turn_script::{BLOCK, Rec, Taken, s};
 
 use super::*;
@@ -51,6 +51,7 @@ fn built(text: &str) -> turn_pipeline::Pipeline {
             longest_block: BLOCK as u64,
             pod: POD,
             tag: TAG,
+            resume: None,
         },
     )
     .unwrap()
@@ -194,6 +195,7 @@ fn record_series(dir: &Path) -> LineSeries {
 /// Every line of run 1's turn record in `dir`, parsed.
 fn record_in(dir: &Path) -> Vec<Value> {
     let selected = line_series::select(dir, RECORD_KIND, 1, recorded_series::ID).unwrap();
+    assert_eq!(selected.first_seq, 0);
     line_series::lines(&selected)
         .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
         .collect()
@@ -209,30 +211,34 @@ fn live_run(dir: &Path) -> Vec<Value> {
         Record::start(Lines::new("test", record_series(dir)), &header()).unwrap(),
     ));
     let tee = record.clone();
-    let mut run = turn_script::Run {
+    let mut run = turn_script::Run::of(
         pipeline,
-        said: Vec::new(),
-        wave: VecDeque::new(),
-        next: 0,
-        calls: Vec::new(),
-        now: Duration::ZERO,
-        tee: Some(Box::new(move |said| tee.borrow_mut().said(said))),
-        announced: 0,
-    };
-    run.epoch(EpochId(recorded_series::EPOCH));
+        EpochId(recorded_series::EPOCH),
+        Some(Box::new(move |said| tee.borrow_mut().said(said))),
+    );
     whole_turn(&mut run);
     assert!(!record.borrow().failed());
-    let files = turn_script::recording_of(capture(), &run.calls, |i, capture| {
-        if i > 0 && i % 40 == 0 {
-            capture.roll();
-        }
-    });
-    assert!(files.len() > 2, "{}", files.len());
-    write_files(dir, &files);
+    let files = write_recording(dir, &run.calls);
+    assert!(files > 2, "{files}");
     let lines = record_in(dir);
     let selected = line_series::select(dir, RECORD_KIND, 1, recorded_series::ID).unwrap();
     assert!(selected.files.len() > 2, "{selected:?}");
     lines
+}
+
+/// `calls` written as run 1's recording into `dir`, rolled every 40 calls:
+/// the count of its files.
+///
+/// **Clocks.** The calls are a run's in order from frame 0 of
+/// `recorded_series`' epoch, as `turn_script::recording_of` takes them.
+fn write_recording(dir: &Path, calls: &[turn_script::Call]) -> usize {
+    let files = turn_script::recording_of(capture(), calls, |i, capture| {
+        if i > 0 && i % 40 == 0 {
+            capture.roll();
+        }
+    });
+    write_files(dir, &files);
+    files.len()
 }
 
 /// A capture of `recorded_series`' stream in `turn_script`'s blocks.
@@ -533,7 +539,7 @@ fn a_missing_record_or_a_missing_first_file_is_exit_1_and_writes_nothing() {
         ),
     );
 
-    // The record's first file removed.
+    // The record's first file removed, and no checkpoint to start at.
     let dir = tempfile::tempdir().unwrap();
     short_run(dir.path(), 2, &[]);
     let second = first.next().unwrap();
@@ -544,14 +550,236 @@ fn a_missing_record_or_a_missing_first_file_is_exit_1_and_writes_nothing() {
     .unwrap();
     refused(
         dir.path(),
-        "the turn record: the run's first file present is 1; file 0 is missing",
+        "nothing to start a replay at: the run's start is gone, the recording's first surviving \
+         index is frame 0, and no checkpoint is usable",
     );
 
-    // The recording's first file removed.
+    // The recording's first file removed, and no checkpoint to start at.
     let dir = tempfile::tempdir().unwrap();
     short_run(dir.path(), 4, &[2]);
     std::fs::remove_file(dir.path().join(recorded_series::name(0))).unwrap();
-    refused(dir.path(), "a turn replay starts at a run's start");
+    refused(
+        dir.path(),
+        &format!(
+            "nothing to start a replay at: the run's start is gone, the recording's first \
+             surviving index is frame {}, and no checkpoint is usable",
+            2 * BLOCK
+        ),
+    );
+}
+
+/// Run 1's turn record in `dir`, one line to a file, so that deleting its
+/// first file deletes its header alone.
+fn record_by_line(dir: &Path) -> LineSeries {
+    LineSeries::open(
+        dir,
+        Name::first(RECORD_KIND, 1, recorded_series::ID).unwrap(),
+        Limits::new(1, 1 << 30).unwrap(),
+        |_: &Name, _| {},
+    )
+    .unwrap()
+}
+
+/// The blocks of silence before each checkpoint of [`checkpointed_run`].
+const BETWEEN: usize = 50;
+
+/// A live run on the pipeline [`built`] from [`statement`]: silence, with
+/// checkpoint 0 after [`BETWEEN`] blocks and checkpoint 1 after as many
+/// more, then a whole turn. Its record is run 1's turn record in `dir`, one
+/// line to a file, each checkpoint's line written into it and its state
+/// under its series name; its calls are run 1's recording, rolled every 40
+/// calls, so that the recording's first file ends before checkpoint 0. The
+/// record's lines and the checkpoints' frames.
+fn checkpointed_run(dir: &Path) -> (Vec<Value>, [u64; 2]) {
+    let record = Rc::new(RefCell::new(
+        Record::start(Lines::new("test", record_by_line(dir)), &header()).unwrap(),
+    ));
+    let tee = record.clone();
+    let mut run = turn_script::Run::of(
+        built(&statement()),
+        EpochId(recorded_series::EPOCH),
+        Some(Box::new(move |said| tee.borrow_mut().said(said))),
+    );
+    let mut name =
+        state_series::Name::first(turn_front_end::CHECKPOINT_KIND, 1, recorded_series::ID).unwrap();
+    let mut frames = [0; 2];
+    for (seq, frame) in frames.iter_mut().enumerate() {
+        run.feed(BETWEEN * BLOCK);
+        let mut state = Vec::new();
+        run.pipeline.save(&mut state).unwrap();
+        *frame = run.pipeline.front().expected().unwrap();
+        std::fs::write(dir.join(name.to_string()), &state).unwrap();
+        record.borrow_mut().checkpoint(&Checkpoint {
+            started: header(),
+            seq: seq as u32,
+            file: name.to_string(),
+            at_frame: *frame,
+            discontinuities: 0,
+            state_bytes: state.len() as u64,
+        });
+        name = name.next().unwrap();
+    }
+    whole_turn(&mut run);
+    assert!(!record.borrow().failed());
+    write_recording(dir, &run.calls);
+    let lines = record_in(dir);
+    // Each checkpoint states no discontinuity, and none is said before it.
+    let last = lines
+        .iter()
+        .rposition(|l| l["event"] == turn_lines::CHECKPOINT_EVENT)
+        .unwrap();
+    assert!(of(&lines[..last], front_end_lines::DISCONTINUITY_EVENT).is_empty());
+    (lines, frames)
+}
+
+/// Run 1's first recording file and first record file deleted from `dir`.
+fn delete_first_files(dir: &Path) {
+    std::fs::remove_file(dir.join(recorded_series::name(0))).unwrap();
+    let first = Name::first(RECORD_KIND, 1, recorded_series::ID).unwrap();
+    std::fs::remove_file(dir.join(first.to_string())).unwrap();
+}
+
+/// The lines of the record a replay wrote at `path`, parsed.
+fn written_record(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_run_is_replayed_from_its_start_or_from_the_checkpoint_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wrote, [first, second]) = checkpointed_run(dir.path());
+    let out_dir = tempfile::tempdir().unwrap();
+    let replayed = |name: &str, extra: &[&OsString]| {
+        let record_out = out_dir.path().join(name);
+        let exit = replay_in(&statement(), dir.path(), &record_out, extra);
+        (exit, record_out)
+    };
+
+    // Both first files present and no frame asked: the run's start.
+    let (exit, record_out) = replayed("start.jsonl", &[]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        reproducible(&written_record(&record_out)),
+        without_checkpoints(&wrote, CHECKPOINT_EVENT)
+    );
+    let started = of(&exit.out, "turn_replay_started");
+    assert!(started[0].get("from_frame").is_none(), "{started:?}");
+    assert!(started[0].get("checkpoint").is_none(), "{started:?}");
+
+    let frame = |n: u64| word(&n.to_string());
+    // Both first files present and a frame asked: the latest checkpoint at
+    // or before it, and the run's start before every checkpoint.
+    let (exit, record_out) = replayed("present.jsonl", &[&word("--from-frame"), &frame(second)]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        reproducible(&written_record(&record_out)),
+        from_checkpoint(&wrote, CHECKPOINT_EVENT, 1)
+    );
+    let started = of(&exit.out, "turn_replay_started");
+    assert_eq!(started[0]["from_frame"], second, "{started:?}");
+    assert_eq!(started[0]["checkpoint"]["seq"], 1, "{started:?}");
+    let (exit, record_out) = replayed(
+        "present-before.jsonl",
+        &[&word("--from-frame"), &frame(first - 1)],
+    );
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        reproducible(&written_record(&record_out)),
+        without_checkpoints(&wrote, CHECKPOINT_EVENT)
+    );
+    let started = of(&exit.out, "turn_replay_started");
+    assert!(started[0].get("from_frame").is_none(), "{started:?}");
+    assert!(started[0].get("checkpoint").is_none(), "{started:?}");
+
+    delete_first_files(dir.path());
+    for (name, extra, seq, at) in [
+        ("earliest.jsonl", vec![], 0, first),
+        (
+            "between.jsonl",
+            vec![word("--from-frame"), frame(second - 1)],
+            0,
+            first,
+        ),
+        (
+            "second.jsonl",
+            vec![word("--from-frame"), frame(second)],
+            1,
+            second,
+        ),
+    ] {
+        let (exit, record_out) = replayed(name, &extra.iter().collect::<Vec<_>>());
+        assert_eq!(exit.code, EXIT_OK, "{name}: {}", exit.err);
+        assert_eq!(
+            reproducible(&written_record(&record_out)),
+            from_checkpoint(&wrote, CHECKPOINT_EVENT, seq),
+            "{name}"
+        );
+        let started = of(&exit.out, "turn_replay_started");
+        assert_eq!(started[0]["from_frame"], at, "{name}");
+        assert_eq!(started[0]["checkpoint"]["seq"], seq, "{name}");
+        let file =
+            state_series::Name::first(turn_front_end::CHECKPOINT_KIND, 1, recorded_series::ID)
+                .unwrap();
+        let file = if seq == 0 { file } else { file.next().unwrap() };
+        assert_eq!(started[0]["checkpoint"]["file"], file.to_string(), "{name}");
+        assert_eq!(of(&exit.out, "replay_started")[0]["from_frame"], at);
+    }
+    // The turn, after both checkpoints, is in a replay from either.
+    for event in ["turn_started", "publish_asked", "turn_ended"] {
+        assert!(
+            !of(&from_checkpoint(&wrote, CHECKPOINT_EVENT, 1), event).is_empty(),
+            "{event}"
+        );
+    }
+
+    // A frame before every usable checkpoint, the run's start gone.
+    let (exit, record_out) = replayed("before.jsonl", &[&word("--from-frame"), &frame(first - 1)]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert!(
+        exit.err.contains(&format!(
+            "nothing to start a replay at at or before frame {}: the run's start is gone, the \
+             recording's first surviving index is frame {}, and the earliest usable checkpoint \
+             is at frame {first}",
+            first - 1,
+            40 * BLOCK
+        )),
+        "{}",
+        exit.err
+    );
+    assert!(!exit.shows_usage(), "{}", exit.err);
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_statement_the_checkpoint_does_not_suit_is_exit_2_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    checkpointed_run(dir.path());
+    delete_first_files(dir.path());
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement_at(least() + 1), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(
+        exit.err
+            .contains("the saved state does not suit the statement: "),
+        "{}",
+        exit.err
+    );
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(!record_out.exists());
+
+    let exit = replay_in(
+        &statement(),
+        dir.path(),
+        &record_out,
+        &[&word("--from-frame"), &word("-1")],
+    );
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(!record_out.exists());
 }
 
 #[test]

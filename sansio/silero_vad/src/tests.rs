@@ -455,6 +455,101 @@ fn a_clone_taken_mid_chunk_continues_as_the_original() {
     );
 }
 
+/// The bytes of `vad`'s save.
+fn saved_bytes(vad: &SileroVad) -> Vec<u8> {
+    let mut out = Vec::new();
+    vad.save(&mut saved::Put::new(&mut out));
+    out
+}
+
+/// A state saved past its context with part of a chunk pending, restored
+/// into a fresh stage, continues to the original's messages to the bit, and
+/// saves again to the first save's bytes.
+#[test]
+fn a_restored_stage_continues_exactly_as_the_saved_one() {
+    let mut model = test_model();
+    let pcm = running_speech();
+    let (first, rest) = pcm.split_at(9 * SILERO_CHUNK + 300);
+    let mut original = Fed::new(4_000);
+    original.feed(&mut model, first).unwrap();
+    let bytes = saved_bytes(&original.vad);
+
+    let mut restored = Fed {
+        vad: SileroVad::new(),
+        next: original.next,
+    };
+    let mut take = saved::Take::new(&bytes);
+    restored.vad.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored.vad), bytes, "a second save");
+
+    let a = original.feed_cut(&mut model, rest, 700);
+    let b = restored.feed_cut(&mut model, rest, 700);
+    assert!(!a.is_empty());
+    let bits = |said: &[Message<SpeechProbability>]| -> Vec<(Span, u32)> {
+        said.iter().map(|m| (m.span, m.body.p.to_bits())).collect()
+    };
+    assert_eq!(bits(&a), bits(&b));
+    assert_eq!(a, b);
+}
+
+/// A wrong mark, bytes that end early and a pending count of a whole chunk
+/// are each refused, consume nothing, and leave a stage that scores as if
+/// not asked.
+#[test]
+fn a_refused_restore_changes_nothing() {
+    let mut model = test_model();
+    let audio = tone(6);
+    let (first, rest) = audio.split_at(2 * SILERO_CHUNK + 100);
+    let mut reference = Fed::new(0);
+    reference.feed(&mut model, first).unwrap();
+    let expected = reference.clone().feed(&mut model, rest).unwrap();
+
+    let other = {
+        let mut other = Fed::new(77);
+        other.feed(&mut model, &tone(1)[..50]).unwrap();
+        saved_bytes(&other.vad)
+    };
+    let mut wrong_mark = other.clone();
+    wrong_mark[0] ^= 1;
+    let short = other[..other.len() - 1].to_vec();
+    let mut whole_chunk = Vec::new();
+    {
+        let mut put = saved::Put::new(&mut whole_chunk);
+        put.mark(SILERO_MARK);
+        put.f32s(&[0.0; SILERO_STATE_LEN]);
+        put.f32s(&[0.0; SILERO_CONTEXT]);
+        Cursor::new().save(&mut put);
+        put.usize(SILERO_CHUNK);
+    }
+
+    let cases: [(&[u8], saved::Refused); 3] = [
+        (
+            &wrong_mark,
+            saved::Refused::Mark {
+                expected: SILERO_MARK,
+                found: SILERO_MARK ^ 1,
+            },
+        ),
+        (&short, saved::Refused::Short { wanted: 1, left: 0 }),
+        (
+            &whole_chunk,
+            saved::Refused::Value {
+                what: "pending count",
+            },
+        ),
+    ];
+    let mut fed = reference.clone();
+    let before = saved_bytes(&fed.vad);
+    for (bytes, refused) in cases {
+        let mut take = saved::Take::new(bytes);
+        assert_eq!(fed.vad.restore(&mut take), Err(refused));
+        assert_eq!(take.left(), bytes.len(), "nothing consumed");
+        assert_eq!(saved_bytes(&fed.vad), before);
+    }
+    assert_eq!(fed.feed(&mut model, rest).unwrap(), expected);
+}
+
 /// The running speech the context is measured on: the two clips' voiced
 /// spans, alternating, wake phrase first, end to end, to at least
 /// [`RUNNING_SPEECH_FRAMES`], cut to whole chunks.

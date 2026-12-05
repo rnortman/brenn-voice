@@ -1018,3 +1018,177 @@ fn messages_do_not_depend_on_when_the_blocks_were_handed() {
         ]
     );
 }
+
+fn saved_bytes<const C: usize>(state: &Pending<C>) -> Vec<u8> {
+    let mut out = Vec::new();
+    state.save(&mut saved::Put::new(&mut out));
+    out
+}
+
+/// A state under `Mute` with playback sounding, a bound stated and claims of
+/// two sayings pending, one of them over the playback.
+fn mid_way(p: Policy<'static>, next: &mut u64) -> Pending<16> {
+    let mut state = Pending::<16>::new();
+    let run = [(RUN_START, RUN_END)];
+    play(&mut state, p, next, RUN_END, &run);
+    state.heard_through(p, RUN_START, &mut |_| {}).unwrap();
+    for (end, channel, score) in [(RUN_START + 2_000, 0, 0.7), (RUN_START + 3_000, 1, 0.8)] {
+        state
+            .claim(p, word_ending(end, channel, score), &mut |_| {})
+            .unwrap();
+    }
+    state
+        .claim(p, word_ending(TAIL_END + 50_000, 2, 0.9), &mut |_| {})
+        .unwrap();
+    state
+}
+
+/// What a state says over the rest of the run: playback to `THROUGH`, a
+/// claim of a later saying, one of the first saying, a bound, a claim
+/// after it, then a discontinuity.
+fn rest(state: &mut Pending<16>, p: Policy<'static>, mut next: u64) -> Vec<Said<'static>> {
+    let mut out = Vec::new();
+    play(state, p, &mut next, THROUGH, &[]);
+    state
+        .claim(p, word_ending(TAIL_END + 51_000, 3, 0.95), &mut |m| {
+            out.push(m)
+        })
+        .unwrap();
+    state
+        .claim(p, word_ending(RUN_START, 0, 0.5), &mut |m| out.push(m))
+        .unwrap();
+    state
+        .heard_through(p, TAIL_END + 20_000, &mut |m| out.push(m))
+        .unwrap();
+    state
+        .claim(p, word_ending(THROUGH - 2_000, 1, 0.6), &mut |m| {
+            out.push(m)
+        })
+        .unwrap();
+    state.discontinuity(p, &mut |m| out.push(m)).unwrap();
+    out
+}
+
+#[test]
+fn a_restored_state_says_what_the_saved_one_would() {
+    let mute = with_own(Mode::Mute);
+    let mut next = 0;
+    let state = mid_way(mute, &mut next);
+    let bytes = saved_bytes(&state);
+    let mut back = Pending::<16>::new();
+    let mut take = saved::Take::new(&bytes);
+    back.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(
+        saved_bytes(&back),
+        bytes,
+        "a second save is the first's bytes"
+    );
+    let mut original = state;
+    let said = rest(&mut original, mute, next);
+    assert_eq!(rest(&mut back, mute, next), said);
+    assert!(said.len() >= 5, "the rest decides every claim: {said:?}");
+    assert!(
+        reasons(&said).contains(&Some(Reason::OwnPlayback)),
+        "the restored statement still mutes"
+    );
+}
+
+#[test]
+fn restore_refuses_bad_bytes_changing_nothing() {
+    let mute = with_own(Mode::Mute);
+    let state = mid_way(mute, &mut 0);
+    let bytes = saved_bytes(&state);
+    let mut wrong_mark = bytes.clone();
+    wrong_mark[0] ^= 2;
+    // The first claim's word index, after the mark and the count.
+    let mut word = bytes.clone();
+    word[12..20].copy_from_slice(&5u64.to_le_bytes());
+    // The first claim's direction tag.
+    let mut tag = bytes.clone();
+    tag[12 + 8 + 4 + 16 + 8 + 8] = 9;
+    // The first claim's score and level, after its word, stream, span and
+    // channel.
+    let score_at = 12 + 8 + 4 + 16 + 8;
+    let claim_with = |at: usize, value: f32| {
+        let mut patched = bytes.clone();
+        patched[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        patched
+    };
+    let nan_score = claim_with(score_at, f32::NAN);
+    let infinite_score = claim_with(score_at, f32::INFINITY);
+    let negative_level = claim_with(score_at + 4, -1.0);
+    let cases: [(&[u8], saved::Refused); 7] = [
+        (
+            &wrong_mark,
+            saved::Refused::Mark {
+                expected: PENDING_MARK,
+                found: PENDING_MARK ^ 2,
+            },
+        ),
+        (
+            &word,
+            saved::Refused::Value {
+                what: "claim's word",
+            },
+        ),
+        (&tag, saved::Refused::Value { what: "direction" }),
+        (&nan_score, saved::Refused::Value { what: "claim" }),
+        (&infinite_score, saved::Refused::Value { what: "claim" }),
+        (&negative_level, saved::Refused::Value { what: "claim" }),
+        (
+            &bytes[..bytes.len() - 1],
+            saved::Refused::Short { wanted: 8, left: 7 },
+        ),
+    ];
+    let mut small = Pending::<2>::new();
+    let mut take = saved::Take::new(&bytes);
+    assert_eq!(
+        small.restore(&mut take),
+        Err(saved::Refused::Value {
+            what: "claim count"
+        })
+    );
+    assert_eq!(take.left(), bytes.len());
+    let mut offered = Pending::<16>::new();
+    let mut next = 0;
+    let mut other = mid_way(mute, &mut next);
+    for (bad, refused) in cases {
+        for target in [&mut offered, &mut other] {
+            let mut take = saved::Take::new(bad);
+            assert_eq!(target.restore(&mut take), Err(refused));
+            assert_eq!(take.left(), bad.len(), "nothing consumed");
+        }
+    }
+    assert_eq!(saved_bytes(&offered), saved_bytes(&Pending::<16>::new()));
+    let mut original = mid_way(mute, &mut 0);
+    assert_eq!(
+        rest(&mut other, mute, next),
+        rest(&mut original, mute, next)
+    );
+}
+
+#[test]
+fn a_direction_reads_back_and_a_bad_one_is_refused() {
+    let mut out = Vec::new();
+    save_direction(
+        &mut saved::Put::new(&mut out),
+        Direction::FixedBeam { angle: -0.75 },
+    );
+    let mut take = saved::Take::new(&out);
+    assert_eq!(
+        restore_direction(&mut take),
+        Ok(Direction::FixedBeam { angle: -0.75 })
+    );
+    take.finish().unwrap();
+    let mut nan = Vec::new();
+    save_direction(
+        &mut saved::Put::new(&mut nan),
+        Direction::FixedBeam { angle: f32::NAN },
+    );
+    for bad in [&nan[..], &[1u8, 0, 0, 0, 0][..], &out[..3]] {
+        let mut take = saved::Take::new(bad);
+        assert!(restore_direction(&mut take).is_err());
+        assert_eq!(take.left(), bad.len());
+    }
+}

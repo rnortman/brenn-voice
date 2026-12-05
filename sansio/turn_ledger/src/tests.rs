@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use brain_codec::{Answers, Mark, TurnRef, read_reply};
 use brenn_acoustics::activity::Block;
-use brenn_stage::{Address, Addressed, EpochId, Span, StreamKey};
+use brenn_stage::{Address, Addressed, EpochId, Span, StreamKey, saved};
 use transcript_gate::{Decision, Provenance, Reason, Verdict};
 use utterance_capture::{End, Opening, Route, Settled, Utterance, Withdrawn};
 use wake_arbiter::{SourceId, Sourced};
@@ -2128,4 +2128,181 @@ fn the_next_token_follows_a_notice_turns() {
     bench.said();
     bench.dispatch(40_000, "hello", secs(2));
     assert_eq!(dispatched(&bench.said()), &body("r7-2", "hello", None));
+}
+
+/// The bytes of `ledger`'s save.
+fn saved_bytes(ledger: &Ledger) -> Vec<u8> {
+    let mut out = Vec::new();
+    ledger.save(&mut saved::Put::new(&mut out));
+    out
+}
+
+/// Steps of one run through every part of the ledger's state: an utterance
+/// held and settled, a turn awaiting, a play running and another waiting, an
+/// utterance held while the turn is open, an interruption, an estimate
+/// waiting, a dispatch that carries it, and a turn that asks to listen.
+const SCRIPT_STEPS: usize = 21;
+
+fn script_step(b: &mut Bench, step: usize) {
+    let settled = |start| Addressed {
+        address: heard(start).address,
+        body: Settled,
+    };
+    match step {
+        0 => b.ledger.utterance(&heard(0)),
+        1 => b
+            .ledger
+            .settled(&settled(0), &mut |s| b.out.push(s))
+            .unwrap(),
+        2 => b.dispatch(0, "hello", secs(0)),
+        3 => b.reply("<continued/>One.", secs(1)),
+        4 => b.voice("r7-1", started(1), secs(1)).unwrap(),
+        5 => b.reference(block(0, 256, true)),
+        6 => b.reply("Two and more words.", secs(2)),
+        7 => b.ledger.utterance(&heard(40_000)),
+        8 => b.reference(block(256, 256, true)),
+        9 => b.interrupted("r7-1"),
+        10 => b.voice("r7-1", Voice::Cut, secs(3)).unwrap(),
+        11 => b.voice("r7-1", Voice::Lost, secs(3)).unwrap(),
+        12 => {
+            b.time(secs(6));
+        }
+        13 => {
+            b.time(secs(7));
+        }
+        14 => b
+            .ledger
+            .settled(&settled(40_000), &mut |s| b.out.push(s))
+            .unwrap(),
+        15 => b.dispatch(40_000, "next", secs(8)),
+        16 => b.reply("<listen/>Three.", secs(9)),
+        17 => b.played("r7-2", secs(10)),
+        18 => b.reference(block(1_000, 256, true)),
+        19 => b.reference(block(1_256, 5_000, false)),
+        20 => {
+            b.time(secs(20));
+        }
+        _ => unreachable!("the script has {SCRIPT_STEPS} steps"),
+    }
+}
+
+/// Saved after every step of the script and restored into a ledger built
+/// fresh, the ledger says what the original says for the rest of it, and
+/// saves again to the first save's bytes.
+#[test]
+fn a_restored_ledger_continues_exactly_as_the_saved_one() {
+    let mut whole = Bench::new();
+    for step in 0..SCRIPT_STEPS {
+        script_step(&mut whole, step);
+    }
+    let all = whole.said();
+    assert!(all.contains(&listen(
+        "r7-2",
+        Some(address(REFERENCE, REFERENCE_EPOCH, 1_000, 1_256))
+    )));
+    assert!(
+        all.iter()
+            .any(|s| matches!(s, Said::Dispatch { body: b, .. }
+            if *b != body("r7-2", "next", None) && *b != body("r7-1", "hello", None))),
+        "the second dispatch carries the estimate: {all:?}"
+    );
+
+    for cut in 0..=SCRIPT_STEPS {
+        let mut original = Bench::new();
+        for step in 0..cut {
+            script_step(&mut original, step);
+        }
+        original.said();
+        let bytes = saved_bytes(&original.ledger);
+        let mut restored = Bench::new();
+        let mut take = saved::Take::new(&bytes);
+        restored.ledger.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(
+            saved_bytes(&restored.ledger),
+            bytes,
+            "a second save at {cut}"
+        );
+        for step in cut..SCRIPT_STEPS {
+            script_step(&mut original, step);
+            script_step(&mut restored, step);
+        }
+        assert_eq!(original.said(), restored.said(), "cut at {cut}");
+    }
+}
+
+/// A wrong mark, bytes that end early, a turn that settled more than it
+/// asked, a running play it never asked and an answer of no kind are each
+/// refused, consume nothing, and leave a ledger that continues as if not
+/// asked.
+#[test]
+fn a_refused_restore_changes_nothing() {
+    let cut = 7;
+    let mut reference = Bench::new();
+    for step in 0..cut {
+        script_step(&mut reference, step);
+    }
+    reference.said();
+    let mut expected = reference.clone();
+    for step in cut..SCRIPT_STEPS {
+        script_step(&mut expected, step);
+    }
+    let expected = expected.said();
+
+    let good = saved_bytes(&reference.ledger);
+    let mut wrong_mark = good.clone();
+    wrong_mark[0] ^= 1;
+    let short = good[..good.len() - 1].to_vec();
+    let altered = |alter: &dyn Fn(&mut Turn)| {
+        let mut ledger = reference.ledger.clone();
+        alter(ledger.open.as_mut().expect("a turn is open"));
+        saved_bytes(&ledger)
+    };
+    let oversettled = altered(&|turn| turn.settled = 3);
+    let unasked = altered(&|turn| turn.running = Some(2));
+    // Two answers whose bytes differ only in their tag, which is then set
+    // past the last kind.
+    let capped = altered(&|turn| turn.phase = Phase::Answered(Answer::Capped));
+    let untranscribed = altered(&|turn| turn.phase = Phase::Answered(Answer::Untranscribed));
+    let tag_at = (0..capped.len())
+        .filter(|&i| capped[i] != untranscribed[i])
+        .collect::<Vec<_>>();
+    assert_eq!(tag_at.len(), 1, "the answers differ in their tag alone");
+    let mut no_answer = capped.clone();
+    no_answer[tag_at[0]] = 7;
+
+    let cases: [(&[u8], saved::Refused); 5] = [
+        (
+            &wrong_mark,
+            saved::Refused::Mark {
+                expected: saving::LEDGER_MARK,
+                found: saving::LEDGER_MARK ^ 1,
+            },
+        ),
+        (&short, saved::Refused::Short { wanted: 1, left: 0 }),
+        (
+            &oversettled,
+            saved::Refused::Value {
+                what: "plays settled",
+            },
+        ),
+        (
+            &unasked,
+            saved::Refused::Value {
+                what: "play running",
+            },
+        ),
+        (&no_answer, saved::Refused::Value { what: "answer" }),
+    ];
+    let mut bench = reference.clone();
+    for (bytes, refused) in cases {
+        let mut take = saved::Take::new(bytes);
+        assert_eq!(bench.ledger.restore(&mut take), Err(refused));
+        assert_eq!(take.left(), bytes.len(), "nothing consumed");
+        assert_eq!(saved_bytes(&bench.ledger), good);
+    }
+    for step in cut..SCRIPT_STEPS {
+        script_step(&mut bench, step);
+    }
+    assert_eq!(bench.said(), expected);
 }

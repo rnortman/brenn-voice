@@ -1,0 +1,35 @@
+"""State series: whole files of saved state, of one kind, beside a recording
+and under a byte budget, deleting the oldest first.
+
+An I/O library: it lists directories, creates, renames, reads and deletes
+files. It holds no lock and starts no thread.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "state_series",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//sansio/frame_log"],
+)
+
+rust_test(
+    name = "state_series_test",
+    size = "small",
+    crate = ":state_series",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":state_series",
+        ":state_series_test",
+    ],
+)

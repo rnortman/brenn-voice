@@ -1633,6 +1633,7 @@ mod tests {
         let ended = aec_beams_front_end::replay::replay_with(
             recorded_series::walk_of(files),
             &mut out,
+            None,
             |recorded| {
                 wake_scoring_front_end::build(
                     &front,

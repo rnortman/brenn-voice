@@ -1,10 +1,11 @@
 //! Deciding sayings allocates nothing: after the state and the sink's storage
 //! are made, rounds of claims on five channels, bounds that decide them, a
 //! late claim, a level floor, the blocks of a playback statement, claims
-//! dropped for playback under `Mute` and a discontinuity are counted by a
+//! dropped for playback under `Mute`, a save into reserved room, a restore
+//! and a discontinuity are counted by a
 //! global allocator that counts this thread's allocations.
 
-use brenn_stage::{Message, Span, StreamKey};
+use brenn_stage::{Message, Span, StreamKey, saved};
 use counting_alloc::{Counting, allocations};
 use own_playback::{Figures, Mode, PORTED_TAIL_FRAMES, Playing, Rule};
 use wake_claim::{Direction, WakeClaim};
@@ -61,6 +62,8 @@ fn claims_bounds_playback_and_a_discontinuity_allocate_nothing() {
     let mut state = Pending::<64>::new();
     let mut said: Vec<Said<'_>> = Vec::with_capacity(1024);
     let mut next = 0;
+    let mut out = Vec::with_capacity(16 * 1024);
+    let mut back = Pending::<64>::new();
 
     let ((), allocated) = allocations(|| {
         let mut sink = |m| said.push(m);
@@ -86,6 +89,10 @@ fn claims_bounds_playback_and_a_discontinuity_allocate_nothing() {
             .claim(policy, claim(10_000_000, 2, 0.7, 1e-4), &mut sink)
             .unwrap();
         play(&mut state, policy, &mut next, 10_000_000, false);
+        state.save(&mut saved::Put::new(&mut out));
+        let mut take = saved::Take::new(&out);
+        back.restore(&mut take).unwrap();
+        take.finish().unwrap();
         state.discontinuity(policy, &mut sink).unwrap();
     });
 
@@ -101,4 +108,8 @@ fn claims_bounds_playback_and_a_discontinuity_allocate_nothing() {
     assert_eq!(requests, 11);
     assert_eq!(muted, 50);
     assert_eq!(said.len(), 20 * 6 + 1);
+    let mut restored = Vec::new();
+    back.discontinuity(policy, &mut |m| restored.push(m))
+        .unwrap();
+    assert_eq!(restored.as_slice(), &said[said.len() - 1..]);
 }

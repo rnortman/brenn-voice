@@ -1,7 +1,6 @@
 //! `build` and `pipeline_started` over a whole statement's settings, on the
 //! real scorers, with `turn_script`'s stream and wave.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use event_lines::Lines;
@@ -28,6 +27,7 @@ const RUN: Run<'static> = Run {
     longest_block: turn_script::BLOCK as u64,
     pod: "pod",
     tag: "0123abcd",
+    resume: None,
 };
 
 fn built(settings: &Settings) -> Result<Pipeline, String> {
@@ -53,6 +53,54 @@ fn a_retention_one_below_the_least_is_refused_naming_the_least() {
             "front_end.retain_frames {} is below the least that would do, {least}",
             least - 1
         )
+    );
+}
+
+/// A pipeline built from a saved state stands where the saved one stood; a
+/// state the statement over this stream does not take is refused, naming
+/// the part.
+#[test]
+fn a_saved_state_is_restored_by_build_or_refused_naming_its_part() {
+    let ample = settings(AMPLE);
+    let mut saved = Vec::new();
+    let mut run = turn_script::Run::of(built(&ample).unwrap(), EPOCH, None);
+    run.feed(3 * turn_script::BLOCK);
+    run.pipeline.save(&mut saved).unwrap();
+    let resumed = build(
+        &ample,
+        CAPTURED,
+        CLOCK,
+        spec(),
+        models(),
+        &Run {
+            resume: Some(&saved),
+            ..RUN
+        },
+    )
+    .unwrap();
+    assert_eq!(resumed.front().expected(), Some(run.next));
+    let mut again = Vec::new();
+    resumed.save(&mut again).unwrap();
+    assert_eq!(again, saved);
+
+    // Another retention: the front end's rings refuse it.
+    let other = settings(AMPLE + 1);
+    let refused = build(
+        &other,
+        CAPTURED,
+        CLOCK,
+        spec(),
+        models(),
+        &Run {
+            resume: Some(&saved),
+            ..RUN
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        refused.starts_with("the saved state does not suit the statement: restoring the front end"),
+        "{refused}"
     );
 }
 
@@ -337,6 +385,8 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("turn_record_detail", json!("decisions")),
         ("turn_record_budget_bytes", json!(1_048_576)),
         ("turn_record_file_bytes", json!(65_536)),
+        ("turn_record_checkpoint_every_frames", json!(9_600_000)),
+        ("turn_record_checkpoint_budget_bytes", json!(536_870_912)),
         ("alerts_repeat_after_ms", json!(900_000)),
     ] {
         assert_eq!(line[field], value, "{field}: {line}");
@@ -413,17 +463,7 @@ fn the_started_line_states_a_failed_wake_s_text_or_clip() {
 /// The gate's verdict on the scripted utterance heard as `heard`, under the
 /// pipeline `settings` build.
 fn verdict_of(settings: &Settings, heard: Result<Transcript, Failure>) -> Verdict {
-    let mut run = turn_script::Run {
-        pipeline: built(settings).unwrap(),
-        said: Vec::new(),
-        wave: VecDeque::new(),
-        next: 0,
-        calls: Vec::new(),
-        now: Duration::ZERO,
-        tee: None,
-        announced: 0,
-    };
-    run.epoch(EPOCH);
+    let mut run = turn_script::Run::of(built(settings).unwrap(), EPOCH, None);
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     let utterance = run.lent().address;

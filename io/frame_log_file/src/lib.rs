@@ -7,6 +7,7 @@
 //! - [`list`], [`select`], [`walk_recording`] and [`summarize_recording`]: a
 //!   recording of one or more files by path, read as one; a directory is
 //!   listed without the recorder's lock.
+//! - [`first_frame`]: the first index a recording's surviving files state.
 //! - [`LogFile`]: a file as a capture writer's destination, which can be cut
 //!   back.
 //! - [`host_micros_now`]: the wall clock as a record's stamp.
@@ -35,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod recording;
 
 pub use recording::{
-    FileOpener, RecordingWalk, RunFound, SelectFailure, Selected, list, select,
+    FileOpener, RecordingWalk, RunFound, SelectFailure, Selected, first_frame, list, select,
     summarize_recording, walk_recording,
 };
 

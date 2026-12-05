@@ -259,7 +259,7 @@ pub fn read(statement: &mut Statement) -> Result<Option<WakeConfig>, String> {
     })?;
     let deciding = statement.optional_section("deciding", |deciding| {
         Ok((
-            above_zero(deciding, "saying_frames")?,
+            deciding.count_above_zero("saying_frames")?,
             deciding.count("source")?,
         ))
     })?;
@@ -370,17 +370,9 @@ fn read_listening(listening: &mut Section) -> Result<ListenArgs, String> {
     let path = listening.name("gain_db");
     Ok(ListenArgs {
         gain_db: checked_gain_db(listening.finite("gain_db")?, &path)?,
-        wake_tail_frames: above_zero(listening, "wake_tail_frames")?,
-        command_wait_frames: above_zero(listening, "command_wait_frames")?,
+        wake_tail_frames: listening.count_above_zero("wake_tail_frames")?,
+        command_wait_frames: listening.count_above_zero("command_wait_frames")?,
     })
-}
-
-/// `key` of `section`, a count above zero.
-fn above_zero(section: &mut Section, key: &str) -> Result<u64, String> {
-    match section.count(key)? {
-        0 => Err(format!("{} 0 is not above zero", section.name(key))),
-        n => Ok(n),
-    }
 }
 
 #[cfg(test)]

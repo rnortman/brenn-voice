@@ -39,6 +39,17 @@
 //! Not a `brenn_stage` stage: it reads no frame and consumes no span in
 //! order. It allocates, and is not in the constrained tier.
 //!
+//! # Saved state
+//!
+//! [`Ledger::save`] writes the ledger's state to bytes by
+//! `brenn_stage::saved`'s rules: the count of turns minted, the utterance
+//! held, the open turn whole and the estimate waiting. [`Ledger::restore`]
+//! reads them into a ledger built from a configuration, which then continues
+//! exactly as the saved one would where the configuration is the saved one's.
+//! The configuration is not saved: restored under another, its tag mints the
+//! next token and its waits and `quiet_frames` rule from there on, over a turn
+//! the saved configuration began.
+//!
 //! # Clocks
 //!
 //! - `now`, handed to [`Ledger::decided`], [`Ledger::reply`],
@@ -97,6 +108,7 @@ use wake_arbiter::Sourced;
 use wake_claim::Direction;
 use wake_policy::Meaning;
 
+mod saving;
 #[cfg(test)]
 mod tests;
 

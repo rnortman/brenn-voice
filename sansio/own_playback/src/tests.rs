@@ -214,3 +214,98 @@ fn an_empty_block_plays_in_no_frame() {
     state.block(&rule, block(0, BLOCK, false)).unwrap();
     assert!(!state.sounds_at(&rule, 0));
 }
+
+fn saved_bytes<const N: usize>(state: &Sounding<N>) -> Vec<u8> {
+    let mut out = Vec::new();
+    state.save(&mut saved::Put::new(&mut out));
+    out
+}
+
+/// The answers of `state` about every frame up to `to`, and about spans
+/// ending at each.
+fn answers<const N: usize>(state: &Sounding<N>, to: u64) -> Vec<(bool, bool, bool)> {
+    let rule = rule();
+    (0..to)
+        .map(|f| {
+            let reach = span(f.saturating_sub(25), f + 1);
+            (
+                state.sounds_at(&rule, f),
+                state.sounds_in(&rule, reach),
+                state.plays_in(reach),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_restored_statement_answers_and_continues_as_the_saved_one() {
+    // Three runs kept in two, the oldest forgotten, playback sounding at the
+    // end.
+    let state = stated::<2>(600, &[(0, 50), (300, 350), (480, 600)]);
+    assert_eq!(state.through(), Some(600));
+    let bytes = saved_bytes(&state);
+    let mut back = Sounding::<2>::new();
+    let mut take = saved::Take::new(&bytes);
+    back.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(
+        saved_bytes(&back),
+        bytes,
+        "a second save is the first's bytes"
+    );
+    assert_eq!(back.through(), state.through());
+    assert_eq!(answers(&back, 800), answers(&state, 800));
+    let rule = rule();
+    let (mut a, mut b) = (state, back);
+    for (i, on) in [false, true, false, false, true].into_iter().enumerate() {
+        let next = block(600 + i as u64 * BLOCK, BLOCK, on);
+        a.block(&rule, next).unwrap();
+        b.block(&rule, next).unwrap();
+    }
+    assert_eq!(answers(&b, 900), answers(&a, 900));
+    assert_eq!(
+        b.block(&rule, block(0, BLOCK, true)),
+        a.block(&rule, block(0, BLOCK, true))
+    );
+}
+
+#[test]
+fn restore_refuses_too_many_runs_a_bad_run_a_wrong_mark_and_short_bytes_changing_nothing() {
+    let three = stated::<3>(400, &[(0, 20), (200, 220), (350, 400)]);
+    let bytes = saved_bytes(&three);
+    let mut inverted = saved_bytes(&stated::<3>(100, &[(0, 20)]));
+    let at = inverted.len() - 16;
+    inverted[at..at + 8].copy_from_slice(&30u64.to_le_bytes());
+    let mut wrong_mark = bytes.clone();
+    wrong_mark[3] ^= 0x40;
+    let short = &bytes[..bytes.len() - 3];
+    let cases: [(&[u8], saved::Refused); 4] = [
+        (&bytes, saved::Refused::Value { what: "run count" }),
+        (&inverted, saved::Refused::Value { what: "run" }),
+        (
+            &wrong_mark,
+            saved::Refused::Mark {
+                expected: SOUNDING_MARK,
+                found: SOUNDING_MARK ^ 0x4000_0000,
+            },
+        ),
+        (short, saved::Refused::Short { wanted: 8, left: 5 }),
+    ];
+    let mut state = stated::<2>(150, &[(0, 30), (140, 150)]);
+    let before = saved_bytes(&state);
+    let mut two = Sounding::<3>::new();
+    for (i, (offered, refused)) in cases.into_iter().enumerate() {
+        let mut take = saved::Take::new(offered);
+        let got = if i == 0 {
+            state.restore(&mut take)
+        } else {
+            two.restore(&mut take)
+        };
+        assert_eq!(got, Err(refused));
+        assert_eq!(take.left(), offered.len(), "nothing consumed");
+    }
+    assert_eq!(saved_bytes(&state), before);
+    assert_eq!(two.through(), None, "the state offered stays as made");
+    state.block(&rule(), block(150, BLOCK, false)).unwrap();
+    assert_eq!(state.through(), Some(160));
+}

@@ -4,7 +4,8 @@
 //! and rolls a test asks for, named as a series, and a walk of such files as
 //! one recording. Beside them, the event lines a replay of one writes, read
 //! back and reduced to what a live run's lines are compared on
-//! ([`reproducible`]), and a writer they can be written to and read back
+//! ([`reproducible`], [`without_checkpoints`], [`from_checkpoint`]), and a
+//! writer they can be written to and read back
 //! from ([`Shared`]).
 //!
 //! **Clocks.** Every capture is one stream ([`STREAM_KEY`]) on one clock
@@ -346,6 +347,31 @@ pub fn without_ts(line: &Value) -> Value {
     line
 }
 
+/// What a replay from the run's start states of the run's record `wrote`:
+/// every line but those whose `event` is `checkpoint`, each without its
+/// `ts_ms`. A caller passes the turn record's checkpoint event.
+pub fn without_checkpoints(wrote: &[Value], checkpoint: &str) -> Vec<Value> {
+    wrote
+        .iter()
+        .filter(|l| l["event"] != checkpoint)
+        .map(without_ts)
+        .collect()
+}
+
+/// What a replay from checkpoint `seq` states of the run's record `wrote`:
+/// the header, then every line after that checkpoint's but the later lines
+/// whose `event` is `checkpoint`, each without its `ts_ms`. Panics where
+/// `wrote` has no line of event `checkpoint` and that `seq`.
+pub fn from_checkpoint(wrote: &[Value], checkpoint: &str, seq: u32) -> Vec<Value> {
+    let at = wrote
+        .iter()
+        .position(|l| l["event"] == checkpoint && l["seq"] == seq)
+        .expect("the checkpoint's line");
+    let mut wanted = without_checkpoints(&wrote[..1], checkpoint);
+    wanted.extend(without_checkpoints(&wrote[at + 1..], checkpoint));
+    wanted
+}
+
 /// What a live run's front-end lines and a replay's are compared on: the
 /// lines of `lines` whose event is one of `events`, in order, each without
 /// its `ts_ms`. A caller passes the front end's reproducible events.
@@ -377,6 +403,26 @@ mod tests {
                 serde_json::json!({"event": "a", "n": 3}),
             ]
         );
+    }
+
+    #[test]
+    fn a_replay_s_record_is_the_run_s_after_its_start_without_checkpoints() {
+        let wrote = parsed(
+            b"{\"ts_ms\":1,\"event\":\"h\"}\n\
+              {\"ts_ms\":2,\"event\":\"a\",\"n\":1}\n\
+              {\"ts_ms\":3,\"event\":\"c\",\"seq\":0}\n\
+              {\"ts_ms\":4,\"event\":\"a\",\"n\":2}\n\
+              {\"ts_ms\":5,\"event\":\"c\",\"seq\":1}\n\
+              {\"ts_ms\":6,\"event\":\"a\",\"n\":3}\n",
+        );
+        let h = serde_json::json!({"event": "h"});
+        let a = |n: u32| serde_json::json!({"event": "a", "n": n});
+        assert_eq!(
+            without_checkpoints(&wrote, "c"),
+            [h.clone(), a(1), a(2), a(3)]
+        );
+        assert_eq!(from_checkpoint(&wrote, "c", 0), [h.clone(), a(2), a(3)]);
+        assert_eq!(from_checkpoint(&wrote, "c", 1), [h, a(3)]);
     }
 
     #[test]

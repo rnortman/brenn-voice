@@ -26,6 +26,13 @@
 //!   the chunk cursor, the next frame expected, and one wake refractory per
 //!   head. It is `Clone`, and a clone continues exactly as the original would.
 //!
+//! **Saved state.** [`OwwStream::save`] writes the stream's state to bytes by
+//! `brenn_stage::saved`'s rules, and [`OwwStream::restore`] reads them back
+//! into a stream made for the same head count, which then continues exactly
+//! as the saved one would, scoring with the same models. Nothing carries
+//! between calls inside a session: each pass is handed its windows and gives
+//! its output back, so the windows saved are the whole of it.
+//!
 //! **Spans.** The first span after [`OwwStream::new`] or [`OwwStream::reset`]
 //! anchors the stream: its chunk grid starts at that span's first frame. Every
 //! later span must start where the last one ended; one that does not is
@@ -99,7 +106,7 @@ use std::fmt;
 
 use brenn_stage::{
     Cursor, FrameSource, Message, MessageSink, Span, SpanError, StreamKey, Timing, check_held,
-    chunks,
+    chunks, saved,
 };
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
@@ -1002,7 +1009,125 @@ impl OwwStream {
         }
         Ok(())
     }
+
+    /// Appends the stream's state to `put`: the head count, the mel lookback,
+    /// the samples of a chunk not yet whole, the mel window, the embedding
+    /// window, the anchor, the cursor, the chunks processed, each head's
+    /// refractory, and whether a padded `flush` ended the stream or an
+    /// inference failure stopped it. The models are a resource and are not
+    /// saved.
+    ///
+    /// **Clocks:** the anchor, the cursor and the refractories are frames of
+    /// the scored stream's clock in the one epoch the stream has been in since
+    /// it was anchored; the bytes name neither stream nor epoch.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(OWW_MARK);
+        put.usize(self.refractory_until.len());
+        put.usize(self.lookback.len());
+        put.f32s(&self.lookback);
+        put.usize(self.pending.len());
+        let (front, back) = self.pending.as_slices();
+        put.f32s(front);
+        put.f32s(back);
+        for frame in &self.mel_window {
+            put.f32s(frame);
+        }
+        put.usize(self.emb_window.len());
+        for emb in &self.emb_window {
+            put.f32s(emb);
+        }
+        put.u64(self.start);
+        self.cursor.save(put);
+        put.u64(self.total_chunks);
+        for &until in &self.refractory_until {
+            put.u64(until);
+        }
+        put.bool(self.ended);
+        put.bool(self.failed);
+    }
+
+    /// Restores a state [`OwwStream::save`] saved into a stream made for the
+    /// same head count. Refuses, changing nothing, another mark, another head
+    /// count, a lookback that is neither empty nor whole, a chunk's worth of
+    /// samples or more pending, an embedding window that is neither empty nor
+    /// full, and bytes that end early. A stream not stopped by a failure is
+    /// also refused for an empty embedding window beside chunks processed or a
+    /// full one beside none; a first step that failed leaves its window full
+    /// and no chunk counted, and the stopped stream scores nothing until
+    /// [`reset`](OwwStream::reset) empties it. Each head's refractory is
+    /// restored by position in the models' heads and no head is named, so its
+    /// caller answers for the state having been saved under the same heads in
+    /// the same order.
+    ///
+    /// **Clocks:** its caller answers for handing it next the span of the
+    /// same stream, in the same epoch, that starts where the saved state's
+    /// cursor stood, or for calling [`reset`](OwwStream::reset) first.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let refused = |what| saved::Refused::Value { what };
+        let mut ahead = take.clone();
+        ahead.mark(OWW_MARK)?;
+        let heads = ahead.usize("head count")?;
+        if heads != self.refractory_until.len() {
+            return Err(refused("head count"));
+        }
+        let lookback_len = ahead.usize("lookback length")?;
+        if lookback_len != 0 && lookback_len != MEL_LOOKBACK_SAMPLES {
+            return Err(refused("lookback length"));
+        }
+        let lookback = ahead.f32s(lookback_len)?;
+        let pending_len = ahead.usize("pending count")?;
+        if pending_len >= CHUNK {
+            return Err(refused("pending count"));
+        }
+        let pending = ahead.f32s(pending_len)?;
+        let mut mel_window = VecDeque::with_capacity(EMB_WINDOW);
+        for _ in 0..EMB_WINDOW {
+            let mut frame = [0.0; MEL_BINS];
+            ahead.f32s(MEL_BINS)?.copy_to(&mut frame);
+            mel_window.push_back(frame);
+        }
+        let emb_len = ahead.usize("embedding window length")?;
+        if emb_len != 0 && emb_len != WAKE_WINDOW {
+            return Err(refused("embedding window length"));
+        }
+        let mut emb_window = VecDeque::with_capacity(WAKE_WINDOW);
+        for _ in 0..emb_len {
+            let mut emb = [0.0; EMB_DIM];
+            ahead.f32s(EMB_DIM)?.copy_to(&mut emb);
+            emb_window.push_back(emb);
+        }
+        let start = ahead.u64()?;
+        let mut cursor = Cursor::new();
+        cursor.restore(&mut ahead)?;
+        let total_chunks = ahead.u64()?;
+        let mut refractory_until = vec![0; heads];
+        for until in &mut refractory_until {
+            *until = ahead.u64()?;
+        }
+        let ended = ahead.bool("ended")?;
+        let failed = ahead.bool("failed")?;
+        if !failed && (total_chunks == 0) != emb_window.is_empty() {
+            return Err(refused("chunks processed"));
+        }
+        *self = OwwStream {
+            lookback: lookback.iter().collect(),
+            pending: pending.iter().collect(),
+            mel_window,
+            emb_window,
+            start,
+            cursor,
+            total_chunks,
+            refractory_until,
+            ended,
+            failed,
+        };
+        *take = ahead;
+        Ok(())
+    }
 }
+
+/// [`OwwStream`]'s mark in saved bytes.
+const OWW_MARK: u32 = u32::from_le_bytes(*b"oww1");
 
 /// Load one graph's bytes into a single-threaded CPU session (graph
 /// optimisation level 3, one intra-op thread, ONNX Runtime's default CPU

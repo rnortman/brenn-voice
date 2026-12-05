@@ -12,6 +12,20 @@
 //!   clamped into the operator's bounds, with the reason the automatic term is
 //!   what it is.
 //! - [`Volume::state`] is the state as an utterance reports it.
+//! - [`Volume::save`] and [`Volume::restore`] carry the state to bytes in
+//!   `brenn_stage`'s saved layout and back.
+//!
+//! # Saved state
+//!
+//! A mark replaces the standing volume and the policy's `enabled`,
+//! `k_ambient`, `ambient_ref_dbfs`, `min_db` and `max_db`, so those figures
+//! are state: [`Volume::save`] writes them, and [`Volume::restore`] puts them
+//! in place of whatever the restoring state was built with. Nothing in the
+//! state tells a figure a mark moved from one its configuration seeded, so a
+//! state restored under a configuration of other such figures runs on the
+//! saved ones. The operator's bounds and the policy's level source are not
+//! movable: they are not saved, the restoring state's rule, and a saved
+//! standing volume outside its bounds is refused, not clamped.
 //!
 //! Every gain is in decibels relative to the synthesiser's natural level (0 is
 //! as produced, negative is quieter); every level is dBFS.
@@ -43,9 +57,13 @@ use brain_codec::{
     ContractLevels, ContractVolume, Invalid, Level, LevelAdmission, LevelSource, VolumeMark,
     VolumeState,
 };
+use brenn_stage::saved;
 
 #[cfg(test)]
 mod tests;
+
+/// [`Volume`]'s mark in saved bytes.
+const VOLUME_MARK: u32 = u32::from_le_bytes(*b"vol1");
 
 /// An ambient reading up to this old is the room, at full weight.
 pub const AMBIENT_FRESH_MS: u32 = 30_000;
@@ -439,6 +457,73 @@ impl Volume {
             override_db,
             applied_db,
         }
+    }
+
+    /// Appends the figures a mark can move to `put`: the standing volume and
+    /// the policy's `enabled`, `k_ambient`, `ambient_ref_dbfs`, `min_db` and
+    /// `max_db`, whether a mark ever moved them or not. The operator's
+    /// bounds and the policy's level source are configuration and are not
+    /// saved. It allocates nothing where `put`'s vector has room.
+    ///
+    /// Clocks: on no clock; nothing saved is an index, a reading or an age.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(VOLUME_MARK);
+        put.f32(self.held_db);
+        put.bool(self.auto.enabled);
+        put.f32(self.auto.k_ambient);
+        put.f32(self.auto.ambient_ref_dbfs);
+        put.f32(self.auto.min_db);
+        put.f32(self.auto.max_db);
+    }
+
+    /// Restores the figures [`Volume::save`] saved, replacing this state's
+    /// standing volume and movable policy figures with the saved ones under
+    /// this state's own bounds and level source. Refuses, changing nothing
+    /// and clamping nothing, another mark, a number that is not finite, a
+    /// standing volume outside this state's bounds, a swing whose floor is
+    /// above its ceiling, and bytes that end early. An ambient reference
+    /// outside [`AMBIENT_REF_MIN_DBFS`] to [`AMBIENT_REF_MAX_DBFS`] is taken:
+    /// [`Volume::mark`] can set one there, so a state can hold one.
+    ///
+    /// Clocks: on no clock.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(VOLUME_MARK)?;
+        let held_db = ahead.f32()?;
+        let enabled = ahead.bool("automatic adjustment")?;
+        let k_ambient = ahead.f32()?;
+        let ambient_ref_dbfs = ahead.f32()?;
+        let min_db = ahead.f32()?;
+        let max_db = ahead.f32()?;
+        if ![held_db, k_ambient, ambient_ref_dbfs, min_db, max_db]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(saved::Refused::Value {
+                what: "volume figure",
+            });
+        }
+        if !(self.bounds.min_db..=self.bounds.max_db).contains(&held_db) {
+            return Err(saved::Refused::Value {
+                what: "standing volume",
+            });
+        }
+        if min_db > max_db {
+            return Err(saved::Refused::Value {
+                what: "automatic swing",
+            });
+        }
+        *take = ahead;
+        self.held_db = held_db;
+        self.auto = AutoPolicy {
+            enabled,
+            level_source: self.auto.level_source,
+            k_ambient,
+            ambient_ref_dbfs,
+            min_db,
+            max_db,
+        };
+        Ok(())
     }
 
     /// The state as an utterance reports it.

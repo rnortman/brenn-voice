@@ -231,7 +231,7 @@ fn replayed(live: &Live) -> Vec<Value> {
     let lines = Lines::new("test", out.clone());
     let mut own = Lines::new("test", Vec::new());
     let front = front_for(live.config.listening.as_ref());
-    let end = replay_with(walk, &mut own, |recorded| {
+    let end = replay_with(walk, &mut own, None, |recorded| {
         wake_scoring_front_end::build(
             &front,
             &live.config,

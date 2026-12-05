@@ -15,6 +15,7 @@ rust_library(
     name = "turn_ledger",
     srcs = [
         "src/lib.rs",
+        "src/saving.rs",
         "src/tests.rs",
     ],
     edition = "2024",

@@ -22,8 +22,8 @@
 //! is opened only above every run of its kind already in the directory: a
 //! run opened below a later one would have its own files deleted first.
 //!
-//! [`select`] finds one run's files and [`lines`] reads them back, line by
-//! line, in order.
+//! [`select`] finds one run's files, from the first still present, and
+//! [`lines`] reads them back, line by line, in order.
 //!
 //! Files of another kind, and every file whose name is not a series name (a
 //! recording's `.flog` files among them), are neither counted nor deleted,
@@ -41,101 +41,24 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use frame_log::capture_stream::SeriesName;
+pub use frame_log::capture_stream::NameError;
+use frame_log::capture_stream::{Extension, KindName};
 
 #[cfg(test)]
 mod tests;
 
-const EXTENSION: &str = ".jsonl";
+/// The extension of a line series' files, `.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Jsonl;
+
+impl Extension for Jsonl {
+    const EXTENSION: &'static str = ".jsonl";
+}
 
 /// The name of one file of a series:
-/// `<run>-<record_id>-<seq>.<kind>.jsonl`, where `<run>-<record_id>-<seq>` is
-/// a recording's file name's stem, `frame_log`'s [`SeriesName::stem`], and
-/// `kind` a label of lowercase letters and underscores. Within one kind,
-/// names sort as bytes by `run`, then `record_id`, then `seq`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Name {
-    stem: SeriesName,
-    kind: String,
-}
-
-/// Why a name's parts cannot make a series name.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum NameError {
-    #[error("a kind of {0:?} is not one or more lowercase letters and underscores")]
-    Kind(String),
-    #[error("a record id of {0:?} is not 32 lowercase hex digits")]
-    RecordId(String),
-}
-
-impl Name {
-    /// The first file, `seq` 0, of run `run` of the series `kind` that
-    /// refers to the recording `record_id`.
-    pub fn first(kind: &str, run: u32, record_id: &str) -> Result<Name, NameError> {
-        if !is_kind(kind) {
-            return Err(NameError::Kind(kind.to_owned()));
-        }
-        if !frame_log::is_record_id(record_id) {
-            return Err(NameError::RecordId(record_id.to_owned()));
-        }
-        Ok(Name {
-            stem: SeriesName {
-                run,
-                record_id: record_id.to_owned(),
-                seq: 0,
-            },
-            kind: kind.to_owned(),
-        })
-    }
-
-    /// The name `name` states, when the whole of it is a series name.
-    pub fn parse(name: &str) -> Option<Name> {
-        let (stem, rest) = name.split_once('.')?;
-        let kind = rest.strip_suffix(EXTENSION)?;
-        if !is_kind(kind) {
-            return None;
-        }
-        Some(Name {
-            stem: SeriesName::parse_stem(stem)?,
-            kind: kind.to_owned(),
-        })
-    }
-
-    pub fn run(&self) -> u32 {
-        self.stem.run
-    }
-
-    pub fn record_id(&self) -> &str {
-        &self.stem.record_id
-    }
-
-    pub fn seq(&self) -> u32 {
-        self.stem.seq
-    }
-
-    pub fn kind(&self) -> &str {
-        &self.kind
-    }
-
-    /// The name of the file after this one in its run; `None` past the last
-    /// `seq`.
-    pub fn next(&self) -> Option<Name> {
-        Some(Name {
-            stem: self.stem.next()?,
-            kind: self.kind.clone(),
-        })
-    }
-}
-
-impl fmt::Display for Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}{EXTENSION}", self.stem.stem(), self.kind)
-    }
-}
-
-fn is_kind(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
-}
+/// `<run>-<record_id>-<seq>.<kind>.jsonl`, `frame_log`'s [`KindName`] under
+/// the extension [`Jsonl`].
+pub type Name = KindName<Jsonl>;
 
 /// The file size and the budget of a series, both in bytes. Neither has a
 /// default.
@@ -280,7 +203,7 @@ impl LineSeries {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(SeriesError::Io(at(&path, "reading", e))),
         }
-        let listed = list(dir, &first.kind).map_err(SeriesError::Io)?;
+        let listed = list(dir, first.kind()).map_err(SeriesError::Io)?;
         if let Some(highest) = listed
             .iter()
             .map(|l| l.name.run())
@@ -288,7 +211,7 @@ impl LineSeries {
             .filter(|&highest| highest >= first.run())
         {
             return Err(SeriesError::NotAfter {
-                kind: first.kind.clone(),
+                kind: first.kind().to_owned(),
                 run: first.run(),
                 highest,
             });
@@ -350,7 +273,7 @@ impl LineSeries {
         })?;
         drop(self.file.take());
         prune(
-            list(&self.dir, &self.name.kind)?,
+            list(&self.dir, self.name.kind())?,
             self.limits,
             &mut self.pruned,
         )?;
@@ -398,7 +321,8 @@ struct Listed {
     bytes: u64,
 }
 
-/// The regular files of `kind` in `dir`, in byte order of their names.
+/// The regular files of `kind` in `dir`, in byte order of their names. A
+/// file found gone between the directory's read and its own is left out.
 fn list(dir: &Path, kind: &str) -> io::Result<Vec<Listed>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| at(dir, "listing", e))? {
@@ -406,11 +330,15 @@ fn list(dir: &Path, kind: &str) -> io::Result<Vec<Listed>> {
         let Some(name) = entry.file_name().to_str().and_then(Name::parse) else {
             continue;
         };
-        if name.kind != kind {
+        if name.kind() != kind {
             continue;
         }
         let path = entry.path();
-        let meta = entry.metadata().map_err(|e| at(&path, "reading", e))?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(at(&path, "reading", e)),
+        };
         if !meta.is_file() {
             continue;
         }
@@ -449,9 +377,13 @@ fn prune(
     Ok(())
 }
 
-/// One run's files of a series, in `seq` order from 0 with none missing.
+/// One run's files of a series, in `seq` order from `first_seq` with none
+/// missing between.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
+    /// The `seq` of the first file present: 0 where the run's first file is
+    /// there, later where the budget or anything else took the run's oldest.
+    pub first_seq: u32,
     pub files: Vec<PathBuf>,
 }
 
@@ -468,16 +400,16 @@ pub enum SelectError {
         run: u32,
         record_id: String,
     },
-    #[error("the run's first file present is {seq}; file 0 is missing")]
-    MissingFirst { seq: u32 },
     #[error("files {after} and {before} are present and none between them")]
     MissingBetween { after: u32, before: u32 },
 }
 
 /// The files of run `run` of the series `kind` that refers to the recording
-/// `record_id` in `dir`, in `seq` order. A run whose first file present is
-/// not `seq` 0, and one missing a file between two present, are refused:
-/// what was pruned or lost is not passed over in silence.
+/// `record_id` in `dir`, in `seq` order from the first present. A run missing
+/// a file between two present is refused: what was lost there is not passed
+/// over in silence. A run whose first files are gone is not refused, and
+/// [`Selected::first_seq`] says where it starts; a reader that needs the
+/// whole run checks that it is 0.
 pub fn select(dir: &Path, kind: &str, run: u32, record_id: &str) -> Result<Selected, SelectError> {
     Name::first(kind, run, record_id).map_err(SelectError::Name)?;
     let mut found: Vec<Listed> = list(dir, kind)
@@ -493,11 +425,7 @@ pub fn select(dir: &Path, kind: &str, run: u32, record_id: &str) -> Result<Selec
             record_id: record_id.to_owned(),
         });
     };
-    if first.name.seq() != 0 {
-        return Err(SelectError::MissingFirst {
-            seq: first.name.seq(),
-        });
-    }
+    let first_seq = first.name.seq();
     for pair in found.windows(2) {
         let (after, before) = (pair[0].name.seq(), pair[1].name.seq());
         if before != after + 1 {
@@ -505,6 +433,7 @@ pub fn select(dir: &Path, kind: &str, run: u32, record_id: &str) -> Result<Selec
         }
     }
     Ok(Selected {
+        first_seq,
         files: found.into_iter().map(|l| l.path).collect(),
     })
 }

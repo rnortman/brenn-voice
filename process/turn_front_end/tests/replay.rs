@@ -1,7 +1,8 @@
 //! [`turn_front_end::replay`] on scripted turns: a run's blocks and gaps
 //! written as a recording and its messages as a turn record, then both read
-//! back through a fresh pipeline, whose record is compared with the run's
-//! line for line without `ts_ms`.
+//! back through a fresh pipeline, or one restored from a checkpoint the run
+//! saved, whose record is compared with the run's line for line without
+//! `ts_ms`.
 //!
 //! **Clocks.** The run's indices are of `turn_script`'s capture clock in the
 //! recording's epoch, which the run is told in place of `turn_script`'s own;
@@ -22,7 +23,8 @@ use line_series::{Limits, LineSeries, Name};
 use recorded_series::{Capture, Shared, walk_of, without_ts};
 use serde_json::{Value, json};
 use turn_front_end::{Record, replay};
-use turn_lines::{Detail, Started};
+use turn_lines::CHECKPOINT_EVENT;
+use turn_lines::{Checkpoint, Detail, Started};
 use turn_pipeline::Pipeline;
 use turn_script::{
     AUDIBLE_WAIT, BEFORE, BLOCK, CAPTURED, CLOCK, Mode, NEXT_EPOCH, Rec, Run, Taken, recording_of,
@@ -159,6 +161,7 @@ fn replayed_tagged(
     let end = replay(
         walk_of(files),
         record.into_iter(),
+        None,
         &mut Lines::new("test", out.clone()),
         |recorded, header| {
             let mut config = turn_script::config(mode);
@@ -465,6 +468,7 @@ fn a_recorded_announcement_fate_the_replay_does_not_hold_ends_the_replay_refused
     let end = replay(
         walk_of(&files),
         record.into_iter().map(Ok),
+        None,
         &mut Lines::new("test", out),
         |recorded, header| {
             let mut config = turn_script::config(Mode::Wake);
@@ -564,6 +568,7 @@ fn replayed_under(
     let end = replay(
         walk_of(files),
         record.into_iter().map(Ok),
+        None,
         &mut Lines::new("test", out.clone()),
         |recorded, header| {
             let (mut config, models) = configured();
@@ -795,6 +800,7 @@ fn not_started(files: &[(String, Vec<u8>)], record: Vec<io::Result<String>>) -> 
     let end = replay(
         walk_of(files),
         record.into_iter(),
+        None,
         &mut Lines::new("test", out.clone()),
         |_, _| -> Result<(Pipeline, Lines<Shared>, Detail), String> { panic!("nothing is built") },
     );
@@ -817,6 +823,10 @@ fn a_replay_is_refused_before_anything_is_handed() {
     let files = capture.end();
     let text = not_started(&files[1..], good());
     assert!(text.contains("first file is absent"), "{text}");
+    assert!(
+        text.ends_with("a replay of such a run starts at a checkpoint"),
+        "{text}"
+    );
 
     let files = silence();
     // A record with no line, a first line that is no header, and an error as
@@ -1017,6 +1027,7 @@ fn a_recording_and_a_turn_record_each_in_several_files_replay_as_recorded() {
     assert!(files.len() > 2, "{}", files.len());
     let selected = line_series::select(dir.path(), "turn", 1, recorded_series::ID).unwrap();
     assert!(selected.files.len() > 2, "{selected:?}");
+    assert_eq!(selected.first_seq, 0);
 
     let replay = replayed(&files, line_series::lines(&selected), Detail::Everything);
     assert_whole(&replay.end);
@@ -1334,6 +1345,7 @@ fn refused_unwritten(
     let end = replay(
         walk_of(&silence()),
         vec![Ok(header_line(header))].into_iter(),
+        None,
         &mut Lines::new("test", out.clone()),
         |recorded, _| {
             Ok((
@@ -1414,6 +1426,7 @@ fn a_replay_whose_own_record_cannot_be_written_is_not_whole() {
     let end = replay(
         walk_of(&silence()),
         vec![Ok(header_line(&header(Detail::Decisions)))].into_iter(),
+        None,
         &mut Lines::new("test", Shared::default()),
         |recorded, header| {
             let mut config = turn_script::config(turn_script::Mode::Wake);
@@ -1431,4 +1444,367 @@ fn a_replay_whose_own_record_cannot_be_written_is_not_whole() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+impl Live {
+    /// Save the run's pipeline as checkpoint `seq` and write its line into
+    /// each record, `headers` being each record's header in order, the
+    /// discontinuities counted in the lines of `counted`: the saved bytes,
+    /// and each record's checkpoint.
+    fn checkpoint(
+        &self,
+        seq: u32,
+        headers: &[Started],
+        counted: &Shared,
+    ) -> (Vec<u8>, Vec<Checkpoint>) {
+        let mut state = Vec::new();
+        self.run.pipeline.save(&mut state).unwrap();
+        let at_frame = self
+            .run
+            .pipeline
+            .front()
+            .expected()
+            .expect("a checkpoint is taken where the capture stands at an index");
+        let discontinuities = counted
+            .lines()
+            .iter()
+            .filter(|l| event_of(l) == front_end_lines::DISCONTINUITY_EVENT)
+            .count() as u64;
+        let mut records = self.records.borrow_mut();
+        assert_eq!(records.len(), headers.len());
+        let made = headers
+            .iter()
+            .zip(records.iter_mut())
+            .map(|(header, record)| {
+                let checkpoint = Checkpoint {
+                    started: header.clone(),
+                    seq,
+                    file: format!("checkpoint-{seq}.turn.state"),
+                    at_frame,
+                    discontinuities,
+                    state_bytes: state.len() as u64,
+                };
+                record.checkpoint(&checkpoint);
+                checkpoint
+            })
+            .collect();
+        (state, made)
+    }
+}
+
+/// `files` replayed with `record` from `checkpoint`, through a pipeline of
+/// `turn_script`'s configuration under [`Mode::Wake`] and the header's tag
+/// restored from `state`, its record of `detail`.
+fn replayed_from(
+    files: &[(String, Vec<u8>)],
+    record: impl IntoIterator<Item = io::Result<String>, IntoIter: Send + 'static>,
+    checkpoint: &Checkpoint,
+    state: &[u8],
+    detail: Detail,
+) -> Replayed {
+    let out = Shared::default();
+    let lines = Shared::default();
+    let given = lines.clone();
+    let end = replay(
+        walk_of(files),
+        record.into_iter(),
+        Some(checkpoint),
+        &mut Lines::new("test", out.clone()),
+        |recorded, header| {
+            let mut config = turn_script::config(Mode::Wake);
+            config.ledger.tag = header.turn_tag.clone();
+            let mut pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
+                .map_err(|e| e.to_string())?;
+            pipeline.restore(state).map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", given), detail))
+        },
+    );
+    Replayed {
+        end,
+        out: out.lines(),
+        record: lines.lines(),
+    }
+}
+
+/// Two whole turns on a bus attached once, with silence between them and
+/// the bus's end after the second, and checkpoint 0 taken into every record
+/// of `headers` between the turns or, `awaiting`, while the first awaits the
+/// brain: the checkpoint's state and each record's checkpoint.
+fn two_turns(live: &mut Live, awaiting: bool, headers: &[Started]) -> (Vec<u8>, Vec<Checkpoint>) {
+    let mut taken = None;
+    live.run.now = s(1);
+    live.run.taken(attached());
+    for (n, at) in [(0, 2), (1, 20)] {
+        let run = &mut live.run;
+        run.now = s(at);
+        run.phrase_and_command();
+        run.until(Rec::is_transcribe);
+        run.now = s(at + 1);
+        run.transcript("what time is it");
+        let turn = run.turn();
+        run.taken(published(run));
+        if awaiting && n == 0 {
+            taken = Some(live.checkpoint(0, headers, &live.everything));
+        }
+        let run = &mut live.run;
+        run.taken(Taken::BusEvent(turn_script::reply(format!(
+            "<reply to=\"{turn}\"/>It is noon."
+        ))));
+        run.voice(turn_script::started(1));
+        run.sound(3_200);
+        run.feed(3_200);
+        run.now = s(at + 2);
+        run.voice(turn_ledger::Voice::Played);
+        run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+        run.feed(20 * BLOCK);
+        if !awaiting && n == 0 {
+            taken = Some(live.checkpoint(0, headers, &live.everything));
+            live.run.feed(20 * BLOCK);
+        }
+    }
+    live.run.now = s(40);
+    live.run.taken(Taken::BusEnded(End::Closed));
+    taken.expect("a checkpoint was taken")
+}
+
+/// The piece's gate test: a recording and a turn record each in several
+/// files, both first files deleted, replayed from a checkpoint taken between
+/// two turns, and from one taken while the first turn awaits the brain, so
+/// that the restored pipeline carries an open turn, its token and its
+/// subscription across the start.
+#[test]
+fn a_replay_from_a_checkpoint_with_both_first_files_gone_is_the_run_s_record_from_its_line() {
+    for awaiting in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = Live::new(Mode::Wake);
+        let series = LineSeries::open(
+            dir.path(),
+            Name::first("turn", 1, recorded_series::ID).unwrap(),
+            Limits::new(4_096, 1 << 30).unwrap(),
+            |_: &Name, _| {},
+        )
+        .unwrap();
+        live.records
+            .borrow_mut()
+            .push(record_on(series, &header(Detail::Everything)));
+        let headers = [
+            header(Detail::Everything),
+            header(Detail::Decisions),
+            header(Detail::Everything),
+        ];
+        let (state, made) = two_turns(&mut live, awaiting, &headers);
+        assert!(live.records.borrow().iter().all(|r| !r.failed()));
+        let at_frame = made[0].at_frame;
+
+        let files = live.recording_with(live.run.calls.len(), |i| i > 0 && i % 40 == 0);
+        assert!(files.len() > 2, "{}", files.len());
+        let whole = line_series::select(dir.path(), "turn", 1, recorded_series::ID).unwrap();
+        assert!(whole.files.len() > 2, "{whole:?}");
+        std::fs::remove_file(&whole.files[0]).unwrap();
+        let selected = line_series::select(dir.path(), "turn", 1, recorded_series::ID).unwrap();
+        assert_eq!(selected.first_seq, 1);
+        let survives = &files[1..];
+
+        let everything = parsed(&live.record(Detail::Everything));
+        let replay = replayed_from(
+            survives,
+            line_series::lines(&selected),
+            &made[2],
+            &state,
+            Detail::Everything,
+        );
+        assert_whole(&replay.end);
+        let want = recorded_series::from_checkpoint(&everything, CHECKPOINT_EVENT, 0);
+        assert_eq!(bare(&replay.record), want, "awaiting {awaiting}");
+
+        // The in-memory record of decisions, its lines before the
+        // checkpoint's cut short as a deleted file cuts them.
+        let decisions = live.record(Detail::Decisions);
+        let wrote = parsed(&decisions);
+        let cut = wrote
+            .iter()
+            .position(|l| event_of(l) == turn_lines::CHECKPOINT_EVENT)
+            .unwrap()
+            / 2;
+        let surviving_lines: Vec<String> = decisions[cut..].to_vec();
+        let replay = replayed_from(
+            survives,
+            surviving_lines.into_iter().map(Ok),
+            &made[1],
+            &state,
+            Detail::Decisions,
+        );
+        assert_whole(&replay.end);
+        assert_eq!(
+            bare(&replay.record),
+            recorded_series::from_checkpoint(&wrote, CHECKPOINT_EVENT, 0),
+            "awaiting {awaiting}"
+        );
+        let said: Vec<&str> = replay.record.iter().map(event_of).collect();
+        let count = |event: &str| said.iter().filter(|&&e| e == event).count();
+        assert_eq!(count("turn_started"), 1, "{said:?}");
+        assert!(count("publish_asked") > 0, "{said:?}");
+        assert_eq!(
+            count("turn_ended"),
+            if awaiting { 2 } else { 1 },
+            "{said:?}"
+        );
+
+        let started: Vec<&Value> = replay
+            .out
+            .iter()
+            .filter(|l| event_of(l) == "turn_replay_started")
+            .collect();
+        assert_eq!(started[0]["from_frame"], at_frame);
+        assert_eq!(
+            started[0]["checkpoint"],
+            json!({ "seq": 0, "file": "checkpoint-0.turn.state" })
+        );
+        let replay_started: Vec<&Value> = replay
+            .out
+            .iter()
+            .filter(|l| event_of(l) == "replay_started")
+            .collect();
+        assert_eq!(replay_started[0]["from_frame"], at_frame);
+
+        // From the run's start, over the whole of both, the record is the
+        // run's without its checkpoint lines.
+        let replay = replayed_lines(&files, decisions, Detail::Decisions);
+        assert_whole(&replay.end);
+        assert_eq!(
+            bare(&replay.record),
+            recorded_series::without_checkpoints(&wrote, CHECKPOINT_EVENT)
+        );
+        let started = replay
+            .out
+            .iter()
+            .find(|l| event_of(l) == "turn_replay_started")
+            .unwrap();
+        assert_eq!(started.get("from_frame"), None);
+        assert_eq!(started.get("checkpoint"), None);
+    }
+}
+
+/// A later epoch's record, with a checkpoint taken at the first capture
+/// call at which the epoch's capture stands at an index, is replayed from
+/// that checkpoint against the epoch's recording as the record's header and
+/// its lines after the checkpoint's line. No checkpoint can come before it:
+/// told a new epoch, the pipeline stands at no index until its first call,
+/// and the lines that call said before the checkpoint are not replayed.
+#[test]
+fn a_later_epoch_s_record_is_replayed_from_its_first_checkpoint() {
+    let mut live = Live::new(Mode::Wake);
+    live.run.feed(2 * BLOCK);
+    live.run.taken(attached());
+    live.run.feed(BLOCK);
+    let first_calls = live.run.calls.len();
+
+    live.run.epoch(NEXT_EPOCH);
+    let second_record = Shared::default();
+    let second_header = Started {
+        epoch_id: NEXT_EPOCH,
+        epoch_first_seen_wall_us: NEXT_SEEN_WALL_US,
+        earlier_epochs: 1,
+        ..header(Detail::Everything)
+    };
+    *live.records.borrow_mut() = vec![record_on(second_record.clone(), &second_header)];
+    live.run.next = 0;
+    assert_eq!(live.run.pipeline.front().expected(), None);
+    live.run.feed(BLOCK);
+    let (state, made) = live.checkpoint(0, std::slice::from_ref(&second_header), &second_record);
+    live.run.feed(2 * BLOCK);
+    live.run.now = s(1);
+    live.run.taken(Taken::BusEnded(End::Closed));
+    live.run.feed(BLOCK);
+
+    let second = lines_of(&second_record);
+    let wrote = parsed(&second);
+    let checkpoints = turn_front_end::checkpoints(second.iter().cloned().map(Ok)).unwrap();
+    assert_eq!(checkpoints, made);
+    let second_files = recording_of(
+        Capture::in_epoch(
+            &recorded_series::ROLES,
+            BLOCK as u64,
+            NEXT_EPOCH.0,
+            NEXT_SEEN_WALL_US,
+        ),
+        &live.run.calls[first_calls..],
+        |_, _| {},
+    );
+    let replay = replayed_from(
+        &second_files,
+        second.into_iter().map(Ok),
+        &made[0],
+        &state,
+        Detail::Everything,
+    );
+    assert_whole(&replay.end);
+    assert_eq!(
+        bare(&replay.record),
+        recorded_series::from_checkpoint(&wrote, CHECKPOINT_EVENT, 0)
+    );
+    assert_eq!(inputs(&wrote).len(), 1);
+}
+
+#[test]
+fn a_replay_from_a_checkpoint_is_refused_where_the_record_or_the_pipeline_is_not_its() {
+    let mut live = Live::new(Mode::Wake);
+    live.run.feed(3 * BLOCK);
+    let headers = [header(Detail::Everything), header(Detail::Decisions)];
+    let (_, made) = live.checkpoint(0, &headers, &live.everything);
+    live.run.feed(3 * BLOCK);
+    let files = live.recording();
+    let record = || live.record(Detail::Decisions).into_iter().map(Ok);
+
+    // A record without the checkpoint's line.
+    let absent = Checkpoint {
+        seq: 1,
+        ..made[1].clone()
+    };
+    let out = Shared::default();
+    let end = replay(
+        walk_of(&files),
+        record(),
+        Some(&absent),
+        &mut Lines::new("test", out.clone()),
+        |_, _| -> Result<(Pipeline, Lines<Shared>, Detail), String> { panic!("nothing is built") },
+    );
+    assert!(out.lines().is_empty());
+    assert_eq!(
+        end,
+        ReplayEnd::NotStarted(format!(
+            "the turn record holds no turn_checkpoint line of checkpoint 1 \
+             (checkpoint-0.turn.state) at frame {}",
+            made[1].at_frame
+        ))
+    );
+
+    // A pipeline that does not stand at the checkpoint's frame: one as
+    // built.
+    let out = Shared::default();
+    let lines = Shared::default();
+    let given = lines.clone();
+    let end = replay(
+        walk_of(&files),
+        record(),
+        Some(&made[1]),
+        &mut Lines::new("test", out.clone()),
+        |recorded, header| {
+            let mut config = turn_script::config(Mode::Wake);
+            config.ledger.tag = header.turn_tag.clone();
+            let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
+                .map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", given), Detail::Decisions))
+        },
+    );
+    assert_eq!(
+        end,
+        ReplayEnd::Unbuildable(
+            "the turn pipeline start gave does not stand at the checkpoint: its capture stands \
+             at no frame"
+                .to_owned()
+        )
+    );
+    assert!(out.lines().is_empty());
+    assert!(lines.lines().is_empty());
 }

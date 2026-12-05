@@ -245,6 +245,90 @@ fn the_example_statement_is_read_and_its_configuration_is_one_the_pipeline_takes
     assert_eq!(args.card.record.dir, "recordings");
 }
 
+/// The pipeline `args` configure, as [`check`] builds it.
+fn built(args: &Args) -> turn_pipeline::Pipeline {
+    let card = &args.card;
+    turn_front_end::build(
+        &args.settings,
+        card.stream_key(),
+        card.clock(),
+        card.spec(),
+        pinned_models(args),
+        &run(card, CHECK_TAG),
+    )
+    .unwrap()
+}
+
+#[test]
+fn checkpoints_a_budget_cannot_hold_exit_2_naming_their_keys_before_the_bus_is_dialled() {
+    let dirs = Dirs::new();
+    let (listener, url) = unanswered_bus();
+    let statement = dirs.statement(&url);
+    let args = cli::parse(&written(&statement).line).unwrap();
+    let least = 2 * checkpoint_room(&built(&args));
+    // Six channels of s16_le are 12 bytes a frame.
+    let most = args.card.record.limits.budget_bytes() / 12;
+    for (key, value, taken, why) in [
+        (
+            "checkpoint_budget_bytes",
+            least - 1,
+            least,
+            format!(
+                "turn_record.checkpoint_budget_bytes {} is below the least that holds two \
+                 checkpoints of this pipeline, {least}",
+                least - 1
+            ),
+        ),
+        (
+            "checkpoint_every_frames",
+            most + 1,
+            most,
+            format!(
+                "turn_record.checkpoint_every_frames {} is more frames than \
+                 recording.budget_bytes {} holds at 12 bytes a frame, {most} at most",
+                most + 1,
+                args.card.record.limits.budget_bytes()
+            ),
+        ),
+    ] {
+        let refused = restated(&statement, "[turn_record]", key, &value.to_string());
+        let line = written(&refused);
+        let args = cli::parse(&line.line).unwrap();
+        assert_eq!(check(&args, pinned_models(&args)).unwrap_err(), why);
+        let (status, out) = run_with(&line.line);
+        assert_eq!(status, USAGE_ERROR, "{key}");
+        assert!(out.is_empty(), "{key}");
+
+        let taken = restated(&statement, "[turn_record]", key, &taken.to_string());
+        let args = cli::parse(&written(&taken).line).unwrap();
+        check(&args, pinned_models(&args)).unwrap();
+    }
+    assert!(dirs.untouched());
+    assert!(!dialled(&listener));
+}
+
+#[test]
+fn the_example_s_checkpoints_lie_well_inside_its_recording_and_its_budget_holds_them() {
+    let args = cli::parse(&written(EXAMPLE).line).unwrap();
+    let record = &args.settings.record;
+    let limits = &args.card.record.limits;
+    let frame_bytes = args.card.spec().frame_bytes() as u64;
+    // The frames the recording is sure to hold: its budget less two files.
+    let sure = (limits.budget_bytes() - 2 * limits.file_bytes()) / frame_bytes;
+    assert!(
+        4 * record.checkpoint_every_frames < sure,
+        "{} {sure}",
+        record.checkpoint_every_frames
+    );
+    let room = checkpoint_room(&built(&args));
+    let span = sure.div_ceil(record.checkpoint_every_frames);
+    assert!(
+        (span + 1) * room <= record.checkpoint_budget_bytes,
+        "{span} {room} {}",
+        record.checkpoint_budget_bytes
+    );
+}
+
 #[test]
 fn a_bus_nothing_answers_exits_1_after_the_first_attach_wait_and_no_card_is_looked_for() {
     let dirs = Dirs::new();

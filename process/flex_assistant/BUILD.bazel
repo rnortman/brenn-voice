@@ -13,8 +13,9 @@ raised as operator alerts on the attachment through //io/alert_bus, as
 //sansio/alert_policy decides.
 
 A process: it wires //process/flex_card, //process/turn_front_end,
-//io/bus_attachment, //io/alert_bus, //io/http_transcriber, //io/http_synthesiser and
-//io/line_series together and owns its configuration: --settings names a
+//io/bus_attachment, //io/alert_bus, //io/http_transcriber, //io/http_synthesiser,
+//io/line_series and //io/state_series, which keeps the pipeline's
+checkpoints beside the record, together and owns its configuration: --settings names a
 statement read through //io/settings_file, every section of which is a
 library's: the card's, the recording's and the relay's
 //process/flex_card's, the front end's //process/aec_beams_front_end's, the
@@ -67,6 +68,7 @@ rust_binary(
         "//io/line_series",
         "//io/playback_lines",
         "//io/settings_file",
+        "//io/state_series",
         "//io/stop_signal",
         "//io/turn_lines",
         "//process/aec_beams_front_end",

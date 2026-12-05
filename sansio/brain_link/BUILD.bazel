@@ -21,6 +21,7 @@ rust_library(
     deps = [
         "//sansio/brain_codec",
         "//sansio/bus",
+        "@brenn_acoustics//brenn_stage",
     ],
 )
 

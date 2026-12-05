@@ -2136,3 +2136,178 @@ fn a_head_answering_more_than_one_value_fails_at_the_first_score() {
     }
     assert_eq!(messages.len(), 2 * WARMUP_CHUNKS as usize);
 }
+
+/// The bytes of `stream`'s save.
+fn saved_bytes(stream: &OwwStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    stream.save(&mut saved::Put::new(&mut out));
+    out
+}
+
+/// `report`'s scored chunks armed in order at `threshold`: the detections.
+fn armed(fed: &mut Fed, report: &Report, threshold: f32) -> Vec<WakeDetected> {
+    report
+        .scored
+        .iter()
+        .filter_map(|chunk| fed.arm(chunk, threshold))
+        .collect()
+}
+
+/// A stream saved past its warm-up, with part of a chunk pending and a
+/// refractory set by a fire, restored into a stream made fresh, continues to
+/// the original's scores to the bit and fires where it does, and saves again
+/// to the first save's bytes.
+#[test]
+fn a_restored_stream_continues_exactly_as_the_saved_one() {
+    let mut models = test_models();
+    let threshold = 0.5;
+    let mut pcm = wake_phrase_pcm();
+    pcm.extend(seeded_noise(43, 6 * CHUNK));
+    pcm.extend(wake_phrase_pcm());
+    let cut = pcm.len() / 2 + 300;
+    let (first, rest) = pcm.split_at(cut);
+
+    let mut original = Fed::new(2_000);
+    let before = original.push(&mut models, first).unwrap();
+    assert!(
+        !armed(&mut original, &before, threshold).is_empty(),
+        "the first phrase fires, setting the refractory"
+    );
+    assert!(original.chunks_processed() > WARMUP_CHUNKS);
+    assert_ne!(cut % CHUNK, 0, "a partial chunk is pending");
+    let bytes = saved_bytes(&original.stream);
+
+    let mut restored = Fed {
+        stream: OwwStream::new(1),
+        next: original.next,
+    };
+    let mut take = saved::Take::new(&bytes);
+    restored.stream.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored.stream), bytes, "a second save");
+
+    let a = original.push(&mut models, rest).unwrap();
+    let b = restored.push(&mut models, rest).unwrap();
+    assert!(!a.scored.is_empty());
+    let bits = |r: &Report| -> Vec<(u64, u32)> {
+        r.scored
+            .iter()
+            .map(|c| (c.end_sample, c.score.to_bits()))
+            .collect()
+    };
+    assert_eq!(bits(&a), bits(&b));
+    let fired = armed(&mut original, &a, threshold);
+    assert_eq!(fired, armed(&mut restored, &b, threshold));
+    assert!(!fired.is_empty(), "the second phrase fires in both");
+    assert_eq!(
+        original.flush(&mut models).unwrap(),
+        restored.flush(&mut models).unwrap()
+    );
+}
+
+/// Bytes of another head count, a wrong mark, truncated bytes and a pending
+/// count of a whole chunk are each refused, consume nothing, and leave a
+/// stream that scores as if not asked.
+#[test]
+fn a_refused_restore_changes_nothing() {
+    let mut models = test_models();
+    let audio = seeded_noise(44, 9 * CHUNK + 500);
+    let (first, rest) = audio.split_at(7 * CHUNK + 200);
+    let mut reference = Fed::new(0);
+    reference.push(&mut models, first).unwrap();
+    let expected = reference.clone().push(&mut models, rest).unwrap();
+
+    let two_heads = {
+        let mut models = models_of(&[hey_jarvis(), alexa()]);
+        let mut stream = OwwStream::new(2);
+        let channels = [first];
+        let source = Planar::new(KEY, 0, &channels).unwrap();
+        score_into(&mut stream, &mut models, &source, source.held()).unwrap();
+        saved_bytes(&stream)
+    };
+    let one_head = saved_bytes(&reference.stream);
+    let mut wrong_mark = one_head.clone();
+    wrong_mark[0] ^= 1;
+    let short = one_head[..one_head.len() - 1].to_vec();
+    let mut whole_chunk = Vec::new();
+    {
+        let mut put = saved::Put::new(&mut whole_chunk);
+        put.mark(OWW_MARK);
+        put.usize(1);
+        put.usize(0);
+        put.usize(CHUNK);
+    }
+
+    let cases: [(&[u8], saved::Refused); 4] = [
+        (&two_heads, saved::Refused::Value { what: "head count" }),
+        (
+            &wrong_mark,
+            saved::Refused::Mark {
+                expected: OWW_MARK,
+                found: OWW_MARK ^ 1,
+            },
+        ),
+        (&short, saved::Refused::Short { wanted: 1, left: 0 }),
+        (
+            &whole_chunk,
+            saved::Refused::Value {
+                what: "pending count",
+            },
+        ),
+    ];
+    let mut fed = reference.clone();
+    let before = saved_bytes(&fed.stream);
+    for (bytes, refused) in cases {
+        let mut take = saved::Take::new(bytes);
+        assert_eq!(fed.stream.restore(&mut take), Err(refused));
+        assert_eq!(take.left(), bytes.len(), "nothing consumed");
+        assert_eq!(saved_bytes(&fed.stream), before);
+    }
+    assert_eq!(fed.push(&mut models, rest).unwrap(), expected);
+}
+
+/// A stream whose first step failed after installing the seed history, so
+/// that its window is full and no chunk is counted, saves and restores: the
+/// restored stream is stopped as the saved one is, and after a reset both
+/// score alike. The same bytes with the stream not stopped are refused.
+#[test]
+fn a_stream_stopped_at_its_first_step_is_restored() {
+    let mut models = test_models();
+    let mut stopped = Fed::new(0);
+    stopped
+        .stream
+        .emb_window
+        .extend(models.cold_history.iter().copied());
+    stopped.stream.failed = true;
+    let bytes = saved_bytes(&stopped.stream);
+
+    let mut restored = Fed::new(0);
+    let mut take = saved::Take::new(&bytes);
+    restored.stream.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored.stream), bytes, "a second save");
+    let audio = seeded_noise(45, 7 * CHUNK);
+    for fed in [&mut stopped, &mut restored] {
+        match fed.push(&mut models, &audio) {
+            Err(OwwError::Failed) => {}
+            other => panic!("a stopped stream: {other:?}"),
+        }
+        fed.reset(0);
+    }
+    assert_eq!(
+        restored.push(&mut models, &audio).unwrap(),
+        stopped.push(&mut models, &audio).unwrap()
+    );
+
+    let mut running = bytes.clone();
+    *running.last_mut().unwrap() = 0;
+    let mut fresh = OwwStream::new(1);
+    let mut take = saved::Take::new(&running);
+    assert_eq!(
+        fresh.restore(&mut take),
+        Err(saved::Refused::Value {
+            what: "chunks processed"
+        })
+    );
+    assert_eq!(take.left(), running.len(), "nothing consumed");
+}

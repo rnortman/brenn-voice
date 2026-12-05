@@ -438,3 +438,151 @@ fn owners_compare_by_kind_and_name() {
     assert_ne!(Owner::Announcement(id(2)), Owner::Announcement(id(3)));
     assert_eq!(id(41).get(), 41);
 }
+
+fn saved_bytes(stage: &Announcements) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    stage.save(&mut saved::Put::new(&mut bytes));
+    bytes
+}
+
+/// A stage of bound 2 with announcement 1 in progress and cut by a turn, 2
+/// waiting with a volume mark and 3 waiting.
+fn mid_way() -> Announcements {
+    let mut stage = stage(2);
+    take(&mut stage, "First.");
+    offer(&mut stage, IDLE);
+    take(&mut stage, "<volume db=\"-6\"/>Second.");
+    take(&mut stage, "Third.");
+    turn_began(&mut stage);
+    stage
+}
+
+/// Drives `stage` on through every kind of call, gathering what it says.
+fn run_on(stage: &mut Announcements) -> Vec<Said> {
+    let mut out = Vec::new();
+    out.extend(take(stage, "Dropped, the bound is full."));
+    out.extend(offer(stage, IDLE));
+    let (result, said) = voice(stage, id(1), Fate::Cut);
+    result.unwrap();
+    out.extend(said);
+    out.extend(offer(stage, IDLE));
+    out.extend(interrupted(stage, id(2)));
+    let (result, said) = voice(stage, id(2), Fate::Played);
+    result.unwrap();
+    out.extend(said);
+    out.extend(take(stage, "Fourth."));
+    out.extend(offer(stage, IDLE));
+    out
+}
+
+#[test]
+fn a_restored_stage_continues_as_the_saved_one() {
+    let original = mid_way();
+    let bytes = saved_bytes(&original);
+    let mut restored = stage(2);
+    let mut take = saved::Take::new(&bytes);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(restored, original);
+    assert_eq!(saved_bytes(&restored), bytes);
+
+    let mut original = original;
+    let said = run_on(&mut original);
+    assert_eq!(run_on(&mut restored), said);
+    assert!(said.contains(&Said::Began {
+        announcement: id(2),
+        volume: Some(VolumeMark {
+            db: Some(-6.0),
+            ..VolumeMark::default()
+        }),
+    }));
+    assert!(said.contains(&say(3, "Third.")));
+
+    // A bound above the two waiting takes them.
+    let mut wider = stage(3);
+    let mut take = saved::Take::new(&bytes);
+    wider.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&wider), bytes);
+}
+
+#[test]
+fn a_restore_refused_changes_nothing() {
+    let bytes = saved_bytes(&mid_way());
+    let refused = |into: &mut Announcements, bytes: &[u8]| {
+        let before = into.clone();
+        let mut take = saved::Take::new(bytes);
+        let refusal = into.restore(&mut take).unwrap_err();
+        assert_eq!(take.left(), bytes.len());
+        assert_eq!(*into, before);
+        refusal
+    };
+
+    // Two waiting are more than a bound of one.
+    let mut narrow = stage(1);
+    assert_eq!(
+        refused(&mut narrow, &bytes),
+        saved::Refused::Value {
+            what: "announcements waiting"
+        }
+    );
+    assert_eq!(
+        take(&mut narrow, "Still new."),
+        vec![Said::Taken {
+            announcement: id(1),
+            route: ROUTE.to_owned(),
+            reply: read_reply("Still new."),
+        }]
+    );
+
+    let mut fresh = stage(2);
+    let mut wrong = bytes.clone();
+    wrong[0] ^= 1;
+    assert!(matches!(
+        refused(&mut fresh, &wrong),
+        saved::Refused::Mark { .. }
+    ));
+    assert!(matches!(
+        refused(&mut fresh, &bytes[..bytes.len() - 1]),
+        saved::Refused::Short { .. }
+    ));
+
+    // An announcement above the count minted.
+    let mut unminted = Vec::new();
+    let mut put = saved::Put::new(&mut unminted);
+    put.mark(ANNOUNCEMENTS_MARK);
+    put.u64(1);
+    put.usize(0);
+    put.bool(true);
+    put.u64(2);
+    put.bool(false);
+    assert_eq!(
+        refused(&mut fresh, &unminted),
+        saved::Refused::Value {
+            what: "announcement"
+        }
+    );
+}
+
+#[test]
+fn owners_read_back_equal_and_a_count_of_zero_is_refused() {
+    for owner in [
+        Owner::Turn(TurnRef::new("t-3").unwrap()),
+        Owner::Announcement(id(7)),
+    ] {
+        let mut bytes = Vec::new();
+        owner.save(&mut saved::Put::new(&mut bytes));
+        let mut take = saved::Take::new(&bytes);
+        assert_eq!(Owner::restore(&mut take).unwrap(), owner);
+        take.finish().unwrap();
+    }
+    let zero = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut take = saved::Take::new(&zero);
+    assert_eq!(
+        Owner::restore(&mut take),
+        Err(saved::Refused::Value {
+            what: "announcement"
+        })
+    );
+    assert_eq!(take.left(), zero.len());
+}

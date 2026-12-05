@@ -4,14 +4,44 @@
 //!
 //! ```text
 //! turn_replay --settings <FILE> --recording <DIR> --record-out <FILE> [--run <N>]
+//!             [--from-frame <INDEX>]
 //! ```
 //!
 //! Every word is a flag or a flag's value, each flag at most once, in any
 //! order. `--recording` names the directory that holds the recording and,
-//! beside it, its turn record, never a file: the record is found by the
-//! recording's run and `record_id`. `--run` chooses the run of a directory
-//! holding several. `--record-out` names the file the replay's record is
-//! written to, created new.
+//! beside it, its turn record and its checkpoints, never a file: the record
+//! and the checkpoints are found by the recording's run and `record_id`.
+//! `--run` chooses the run of a directory holding several. `--from-frame`
+//! asks for a start at or before a frame of the recording's clock, a decimal
+//! `u64`. `--record-out` names the file the replay's record is written to,
+//! created new.
+//!
+//! **Where it starts.** A replay starts at the run's start or at a
+//! checkpoint the live run took: a `turn_checkpoint` line in the record and
+//! the file of kind `turn` and extension `.state` it names, beside the
+//! recording. A checkpoint is usable where its file is present with the
+//! length its line states and its frame is at or after the recording's
+//! first surviving index. With no `--from-frame`, the replay starts at the
+//! run's start where the recording and the record both hold their first
+//! files, and otherwise at the earliest usable checkpoint. With
+//! `--from-frame`, it starts at the latest usable checkpoint at or before
+//! that frame, and where there is none, at the run's start where both first
+//! files are there. Whether the recording has a step starting at the
+//! checkpoint's frame is not looked at in choosing: a checkpoint whose frame
+//! lies inside a `writer_backlog` loss, or past the recording's end (a run
+//! stopped with blocks still queued for the recorder), is chosen, and the
+//! replay is refused at its first step, exit 1, naming the frame, after
+//! `--record-out` is created. A `--from-frame` before that frame picks
+//! another.
+//!
+//! **What it states.** Where the statement is the run's and the build's
+//! state layouts are the run's, the replay's record after its header is the
+//! run's record after the checkpoint's line, line for line, without `ts_ms`
+//! and without the run's later `turn_checkpoint` lines; from the run's start
+//! it is the run's record without those lines. The index from which that
+//! holds is the checkpoint's frame, which `turn_replay_started` and
+//! `replay_started` state as `from_frame`. It stops holding at a
+//! `writer_backlog` loss, which `replay_limit` states.
 //!
 //! **The statement.** The file `--settings` names holds every section of a
 //! live turn pipeline, each required, read by `turn_front_end`: `[front_end]`,
@@ -34,18 +64,24 @@
 //! loaded: openWakeWord's front and, for each `[[word]]` in order, the
 //! pinned head its `name` names, and Silero's graph. The recording is
 //! selected in the directory and walked. Its turn record is selected: the
-//! files of kind `turn` of the recording's run and `record_id`, none
-//! missing from the first. The replay then builds the pipeline over the
+//! files of kind `turn` of the recording's run and `record_id`, from the
+//! first present, none missing between two present. Where the replay may
+//! start elsewhere than the run's start, the recording's first surviving
+//! index is read, the run's checkpoint files are listed and the record's
+//! checkpoints read, the start is chosen, and a chosen checkpoint's file is
+//! read. The replay then builds the pipeline over the
 //! recorded stream: its key, clock, spec and epoch, the pod its hello names
 //! and the period its first header grants as the longest block, all the
 //! recording's, and the record's `turn_tag` as the ledger's tag; the
-//! statement supplies the configuration and nothing else. Only once the
+//! statement supplies the configuration and nothing else; from a checkpoint
+//! the pipeline built is restored from its state. Only once the
 //! pipeline is built is `--record-out` created, so a replay that does not
 //! start leaves no file, and a file that exists is refused and left as it
 //! is: a file holding two records is one a replay refuses to read.
 //!
 //! **Lines.** Stdout carries the replay's own lines: `replay_started`,
-//! `turn_replay_started` (the record replayed, its tag and the detail),
+//! `turn_replay_started` (the record replayed, its tag and the detail, and
+//! from a checkpoint its frame and the checkpoint's `seq` and file),
 //! `replay_limit` and `replay_ended`. The file `--record-out` names carries
 //! the replay's turn record: its header and every message the replayed
 //! pipeline said. It has no rotation and no budget: it is one record,
@@ -57,25 +93,35 @@
 //! **A statement other than the run's** gives a different record, from where
 //! the two pipelines part, as `turn_front_end::replay` states; such a replay
 //! ends refused at the first recorded end of a play whose announcement its
-//! pipeline is not saying. The record's header states nothing of the run's
-//! configuration, so the replay cannot tell whether a statement is the
-//! run's, and does not try.
+//! pipeline is not saying. From the run's start, the record's header states
+//! nothing of the run's configuration, so the replay cannot tell whether a
+//! statement is the run's, and does not try. From a checkpoint, the
+//! statement is held to the checkpoint's state as `turn_pipeline`'s
+//! **Saved state** section states: a statement that state does not take is
+//! refused before `--record-out` is created, exit 2; a statement it takes
+//! is judged over state the run's figures made, so a stage may refuse such
+//! a state at a later call and end the replay refused there.
 //!
 //! **Exit status.** 0 when the replay reached the recording's end, the last
 //! file's tail is `ended`, `unterminated` or `torn`, and every line of both
 //! writers was written. 2, with the usage line, for a command line or a
 //! statement this does not understand, a word whose `name` is no pinned
-//! head (naming `word[<i>].name`), and a pipeline the statement configures
-//! that the recorded stream refuses; 2, with the reason and no usage line,
+//! head (naming `word[<i>].name`), a pipeline the statement configures
+//! that the recorded stream refuses, and one that does not take the chosen
+//! checkpoint's state; 2, with the reason and no usage line,
 //! for a selection of the recording not understood (several runs and no
 //! `--run`, no such run), as `aec_beams_replay` answers it. 1, with the
 //! reason on stderr, for graphs that will not load, a directory that cannot
 //! be listed, a file that will not open, a turn record that cannot be
 //! selected (none of the run and recording, as for a `flex_capture`
-//! recording, its first file deleted by its budget, a file missing between
-//! two present), a replay that does not start (the recording's first file
-//! absent, a record that disagrees with its recording, its rate among the
-//! rest), a `--record-out` that exists or cannot be created, and a replay
+//! recording, a file missing between two present), nothing to start at (the
+//! run's start gone and no usable checkpoint at or before the frame asked,
+//! naming the recording's first surviving index and the earliest usable
+//! checkpoint's frame), a record line that cannot be read while its
+//! checkpoints are read, a replay that does not start (a record that
+//! disagrees with its recording, its rate among the rest, a record without
+//! the chosen checkpoint's line), a `--record-out` that exists or cannot be
+//! created, and a replay
 //! that is not whole (`refused`, `series_refused`, `read_failed`, a corrupt
 //! tail, a failed write).
 //!
@@ -87,20 +133,24 @@
 //! on one clock in one epoch, as both headers state them. Every fact of the
 //! stream the pipeline is built over is the recording's, its longest block
 //! frames of that clock; every reading handed to the pipeline is the
-//! record's. The process reads no clock.
+//! record's. `--from-frame` and a checkpoint's frame are indices of that
+//! clock in that epoch. The process reads no clock.
 
 mod cli;
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
 use aec_beams_front_end::replay::ReplayEnd;
 use event_lines::Lines;
+use frame_log_file::RecordingWalk;
 use openwakeword_graphs::GraphsError;
 use silero_vad::SileroModel;
 use turn_front_end::Run;
+use turn_lines::Checkpoint;
 use turn_pipeline::Models;
 use wake_scoring_front_end::WordArgs;
 
@@ -142,6 +192,42 @@ fn models(words: &[WordArgs]) -> Result<Models, Unloaded> {
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
             .map_err(|e| Unloaded::Failed(format!("loading the speech scorer's graph: {e}")))?,
     })
+}
+
+/// Where the replay of the recording `selected`, walked by `walk`, and its
+/// turn record `record` starts: `None` at the run's start, else the
+/// checkpoint chosen with its saved state, as `turn_front_end::start_of`
+/// chooses for `from_frame`. `Err` is the reason there is nothing to start
+/// at, or a read that failed.
+///
+/// **Clocks.** `from_frame`, the recording's first surviving index and every
+/// checkpoint's `at_frame` are frames of the recording's clock in its one
+/// epoch, which the checkpoints' record shares.
+fn start(
+    (dir, run, record_id): (&Path, u32, &str),
+    selected: &frame_log_file::Selected,
+    walk: &RecordingWalk,
+    record: &line_series::Selected,
+    from_frame: Option<u64>,
+) -> Result<Option<(Checkpoint, Vec<u8>)>, String> {
+    let run_start = walk.missing_prefix().is_none() && record.first_seq == 0;
+    // `start_of` starts such a replay at the run's start whatever the
+    // checkpoints, so none is listed or read.
+    if run_start && from_frame.is_none() {
+        return Ok(None);
+    }
+    let first_frame =
+        frame_log_file::first_frame(selected).map_err(|e| format!("the recording: {e}"))?;
+    let files = state_series::list(dir, turn_front_end::CHECKPOINT_KIND, run, record_id)
+        .map_err(|e| format!("the checkpoints: {e}"))?;
+    let heads = turn_front_end::checkpoints(line_series::lines(record))?;
+    let Some((checkpoint, found)) =
+        turn_front_end::start_of(&heads, &files, run_start, first_frame, from_frame)?
+    else {
+        return Ok(None);
+    };
+    let saved = state_series::read(&found.path).map_err(|e| format!("the checkpoint: {e}"))?;
+    Ok(Some((checkpoint, saved)))
 }
 
 /// The whole process: `args` without the program name, the replay's lines on
@@ -199,6 +285,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
             return EXIT_FAILED;
         }
     };
+    let at = (dir, run, record_id);
+    let (from, resume) = match start(at, &selected, &walk, &record, args.from_frame) {
+        Ok(start) => start.unzip(),
+        Err(why) => {
+            let _ = writeln!(err, "{PROGRAM}: {why}");
+            return EXIT_FAILED;
+        }
+    };
 
     let settings = &args.settings;
     let record_out = args.record_out.as_path();
@@ -211,6 +305,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
     let end = turn_front_end::replay(
         walk,
         line_series::lines(&record),
+        from.as_ref(),
         &mut out,
         |recorded, header| {
             let pipeline = turn_front_end::build(
@@ -223,6 +318,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
                     longest_block: u64::from(recorded.period_frames),
                     pod: recorded.pod,
                     tag: &header.turn_tag,
+                    resume: resume.as_deref(),
                 },
             )
             .inspect_err(|_| build_refused = true)?;

@@ -9,7 +9,9 @@
 //! segment end and no capture end, and the next file names it in
 //! `rolled_from`. Frame indices run on across the files, and segment ids are
 //! distinct across a series. When a file closes, which files are deleted and
-//! how files are named are the `series` module's.
+//! how files are named are the `series` module's, as is the name of a file
+//! another series keeps beside a recording, `<run>-<record_id>-<seq>.<kind>`
+//! and an extension.
 //!
 //! **Clocks.** A series is one stream in one epoch across its files: its
 //! indices are frames of the capture stream's clock, counted from 0 at the
@@ -35,8 +37,8 @@ pub use granted::{
 };
 pub use recording::{OpenError, Recording};
 pub use series::{
-    Limits, LimitsError, Listing, MAX_RECORD_BYTES, MIN_FILE_BYTES, ROLL_RESERVE_BYTES, SeriesName,
-    next_run,
+    Extension, KindName, Limits, LimitsError, Listing, MAX_RECORD_BYTES, MIN_FILE_BYTES, NameError,
+    ROLL_RESERVE_BYTES, SeriesName, is_kind, next_run,
 };
 pub use writer::FrameWriter;
 

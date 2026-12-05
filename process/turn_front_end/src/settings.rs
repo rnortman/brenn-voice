@@ -123,11 +123,19 @@ pub struct SpeechArgs {
     pub notices: Notices,
 }
 
-/// The turn record's detail and its series' limits. On no clock.
+/// The turn record's detail and its series' limits, and the checkpoints
+/// taken beside it.
+///
+/// **Clocks.** `checkpoint_every_frames` is frames of the captured stream's
+/// clock; the sizes are on no clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordArgs {
     pub detail: Detail,
     pub limits: Limits,
+    /// The frames between two checkpoints, above zero.
+    pub checkpoint_every_frames: u64,
+    /// The bytes the checkpoint files are kept under, above zero.
+    pub checkpoint_budget_bytes: u64,
 }
 
 /// How often the process's troubles are alerted.
@@ -412,7 +420,8 @@ fn read_volume(volume: &mut Section) -> Result<reply_volume::Config, String> {
 }
 
 /// `[turn_record]`: `detail`, `"decisions"` or `"everything"`, then the two
-/// sizes, which must make a series.
+/// sizes, which must make a series, then the checkpoints' interval and
+/// budget, each a count above zero.
 fn read_record(record: &mut Section) -> Result<RecordArgs, String> {
     let detail = record.text("detail")?;
     let detail = match detail.as_str() {
@@ -435,7 +444,14 @@ fn read_record(record: &mut Section) -> Result<RecordArgs, String> {
             record.name("budget_bytes")
         )
     })?;
-    Ok(RecordArgs { detail, limits })
+    let checkpoint_every_frames = record.count_above_zero("checkpoint_every_frames")?;
+    let checkpoint_budget_bytes = record.count_above_zero("checkpoint_budget_bytes")?;
+    Ok(RecordArgs {
+        detail,
+        limits,
+        checkpoint_every_frames,
+        checkpoint_budget_bytes,
+    })
 }
 
 /// `[alerts]`: `repeat_after_ms`, a whole number of milliseconds, zero
@@ -538,6 +554,8 @@ auto_max_db = 6
 detail = "everything"
 budget_bytes = 1048576
 file_bytes = 65536
+checkpoint_every_frames = 960000
+checkpoint_budget_bytes = 4194304
 
 [alerts]
 repeat_after_ms = 900000
@@ -665,6 +683,8 @@ repeat_after_ms = 900000
                 record: RecordArgs {
                     detail: Detail::Everything,
                     limits: Limits::new(65_536, 1_048_576).unwrap(),
+                    checkpoint_every_frames: 960_000,
+                    checkpoint_budget_bytes: 4_194_304,
                 },
                 alerts: AlertArgs {
                     repeat_after: Duration::from_secs(900),
@@ -1003,6 +1023,18 @@ repeat_after_ms = 900000
                 .unwrap_err()
                 .starts_with("turn_record.file_bytes 65536 turn_record.budget_bytes 65536: ")
         );
+        let one = with("[turn_record]", "checkpoint_every_frames", "1").unwrap();
+        assert_eq!(one.record.checkpoint_every_frames, 1);
+        for key in ["checkpoint_every_frames", "checkpoint_budget_bytes"] {
+            assert_eq!(
+                with("[turn_record]", key, "0").unwrap_err(),
+                format!("turn_record.{key} 0 is not above zero")
+            );
+            assert_eq!(
+                with("[turn_record]", key, "-1").unwrap_err(),
+                format!("turn_record.{key} -1 is not a whole number that fits u64")
+            );
+        }
     }
 
     #[test]
@@ -1077,7 +1109,16 @@ repeat_after_ms = 900000
                     "auto_max_db",
                 ],
             ),
-            ("[turn_record]", &["detail", "budget_bytes", "file_bytes"]),
+            (
+                "[turn_record]",
+                &[
+                    "detail",
+                    "budget_bytes",
+                    "file_bytes",
+                    "checkpoint_every_frames",
+                    "checkpoint_budget_bytes",
+                ],
+            ),
             ("[alerts]", &["repeat_after_ms"]),
         ] {
             let section = header.trim_matches(['[', ']']);

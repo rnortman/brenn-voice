@@ -49,7 +49,25 @@
 //!   `epoch_ended` discontinuity, the scoring's resets) is the old record's
 //!   last lines, and the new record's header is the first line written under
 //!   the new epoch. The new record states `earlier_epochs` one more than the
-//!   record before it. An input taken after that call is the new record's.
+//!   record before it. An input taken after that call is the new record's;
+//! - a checkpoint is taken only between capture calls, before the inbox is
+//!   handed, and its `turn_checkpoint` line is written before any input of
+//!   that call;
+//! - a record of a new epoch has a checkpoint taken at the first capture
+//!   call after the `epoch_began` that begins it at which the capture stands
+//!   at an index, so that a later epoch's record can be replayed from there:
+//!   told a new epoch, the pipeline stands at no index until its first call,
+//!   so the lines the epoch's calls before that checkpoint said stand in the
+//!   record before the checkpoint's line, and a replay from the checkpoint
+//!   does not give them. [`Live`] runs one epoch, and no process tells a
+//!   second.
+//!
+//! [`Checkpointer`] writes a live run's checkpoints on a thread of its own;
+//! [`checkpoint_room`], [`checkpoint_budget`] and [`checkpoint_interval`]
+//! size them and check a statement's figures for them. [`checkpoints`]
+//! reads a record's checkpoints, [`start_of`] chooses where a replay of what
+//! survives of a run starts, and [`replay`] starts there, from a pipeline
+//! [`build`] restored from the checkpoint's state through [`Run::resume`].
 //!
 //! **Clocks.** A record is of one capture stream on one clock in one epoch,
 //! as its header states them. Every line about frames carries the full
@@ -59,6 +77,7 @@
 //! here reads a clock.
 
 mod build;
+mod checkpoint;
 mod live;
 mod notices;
 mod record;
@@ -66,8 +85,13 @@ mod replay;
 mod replies;
 mod serve;
 mod settings;
+mod start;
 
 pub use build::{Run, build, pipeline_started};
+pub use checkpoint::{
+    CHECKPOINT_KIND, CHECKPOINT_REST_BYTES, CheckpointEvent, Checkpointer, checkpoint_budget,
+    checkpoint_interval, checkpoint_pruned, checkpoint_room,
+};
 pub use live::Live;
 pub use notices::{LoadedNotices, LoadedUntranscribed, NoticeClip};
 pub use record::Record;
@@ -78,3 +102,4 @@ pub use settings::{
     AlertArgs, BusArgs, Notices, RecordArgs, RouteArgs, Settings, SpeechArgs, TurnArgs,
     Untranscribed,
 };
+pub use start::{checkpoints, start_of};

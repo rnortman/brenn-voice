@@ -266,6 +266,19 @@ fn count_refuses_a_negative_a_too_large_a_float_and_a_string() {
 }
 
 #[test]
+fn count_above_zero_takes_a_count_and_refuses_zero() {
+    assert_eq!(one("[s]\nk = 1\n", |s| s.count_above_zero("k")), Ok(1));
+    assert_eq!(
+        one("[s]\nk = 0\n", |s| s.count_above_zero("k")),
+        Err("s.k 0 is not above zero".to_string())
+    );
+    assert_eq!(
+        one("[s]\nk = -1\n", |s| s.count_above_zero("k")),
+        Err("s.k -1 is not a whole number that fits u64".to_string())
+    );
+}
+
+#[test]
 fn integers_takes_an_array_each_fitting() {
     assert_eq!(
         one("[s]\nk = [0, 255]\n", |s| s.integers::<u8>("k")),

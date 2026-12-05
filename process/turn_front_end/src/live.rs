@@ -10,11 +10,13 @@ use brain_link::Action;
 use brenn_stage::EpochId;
 use event_lines::Lines;
 use reply_playback::Gain;
-use turn_lines::Started;
+use state_series::Name;
+use turn_lines::{Checkpoint, Started};
 use turn_pipeline::{Input, Pipeline, PipelineError, Said};
 use wake_scoring_pipeline::channel_to_s16;
 
 use crate::Record;
+use crate::checkpoint::Checkpointer;
 use crate::record::borrowed;
 use crate::serve::Asks;
 
@@ -31,9 +33,26 @@ use crate::serve::Asks;
 /// a subscribe or a publish to the bus's calls, a `Say` to the synthesiser,
 /// a `Cut` to the reply player with its marker behind the turn's `Say`s.
 ///
-/// A refusal of the pipeline's, a record that can no longer be written, and
-/// a worker's thread that has ended each end the consumer with the reason.
-/// `spent` does nothing: the relay states its own counts.
+/// At the top of each capture call, before the inbox is handed, a checkpoint
+/// is taken where the capture stands at an index the item about to be
+/// handed starts at, that index is at or past the next one due, and the
+/// [`Checkpointer`]'s buffer is in hand. The first is due `every_frames`
+/// after the first index handed, each later one `every_frames` after the
+/// last taken; one that finds the buffer away waits for the first later call
+/// that finds it in hand. Taking one: the pipeline saved into the buffer;
+/// `turn_checkpoint` written to the record with the place, the next name and
+/// the saved length; the name and the buffer handed to the writer. A save
+/// longer than half the checkpoints' budget is not taken: no line is
+/// written, nothing is handed, [`crate::CheckpointEvent::Failed`] states the
+/// two lengths under the name it would have had, which the next one takes,
+/// and the next is due an interval later. So every file the series is
+/// handed is at most half its budget, and a write never deletes the newest
+/// whole checkpoint to make room.
+///
+/// A refusal of the pipeline's, its save's among them, a record that can no
+/// longer be written, and a worker's thread that has ended each end the
+/// consumer with the reason. `spent` does nothing: the relay states its own
+/// counts.
 ///
 /// Each message that is a trouble of the process, a transcription's failure
 /// or the bus's loss, attachment or end, is sent as a [`Trouble`] after it is
@@ -47,7 +66,10 @@ use crate::serve::Asks;
 /// and that reading is the input's stamp; `Live` assumes every reading is of
 /// one monotonic clock from one origin, none before the last, and compares
 /// none with a frame index. A break or a loss is the pipeline's to state
-/// from the item handed.
+/// from the item handed. A checkpoint's `at_frame` is the capture's index the
+/// call handed next starts at, and the interval is frames of that clock; its
+/// `discontinuities` is the count of `front_end_discontinuity` messages the
+/// pipeline said before it, on no clock.
 pub struct Live<F: Write, N> {
     pipeline: Pipeline,
     record: Record<F>,
@@ -55,6 +77,22 @@ pub struct Live<F: Write, N> {
     asks: Asks,
     troubles: Sender<Trouble>,
     now: N,
+    checkpoints: Checkpoints,
+    /// The `front_end_discontinuity` messages said so far.
+    discontinuities: u64,
+}
+
+/// Where a [`Live`]'s checkpoints stand.
+struct Checkpoints {
+    checkpointer: Checkpointer,
+    /// The record's header, restated on each checkpoint's line.
+    started: Started,
+    /// The name the next checkpoint taken is written under.
+    next: Name,
+    every_frames: u64,
+    /// The index the next checkpoint is due at; `None` before the first
+    /// item handed.
+    due: Option<u64>,
 }
 
 impl<F, N> Live<F, N>
@@ -63,10 +101,12 @@ where
     N: FnMut() -> Duration + Send + 'static,
 {
     /// Starts the record on `lines` with `started`, then tells `pipeline`
-    /// `epoch` with the record as its sink. `Err` where the header is
-    /// refused, with nothing written, and where the pipeline refuses the
-    /// epoch, the record failed or a request cannot be sent. The troubles
-    /// of the messages said, and an ending, go to `troubles`.
+    /// `epoch` with the record as its sink. Checkpoints are taken every
+    /// `every_frames`, above zero, through `checkpointer`, the first under
+    /// the name `first`. `Err` where the header is refused, with nothing
+    /// written, and where the pipeline refuses the epoch, the record failed
+    /// or a request cannot be sent. The troubles of the messages said, and
+    /// an ending, go to `troubles`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         mut pipeline: Pipeline,
@@ -77,13 +117,23 @@ where
         mut asks: Asks,
         troubles: Sender<Trouble>,
         now: N,
+        checkpointer: Checkpointer,
+        first: Name,
+        every_frames: u64,
     ) -> Result<Self, String> {
         let mut record =
             Record::start(lines, started).map_err(|e| format!("the turn record's header: {e}"))?;
         let mut lost = None;
+        let mut discontinuities = 0;
         let told = pipeline.epoch_began(
             epoch,
-            &mut sink(&mut record, &mut asks, &troubles, &mut lost),
+            &mut sink(
+                &mut record,
+                &mut asks,
+                &troubles,
+                &mut lost,
+                &mut discontinuities,
+            ),
         );
         let live = Live {
             pipeline,
@@ -92,6 +142,14 @@ where
             asks,
             troubles,
             now,
+            checkpoints: Checkpoints {
+                checkpointer,
+                started: started.clone(),
+                next: first,
+                every_frames,
+                due: None,
+            },
+            discontinuities,
         };
         live.ended(
             told.map_err(|e| format!("the turn pipeline refused the epoch: {e}")),
@@ -112,8 +170,15 @@ where
         }
     }
 
-    /// The inbox, a reading, then `handed`, for [`Consumer::handed`].
+    /// A checkpoint where one is due, the inbox, a reading, then `handed`,
+    /// for [`Consumer::handed`].
     fn hand_handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
+        let starts = match &handed {
+            Handed::Block(block) => block.first_frame(),
+            Handed::Gap(gap) => gap.at_frame,
+            Handed::NotTaken(span) => span.start(),
+        };
+        self.checkpoint(starts)?;
         self.hand_inbox()?;
         self.hand(&turn_lines::Input::Time)?;
         match handed {
@@ -121,6 +186,55 @@ where
             Handed::Gap(gap) => self.call(|p, mut said| p.gap(&gap, &mut said)),
             Handed::NotTaken(span) => self.call(|p, mut said| p.not_taken(span, &mut said)),
         }
+    }
+
+    /// A checkpoint taken before the call whose item starts at `starts`,
+    /// where one is due and the buffer is in hand.
+    fn checkpoint(&mut self, starts: u64) -> Result<(), String> {
+        let c = &mut self.checkpoints;
+        let Some(due) = c.due else {
+            c.due = Some(starts.saturating_add(c.every_frames));
+            return Ok(());
+        };
+        if self.pipeline.front().expected() != Some(starts) || starts < due {
+            return Ok(());
+        }
+        let Some(mut buffer) = c.checkpointer.take() else {
+            return Ok(());
+        };
+        self.pipeline
+            .save(&mut buffer)
+            .map_err(|e| format!("the turn pipeline refused to save: {e}"))?;
+        c.due = Some(starts.saturating_add(c.every_frames));
+        let file = c.next.to_string();
+        let state_bytes = buffer.len() as u64;
+        let half = c.checkpointer.budget_bytes() / 2;
+        if state_bytes > half {
+            c.checkpointer.keep(buffer);
+            c.checkpointer.failed(
+                &file,
+                &format!(
+                    "the saved state is {state_bytes} bytes, more than half the checkpoints' \
+                     budget, {half}"
+                ),
+            );
+            return Ok(());
+        }
+        let following = c
+            .next
+            .next()
+            .ok_or("the checkpoints' sequence numbers are spent")?;
+        let name = std::mem::replace(&mut c.next, following);
+        self.record.checkpoint(&Checkpoint {
+            started: c.started.clone(),
+            seq: name.seq(),
+            file,
+            at_frame: starts,
+            discontinuities: self.discontinuities,
+            state_bytes,
+        });
+        c.checkpointer.write(name, buffer);
+        self.ended(Ok(()), None)
     }
 
     /// One outside input with a fresh reading.
@@ -141,9 +255,13 @@ where
             record,
             asks,
             troubles,
+            discontinuities,
             ..
         } = self;
-        let done = f(pipeline, &mut sink(record, asks, troubles, &mut lost));
+        let done = f(
+            pipeline,
+            &mut sink(record, asks, troubles, &mut lost, discontinuities),
+        );
         self.ended(
             done.map_err(|e| format!("the turn pipeline refused: {e}")),
             lost,
@@ -192,17 +310,25 @@ fn trouble(said: &Said<'_>) -> Option<Trouble> {
     }
 }
 
-/// The sink of one call: each message written to `record`, its trouble sent
-/// to `troubles`, then sent to its worker if it is a request. The first
-/// worker found ended is kept in `lost`, and nothing more is sent to a
-/// worker after it.
+/// The sink of one call: a front-end discontinuity counted in
+/// `discontinuities`, each message written to `record`, its trouble sent to
+/// `troubles`, then sent to its worker if it is a request. The first worker
+/// found ended is kept in `lost`, and nothing more is sent to a worker after
+/// it.
 fn sink<'r, F: Write>(
     record: &'r mut Record<F>,
     asks: &'r mut Asks,
     troubles: &'r Sender<Trouble>,
     lost: &'r mut Option<String>,
+    discontinuities: &'r mut u64,
 ) -> impl FnMut(Said<'_>) + 'r {
     move |said: Said<'_>| {
+        if matches!(
+            said,
+            Said::Front(aec_beams_pipeline::Said::Discontinuity(_))
+        ) {
+            *discontinuities += 1;
+        }
         record.said(&said);
         if let Some(trouble) = trouble(&said) {
             let _ = troubles.send(trouble);

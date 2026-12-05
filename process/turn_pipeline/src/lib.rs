@@ -96,6 +96,79 @@
 //! - A transcript, a bus event, a route, a turn's token, an announcement's
 //!   number and a phrase are on no clock. The announcements are offered the
 //!   device at readings of the host's clock and handed none.
+//! - A saved pipeline ([`Pipeline::save`]) is of the capture's stream in the
+//!   epoch it was last told, and its indices are that clock's; the readings
+//!   inside it, a turn's deadlines and a hold's retry time, are of the
+//!   host's clock from the origin its caller kept. Who restores it
+//!   ([`Pipeline::restore`]) hands the same stream on from the saved index
+//!   and readings from the same origin.
+//!
+//! # Saved state
+//!
+//! [`Pipeline::save`] writes the whole state and [`Pipeline::restore`] puts
+//! it into a pipeline as built, which then stands where the saved one stood
+//! and continues exactly as it would. The restoring pipeline is built from
+//! its own configuration and takes the saved state; that is how a replay
+//! from a checkpoint tunes. What a restore does with a difference between
+//! the configuration the state was saved under and the restoring one depends
+//! on what the item is to the saved state, and this is the whole of it:
+//!
+//! 1. **An item that says which thing a saved value belongs to** is compared
+//!    before any state is read, and a difference is refused as
+//!    [`RestoreError::Layout`], naming the list, changing nothing. This is the
+//!    layout [`Pipeline::save`] writes behind the pipeline's mark:
+//!    - the words, each name in the order of [`Config::words`], by which a
+//!      pending claim's word, each scorer's refractory marks and the policy's
+//!      word count are placed;
+//!    - Barge's words, each name in the order of its configuration, by which
+//!      a floor's phrases said are placed;
+//!    - the routes in their order, each with its name, whether it has an
+//!      announcements channel and whether it has a contract channel, by which
+//!      the link's holds and contracts are placed, and whose names windows,
+//!      utterances, the open turn and the estimate hold;
+//!    - the keys of the capture's stream, the cancelled microphones' and the
+//!      beams', which claims, windows, openings, utterances, the reference's
+//!      activity, a play and a turn's audible span hold, and by which a ring
+//!      is named;
+//!    - the identity of the capture's clock, `front.clock`, by which the
+//!      three tables of epochs are keyed;
+//!    - the channel of the microphone scored alone, [`Config::mic`], of which
+//!      that scorer's state is.
+//! 2. **A length a state is shaped by** is refused by the part that holds the
+//!    state, naming it, as [`RestoreError::Refused`]: the retention, each
+//!    ring's capacity; the microphones', the canceller's partitions' and the
+//!    beams' counts, the beams' angles, and the beams' lag, which the
+//!    microphones' count and spacing fix (a spacing that leaves the lag as it
+//!    was is a figure).
+//! 3. **A figure a saved value must fit** is refused by the part that holds
+//!    the state where the saved value does not fit, and otherwise taken, so
+//!    that one checkpoint may take a configuration another refuses: the
+//!    volume's bounds where they do not hold the saved held level; the
+//!    reference's block where it is no longer than the part of a block the
+//!    saved state holds; the bound on announcements waiting where more wait.
+//! 4. **Every other item is a figure**: the restore is taken and the figure
+//!    rules from the restore on, over state the saved run's figures made. The
+//!    volume's held level and automatic figures are the exception: a reply's
+//!    mark moves them, so they are state, and the saved values rule.
+//!
+//! A refusal of the second or third kind is made part-way and leaves the
+//! pipeline unusable.
+//!
+//! The capture stream's spec, its rate, format and which channel is which,
+//! is handed in beside the configuration and compared with nothing saved:
+//! who restores answers for handing the stream the state was saved on.
+//!
+//! The limit of the fourth kind: state the saved run's figures made is
+//! judged by the restoring configuration's from the restore on. For a stretch
+//! after it, what the pipeline says is that of neither a run under the old
+//! figures nor a run under the new from its start; and where the new figures
+//! could not have made a state they are handed, a stage may refuse it at a
+//! later call, which leaves the pipeline unusable with that stage's error.
+//! Two figures can do that, each only where a claim is pending at the saved
+//! point: [`Config::own_playback`]'s mode changed from `wake` to `mute`, and
+//! a shorter [`Config::saying_frames`] with a longer `capture`'s
+//! `wake_back_frames` or [`Config::longest_block`] at a retention near the
+//! least. Both are best tuned from a run's start.
 
 use std::time::Duration;
 
@@ -121,9 +194,12 @@ use wake_scoring_pipeline::Scoring;
 
 mod listening;
 mod said;
+mod saving;
 mod showing;
 
-pub use said::{BuildError, Input, PipelineError, Said, Sink, Stamp, Unreadable};
+pub use said::{
+    BuildError, Input, Layout, Part, PipelineError, RestoreError, Said, Sink, Stamp, Unreadable,
+};
 
 use crate::listening::{Lending, Listening};
 use crate::showing::{Deciding, OwnedWord, PENDING_CLAIMS, Showing, Turn, policies};
@@ -213,6 +289,9 @@ pub struct Pipeline {
     longest_block: u64,
     least_retain_frames: u64,
     usable: bool,
+    /// Told no epoch and handed nothing since it was built: a restore is
+    /// taken only while this holds.
+    fresh: bool,
 }
 
 const _: fn() = || {
@@ -472,6 +551,7 @@ impl Pipeline {
             longest_block: config.longest_block,
             least_retain_frames,
             usable: true,
+            fresh: true,
         })
     }
 
@@ -508,21 +588,16 @@ impl Pipeline {
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
+        self.fresh = false;
         self.front_call(said, |front, tap| front.epoch_began(epoch, tap))?;
-        let turn = &mut self.turn;
-        let clock = turn
-            .clocks
-            .shared(&[turn.captured])
-            .expect("the capture's stream is registered");
-        let ended = turn.epochs.began(clock.id, epoch);
+        let clock = self.capture_clock();
+        let ended = self.turn.epochs.began(clock, epoch);
         let ended = self.fault(ended.map_err(PipelineError::Clock))?;
-        let told =
-            self.scoring
-                .epoch_began(clock.id, epoch, &mut |s: wake_scoring_pipeline::Said<
-                    '_,
-                >| {
-                    said.emit(Said::Wake(s))
-                });
+        let told = self
+            .scoring
+            .epoch_began(clock, epoch, &mut |s: wake_scoring_pipeline::Said<'_>| {
+                said.emit(Said::Wake(s))
+            });
         self.fault(told.map_err(PipelineError::Scoring))?;
         if ended.is_some() {
             self.turn.forget();
@@ -541,6 +616,7 @@ impl Pipeline {
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
+        self.fresh = false;
         let frames = block.frames() as u64;
         if frames > self.longest_block {
             return Err(PipelineError::BlockTooLong {
@@ -556,6 +632,7 @@ impl Pipeline {
     /// end of a loss, or from a break's index.
     pub fn gap(&mut self, gap: &Gap, said: &mut impl Sink) -> Result<(), PipelineError> {
         self.check_usable()?;
+        self.fresh = false;
         self.front_call(said, |front, tap| front.gap(gap, tap))
     }
 
@@ -564,6 +641,7 @@ impl Pipeline {
     /// clock in the epoch it is in.
     pub fn not_taken(&mut self, span: Span, said: &mut impl Sink) -> Result<(), PipelineError> {
         self.check_usable()?;
+        self.fresh = false;
         self.front_call(said, |front, tap| front.not_taken(span, tap))
     }
 
@@ -603,6 +681,7 @@ impl Pipeline {
         now: Duration,
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
+        self.fresh = false;
         match input {
             Input::Transcript { utterance, heard } => self.transcript(utterance, heard, now, said),
             Input::BusEvent(event) => self.bus_event(event, now, said),

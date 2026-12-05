@@ -1171,3 +1171,143 @@ fn the_accessors_state_what_a_reply_asked_for() {
     assert_eq!(plain.cues().count(), 0);
     assert_eq!(plain.volume(), None);
 }
+
+/// `value` saved by `save` and read back by `restore`, with every byte read.
+fn round_trip<T>(
+    value: &T,
+    save: impl Fn(&T, &mut brenn_stage::saved::Put<'_>),
+    restore: impl Fn(&mut brenn_stage::saved::Take<'_>) -> Result<T, brenn_stage::saved::Refused>,
+) -> T {
+    let mut bytes = Vec::new();
+    save(value, &mut brenn_stage::saved::Put::new(&mut bytes));
+    let mut take = brenn_stage::saved::Take::new(&bytes);
+    let back = restore(&mut take).expect("restored");
+    take.finish().expect("every byte read");
+    back
+}
+
+#[test]
+fn saved_values_read_back_equal() {
+    let token = turn("t-41");
+    assert_eq!(round_trip(&token, TurnRef::save, TurnRef::restore), token);
+    for estimate in [
+        cut("7", Some("one two three four"), 500, 1000),
+        cut("7", None, 0, 1000),
+    ] {
+        assert_eq!(
+            round_trip(&estimate, Interrupted::save, Interrupted::restore),
+            estimate
+        );
+    }
+    let reply = read_reply(
+        "<reply to=\"t-9\"/>Héllo<pose name=\"peek\" speed=\"1.5\"/> there<x/>\
+         <volume db=\"-3\" hold=\"-6\" auto=\"off\" k_ambient=\"0.5\" ambient_ref=\"-40\" \
+         min=\"-9\" max=\"3\"/><motion name=\"nod\"/><continued/><listen/><reply/><y>",
+    );
+    assert_eq!(reply.marks.len(), 9);
+    assert_eq!(round_trip(&reply, Reply::save, Reply::restore), reply);
+    let empty = read_reply("");
+    assert_eq!(round_trip(&empty, Reply::save, Reply::restore), empty);
+}
+
+#[test]
+fn saved_values_never_read_are_refused_consuming_nothing() {
+    use brenn_stage::saved::{Put, Refused, Take};
+
+    let refused = |bytes: &[u8], restore: &dyn Fn(&mut Take<'_>) -> Result<(), Refused>| {
+        let mut take = Take::new(bytes);
+        let refusal = restore(&mut take).expect_err("refused");
+        assert_eq!(take.left(), bytes.len(), "a refusal consumes nothing");
+        refusal
+    };
+    let as_turn = |take: &mut Take<'_>| TurnRef::restore(take).map(drop);
+    let as_reply = |take: &mut Take<'_>| Reply::restore(take).map(drop);
+
+    let mut bad_token = Vec::new();
+    Put::new(&mut bad_token).bytes(b"a b");
+    assert_eq!(
+        refused(&bad_token, &as_turn),
+        Refused::Value { what: "turn token" }
+    );
+
+    let mut bytes = Vec::new();
+    read_reply("Hi <listen/>there").save(&mut Put::new(&mut bytes));
+    // Cut inside the speech.
+    let short = &bytes[..10];
+    assert!(matches!(refused(short, &as_reply), Refused::Short { .. }));
+
+    // A mark placed inside a character of the speech.
+    let mut inside = Vec::new();
+    let mut put = Put::new(&mut inside);
+    put.bytes("é".as_bytes());
+    put.usize(1);
+    put.usize(1);
+    put.u8(1);
+    assert_eq!(
+        refused(&inside, &as_reply),
+        Refused::Value {
+            what: "mark's offset"
+        }
+    );
+
+    // A volume mark with no attribute, and a cue with no name.
+    let mut silent = Vec::new();
+    let mut put = Put::new(&mut silent);
+    put.bytes(b"");
+    put.usize(1);
+    put.usize(0);
+    put.u8(4);
+    for _ in 0..2 {
+        put.bool(false);
+        put.f32(0.0);
+    }
+    put.u8(0);
+    for _ in 0..4 {
+        put.bool(false);
+        put.f32(0.0);
+    }
+    assert_eq!(
+        refused(&silent, &as_reply),
+        Refused::Value {
+            what: "volume mark"
+        }
+    );
+    let mut nameless = Vec::new();
+    let mut put = Put::new(&mut nameless);
+    put.bytes(b"");
+    put.usize(1);
+    put.usize(0);
+    put.u8(3);
+    put.u8(0);
+    put.bytes(b" ");
+    put.bool(false);
+    put.f64(0.0);
+    assert_eq!(
+        refused(&nameless, &as_reply),
+        Refused::Value { what: "cue" }
+    );
+
+    // A mark's tag past the last kind.
+    let mut untagged = Vec::new();
+    let mut put = Put::new(&mut untagged);
+    put.bytes(b"");
+    put.usize(1);
+    put.usize(0);
+    put.u8(6);
+    assert_eq!(
+        refused(&untagged, &as_reply),
+        Refused::Value { what: "mark" }
+    );
+
+    // A count of marks the bytes cannot hold.
+    let mut many = Vec::new();
+    let mut put = Put::new(&mut many);
+    put.bytes(b"");
+    put.usize(usize::MAX);
+    assert_eq!(
+        refused(&many, &as_reply),
+        Refused::Value {
+            what: "reply's marks"
+        }
+    );
+}

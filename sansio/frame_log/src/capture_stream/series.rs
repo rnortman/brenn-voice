@@ -1,6 +1,8 @@
 //! A capture's recording as a series of files under a byte budget: when the
 //! file being written closes, how many of the oldest files go, and how the
-//! files are named. No file and no clock: the caller lists, creates and
+//! files are named; and the name of a file another series keeps beside a
+//! recording, `<run>-<record_id>-<seq>.<kind>` and an extension
+//! ([`KindName`]). No file and no clock: the caller lists, creates and
 //! deletes.
 //!
 //! Every file of a series is a whole frame log. A file closes after the item
@@ -11,6 +13,7 @@
 //! being closed is never deleted.
 
 use std::fmt;
+use std::marker::PhantomData;
 
 use crate::container::{MAX_PAYLOAD, RECORD_HEADER_BYTES};
 use crate::header::{RECORD_ID_DIGITS, is_record_id};
@@ -203,6 +206,116 @@ fn decimal(digits: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// What a kind of series kept beside a recording ends its file names in, as
+/// [`KindName`] makes them.
+///
+/// An implementing type is a marker and is never made: [`KindName`] holds
+/// none. It derives `Debug`, `Clone`, `PartialEq` and `Eq`, since
+/// [`KindName`] derives each of the four only where its extension does.
+pub trait Extension {
+    /// The end of every file name, the dot included, as `".jsonl"`.
+    const EXTENSION: &'static str;
+}
+
+/// The name of one file of a series kept beside a recording:
+/// `<run>-<record_id>-<seq>.<kind><EXTENSION>`, the extension being `X`'s.
+/// `<run>-<record_id>-<seq>` is a recording's file name's stem,
+/// [`SeriesName::stem`], so that a recording's run and `record_id` find the
+/// file, and `kind` is a label of lowercase letters and underscores
+/// ([`is_kind`]). Within one kind, names sort as bytes by `run`, then
+/// `record_id`, then `seq`.
+///
+/// `run` orders runs in one directory and is on no clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindName<X: Extension> {
+    stem: SeriesName,
+    kind: String,
+    extension: PhantomData<X>,
+}
+
+/// Why a name's parts cannot make a series name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NameError {
+    #[error("a kind of {0:?} is not one or more lowercase letters and underscores")]
+    Kind(String),
+    #[error("a record id of {0:?} is not 32 lowercase hex digits")]
+    RecordId(String),
+}
+
+impl<X: Extension> KindName<X> {
+    /// The first file, `seq` 0, of run `run` of the series `kind` that
+    /// refers to the recording `record_id`.
+    pub fn first(kind: &str, run: u32, record_id: &str) -> Result<Self, NameError> {
+        if !is_kind(kind) {
+            return Err(NameError::Kind(kind.to_owned()));
+        }
+        if !is_record_id(record_id) {
+            return Err(NameError::RecordId(record_id.to_owned()));
+        }
+        Ok(KindName {
+            stem: SeriesName {
+                run,
+                record_id: record_id.to_owned(),
+                seq: 0,
+            },
+            kind: kind.to_owned(),
+            extension: PhantomData,
+        })
+    }
+
+    /// The name `name` states, when the whole of it is a series name.
+    pub fn parse(name: &str) -> Option<Self> {
+        let (stem, rest) = name.split_once('.')?;
+        let kind = rest.strip_suffix(X::EXTENSION)?;
+        if !is_kind(kind) {
+            return None;
+        }
+        Some(KindName {
+            stem: SeriesName::parse_stem(stem)?,
+            kind: kind.to_owned(),
+            extension: PhantomData,
+        })
+    }
+
+    pub fn run(&self) -> u32 {
+        self.stem.run
+    }
+
+    pub fn record_id(&self) -> &str {
+        &self.stem.record_id
+    }
+
+    pub fn seq(&self) -> u32 {
+        self.stem.seq
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// The name of the file after this one in its run; `None` past the last
+    /// `seq`.
+    pub fn next(&self) -> Option<Self> {
+        Some(KindName {
+            stem: self.stem.next()?,
+            kind: self.kind.clone(),
+            extension: PhantomData,
+        })
+    }
+}
+
+impl<X: Extension> fmt::Display for KindName<X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}{}", self.stem.stem(), self.kind, X::EXTENSION)
+    }
+}
+
+/// Whether `s` is a series' kind: one or more lowercase letters and
+/// underscores.
+pub fn is_kind(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
 }
 
 /// The run number of a new run in a directory holding `names`: one more than
@@ -627,5 +740,108 @@ mod tests {
         let listing = Listing::new([(last, None)]);
         assert_eq!(listing.recordings, Vec::new());
         assert_eq!(listing.next_run, None);
+    }
+
+    /// An extension of the tests' own.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Test;
+
+    impl Extension for Test {
+        const EXTENSION: &'static str = ".test";
+    }
+
+    type Name = KindName<Test>;
+
+    fn kind_name(kind: &str, run: u32, seq: u32) -> String {
+        format!("{run:010}-{ID}-{seq:010}.{kind}.test")
+    }
+
+    #[test]
+    fn a_kind_name_reads_back_as_written() {
+        let first = Name::first("turn", 7, ID).unwrap();
+        assert_eq!(first.to_string(), kind_name("turn", 7, 0));
+        assert_eq!(Name::parse(&first.to_string()), Some(first.clone()));
+        let next = first.next().unwrap();
+        assert_eq!(Name::parse(&next.to_string()), Some(next.clone()));
+        assert_eq!(
+            (next.run(), next.record_id(), next.seq(), next.kind()),
+            (7, ID, 1, "turn")
+        );
+        assert_eq!(
+            Name::parse(&kind_name("front_end", 1, 2)).unwrap().kind(),
+            "front_end"
+        );
+        let last = Name::parse(&kind_name("turn", 1, u32::MAX)).unwrap();
+        assert_eq!(last.next(), None);
+    }
+
+    #[test]
+    fn kind_names_sort_by_run_then_seq() {
+        let name = |run, seq| {
+            let mut n = Name::first("turn", run, ID).unwrap();
+            for _ in 0..seq {
+                n = n.next().unwrap();
+            }
+            n.to_string()
+        };
+        assert!(name(3, 0) < name(3, 1));
+        assert!(name(3, 9) < name(3, 10));
+        assert!(name(3, 9) < name(4, 0));
+        assert!(name(9, 100) < name(10, 0));
+    }
+
+    #[test]
+    fn a_kind_or_record_id_that_is_not_one_is_refused() {
+        assert_eq!(Name::first("", 1, ID), Err(NameError::Kind(String::new())));
+        assert_eq!(
+            Name::first("turn-1", 1, ID),
+            Err(NameError::Kind("turn-1".to_owned()))
+        );
+        assert_eq!(
+            Name::first("Turn", 1, ID),
+            Err(NameError::Kind("Turn".to_owned()))
+        );
+        assert_eq!(
+            Name::first("turn", 1, "abc"),
+            Err(NameError::RecordId("abc".to_owned()))
+        );
+        assert_eq!(
+            NameError::Kind("Turn".to_owned()).to_string(),
+            "a kind of \"Turn\" is not one or more lowercase letters and underscores"
+        );
+        assert_eq!(
+            NameError::RecordId("abc".to_owned()).to_string(),
+            "a record id of \"abc\" is not 32 lowercase hex digits"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_kind_name_is_none() {
+        let first = Name::first("turn", 3, ID).unwrap();
+        for bad in [
+            format!("{first}.tmp"),
+            format!("0000000001-{ID}-0000000000.flog"),
+            format!("0000000001-{ID}-0000000000.turn.jsonl"),
+            format!("0000000001-{ID}-0000000000.turn.tes"),
+            format!("0000000001-{ID}-0000000000..test"),
+            format!("0000000001-{ID}-0000000000.Turn.test"),
+            format!("0000000001-{ID}-000000000.turn.test"),
+            format!("000000000x-{ID}-0000000000.turn.test"),
+            format!("9999999999-{ID}-0000000000.turn.test"),
+            "0000000001-0123456789ABCDEF0123456789ABCDEF-0000000000.turn.test".to_owned(),
+            "notes.test".to_owned(),
+        ] {
+            assert_eq!(Name::parse(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_kind_is_lowercase_letters_and_underscores() {
+        for good in ["turn", "front_end", "_", "a"] {
+            assert!(is_kind(good), "{good}");
+        }
+        for bad in ["", "Turn", "turn-1", "turn1", "turn.state", "tür"] {
+            assert!(!is_kind(bad), "{bad}");
+        }
     }
 }

@@ -27,6 +27,12 @@
 //! it; Barge compares owners for equality only and names them in what it
 //! says.
 //!
+//! **Saved state.** [`Barge::save`] appends the floor to bytes in
+//! `brenn_stage`'s saved layout and [`Barge::restore`] reads it into a state
+//! built from the same phrases, which then continues exactly as the saved
+//! one would. The owner is written and read by functions the caller hands
+//! in.
+//!
 //! Not a `brenn_stage` stage: it reads no frame and consumes no span. It does
 //! no I/O, reads no clock and holds no reference to whatever plays or keeps
 //! the turn; it says messages and glue carries them. [`Barge::saying`]
@@ -42,11 +48,14 @@
 
 use std::fmt;
 
-use brenn_stage::{Addressed, MessageSink};
+use brenn_stage::{Addressed, MessageSink, saved};
 use wake_arbiter::Sourced;
 
 #[cfg(test)]
 mod tests;
+
+/// [`Barge`]'s mark in saved bytes.
+const BARGE_MARK: u32 = u32::from_le_bytes(*b"brg1");
 
 /// The word a person says for one wake word that may be granted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +216,13 @@ impl<O: Clone + PartialEq> Barge<O> {
         }
     }
 
+    /// The configured words' names, in the order of the configuration: the
+    /// order a floor's phrases said are numbered by, and saved by
+    /// [`Barge::save`] in. On no clock.
+    pub fn words(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.config.words.iter().map(|(word, _)| word.as_str())
+    }
+
     /// Something was asked to be said for `owner`; `text` is its words, `None`
     /// for a sound with no text. With no reply in progress, or another
     /// owner's, the floor becomes `owner`'s, with no phrase said and not yet
@@ -287,6 +303,57 @@ impl<O: Clone + PartialEq> Barge<O> {
             address: grant.request.address,
             body,
         });
+        Ok(())
+    }
+
+    /// Appends the floor to `put`: the count of configured words, whether a
+    /// reply is in progress, its owner written by `save_owner`, since the
+    /// owner's type is the caller's, and for each configured word whether the
+    /// reply has said its phrase. The phrases are configuration and are not
+    /// saved.
+    ///
+    /// Clocks: on no clock; Barge holds no index.
+    pub fn save(&self, put: &mut saved::Put<'_>, save_owner: impl FnOnce(&O, &mut saved::Put<'_>)) {
+        put.mark(BARGE_MARK);
+        put.usize(self.config.words.len());
+        put.option(self.floor.as_ref(), |put, floor| {
+            save_owner(&floor.owner, put);
+            for says in &floor.says {
+                put.bool(*says);
+            }
+        });
+    }
+
+    /// Restores a floor [`Barge::save`] saved, its owner read by
+    /// `restore_owner`. Refuses, changing nothing, another mark, a count of
+    /// words other than the configuration's, whether or not a reply was in
+    /// progress, an owner `restore_owner` refuses, and bytes that end early.
+    /// Whether each word's phrase was said is restored by position in the
+    /// configured words' order and no word is saved, so its caller answers for
+    /// the floor having been saved under the same words in the same order.
+    ///
+    /// Clocks: on no clock; grants handed next are taken in the order handed,
+    /// as before.
+    pub fn restore(
+        &mut self,
+        take: &mut saved::Take<'_>,
+        restore_owner: impl FnOnce(&mut saved::Take<'_>) -> Result<O, saved::Refused>,
+    ) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(BARGE_MARK)?;
+        let words = self.config.words.len();
+        if ahead.usize("words")? != words {
+            return Err(saved::Refused::Value { what: "words" });
+        }
+        let floor = ahead.option("floor", |take| {
+            let owner = restore_owner(take)?;
+            let says = (0..words)
+                .map(|_| take.bool("word said"))
+                .collect::<Result<Vec<bool>, _>>()?;
+            Ok(Floor { owner, says })
+        })?;
+        *take = ahead;
+        self.floor = floor;
         Ok(())
     }
 }

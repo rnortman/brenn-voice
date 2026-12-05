@@ -355,6 +355,8 @@ fn configured() -> PipelineStarted<'static> {
         turn_record_detail: Detail::Decisions,
         turn_record_budget_bytes: 1 << 20,
         turn_record_file_bytes: 1 << 16,
+        turn_record_checkpoint_every_frames: 9_600_000,
+        turn_record_checkpoint_budget_bytes: 1 << 29,
         alerts_repeat_after_ms: 900_000,
     }
 }
@@ -429,6 +431,8 @@ fn the_pipeline_s_start_states_every_figure() {
         "turn_record_detail": "decisions",
         "turn_record_budget_bytes": 1_048_576,
         "turn_record_file_bytes": 65_536,
+        "turn_record_checkpoint_every_frames": 9_600_000,
+        "turn_record_checkpoint_budget_bytes": 536_870_912,
         "alerts_repeat_after_ms": 900_000,
     });
     assert_eq!(
@@ -1055,6 +1059,121 @@ fn a_header_read_would_refuse_is_refused_at_writing_and_nothing_is_written() {
         assert!(!lines.failed());
         assert!(lines.into_inner().is_empty(), "{field}");
     }
+}
+
+fn a_checkpoint(earlier_epochs: u64, detail: Detail) -> Checkpoint {
+    Checkpoint {
+        started: header(earlier_epochs, detail),
+        seq: 3,
+        file: "0000000001-0123456789abcdef0123456789abcdef-0000000003.turn.state".to_owned(),
+        at_frame: 9_600_000,
+        discontinuities: 2,
+        state_bytes: 67_200_000,
+    }
+}
+
+#[test]
+fn a_checkpoint_states_its_header_flat_and_its_place_and_reads_back_equal() {
+    let c = a_checkpoint(0, Detail::Decisions);
+    assert_eq!(
+        body(&written(|l| checkpoint(l, &c).unwrap())),
+        json!({
+            "event": "turn_checkpoint",
+            "record_id": "0123456789abcdef0123456789abcdef",
+            "stream_key": 4,
+            "clock_id": 9,
+            "nominal_rate_hz": 16000,
+            "epoch_id": "feed00000000beef",
+            "epoch_first_seen_wall_us": 1_700_000_000_000_000u64,
+            "host_boot_id": "01234567-89ab-cdef-0123-456789abcdef",
+            "now_clock": "CLOCK_MONOTONIC",
+            "now_origin_mono_us": 12_345_678,
+            "turn_tag": "run7",
+            "earlier_epochs": 0,
+            "detail": "decisions",
+            "seq": 3,
+            "file": c.file,
+            "at_frame": 9_600_000,
+            "discontinuities": 2,
+            "state_bytes": 67_200_000,
+        })
+    );
+    for (earlier, detail) in [(0, Detail::Decisions), (1, Detail::Everything)] {
+        let c = a_checkpoint(earlier, detail);
+        let line = written(|l| checkpoint(l, &c).unwrap());
+        assert_eq!(read(&line).unwrap(), Read::Checkpoint(c));
+    }
+}
+
+#[test]
+fn a_checkpoint_whose_header_or_fields_hold_no_value_is_refused() {
+    let line = written(|l| checkpoint(l, &a_checkpoint(0, Detail::Everything)).unwrap());
+    let edited = |key: &str, value: Option<Value>| {
+        let mut v: Value = serde_json::from_str(&line).unwrap();
+        match value {
+            Some(value) => v[key] = value,
+            None => {
+                v.as_object_mut().unwrap().remove(key);
+            }
+        }
+        v.to_string()
+    };
+    for (key, value) in [
+        ("record_id", json!("0123")),
+        ("host_boot_id", json!("0123456789abcdef0123456789abcdef")),
+        ("now_clock", json!("CLOCK_REALTIME")),
+        ("turn_tag", json!("no spaces")),
+        ("epoch_id", json!("xyz")),
+    ] {
+        let bad = edited(key, Some(value));
+        assert!(
+            matches!(read(&bad), Err(ReadError::Invalid { event, .. }) if event == CHECKPOINT_EVENT),
+            "{key}: {:?}",
+            read(&bad)
+        );
+    }
+    for bad in [
+        edited("at_frame", Some(json!(-1))),
+        edited("seq", None),
+        edited("state_bytes", None),
+        edited("more", Some(json!(1))),
+    ] {
+        assert!(
+            matches!(read(&bad), Err(ReadError::Fields { event, .. }) if event == CHECKPOINT_EVENT),
+            "{bad}: {:?}",
+            read(&bad)
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_whose_header_read_would_refuse_is_refused_and_nothing_is_written() {
+    let mut c = a_checkpoint(0, Detail::Everything);
+    c.started.turn_tag = "no spaces".to_owned();
+    let mut lines = Lines::new("test", Vec::new());
+    let refused = checkpoint(&mut lines, &c);
+    assert!(
+        matches!(&refused, Err(InvalidStarted(why)) if why.starts_with("turn_tag")),
+        "{refused:?}"
+    );
+    assert!(lines.into_inner().is_empty());
+}
+
+#[test]
+fn a_checkpoint_file_written_pruned_or_failed_states_its_name() {
+    let file = "0000000001-0123456789abcdef0123456789abcdef-0000000000.turn.state";
+    assert_eq!(
+        body(&written(|l| checkpoint_written(l, file, 67_200_000))),
+        json!({"event": "turn_checkpoint_written", "file": file, "bytes": 67_200_000})
+    );
+    assert_eq!(
+        body(&written(|l| checkpoint_pruned(l, file, 67_200_000))),
+        json!({"event": "turn_checkpoint_pruned", "file": file, "bytes": 67_200_000})
+    );
+    assert_eq!(
+        body(&written(|l| checkpoint_failed(l, file, "no space left"))),
+        json!({"event": "turn_checkpoint_failed", "file": file, "detail": "no space left"})
+    );
 }
 
 fn ledger_line(said: turn_ledger::Said) -> Value {

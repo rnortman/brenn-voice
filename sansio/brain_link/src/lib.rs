@@ -52,6 +52,13 @@
 //! [`RESUBSCRIBE_AFTER`] and [`Said::NotListening`]'s `retry_in` are durations
 //! on that clock. Nothing it takes or says carries a frame index; a caller
 //! that sets a [`Said`] beside frames stamps it where it takes it in.
+//!
+//! **Saved state.** [`Link::save`] appends the subscriptions' and contracts'
+//! state and the attachment count to bytes in `brenn_stage`'s saved layout,
+//! and [`Link::restore`] reads them into a link built from the same routes,
+//! which then continues exactly as the saved one would. A retry time saved is
+//! a reading of the clock of `now`, and its restorer hands readings from the
+//! same origin.
 
 use std::fmt;
 use std::time::Duration;
@@ -59,9 +66,13 @@ use std::time::Duration;
 use brain_codec::{
     Command, ContractChannels, ContractTerms, Interruption, TurnRef, Utterance, Wake,
 };
+use brenn_stage::saved;
 use bus::{Body, CallFailure, End, Event, Facts, Gap, Hold, Publish, Resume, Subscribed, Urgency};
 
 mod routes;
+
+/// [`Link`]'s mark in saved bytes.
+const LINK_MARK: u32 = u32::from_le_bytes(*b"lnk1");
 
 use routes::Inbound;
 
@@ -808,6 +819,107 @@ impl Link {
     /// [`UnaskedPurpose::Route`].
     fn channels_of(&self, route: &str) -> Result<&RouteChannels, UnaskedPurpose> {
         Ok(self.routes.channels(self.asked_route(route)?))
+    }
+
+    /// Appends the link's state to `put`: for each hold, in the table's
+    /// order, whether it is held, the subscribe outstanding, when it is asked
+    /// again and its span's replay count; for each route's contract, whether
+    /// it is published and the attachment a publish is unanswered on; the
+    /// attachments seen, and whether one is current. The routes and the
+    /// contract documents are configuration and are not saved.
+    ///
+    /// Clocks: a retry time is a reading of the clock of `now`, from the
+    /// origin the caller keeps, written as held; attachments, replay counts
+    /// and the rest are counts on no clock.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(LINK_MARK);
+        put.usize(self.holds.len());
+        for hold in &self.holds {
+            put.bool(hold.held);
+            put.option(hold.asked, |put, asked| {
+                put.u64(asked.on);
+                put.bool(asked.superseded);
+            });
+            put.option(hold.retry_at, saved::Put::duration);
+            put.option(hold.replay, saved::Put::u32);
+        }
+        put.usize(self.contracts.iter().flatten().count());
+        for contract in self.contracts.iter().flatten() {
+            put.bool(contract.published);
+            put.option(contract.asked, saved::Put::u64);
+        }
+        put.u64(self.attachments);
+        put.bool(self.attached);
+    }
+
+    /// Restores a state [`Link::save`] saved into a link built from the same
+    /// routes. Refuses, changing nothing, another mark, another count of
+    /// holds or contracts, an attachment named that is later than the count
+    /// seen, a retry time whose nanoseconds are not below a second, and bytes
+    /// that end early.
+    /// Holds and contracts are restored by position in the routes' order and
+    /// no route's name is saved, so its caller answers for the state having
+    /// been saved under the same routes in the same order, each with the same
+    /// inbound channels and contract.
+    ///
+    /// Clocks: its caller answers for handing it, next, readings of the same
+    /// clock from the same origin as the saved link's, and the events and
+    /// answers of the same attachment.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(LINK_MARK)?;
+        if ahead.usize("holds")? != self.holds.len() {
+            return Err(saved::Refused::Value { what: "holds" });
+        }
+        let mut holds = Vec::with_capacity(self.holds.len());
+        for hold in &self.holds {
+            let held = ahead.bool("hold held")?;
+            let asked = ahead.option("subscribe asked", |take| {
+                Ok(Asked {
+                    on: take.u64()?,
+                    superseded: take.bool("subscribe superseded")?,
+                })
+            })?;
+            let retry_at = ahead.option("retry", |take| take.duration("reading"))?;
+            let replay = ahead.option("replay count", saved::Take::u32)?;
+            holds.push(HoldState {
+                route: hold.route,
+                kind: hold.kind,
+                held,
+                asked,
+                retry_at,
+                replay,
+            });
+        }
+        let present = self.contracts.iter().flatten().count();
+        if ahead.usize("contracts")? != present {
+            return Err(saved::Refused::Value { what: "contracts" });
+        }
+        let mut contracts = Vec::with_capacity(present);
+        for _ in 0..present {
+            let published = ahead.bool("contract published")?;
+            let asked = ahead.option("contract asked", saved::Take::u64)?;
+            contracts.push((published, asked));
+        }
+        let attachments = ahead.u64()?;
+        let attached = ahead.bool("attached")?;
+        let later = holds
+            .iter()
+            .filter_map(|hold| hold.asked.map(|asked| asked.on))
+            .chain(contracts.iter().filter_map(|(_, on)| *on))
+            .any(|on| on > attachments);
+        if later {
+            return Err(saved::Refused::Value { what: "attachment" });
+        }
+        *take = ahead;
+        self.holds = holds;
+        for (contract, (published, asked)) in self.contracts.iter_mut().flatten().zip(contracts) {
+            contract.published = published;
+            contract.asked = asked;
+        }
+        self.attachments = attachments;
+        self.attached = attached;
+        Ok(())
     }
 
     /// The attachment is over for good.

@@ -2,7 +2,8 @@
 self-describing header, the record stamp, the header metadata, the format's
 encoder and reader, and a capture's stream framed and written to any Write,
 as a series of files under a byte budget: their names, when a file closes and
-which of the oldest go.
+which of the oldest go; and the name of a file another series keeps beside a
+recording, <run>-<record_id>-<seq>.<kind> and an extension.
 
 A sans-I/O library: every read and write goes through the caller's Read or
 Write, and nothing here opens a file or reads a clock. Not front-end code: it

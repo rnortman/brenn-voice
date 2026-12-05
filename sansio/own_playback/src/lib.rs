@@ -40,14 +40,21 @@
 //! answers it from the runs it has, and every caller checks `through` first
 //! and refuses. A mode is on no clock.
 //!
+//! # Saved state
+//!
+//! [`Sounding::save`] and [`Sounding::restore`] carry the statement kept
+//! under `brenn_stage::saved`'s rules: the cursor, the first frame held and
+//! the runs kept. The [`Rule`] is configuration and is handed in again.
+//!
 //! # Allocation
 //!
-//! None: every value here is plain `Copy` data of a fixed size.
+//! None: every value here is plain `Copy` data of a fixed size, and a save
+//! into a vector with room allocates nothing.
 
 use std::fmt;
 use std::str::FromStr;
 
-use brenn_stage::{Cursor, Message, Span, SpanError};
+use brenn_stage::{Cursor, Message, Span, SpanError, saved};
 
 /// What the device does with sound heard over its own playback. There is no
 /// default: whoever makes [`Figures`] names the mode.
@@ -316,6 +323,53 @@ impl<const N: usize> Sounding<N> {
         self.overlaps(span, 0)
     }
 
+    /// Appends the statement kept to `put`: its cursor, the first frame held,
+    /// and the runs kept, oldest first, behind their count. It allocates
+    /// nothing where `put`'s vector has room.
+    ///
+    /// Clocks: the frames saved are of the reference stream's clock in the
+    /// epoch of the blocks stated; the bytes name neither.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(SOUNDING_MARK);
+        self.cursor.save(put);
+        put.u64(self.held_from);
+        put.usize(self.len);
+        for run in &self.runs[..self.len] {
+            put.u64(run.start);
+            put.u64(run.end);
+        }
+    }
+
+    /// Restores a statement [`Sounding::save`] saved. Refuses, changing
+    /// nothing, another mark, more runs than `N`, a run that ends before it
+    /// starts, and bytes that end early.
+    ///
+    /// Clocks: its caller answers for handing it next the block of the same
+    /// reference stream, in the same epoch, that starts where the saved
+    /// statement was stated through, or for stating [`Sounding::lost`] first.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(SOUNDING_MARK)?;
+        let mut back = Self::new();
+        back.cursor.restore(&mut ahead)?;
+        back.held_from = ahead.u64()?;
+        back.len = ahead.usize("run count")?;
+        if back.len > N {
+            return Err(saved::Refused::Value { what: "run count" });
+        }
+        for run in &mut back.runs[..back.len] {
+            let start = ahead.u64()?;
+            let end = ahead.u64()?;
+            if end < start {
+                return Err(saved::Refused::Value { what: "run" });
+            }
+            *run = Run { start, end };
+        }
+        *take = ahead;
+        *self = back;
+        Ok(())
+    }
+
     fn not_held(&self, frame: u64) -> bool {
         !self.cursor.anchored() || frame < self.held_from
     }
@@ -334,6 +388,9 @@ impl<const N: usize> Sounding<N> {
             .any(|run| run.start < span.end() && span.start() < run.end.saturating_add(after))
     }
 }
+
+/// [`Sounding`]'s mark in saved bytes.
+const SOUNDING_MARK: u32 = u32::from_le_bytes(*b"snd1");
 
 #[cfg(test)]
 mod tests;

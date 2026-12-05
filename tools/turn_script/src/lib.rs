@@ -323,6 +323,8 @@ auto_max_db = 6
 detail = "decisions"
 budget_bytes = 1048576
 file_bytes = 65536
+checkpoint_every_frames = 9600000
+checkpoint_budget_bytes = 536870912
 
 [alerts]
 repeat_after_ms = 900000
@@ -812,6 +814,13 @@ impl Run {
         tee: Option<Tee>,
     ) -> Run {
         let pipeline = Pipeline::new(config, spec(), models).unwrap_or_else(|e| panic!("{e}"));
+        Run::of(pipeline, epoch, tee)
+    }
+
+    /// `pipeline`, built by the caller and fed nothing, told `epoch`, which
+    /// says nothing, its messages handed to `tee` where one is given. The
+    /// run's capture starts at frame 0 of that epoch.
+    pub fn of(pipeline: Pipeline, epoch: EpochId, tee: Option<Tee>) -> Run {
         let mut run = Run {
             pipeline,
             said: Vec::new(),

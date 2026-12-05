@@ -1,9 +1,9 @@
 //! Keeping the statement allocates nothing: after the state is made, blocks
 //! that begin, join and forget runs, the questions asked of them, a refused
-//! block and a loss are counted by a global allocator that counts this
+//! block, a save into reserved room, a restore and a loss are counted by a global allocator that counts this
 //! thread's allocations.
 
-use brenn_stage::{Message, Span, StreamKey};
+use brenn_stage::{Message, Span, StreamKey, saved};
 use counting_alloc::{Counting, allocations};
 use own_playback::{Figures, Mode, PORTED_TAIL_FRAMES, Playing, Rule, Sounding};
 
@@ -30,6 +30,8 @@ fn blocks_questions_and_a_loss_allocate_nothing() {
     let mut state = Sounding::<16>::new();
     let mut sounding = 0u64;
     let mut played = 0u64;
+    let mut out = Vec::with_capacity(1024);
+    let mut back = Sounding::<16>::new();
 
     let ((), allocated) = allocations(|| {
         for i in 0..4_000u64 {
@@ -46,6 +48,8 @@ fn blocks_questions_and_a_loss_allocate_nothing() {
                 played += 1;
             }
         }
+        state.save(&mut saved::Put::new(&mut out));
+        back.restore(&mut saved::Take::new(&out)).unwrap();
         assert!(state.block(&rule, block(0, true)).is_err());
         state.lost();
         state.block(&rule, block(0, true)).unwrap();
@@ -55,4 +59,5 @@ fn blocks_questions_and_a_loss_allocate_nothing() {
     assert!(sounding > 0 && sounding < 4_000);
     assert!(played > 0);
     assert_eq!(state.through(), Some(BLOCK));
+    assert_eq!(back.through(), Some(4_000 * BLOCK));
 }

@@ -23,6 +23,7 @@ rust_library(
         "src/lib.rs",
         "src/listening.rs",
         "src/said.rs",
+        "src/saving.rs",
         "src/showing.rs",
     ],
     edition = "2024",
@@ -89,10 +90,33 @@ onnxruntime_rust_test(
     ],
 )
 
+onnxruntime_rust_test(
+    name = "saved_test",
+    size = "medium",
+    srcs = ["tests/saved.rs"],
+    edition = "2024",
+    deps = [
+        ":turn_pipeline",
+        "//process/aec_beams_pipeline",
+        "//sansio/announcements",
+        "//sansio/audio_input",
+        "//sansio/barge",
+        "//sansio/brain_link",
+        "//sansio/turn_ledger",
+        "//sansio/utterance_capture",
+        "//sansio/wake_policy",
+        "//tools/oww_test_data",
+        "//tools/turn_script",
+        "@brenn_acoustics",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
 rustfmt_test(
     name = "rustfmt_test",
     size = "small",
     targets = [
+        ":saved_test",
         ":turn_pipeline",
         ":turn_pipeline_test",
         ":turn_test",

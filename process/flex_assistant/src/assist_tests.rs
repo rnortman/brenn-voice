@@ -37,7 +37,7 @@ use audio_output::{Drained, PlaybackFault};
 use bus::Body;
 use loopback_bus::{Delivery, Read, Script, Server as BusServer};
 use loopback_http::{Behavior, Server as HttpServer};
-use recorded_series::{Shared, of, parsed, without_ts};
+use recorded_series::{Shared, from_checkpoint, of, parsed, without_checkpoints};
 use scripted_card::{
     EPOCH_ID, FakeOut, Pace, Paced, RECORD_ID, Turn, act, counted_dir_record, scripted_at,
     stop_flag,
@@ -141,7 +141,15 @@ enum Record {
     /// and each roll deletes the file before. Read back from the copy the
     /// writer kept.
     Rolled,
+    /// The statement's limits, with a checkpoint due every
+    /// [`CHECKPOINT_EVERY`] frames; read back from the directory.
+    Checkpointed,
 }
+
+/// The checkpoints' interval of a run under [`Record::Checkpointed`], in
+/// frames of the capture's clock: the first is due 2 s into the run, before
+/// the phrase at [`BEFORE`].
+const CHECKPOINT_EVERY: u64 = 32_000;
 
 /// A one-channel 16-bit WAV of `frames` frames of `sample` at [`RATE`].
 fn wav(sample: i16, frames: usize) -> Vec<u8> {
@@ -468,6 +476,12 @@ fn run_over(
         };
         match limits {
             Record::Kept => text,
+            Record::Checkpointed => restated(
+                &text,
+                "[turn_record]",
+                "checkpoint_every_frames",
+                &CHECKPOINT_EVERY.to_string(),
+            ),
             Record::Rolled => restated(
                 &restated(&text, "[turn_record]", "file_bytes", "1"),
                 "[turn_record]",
@@ -542,9 +556,19 @@ fn run_over(
         timebase: &timebase,
         record_id: RECORD_ID,
     };
+    let (checkpointing, checkpoints) = mpsc::channel();
+    let checkpointer = open_checkpoints(
+        dir.path(),
+        run_number,
+        RECORD_ID,
+        &args.settings,
+        checkpointing,
+    )
+    .unwrap();
     let waiting = Waiting {
         pruned: &pruned,
         outcomes: &outcomes,
+        checkpoints: &checkpoints,
     };
     let Running { beside, front } = assist(
         &args,
@@ -555,6 +579,7 @@ fn run_over(
         out.clone(),
         Device::from(&playback_opened()),
         writer,
+        checkpointer,
         troubles,
         waiting,
     )
@@ -593,9 +618,10 @@ fn run_over(
     });
 
     let record = match limits {
-        Record::Kept => {
+        Record::Kept | Record::Checkpointed => {
             let selected =
                 line_series::select(dir.path(), RECORD_KIND, run_number, RECORD_ID).unwrap();
+            assert_eq!(selected.first_seq, 0);
             line_series::lines(&selected)
                 .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
                 .collect()
@@ -652,17 +678,33 @@ fn voice(voice: &'static str) -> impl Fn(&Value) -> bool {
 /// `ran`'s recording replayed with its turn record through a pipeline built
 /// from the same arguments under the record's tag: the replay reached the
 /// recording's end, whole, and its record is the run's line for line
-/// without `ts_ms`.
+/// without `ts_ms` and without the run's checkpoints' lines.
 fn assert_replays(ran: &Ran) {
+    assert_replays_from(ran, None);
+}
+
+/// [`assert_replays`] from `from`, where given: the pipeline is built
+/// restored from the checkpoint's file as `start_of` found it, and the
+/// replay's record is the run's header and then the run's lines after the
+/// checkpoint's line, as [`assert_replays`] compares them.
+///
+/// **Clocks.** The checkpoint's `at_frame` is of the scripted capture's
+/// clock in [`EPOCH_ID`], as the recording's indices are.
+fn assert_replays_from(ran: &Ran, from: Option<(&turn_lines::Checkpoint, &state_series::Found)>) {
     let recording = frame_log_file::select(&[ran.dir.path().to_path_buf()], Some(ran.run)).unwrap();
     let walk = frame_log_file::walk_recording(&recording).unwrap();
     let selected = line_series::select(ran.dir.path(), RECORD_KIND, ran.run, RECORD_ID).unwrap();
+    assert_eq!(selected.first_seq, 0);
+    let saved =
+        from.map(|(_, found)| state_series::read(&found.path).expect("the checkpoint's file"));
+    let from = from.map(|(checkpoint, _)| checkpoint);
     let replayed = Shared::default();
     let given = replayed.clone();
     let args = &ran.args;
     let end = turn_front_end::replay(
         walk,
         line_series::lines(&selected),
+        from,
         &mut Lines::new(PROGRAM, Vec::new()),
         |recorded, header| {
             let card = &args.card;
@@ -672,7 +714,10 @@ fn assert_replays(ran: &Ran) {
                 card.clock(),
                 recorded.spec,
                 pinned_models(args),
-                &run(card, &header.turn_tag),
+                &Run {
+                    resume: saved.as_deref(),
+                    ..run(card, &header.turn_tag)
+                },
             )?;
             Ok((
                 pipeline,
@@ -688,8 +733,12 @@ fn assert_replays(ran: &Ran) {
         }
         other => panic!("the replay did not run: {other:?}"),
     }
-    let bare = |lines: &[Value]| lines.iter().map(without_ts).collect::<Vec<_>>();
-    assert_eq!(bare(&replayed.lines()), bare(&ran.record));
+    let event = turn_lines::CHECKPOINT_EVENT;
+    let wanted = match from {
+        None => without_checkpoints(&ran.record, event),
+        Some(checkpoint) => from_checkpoint(&ran.record, event, checkpoint.seq),
+    };
+    assert_eq!(without_checkpoints(&replayed.lines(), event), wanted);
 }
 
 #[test]
@@ -748,6 +797,69 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
         assert!(of(&ran.out, event).is_empty(), "{event}: {:#?}", ran.out);
     }
 
+    assert_replays(&ran);
+}
+
+#[test]
+fn a_run_takes_checkpoints_beside_its_record_and_replays_from_one() {
+    let ran = whole_run(Ending::Stop, Record::Checkpointed);
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    let dir = ran.dir.path();
+
+    // The record's checkpoints: the first due an interval after frame 0,
+    // each later at least an interval after the one before, each named by
+    // the run's series in turn.
+    let selected = line_series::select(dir, RECORD_KIND, ran.run, RECORD_ID).unwrap();
+    let heads = turn_front_end::checkpoints(line_series::lines(&selected)).unwrap();
+    assert!(heads.len() >= 2, "{heads:#?}");
+    let first = state_series::Name::first(CHECKPOINT_KIND, ran.run, RECORD_ID).unwrap();
+    let names = std::iter::successors(Some(first), |name| name.next());
+    let mut due = CHECKPOINT_EVERY;
+    for ((seq, head), name) in heads.iter().enumerate().zip(names) {
+        assert_eq!(head.seq as usize, seq, "{head:?}");
+        assert_eq!(head.file, name.to_string(), "{head:?}");
+        assert!(head.at_frame >= due, "{head:?}");
+        due = head.at_frame + CHECKPOINT_EVERY;
+    }
+    assert_eq!(heads[0].at_frame, CHECKPOINT_EVERY);
+
+    // Every file present is one a line names, whole; the first is present.
+    // Every file written is on stdout with the length its line states.
+    let files = state_series::list(dir, CHECKPOINT_KIND, ran.run, RECORD_ID).unwrap();
+    let named = |file: &str| heads.iter().find(|h| h.file == file);
+    for found in &files {
+        let head = named(&found.name.to_string()).expect("a file the record names");
+        assert_eq!(found.bytes, head.state_bytes, "{head:?}");
+    }
+    assert_eq!(files[0].name.to_string(), heads[0].file);
+    let written = of(&ran.out, "turn_checkpoint_written");
+    assert!(!written.is_empty(), "{:#?}", ran.out);
+    for line in &written {
+        let head = named(line["file"].as_str().unwrap()).expect("a file the record names");
+        assert_eq!(line["bytes"], head.state_bytes, "{line}");
+    }
+    assert_eq!(written[0]["file"], heads[0].file.as_str());
+    for event in ["turn_checkpoint_failed", "turn_checkpoint_pruned"] {
+        assert!(of(&ran.out, event).is_empty(), "{event}: {:#?}", ran.out);
+    }
+
+    // The first checkpoint lies before the turn, and a replay from it is
+    // the record's lines after its line, the whole turn among them.
+    let at = |is: &dyn Fn(&Value) -> bool| ran.record.iter().position(is).unwrap();
+    assert!(
+        at(&|l| l["event"] == turn_lines::CHECKPOINT_EVENT) < at(&event("wake_grant")),
+        "{:#?}",
+        ran.record
+    );
+    assert!(ran.record.iter().any(event("turn_ended")));
+    let (chosen, found) =
+        turn_front_end::start_of(&heads, &files, true, Some(0), Some(heads[0].at_frame))
+            .unwrap()
+            .expect("the first checkpoint");
+    assert_eq!(chosen, heads[0]);
+    assert_replays_from(&ran, Some((&chosen, found)));
+
+    // From the run's start, the record without its checkpoints' lines.
     assert_replays(&ran);
 }
 
@@ -994,12 +1106,14 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
     let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
     let (deleting, pruned) = mpsc::channel();
     let (alerting, outcomes) = alerting(&attachment, &args);
+    let (_checkpointing, checkpoints) = mpsc::channel();
 
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
     let after = After {
         waiting: Waiting {
             pruned: &pruned,
             outcomes: &outcomes,
+            checkpoints: &checkpoints,
         },
         attachment: &attachment,
         alerting,
@@ -1148,11 +1262,13 @@ fn served_alone(
 ) -> (u8, Vec<Value>) {
     let (_deleting, pruned) = mpsc::channel();
     let (alerting, outcomes) = alerting(attachment, args);
+    let (_checkpointing, checkpoints) = mpsc::channel();
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
     let after = After {
         waiting: Waiting {
             pruned: &pruned,
             outcomes: &outcomes,
+            checkpoints: &checkpoints,
         },
         attachment,
         alerting,
@@ -1261,7 +1377,11 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
     let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
     let (_deleting, pruned) = mpsc::channel();
     let (_told, outcomes) = mpsc::channel();
+    let (checkpointing, checkpoints) = mpsc::channel();
     let (troubles, _seen) = mpsc::channel();
+    let dir = tempfile::tempdir().unwrap();
+    let checkpointer =
+        open_checkpoints(dir.path(), 1, RECORD_ID, &args.settings, checkpointing).unwrap();
     let timebase = Timebase {
         stream_key: args.card.stream_key().0,
         clock_id: args.card.clock().id.0,
@@ -1284,10 +1404,12 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
         SharedOut::default(),
         Device::from(&playback_opened()),
         Vec::new(),
+        checkpointer,
         troubles,
         Waiting {
             pruned: &pruned,
             outcomes: &outcomes,
+            checkpoints: &checkpoints,
         },
     );
     let Err(why) = refused else {

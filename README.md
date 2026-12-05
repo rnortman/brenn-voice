@@ -253,7 +253,11 @@ Fifty-eight libraries and seven processes:
   first file's, and the next file's first index where the file before ended);
   a refusal ends the walk after everything valid before it. A recording's
   summary states each file and how it closed, `rolled` among them, what is
-  missing, and a file's summary figures over the whole recording.
+  missing, and a file's summary figures over the whole recording. A file
+  another series keeps beside a recording is named
+  `<run>-<record_id>-<seq>.<kind>` and that series' extension, the recording's
+  stem and a kind of lowercase letters and underscores, so that a recording's
+  run and `record_id` find it.
 - `//sansio/bus`, a sans-I/O library: what crosses an attachment to brenn's
   bus, as values: a hold, a text publish and its urgency, a delivery and its
   body, an attachment's facts and events, where an attachment stands and why
@@ -378,7 +382,7 @@ Fifty-eight libraries and seven processes:
   from its files, then walked or summarised as one. A directory is listed
   without the recorder's lock, so one being written can be read: its last
   file as far as it was written, a file deleted after the listing a failed
-  open.
+  open; and the first frame index a recording's surviving files state.
 - `//io/capture_recorder`, an I/O library: records a capture as a series of
   frame logs in a directory, held under a byte budget by deleting the oldest
   recordings first, earlier runs' included, and touching no other file. It
@@ -392,8 +396,23 @@ Fifty-eight libraries and seven processes:
   of that kind first, earlier runs' included, and touching no other file, so
   a series can share a recording's directory, each file it deletes handed to
   its caller with its length; and one run's files selected and read back
-  line by line, a torn last line left out. One writer per directory and kind
-  is the caller's to keep.
+  line by line, a torn last line left out. A run whose oldest files are gone
+  is selected from its first file present, which the selection states; a
+  file missing between two present is refused. One writer per directory and
+  kind is the caller's to keep.
+- `//io/state_series`, an I/O library: saved states written as whole files
+  of one kind, `<run>-<record_id>-<seq>.<kind>.state`, beside a recording.
+  Each file is written under a temporary name and renamed into place, so a
+  file under a series name is whole; before each write the oldest files of
+  the kind are deleted, earlier runs' included, until those left and the new
+  one fit a required byte budget, each deletion handed to its caller with
+  its length, and a file longer than the budget alone is refused. A series
+  is opened for one run, above every run of its kind in the directory, and
+  refuses a run that is not, naming the highest run's file; opening it
+  deletes the temporary files a cut-short write left. One run's
+  files are listed with their lengths and read back. It touches no file of
+  another kind, and one writer per directory and kind is the caller's to
+  keep.
 - `//io/block_relay`, an I/O library: hands a capture's blocks and gaps to a
   consumer on a thread of its own and never waits for it. A block the bounded
   queue cannot take, or that would overtake an event still waiting, is not
@@ -449,7 +468,11 @@ Fifty-eight libraries and seven processes:
   header, `turn_record_started`, and each outside input the turn pipeline
   took, `turn_input`, with its frame stamp and its reading of the host's
   clock, are written and read back equal, transcripts and deliveries whole
-  and floats to the last bit; any other line reads back as its event name.
+  and floats to the last bit; so is `turn_checkpoint`, a checkpoint's
+  place: the header restated, the checkpoint's number, the file its state
+  was handed to, the capture index and the count of discontinuities it
+  stands at, and the state's length. Any other line reads back as its
+  event name.
   It also writes the lines for the turn pipeline's requests to transcribe,
   subscribe and publish, an utterance not lent and a listen not placed, and
   one line for each message of the turn ledger, replies and the utterance
@@ -458,7 +481,8 @@ Fifty-eight libraries and seven processes:
   `announcement_say`, `announcement_cut`, `announcement_interrupted` and
   `announcement_ended`; every line that names a play's owner names it by
   `turn` or by `announcement`, never both; and, for the process's own lines, a file of the
-  record deleted to keep its budget and a live pipeline's whole
+  record deleted to keep its budget, a checkpoint file written, deleted to
+  keep its budget or not written, and a live pipeline's whole
   configuration, `turn_pipeline_started`, with the token file's path and
   never the token, and `assistant_stopping`, a process stopping its
   capture of its own accord, with why. A
@@ -564,7 +588,9 @@ Fifty-eight libraries and seven processes:
   said once nobody is talking to the device or being answered, and is cut
   by the wake word or by a turn that begins. A reply published for no turn
   pending is dropped and never said; the announcements channel is where
-  speech nobody asked for goes.
+  speech nobody asked for goes. Every `turn_record.checkpoint_every_frames`
+  it saves its pipeline's whole state beside the record through
+  `//io/state_series`, a checkpoint a replay can start from.
   Its settings are one statement, given with `--settings <FILE>`, every
   section of it required, each a library's; a command line or a statement
   not understood, or a configuration the pipeline refuses, is exit status 2
@@ -663,9 +689,12 @@ Fifty-eight libraries and seven processes:
 - `//process/turn_replay`, a process: replays a recording
   `flex_assistant` made, with its turn record, through a fresh turn
   pipeline, given `--settings <FILE>`, `--recording <DIR>`,
-  `--record-out <FILE>` and `[--run <N>]`. The directory holds the
-  recording and, beside it, the turn record of the same run and
-  `record_id`. Every section of a live turn pipeline is required, read by
+  `--record-out <FILE>`, `[--run <N>]` and `[--from-frame <INDEX>]`. The
+  directory holds the recording and, beside it, the turn record and the
+  checkpoints of the same run and `record_id`. It starts at the run's start
+  or at a checkpoint, with the pipeline restored from its state, as the
+  paragraph on replaying a run below says; `--from-frame` asks for the
+  latest usable checkpoint at or before a frame of the recording's clock. Every section of a live turn pipeline is required, read by
   `//process/turn_front_end`; a section it does not read, `[card]`,
   `[recording]` and `[relay]` among them, is refused, exit 2.
   `process/turn_replay/settings.example.toml` is a whole statement, and says
@@ -674,11 +703,14 @@ Fifty-eight libraries and seven processes:
   stream, with the pod the recording's hello names, the period its header
   grants as the longest block, and the record's tag. The replay's turn
   record goes to the file `--record-out` names, created new, and is the
-  run's line for line with `ts_ms` removed when the statement is the run's;
+  run's line for line with `ts_ms` removed when the statement is the run's,
+  from a checkpoint after the checkpoint's line;
   stdout carries `replay_started`, `turn_replay_started`, `replay_limit` and
-  `replay_ended`. A recording or a turn record whose first file is gone is
+  `replay_ended`, the first two stating `from_frame` for a start at a
+  checkpoint. A run with neither its start nor a usable checkpoint is
   refused, exit 1, as is a record that disagrees with its recording and a
-  `--record-out` that exists. It embeds the five pinned openWakeWord graphs
+  `--record-out` that exists; a statement the checkpoint's state does not
+  take is exit 2. It embeds the five pinned openWakeWord graphs
   and links ONNX Runtime.
 - `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
   by hand, against a real server. `--attach-only` reports the attachment's
@@ -850,12 +882,28 @@ Fifty-eight libraries and seven processes:
   at its place, its stamp's index and the number of discontinuity lines
   before it in the record, and the pipeline's messages are written as a
   record of its own, which a faithful replay makes equal to the live one.
-  It starts only at a run's start and in a pipeline's first epoch, and a
+  It starts at a run's start, or at a checkpoint's place with the pipeline
+  `build` restored from the checkpoint's state through `Run::resume`, the
+  record read from the checkpoint's line on; a record of a later epoch
+  starts only at a checkpoint. `start_of` chooses where, from the
+  record's checkpoints that `checkpoints` reads and the files present. A
   record that goes on past its recording ends it refused.
   `//process/turn_replay` runs it from the command line. `Live` is the relay's consumer that runs the pipeline behind a
   live capture: it starts the record, then before each capture call hands
   every outside input waiting in its inbox with a fresh reading, and sends
-  each request the pipeline says to its worker after writing it. `serve`
+  each request the pipeline says to its worker after writing it. Every
+  `turn_record.checkpoint_every_frames` it saves the pipeline's whole state
+  between two capture calls, writes `turn_checkpoint` to the record with
+  the place, and hands the bytes to `Checkpointer`, whose thread writes
+  them through `//io/state_series` while one buffer goes round, so the
+  pipeline's thread never waits for the disk. A checkpoint is mostly the
+  retained frames, four bytes for each frame of each channel of the four
+  rings: 67.2 MB at the example's retention, and some 62 MB at the least
+  retention the pipeline takes, whatever the operator sets.
+  `checkpoint_room` is those bytes and 16 MiB for the rest;
+  `checkpoint_budget` refuses a checkpoint budget below twice it, and
+  `checkpoint_interval` an interval whose frames the recording's budget
+  cannot hold. A save longer than half the budget is not taken. `serve`
   starts the workers: one thread that transcribes and one that synthesises,
   each in the order asked, the bus's reader and its calls, every answer and
   bus event into the inbox and every clip or failed synthesis down a channel
@@ -941,7 +989,7 @@ The rules of the statement, the same for every section:
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
 | `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` `[notice_untranscribed]` `[notice_untranscribed_clip]` (at most one of the last two) | `//process/turn_front_end` |
 | `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
-| `[turn_record]` | `detail` (`"decisions"` or `"everything"`) `budget_bytes` `file_bytes` | `//process/turn_front_end` |
+| `[turn_record]` | `detail` (`"decisions"` or `"everything"`) `budget_bytes` `file_bytes` `checkpoint_every_frames` `checkpoint_budget_bytes` | `//process/turn_front_end` |
 | `[alerts]` | `repeat_after_ms` | `//process/turn_front_end` |
 
 Bracketed keys are optional. The form states words and routes as arrays of
@@ -969,6 +1017,26 @@ a letter or a digit: a grant of the word over a reply in progress cuts the
 reply, unless the reply's own words have said the phrase.
 `front_end.reference_block_frames` above the wake scorer's lag plus the
 beams' lag plus one, 1 299 with four microphones, is refused.
+
+`turn_record.checkpoint_every_frames` and `checkpoint_budget_bytes`, each
+above zero, set how often the live pipeline's whole state is saved beside
+the record and how many bytes of checkpoints are kept, the oldest deleted
+first. A checkpoint is usable while the recording still holds its frame,
+so there is always a usable one only where the interval is well under the
+frames the recording is sure to hold: `recording.budget_bytes` less two
+files of `recording.file_bytes`, over the recording's bytes for a frame.
+The checkpoint budget should hold the checkpoints of that span and one
+more, and the record's budget the lines of the same span. `flex_assistant`
+refuses a checkpoint budget below twice a checkpoint's room, the retained
+frames at four bytes a sample and 16 MiB, and an interval whose frames
+are more than `recording.budget_bytes` at the stream's own bytes a frame;
+between those floors and the relation, a statement is taken and has
+stretches with no usable checkpoint. The example saves every ten minutes
+at 16 kHz under 512 MiB of checkpoints, seven of 67.2 MB, and its
+recording's 512 MiB are sure of some 45 minutes, four intervals; the two
+take about 1 GiB of disk and come down together. The process holds its
+retained frames twice for as long as it runs, the rings and the buffer it
+saves into: 67.2 MB and 84.0 MB at the example's retention.
 
 A route's `announcements` names the channel the brain publishes
 announcements on, speech nobody asked for; a route that does not state it
@@ -1096,6 +1164,9 @@ What it writes, and where:
   playback's lines, `speech_synthesised`, `speech_not_synthesised`,
   `playback_started`, `playback_ended` and the rest; `turn_record_pruned`
   for each turn-record file deleted to keep its budget;
+  `turn_checkpoint_written`, `turn_checkpoint_pruned` and
+  `turn_checkpoint_failed` for each checkpoint file written, deleted to keep
+  its budget, or not written;
   `assistant_stopping`; and `alert_handed_off` or `alert_not_handed_off`
   for each operator alert raised, each with the whole alert.
 - `recording.dir`: the recording of every captured channel, under
@@ -1103,8 +1174,12 @@ What it writes, and where:
   turn record, `<run>-<record_id>-<seq>.turn.jsonl`, every message of the
   pipeline under `turn_record.detail` (`"decisions"`, or `"everything"`, which
   adds the front end's and the scorers' lines), under
-  `turn_record.budget_bytes`. A directory that already holds a turn record
-  of this or a later run is refused before the capture starts.
+  `turn_record.budget_bytes`; and the checkpoints,
+  `<run>-<record_id>-<seq>.turn.state`, each the pipeline's whole state at
+  the place its `turn_checkpoint` line in the record states, under
+  `turn_record.checkpoint_budget_bytes`, the oldest deleted first. A
+  directory that already holds a turn record or checkpoints of this or a
+  later run is refused before the capture starts.
 - stderr, prose: a command line or a statement not understood, a bus that would not attach,
   a state the chip would not give, a routing not put back.
 
@@ -1170,9 +1245,60 @@ A recorded run is replayed with
 several. The statement is the run's with `[card]`, `[recording]` and
 `[relay]` deleted; under it the replay's record, at `--record-out`, is the
 run's turn record line for line, and under a changed one it is what the
-changed pipeline would have said, from where the two part. A run whose
-recording or turn record has lost its first file to its budget is not
-replayable yet.
+changed pipeline would have said, from where the two part.
+
+A replay starts at the run's start or at a checkpoint the run took: a
+`turn_checkpoint` line in the record and the `.turn.state` file it names.
+A checkpoint is usable while its file is there at the length its line
+states and its frame is at or after the recording's first surviving
+index. With no `--from-frame <INDEX>`, the replay starts at the run's
+start where the recording and the record both hold their first files, and
+otherwise at the earliest usable checkpoint; with it, at the latest usable
+checkpoint at or before that frame of the recording's clock, or at the
+run's start where there is none and both first files are there. A run
+whose start is gone and that has no usable checkpoint is refused, exit 1,
+naming the recording's first surviving index and the earliest usable
+checkpoint. Whether the recording has a step starting at the checkpoint's
+frame is not looked at in choosing: a checkpoint whose frame lies inside
+a `writer_backlog` loss, or past the recording's end (a run stopped with
+blocks still queued for the recorder), is chosen, and the replay is
+refused at its first step, exit 1, naming the frame, after `--record-out`
+is created; a `--from-frame` before that frame picks another. A replay from a
+checkpoint builds the pipeline and restores it from the checkpoint's state.
+Where the statement is the run's and the build's state layouts are the
+run's, the replay's record after its header is the run's record after the
+checkpoint's line, line for line, without `ts_ms` and without the run's
+later `turn_checkpoint` lines; the index from which that holds is the
+checkpoint's frame, which `turn_replay_started` states as `from_frame`. It
+stops holding where a replay from the run's start does, at a
+`writer_backlog` loss, which `replay_limit` states.
+
+From a checkpoint the statement is held to the run's saved state, as
+`//process/turn_pipeline`'s **Saved state** section states. Compared, and
+refused where they differ: the words and their order, the routes and their
+order with which of them has an announcements channel and a contract,
+`front_end.cancelled_stream_key`, `front_end.beams_stream_key`, `wake.mic`,
+`front_end.retain_frames`, `front_end.array_mics`,
+`front_end.canceller_partitions`, `front_end.beam_angles_deg`, and
+`front_end.array_spacing_frames` where it changes the beams' lag. Refused
+where the saved state does not fit: `volume.min_db` and `volume.max_db`,
+`front_end.reference_block_frames`. A refusal is exit 2 before
+`--record-out` is created. The capture's key and clock are the recording's
+and no key of a replay's statement. Every other key is taken and rules
+from the checkpoint on, over state the run's figures made, so for a
+stretch after the checkpoint the record is that of neither the old figures
+nor the new from a run's start, and a stage may refuse such a state at a
+later call and end the replay there. Two figures are best tuned from a
+run's start for that reason: `own_playback.mode` from `"wake"` to
+`"mute"`, and a shorter `deciding.saying_frames`; each can end such a
+replay where a claim is pending at the checkpoint. The volume's movable
+figures, `volume.db`, `auto`, `k_ambient`, `ambient_ref_dbfs`,
+`auto_min_db` and `auto_max_db`, are state the run moves: from a checkpoint
+the run's values rule and the statement's are not used, so they are tuned
+from a run's start. A checkpoint is of the build that wrote it: a build
+whose layout of a stage's state has changed refuses it, exit 2 naming the
+stage, and a run recorded before that change is replayed from its start
+while its first files last.
 
 ## Building
 

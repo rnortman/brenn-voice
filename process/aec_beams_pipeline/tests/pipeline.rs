@@ -4,11 +4,12 @@
 
 mod signals;
 
-use aec_beams_pipeline::{Cause, Config, Pipeline, PipelineError, Ring, Rings, Said, Tap};
+use aec_beams_pipeline::{Cause, Config, Part, Pipeline, PipelineError, Ring, Rings, Said, Tap};
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brenn_acoustics::activity::ActivityError;
 use brenn_acoustics::beam::BeamError;
 use brenn_acoustics::kalman_echo::{KalmanConfig, KalmanError};
+use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{ClockError, EpochId, FrameSource, MessageSink, Span, StreamKey, chunks};
 use signals::*;
 
@@ -1188,4 +1189,196 @@ fn the_reference_s_blocks_follow_its_playing_and_its_discontinuities() {
     }
     assert_eq!(cut, 3);
     assert_eq!(pipeline.reference_timing().lag, REFERENCE_BLOCK as u64 - 1);
+}
+
+/// Each ring's held span and the bits of every frame it holds.
+fn held_bits(pipeline: &Pipeline) -> Vec<(Span, Vec<u32>)> {
+    rings(pipeline)
+        .into_iter()
+        .map(|ring| {
+            let held = ring.held();
+            let mut bits = Vec::new();
+            for c in 0..ring.channels() {
+                for piece in chunks(ring, c, held) {
+                    bits.extend(piece.iter().map(|v| v.to_bits()));
+                }
+            }
+            (held, bits)
+        })
+        .collect()
+}
+
+/// The saved bytes of `pipeline`.
+fn saved(pipeline: &Pipeline) -> Vec<u8> {
+    let mut out = Vec::new();
+    pipeline.save(&mut Put::new(&mut out)).unwrap();
+    out
+}
+
+/// A run of the echo scene with a break and a loss, cut after a block that
+/// leaves the canceller a partial block and the reference a partial block
+/// of its own: the state saved there and restored into a pipeline built
+/// fresh stands where the saved one stood, and both, handed the rest, say
+/// the same messages and hold the same frames to the bit.
+#[test]
+fn a_pipeline_restored_mid_run_continues_exactly() {
+    let frames = 4 * SECOND;
+    let scene = echo_scene(frames);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let mut steps = blocks(0, 20 * 300, 300);
+    steps.push(Step::Gap(Gap {
+        at_frame: 6_000,
+        frames: None,
+        cause: LossCause::Suspend,
+    }));
+    steps.extend(blocks(6_000, 9_000, 300));
+    steps.push(Step::NotTaken(Span::new(9_000, 9_300).unwrap()));
+    steps.extend(blocks(9_300, frames, 300));
+    // 30 300 frames: 64 more than the canceller's 118 blocks of 256, and
+    // inside one of the reference's blocks.
+    let cut = steps
+        .iter()
+        .position(|s| matches!(s, Step::Block { first: 30_000, .. }))
+        .unwrap();
+
+    let mut original = pipeline(RETAIN, &FLEX_ROLES);
+    original.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    let mut said = Vec::new();
+    feed(
+        &mut original,
+        &bytes,
+        &FLEX_ROLES,
+        &steps[..=cut],
+        &mut said,
+        |_, _| {},
+    );
+    let bytes_saved = saved(&original);
+
+    let mut restored = pipeline(RETAIN, &FLEX_ROLES);
+    let mut take = Take::new(&bytes_saved);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved(&restored), bytes_saved);
+    assert_eq!(restored.expected(), Some(30_300));
+    assert_eq!(held_bits(&restored), held_bits(&original));
+    for key in [CAPTURED, CANCELLED, BEAMS] {
+        assert_eq!(restored.unbroken(key), original.unbroken(key));
+    }
+    // It has been told the saved epoch: telling it again says nothing.
+    let mut told = Vec::new();
+    restored.epoch_began(EPOCH, &mut |s| told.push(s)).unwrap();
+    assert!(told.is_empty());
+
+    let rest = &steps[cut + 1..];
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    feed(&mut original, &bytes, &FLEX_ROLES, rest, &mut a, |_, _| {});
+    feed(&mut restored, &bytes, &FLEX_ROLES, rest, &mut b, |_, _| {});
+    assert!(a.iter().any(|s| matches!(s, Said::Observation(_))));
+    assert!(a == b, "the messages after the restore differ");
+    assert_eq!(held_bits(&restored), held_bits(&original));
+    // And a new epoch flushes the same from both.
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    original
+        .epoch_began(EpochId(2), &mut |s| a.push(s))
+        .unwrap();
+    restored
+        .epoch_began(EpochId(2), &mut |s| b.push(s))
+        .unwrap();
+    assert!(!a.is_empty());
+    assert!(a == b);
+}
+
+/// Saved bytes a pipeline of another shape cannot take are refused, naming
+/// the part: another mark changes nothing and leaves the pipeline usable;
+/// beams of other angles, a canceller of other partitions and rings of
+/// another retention are refused once earlier parts are restored, which
+/// leaves the pipeline unusable.
+#[test]
+fn a_restore_of_another_shape_is_refused_naming_the_part() {
+    let frames = SECOND;
+    let scene = echo_scene(frames);
+    let bytes = interleave(&scene, &FLEX_ROLES);
+    let mut original = pipeline(RETAIN, &FLEX_ROLES);
+    original.epoch_began(EPOCH, &mut |_| {}).unwrap();
+    feed(
+        &mut original,
+        &bytes,
+        &FLEX_ROLES,
+        &blocks(0, frames, 320),
+        &mut Vec::new(),
+        |_, _| {},
+    );
+    let bytes_saved = saved(&original);
+
+    let mut marked = bytes_saved.clone();
+    marked[0] ^= 1;
+    let mut fresh = pipeline(RETAIN, &FLEX_ROLES);
+    let mut take = Take::new(&marked);
+    assert!(matches!(
+        fresh.restore(&mut take),
+        Err(PipelineError::Restore {
+            part: Part::Pipeline,
+            refused: Refused::Mark { .. }
+        })
+    ));
+    assert_eq!(take.left(), marked.len());
+    assert!(fresh.usable());
+    let mut short = Take::new(&bytes_saved[..bytes_saved.len() - 1]);
+    assert!(matches!(
+        fresh.restore(&mut short),
+        Err(PipelineError::Restore {
+            part: Part::BeamsRing,
+            refused: Refused::Short { .. }
+        })
+    ));
+    assert!(!fresh.usable());
+    assert_eq!(
+        fresh.restore(&mut Take::new(&bytes_saved)),
+        Err(PipelineError::Unusable)
+    );
+    assert_eq!(
+        fresh.save(&mut Put::new(&mut Vec::new())),
+        Err(PipelineError::Unusable)
+    );
+
+    let other_angles = [ANGLES[0], ANGLES[1], ANGLES[2] - 0.1];
+    let refused = |config: Config<'_>| {
+        let mut fresh = Pipeline::new(config, spec(&FLEX_ROLES)).unwrap();
+        let refused = fresh.restore(&mut Take::new(&bytes_saved)).unwrap_err();
+        assert!(!fresh.usable());
+        refused
+    };
+    assert_eq!(
+        refused(config(&other_angles, RETAIN)),
+        PipelineError::Restore {
+            part: Part::Beams,
+            refused: Refused::Value {
+                what: "beam angles"
+            },
+        }
+    );
+    assert!(matches!(
+        refused(config(&ANGLES[..2], RETAIN)),
+        PipelineError::Restore {
+            part: Part::Beams,
+            refused: Refused::Value { .. }
+        }
+    ));
+    assert!(matches!(
+        refused(Config {
+            canceller_partitions: PARTITIONS + 1,
+            ..config(&ANGLES, RETAIN)
+        }),
+        PipelineError::Restore {
+            part: Part::Canceller,
+            refused: Refused::Value { .. }
+        }
+    ));
+    assert!(matches!(
+        refused(config(&ANGLES, RETAIN + 1)),
+        PipelineError::Restore {
+            part: Part::CapturedMics,
+            refused: Refused::Value { .. }
+        }
+    ));
 }

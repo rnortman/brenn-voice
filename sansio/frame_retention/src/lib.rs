@@ -11,11 +11,17 @@
 //! nothing else: at a loss of known length, and at a new epoch, its owner
 //! calls [`Retention::restart`]. A break needs no call; the ring does not mark
 //! one, and its owner knows where it lies.
+//!
+//! Saved state: a ring of `f32` frames is saved and restored by
+//! [`Retention::save`] and [`Retention::restore`], under `brenn_stage::saved`'s
+//! rules. What is saved is the span held and its frames; the stream, the
+//! channel count and the capacity are configuration, and a ring of another
+//! channel count or capacity refuses the bytes.
 
 use core::fmt;
 use core::marker::PhantomData;
 
-use brenn_stage::{FrameSink, FrameSource, Span, StreamKey};
+use brenn_stage::{FrameSink, FrameSource, Span, StreamKey, saved};
 
 /// A ring of the frames of one stream, every channel of it, in storage the
 /// caller supplies.
@@ -119,6 +125,78 @@ impl<T, S: AsRef<[T]> + AsMut<[T]>> Retention<T, S> {
         self.end = at;
     }
 }
+
+impl<S: AsRef<[f32]> + AsMut<[f32]>> Retention<f32, S> {
+    /// Appends the ring's state to `put`: its channel count and capacity, the
+    /// start and end of what it holds, and each channel's held frames in
+    /// index order. The room's frames are not saved. It allocates nothing
+    /// where `put`'s vector has room.
+    ///
+    /// Clocks: the indices saved are frames of the ring's stream's clock in
+    /// the epoch its owner holds; the stream key is configuration and is not
+    /// saved.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(RETENTION_MARK);
+        put.usize(self.channels);
+        put.u64(self.capacity);
+        put.u64(self.start);
+        put.u64(self.end);
+        let held = self.held();
+        for c in 0..self.channels {
+            for piece in brenn_stage::chunks(self, c, held) {
+                put.f32s(piece);
+            }
+        }
+    }
+
+    /// Restores a state [`Retention::save`] saved into this ring. Refuses,
+    /// changing nothing, another mark, another channel count or capacity, a
+    /// held span longer than the capacity or ending before it starts, and
+    /// bytes that end early.
+    ///
+    /// Clocks: the restored ring holds the saved indices of its stream's
+    /// clock; its owner answers for writing next, from the saved end, frames
+    /// of the same stream in the same epoch, or for restarting it first.
+    pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(RETENTION_MARK)?;
+        if ahead.usize("channel count")? != self.channels {
+            return Err(saved::Refused::Value {
+                what: "channel count",
+            });
+        }
+        if ahead.u64()? != self.capacity {
+            return Err(saved::Refused::Value { what: "capacity" });
+        }
+        let start = ahead.u64()?;
+        let end = ahead.u64()?;
+        let held = Span::new(start, end).ok_or(saved::Refused::Value { what: "held span" })?;
+        if held.len() > self.capacity {
+            return Err(saved::Refused::Value { what: "held span" });
+        }
+        let len = held.len() as usize;
+        let frames = ahead.f32s(len.saturating_mul(self.channels))?;
+        *take = ahead;
+        self.start = start;
+        self.end = end;
+        let mut values = frames.iter();
+        for c in 0..self.channels {
+            let mut at = held;
+            while !at.is_empty() {
+                let (offset, n) = self.piece(at);
+                let base = c * self.capacity as usize + offset;
+                for slot in &mut self.storage.as_mut()[base..base + n] {
+                    *slot = values.next().expect("frames counted when read");
+                }
+                at = Span::new(at.start() + n as u64, at.end()).expect("a piece within the span");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`Retention`]'s mark in saved bytes.
+const RETENTION_MARK: u32 = u32::from_le_bytes(*b"ret1");
 
 impl<T, S> Retention<T, S> {
     /// The offset within a channel's storage of `span`'s first frame, and the
@@ -457,6 +535,96 @@ mod tests {
         ring.chunk_mut(0, span(u64::MAX - 3, u64::MAX)).fill(1.0);
         ring.wrote(span(u64::MAX - 3, u64::MAX)).unwrap();
         assert_eq!(ring.room(), span(u64::MAX, u64::MAX));
+    }
+
+    fn saved<S: AsRef<[f32]> + AsMut<[f32]>>(ring: &Retention<f32, S>) -> Vec<u8> {
+        let mut out = Vec::new();
+        ring.save(&mut saved::Put::new(&mut out));
+        out
+    }
+
+    #[test]
+    fn a_restored_ring_holds_what_the_saved_one_held_and_continues_alike() {
+        let mut ring = Retention::new(KEY, 3, vec![0.0f32; 3 * 10], 5).unwrap();
+        for s in [span(5, 12), span(12, 19)] {
+            put(&mut ring, s);
+        }
+        assert_eq!(ring.held(), span(9, 19), "the held frames wrap");
+        let bytes = saved(&ring);
+        let mut back = Retention::new(KEY, 3, vec![0.0f32; 3 * 10], 0).unwrap();
+        let mut take = saved::Take::new(&bytes);
+        back.restore(&mut take).unwrap();
+        take.finish().unwrap();
+        assert_eq!(back.held(), ring.held());
+        assert_eq!(back.room(), ring.room());
+        assert_eq!(read(&back, back.held()), read(&ring, ring.held()));
+        assert_eq!(saved(&back), bytes, "a second save is the first's bytes");
+        for s in [span(19, 23), span(23, 30)] {
+            put(&mut ring, s);
+            put(&mut back, s);
+            assert_eq!(back.held(), ring.held());
+            assert_eq!(read(&back, back.held()), read(&ring, ring.held()));
+        }
+    }
+
+    #[test]
+    fn restore_refuses_another_shape_a_wrong_mark_and_short_bytes_changing_nothing() {
+        let mut ring = Retention::new(KEY, 2, vec![0.0f32; 2 * 8], 0).unwrap();
+        put(&mut ring, span(0, 6));
+        let bytes = saved(&ring);
+        let mut other = Retention::new(KEY, 2, vec![0.0f32; 2 * 4], 40).unwrap();
+        put(&mut other, span(40, 43));
+        let before = saved(&other);
+        let fewer = Retention::new(KEY, 1, vec![0.0f32; 8], 0).unwrap();
+        let mut wrong_mark = bytes.clone();
+        wrong_mark[0] ^= 1;
+        let cases: [(&[u8], saved::Refused); 3] = [
+            (&bytes, saved::Refused::Value { what: "capacity" }),
+            (
+                &saved(&fewer),
+                saved::Refused::Value {
+                    what: "channel count",
+                },
+            ),
+            (
+                &wrong_mark,
+                saved::Refused::Mark {
+                    expected: RETENTION_MARK,
+                    found: RETENTION_MARK ^ 1,
+                },
+            ),
+        ];
+        for (offered, refused) in cases {
+            let mut take = saved::Take::new(offered);
+            assert_eq!(other.restore(&mut take), Err(refused));
+            assert_eq!(take.left(), offered.len(), "nothing consumed");
+            assert_eq!(saved(&other), before);
+        }
+        // Offered to a ring of the saved shape. The start and the end are the
+        // two `u64`s after the mark, the channel count and the capacity.
+        let mut same = Retention::new(KEY, 2, vec![0.0f32; 2 * 8], 0).unwrap();
+        let patched = |start: u64, end: u64| {
+            let mut patched = bytes.clone();
+            patched[20..28].copy_from_slice(&start.to_le_bytes());
+            patched[28..36].copy_from_slice(&end.to_le_bytes());
+            patched
+        };
+        let longer_than_capacity = patched(0, 9);
+        let ends_before_start = patched(6, 5);
+        let short = bytes[..bytes.len() - 1].to_vec();
+        for offered in [longer_than_capacity, ends_before_start, short] {
+            let mut take = saved::Take::new(&offered);
+            let refused = same.restore(&mut take).unwrap_err();
+            if offered.len() == bytes.len() {
+                assert_eq!(refused, saved::Refused::Value { what: "held span" });
+            } else {
+                assert!(matches!(refused, saved::Refused::Short { .. }));
+            }
+            assert_eq!(take.left(), offered.len(), "nothing consumed");
+            assert_eq!(same.held(), span(0, 0));
+        }
+        put(&mut other, span(43, 46));
+        assert_eq!(read(&other, other.held()), expected(2, span(42, 46)));
     }
 
     #[test]

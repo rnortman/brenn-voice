@@ -58,6 +58,7 @@ rust_library(
         "//process/turn_pipeline",
         "//process/wake_scoring_front_end",
         "//process/wake_scoring_pipeline",
+        "//sansio/alert_policy",
         "//sansio/audio_input",
         "//sansio/audio_output",
         "//sansio/barge",
@@ -84,7 +85,10 @@ alsa_rust_test(
     size = "small",
     crate = ":turn_front_end",
     rule = onnxruntime_rust_test,
-    deps = ["//tools/statement_text"],
+    deps = [
+        "//sansio/bus",
+        "//tools/statement_text",
+    ],
 )
 
 alsa_rust_test(
@@ -128,6 +132,7 @@ alsa_rust_test(
         "//io/turn_lines",
         "//process/aec_beams_front_end",
         "//process/turn_pipeline",
+        "//sansio/alert_policy",
         "//sansio/audio_input",
         "//sansio/brain_codec",
         "//sansio/bus",
@@ -158,6 +163,7 @@ alsa_rust_test(
         "//io/event_lines",
         "//io/playback_lines",
         "//io/turn_lines",
+        "//sansio/alert_policy",
         "//sansio/audio_input",
         "//sansio/brain_codec",
         "//sansio/reply_playback",

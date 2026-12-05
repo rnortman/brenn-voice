@@ -175,6 +175,7 @@ fn every_call_error_translates_to_its_failure() {
     for (up, name) in [
         (CallError::NoBlobDoor, "NoBlobDoor"),
         (CallError::UploadNotGranted, "UploadNotGranted"),
+        (CallError::AlertNotGranted, "AlertNotGranted"),
         (CallError::ForeignBlob, "ForeignBlob"),
         (CallError::BlobGone, "BlobGone"),
         (
@@ -210,6 +211,62 @@ fn every_call_error_translates_to_its_failure() {
     ] {
         match call_error(&up) {
             CallFailure::Fault { detail } => {
+                assert!(detail.contains(name), "{detail} names {name}");
+            }
+            other => panic!("{up:?} became {other:?}, not Fault"),
+        }
+    }
+}
+
+#[test]
+fn every_severity_translates_to_its_own() {
+    for (ours, up) in [
+        (Severity::Info, AlertSeverity::Info),
+        (Severity::Warning, AlertSeverity::Warning),
+        (Severity::Critical, AlertSeverity::Critical),
+    ] {
+        assert_eq!(severity(ours), up, "{ours:?}");
+    }
+}
+
+#[test]
+fn every_answer_to_an_alert_translates_to_its_failure() {
+    assert_eq!(
+        alert_error(&CallError::NotAttached),
+        AlertFailure::NotAttached
+    );
+    assert_eq!(
+        alert_error(&CallError::AlertNotGranted),
+        AlertFailure::NotGranted
+    );
+    assert_eq!(alert_error(&CallError::Timeout), AlertFailure::TimedOut);
+    assert_eq!(
+        alert_error(&CallError::Interrupted),
+        AlertFailure::Interrupted
+    );
+    for (up, ours) in up_ends() {
+        assert_eq!(
+            alert_error(&CallError::Ended(up)),
+            AlertFailure::Ended(ours.clone())
+        );
+    }
+    for (up, name) in [
+        (
+            CallError::ConnectionLost {
+                reason: closed_1011(),
+            },
+            "ConnectionLost",
+        ),
+        (CallError::NoBlobDoor, "NoBlobDoor"),
+        (
+            CallError::Fault {
+                detail: "contract broken".to_string(),
+            },
+            "Fault",
+        ),
+    ] {
+        match alert_error(&up) {
+            AlertFailure::Fault { detail } => {
                 assert!(detail.contains(name), "{detail} names {name}");
             }
             other => panic!("{up:?} became {other:?}, not Fault"),

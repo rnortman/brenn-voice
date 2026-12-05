@@ -108,6 +108,7 @@ where
     A: Announce,
     F: FnOnce(Opening<'_>) -> Result<Running<B, K, A>, String>,
 {
+    // TODO(card-session-returns-a-bare-status): return why the session ended, not a bare status.
     let args = session.args;
     let record_dir = match RecordDir::open(Path::new(&args.record.dir)) {
         Ok(dir) => dir,

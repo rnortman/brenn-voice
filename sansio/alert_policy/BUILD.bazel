@@ -1,0 +1,38 @@
+"""Alert policy: which of a process's troubles is an operator alert, at what
+severity, with what title and body, and how often each kind is said.
+
+A sans-I/O library. It allocates and is not a member of the constrained tier.
+It names no transport: the alert it says is //sansio/bus's, raised by its
+caller.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "alert_policy",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/bus",
+        "//sansio/source_failure",
+    ],
+)
+
+rust_test(
+    name = "alert_policy_test",
+    size = "small",
+    crate = ":alert_policy",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":alert_policy",
+        ":alert_policy_test",
+    ],
+)

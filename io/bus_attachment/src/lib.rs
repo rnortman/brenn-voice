@@ -34,10 +34,14 @@
 //!   made then waits until the reader drains or its timeout passes. An
 //!   unsubscribe is answered by the client, not the server, and does not
 //!   wait.
-//!
-//! The attachment raises no operator alert: brenn's blocking client has no
-//! call for one, though [`Facts::alert_granted`] reports the grant.
-// TODO(bus-attachment-alerts): an alert call, once brenn's blocking client has one.
+//! - An operator alert raised by [`Attachment::alert`] is sent only on a live
+//!   attachment granted the alert plane ([`Facts::alert_granted`]) and is
+//!   never held for a later one. `Ok(())` means it was handed to the live
+//!   attachment and no more: the server answers an alert with nothing, and an
+//!   alert is not delivered when the attachment drops before it is written,
+//!   when the server's budget for the connection or the host's own limiter
+//!   drops it, or when the host has no alerting. Nothing is retried. The call
+//!   is taken even while 256 events are unread.
 //!
 //! Clocks: every timeout and budget is a duration on the host's monotonic
 //! clock, as the standard library reads it. Nothing here is handed a frame
@@ -52,7 +56,8 @@ use std::time::Duration;
 use brenn_attach_blocking::{AttachParams, BlockingClient, PublishRequest, SubscriptionDepths};
 use brenn_attach_proto::MessageBody;
 use bus::{
-    CallFailure, DialFailure, End, Event, Facts, Hold, Publish, RecvFailure, Status, Subscribed,
+    Alert, AlertFailure, CallFailure, DialFailure, End, Event, Facts, Hold, Publish, RecvFailure,
+    Status, Subscribed,
 };
 use secret_file::{Posture, Secret, SecretError};
 
@@ -270,6 +275,38 @@ impl Attachment {
             Ok(outcome) => translate::publish_outcome(outcome),
             Err(error) => Err(translate::call_error(&error)),
         }
+    }
+
+    /// Raise one operator alert as this remote and wait up to `timeout`, a
+    /// duration on the host's monotonic clock, for the attachment's supervisor
+    /// to take it. `interrupted` is asked while the wait lasts.
+    ///
+    /// With no live attachment, [`AlertFailure::NotAttached`], and with one
+    /// not granted the alert plane, [`AlertFailure::NotGranted`]: nothing is
+    /// sent, and nothing is held for the next attachment. `Ok(())` means the
+    /// alert was handed to the live attachment and no more; the server answers
+    /// nothing, and the alert is lost when the attachment drops before it is
+    /// written, when the server's budget for the connection or the host's own
+    /// limiter drops it, or when the host has no alerting. Nothing is retried.
+    /// The call waits for no answer from the server, so it is taken even while
+    /// 256 events are unread; behind a write to a server that has stopped
+    /// reading it is [`AlertFailure::TimedOut`], and the alert stays queued
+    /// and may still be sent.
+    pub fn alert(
+        &self,
+        alert: &Alert,
+        timeout: Duration,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<(), AlertFailure> {
+        self.client
+            .alert(
+                translate::severity(alert.severity),
+                alert.title.clone(),
+                alert.body.clone(),
+                timeout,
+                interrupted,
+            )
+            .map_err(|error| translate::alert_error(&error))
     }
 
     /// The next event.

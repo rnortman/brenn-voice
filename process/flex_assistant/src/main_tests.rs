@@ -109,6 +109,7 @@ fn a_command_line_or_a_statement_it_does_not_understand_exits_2_before_anything_
         "[speech]",
         "[volume]",
         "[turn_record]",
+        "[alerts]",
     ] {
         texts.push(cut(&statement, header));
     }

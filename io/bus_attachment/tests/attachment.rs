@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bus::{
-    Body, CallFailure, DialFailure, End, Event, Facts, Hold, Publish, RecvFailure, Refusal, Resume,
-    Status, Subscribed, Urgency,
+    Alert, AlertFailure, Body, CallFailure, DialFailure, End, Event, Facts, Hold, Publish,
+    RecvFailure, Refusal, Resume, Severity, Status, Subscribed, Urgency,
 };
 use bus_attachment::{AttachFailure, Attachment, Params, ParamsError};
 use loopback_bus::{Delivery, PUBLISHED_UNIX_MS, PublishAnswer, Read, SENDER, Script, Server};
@@ -640,6 +640,160 @@ fn close_is_idempotent() {
     assert_eq!(
         attachment.publish(&publish("x", Urgency::High), WAIT, &mut never),
         Err(CallFailure::Ended(End::Closed))
+    );
+}
+
+fn alert(severity: Severity, title: &str, body: &str) -> Alert {
+    Alert {
+        severity,
+        title: title.to_string(),
+        body: body.to_string(),
+    }
+}
+
+fn read_alert(severity: Severity, title: &str, body: &str) -> Read {
+    Read::Alert {
+        severity,
+        title: title.to_string(),
+        body: body.to_string(),
+    }
+}
+
+/// A server that grants the alert plane.
+fn granting() -> Server {
+    Server::start(Script {
+        alert_granted: true,
+        ..Script::default()
+    })
+}
+
+#[test]
+fn an_alert_reaches_the_wire_unanswered() {
+    let server = granting();
+    let attachment = attach(&server);
+    assert_eq!(
+        attachment.alert(
+            &alert(Severity::Warning, "pod-kitchen", "the mic array is mute"),
+            WAIT,
+            &mut never
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        server.wait_reads(1, WAIT),
+        vec![read_alert(
+            Severity::Warning,
+            "pod-kitchen",
+            "the mic array is mute"
+        )]
+    );
+    // Nothing answered the alert, and the attachment carries on.
+    assert_eq!(
+        attachment.publish(&publish("after", Urgency::Normal), WAIT, &mut never),
+        Ok(())
+    );
+    assert!(matches!(attachment.status(), Status::Attached(_)));
+}
+
+#[test]
+fn each_severity_reaches_the_server_as_itself() {
+    let server = granting();
+    let attachment = attach(&server);
+    let severities = [Severity::Info, Severity::Warning, Severity::Critical];
+    for severity in severities {
+        assert_eq!(
+            attachment.alert(&alert(severity, "t", "b"), WAIT, &mut never),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        server.wait_reads(3, WAIT),
+        severities
+            .into_iter()
+            .map(|severity| read_alert(severity, "t", "b"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn an_alert_without_the_grant_is_not_granted_and_sends_nothing() {
+    let server = Server::start(Script::default());
+    let attachment = attach(&server);
+    match attachment.alert(&alert(Severity::Critical, "t", "b"), WAIT, &mut never) {
+        Err(failure @ AlertFailure::NotGranted) => assert!(!failure.may_still_page()),
+        other => panic!("not refused for want of the grant: {other:?}"),
+    }
+    // A publish after the refusal is the first frame the server reads.
+    assert_eq!(
+        attachment.publish(&publish("after", Urgency::Normal), WAIT, &mut never),
+        Ok(())
+    );
+    assert_eq!(
+        server.wait_reads(1, WAIT),
+        vec![Read::Publish {
+            channel: UTTERANCES.to_string(),
+            text: "after".to_string(),
+            urgency: Urgency::Normal,
+        }]
+    );
+}
+
+#[test]
+fn an_alert_after_close_is_ended() {
+    let server = granting();
+    let attachment = attach(&server);
+    attachment.close();
+    assert_eq!(
+        attachment.alert(&alert(Severity::Info, "t", "b"), WAIT, &mut never),
+        Err(AlertFailure::Ended(End::Closed))
+    );
+}
+
+#[test]
+fn a_long_title_is_read_at_no_more_than_256_bytes() {
+    let server = granting();
+    let attachment = attach(&server);
+    let title = "é".repeat(200);
+    assert_eq!(
+        attachment.alert(&alert(Severity::Info, &title, "b"), WAIT, &mut never),
+        Ok(())
+    );
+    match &server.wait_reads(1, WAIT)[..] {
+        [Read::Alert { title: read, .. }] => {
+            assert!(read.len() <= 256, "{} bytes", read.len());
+            assert!(read.starts_with("éé"), "{read}");
+        }
+        other => panic!("not one alert: {other:?}"),
+    }
+}
+
+#[test]
+fn an_alert_raised_in_a_reconnect_gap_never_reaches_the_next_attachment() {
+    let server = granting();
+    let attachment = attach(&server);
+    recv_until(&attachment, |event| matches!(event, Event::Attached(_)));
+    // Refused with a status the client retries, so the gap lasts until the
+    // server accepts again.
+    server.reject_from_now(503);
+    server.drop_connections();
+    recv_until(&attachment, |event| matches!(event, Event::Detached { .. }));
+    match attachment.alert(&alert(Severity::Critical, "t", "gap"), WAIT, &mut never) {
+        Err(failure @ AlertFailure::NotAttached) => assert!(!failure.may_still_page()),
+        other => panic!("not refused for want of an attachment: {other:?}"),
+    }
+    server.accept_from_now();
+    recv_until(&attachment, |event| matches!(event, Event::Attached(_)));
+    assert_eq!(
+        attachment.publish(&publish("after", Urgency::Normal), WAIT, &mut never),
+        Ok(())
+    );
+    assert_eq!(
+        server.wait_reads(1, WAIT),
+        vec![Read::Publish {
+            channel: UTTERANCES.to_string(),
+            text: "after".to_string(),
+            urgency: Urgency::Normal,
+        }]
     );
 }
 

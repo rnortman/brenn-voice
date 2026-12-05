@@ -35,9 +35,9 @@ use frame_log::DeviceState;
 use pcm_lines::GrantedLine;
 use serde::Serialize;
 
-/// Why a capture failed, as `capture_failed`'s `reason` states it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Why a capture failed; `capture_failed`'s `reason` states its
+/// [`FailReason::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailReason {
     /// No card matched the name asked for.
     NoCard,
@@ -78,6 +78,23 @@ pub enum FailReason {
 }
 
 impl FailReason {
+    /// The text `capture_failed`'s `reason` states for this reason.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoCard => "no_card",
+            Self::AmbiguousCard => "ambiguous_card",
+            Self::Open => "open",
+            Self::Params => "params",
+            Self::Destination => "destination",
+            Self::StreamDied => "stream_died",
+            Self::DestinationFull => "destination_full",
+            Self::WriteFailed => "write_failed",
+            Self::WriteStalled => "write_stalled",
+            Self::RollFailed => "roll_failed",
+            Self::PruneFailed => "prune_failed",
+        }
+    }
+
     /// The reason a capture that ended in `error` failed.
     pub fn of(error: &CaptureError) -> Self {
         match error {
@@ -271,13 +288,20 @@ struct CaptureStopped<'a> {
 struct CaptureFailed<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     record_id: Option<&'a str>,
-    reason: FailReason,
+    reason: &'static str,
     detail: String,
     at_frame: Option<u64>,
     mono_us: u64,
     wall_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     cards: Option<Vec<CardLine<'a>>>,
+}
+
+/// The `capture_failed` a [`CaptureLines`] wrote: its `reason` and `detail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub reason: FailReason,
+    pub detail: String,
 }
 
 /// Writes a capture's event lines.
@@ -288,6 +312,8 @@ pub struct CaptureLines<W: Write> {
     /// The block of a turn since the last block or gap was dropped into a
     /// `writer_backlog` gap.
     after_drop: bool,
+    /// The `capture_failed` written, once one was.
+    failure: Option<Failed>,
 }
 
 impl<W: Write> CaptureLines<W> {
@@ -296,6 +322,7 @@ impl<W: Write> CaptureLines<W> {
             lines,
             record_id: None,
             after_drop: false,
+            failure: None,
         }
     }
 
@@ -563,14 +590,22 @@ impl<W: Write> CaptureLines<W> {
             "capture_failed",
             &CaptureFailed {
                 record_id: self.record_id.as_deref(),
-                reason,
-                detail,
+                reason: reason.name(),
+                detail: detail.clone(),
                 at_frame,
                 mono_us: at.mono_us,
                 wall_us: at.wall_us,
                 cards,
             },
         );
+        self.failure = Some(Failed { reason, detail });
+    }
+
+    /// The reason and detail of the `capture_failed` these lines wrote, `None`
+    /// before one was written. `capture_failed` is a capture's one terminal
+    /// line, so it is the failure that ended the capture.
+    pub fn failure(&self) -> Option<&Failed> {
+        self.failure.as_ref()
     }
 
     /// The event lines these are written on, for a caller's own lines between
@@ -1415,7 +1450,59 @@ mod tests {
         ];
         for (from, reason, name) in cases {
             assert_eq!(from, reason);
-            assert_eq!(serde_json::to_value(reason).unwrap(), name);
+            assert_eq!(reason.name(), name);
         }
+    }
+
+    #[test]
+    fn each_reason_s_name_is_what_its_line_states() {
+        for (reason, name) in [
+            (FailReason::NoCard, "no_card"),
+            (FailReason::AmbiguousCard, "ambiguous_card"),
+            (FailReason::Open, "open"),
+            (FailReason::Params, "params"),
+            (FailReason::Destination, "destination"),
+            (FailReason::StreamDied, "stream_died"),
+            (FailReason::DestinationFull, "destination_full"),
+            (FailReason::WriteFailed, "write_failed"),
+            (FailReason::WriteStalled, "write_stalled"),
+            (FailReason::RollFailed, "roll_failed"),
+            (FailReason::PruneFailed, "prune_failed"),
+        ] {
+            assert_eq!(reason.name(), name);
+            let line = one(|l| l.failed_as(reason, "d", None, AT));
+            assert_eq!(line["reason"], name, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn no_failure_is_remembered_before_a_capture_failed() {
+        let mut lines = CaptureLines::new(Lines::new("test", Vec::new()));
+        assert_eq!(lines.failure(), None);
+        lines.stopped(10, 0, AT);
+        assert_eq!(lines.failure(), None);
+    }
+
+    #[test]
+    fn a_capture_failed_is_remembered_with_its_reason_and_detail() {
+        let mut lines = CaptureLines::new(Lines::new("test", Vec::new()));
+        lines.failed(&stream_died(), Some(7), AT);
+        assert_eq!(
+            lines.failure(),
+            Some(&Failed {
+                reason: FailReason::StreamDied,
+                detail: stream_died().to_string(),
+            })
+        );
+
+        let mut lines = CaptureLines::new(Lines::new("test", Vec::new()));
+        lines.failed_as(FailReason::DestinationFull, "under the floor", Some(9), AT);
+        assert_eq!(
+            lines.failure(),
+            Some(&Failed {
+                reason: FailReason::DestinationFull,
+                detail: "under the floor".to_owned(),
+            })
+        );
     }
 }

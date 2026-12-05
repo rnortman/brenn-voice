@@ -22,12 +22,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use brenn_attach_proto::{
-    ClientFrame, Codec, Cursor, DeliverRow, GapInfo, GapReason, HelloRead, MessageBody,
-    PublishOutcome, ServerFrame, SubscribeOutcome, Urgency as WireUrgency, VersionRange,
-    WireMessage, encode_server_hello, negotiate, read_client_hello,
+    AlertSeverity, ClientFrame, Codec, Cursor, DeliverRow, GapInfo, GapReason, HelloRead,
+    MessageBody, PublishOutcome, ServerFrame, SubscribeOutcome, Urgency as WireUrgency,
+    VersionRange, WireMessage, encode_server_hello, negotiate, read_client_hello,
 };
 use brenn_envelope::testutils::{NOW_MS, fixture_envelope};
-use bus::{Body, Gap, Refusal, Subscribed, Urgency};
+use bus::{Body, Gap, Refusal, Severity, Subscribed, Urgency};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, WebSocket};
 
@@ -103,6 +103,13 @@ pub enum Read {
         channel: String,
         text: String,
         urgency: Urgency,
+    },
+    /// An operator alert with no attribution. Answered with nothing, as the
+    /// server answers one; the grant is not checked here.
+    Alert {
+        severity: Severity,
+        title: String,
+        body: String,
     },
     /// A frame this server has no script for; the connection is dropped.
     Unexpected {
@@ -283,6 +290,12 @@ impl Server {
     /// are kept.
     pub fn reject_from_now(&self, status: u16) {
         self.state.lock().reject = Some(status);
+    }
+
+    /// Accept every upgrade from now on, undoing [`Server::reject_from_now`]
+    /// and [`Script::reject`].
+    pub fn accept_from_now(&self) {
+        self.state.lock().reject = None;
     }
 
     fn send(&self, command: impl Fn() -> Command) {
@@ -552,6 +565,19 @@ fn serve(ws: &mut WebSocket<TcpStream>, codec: Codec, inbox: &Receiver<Command>,
                     }
                 }
             }
+            ClientFrame::Alert {
+                attribution: None,
+                severity,
+                title,
+                body,
+            } => {
+                state.record(Read::Alert {
+                    severity: severity_of(severity),
+                    title,
+                    body,
+                });
+                None
+            }
             other => {
                 state.record(Read::Unexpected {
                     frame: format!("{other:?}"),
@@ -638,6 +664,14 @@ fn urgency_of(urgency: WireUrgency) -> Urgency {
         WireUrgency::Low => Urgency::Low,
         WireUrgency::Normal => Urgency::Normal,
         WireUrgency::High => Urgency::High,
+    }
+}
+
+fn severity_of(severity: AlertSeverity) -> Severity {
+    match severity {
+        AlertSeverity::Info => Severity::Info,
+        AlertSeverity::Warning => Severity::Warning,
+        AlertSeverity::Critical => Severity::Critical,
     }
 }
 

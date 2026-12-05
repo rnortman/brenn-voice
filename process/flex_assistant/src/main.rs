@@ -39,6 +39,23 @@
 //! deletion not yet written, those of the pipeline's finish among them, is
 //! written as `turn_record_pruned`, and the attachment is closed.
 //!
+//! **Alerts.** Once the bus is attached, the process's troubles are raised
+//! as operator alerts on the attachment, on a thread of their own, as
+//! `//sansio/alert_policy` decides: a transcription or a synthesis that
+//! failed, the bus lost and attached again, and every ending on a failure
+//! (the bus ended for good, the pipeline's thread ended, the playback
+//! stream died, `capture_failed` with its reason, or else the exit status).
+//! A kind of trouble that is not an ending is alerted again no sooner than
+//! `alerts.repeat_after_ms` after its last alert. The origin each alert's
+//! body names is `flex_assistant, pod <recording.pod_id>`. Each alert's
+//! outcome is a line on stdout, `alert_handed_off` or `alert_not_handed_off`,
+//! written on the capture's thread and once more after the session, when
+//! every trouble still queued has been raised and before the attachment is
+//! closed. Nothing is raised before the bus is attached, so a bus that never
+//! attaches and graphs that do not load are alerted to nobody; and an alert
+//! raised after the bus has ended for good is received by nobody, which its
+//! line states.
+//!
 //! The pipeline runs behind the capture on the relay's thread and writes
 //! every message it says to the turn record; the transcriber and the
 //! synthesiser each answer on a thread of their own, the bus's reader and
@@ -50,8 +67,8 @@
 //! reply's own `<volume db>`, inside `volume.min_db` to `volume.max_db`,
 //! each stated on the record's `turn_gain`. Lines on
 //! stdout: the capture's, the routing's, the playback's, `front_end_failed`
-//! and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`
-//! and `assistant_stopping`. Prose on stderr: a command line or a statement
+//! and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`,
+//! `assistant_stopping`, `alert_handed_off` and `alert_not_handed_off`. Prose on stderr: a command line or a statement
 //! not understood,
 //! a failed attach, a state the chip would not give, a routing not put back.
 //!
@@ -98,6 +115,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use alert_bus::{Alerter, Outcome};
+use alert_policy::{Policy, Rules, Trouble};
 use alsa_pcm::{PROC, PlaybackSpec, clock_pair};
 use audio_input::ClockPair;
 use audio_output::FramesOut;
@@ -198,6 +217,8 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
             return flex_card::FAILED;
         }
     };
+    let (alerting, outcomes) = alerting(&attachment, &args);
+    let troubles = alerting.troubles.clone();
     let (deleting, pruned) = mpsc::channel();
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
     let session = Session {
@@ -211,7 +232,16 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
         }),
         unrestored,
     };
-    served(&mut lines, &pruned, &attachment, |lines| {
+    let waiting = Waiting {
+        pruned: &pruned,
+        outcomes: &outcomes,
+    };
+    let after = After {
+        waiting,
+        attachment: &attachment,
+        alerting,
+    };
+    served(&mut lines, after, |lines| {
         flex_card::session(&session, lines, |opening| {
             let playback = opening
                 .playback
@@ -239,25 +269,82 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, graphs: &Oww
                 playback,
                 device,
                 record,
-                &pruned,
+                troubles,
+                waiting,
             )
         })
     })
 }
 
-/// `capture` run on `lines`, then every deletion still waiting in `pruned`
-/// written, then `attachment` closed; `capture`'s exit status. The
-/// pipeline's finish runs after the capture's `Beside` has stopped, so a
-/// deletion made by a roll during the finish is found by this last read
-/// alone.
+/// The alerts' thread and the process's own sender of troubles to it.
+struct Alerting {
+    alerter: Alerter,
+    troubles: Sender<Trouble>,
+}
+
+/// The alerts' thread over `attachment`, its policy's origin the program
+/// and `recording.pod_id`, its hold-down `alerts.repeat_after_ms`, each
+/// alert within [`alert_bus::BUDGET`]; and where each outcome is sent.
+fn alerting(attachment: &Arc<Attachment>, args: &Args) -> (Alerting, Receiver<Outcome>) {
+    let policy = Policy::new(Rules {
+        origin: format!("{PROGRAM}, pod {}", args.card.record.pod_id),
+        repeat_after: args.settings.alerts.repeat_after,
+    })
+    .expect("the origin names the program");
+    let (told, outcomes) = mpsc::channel();
+    let (alerter, troubles) = alert_bus::start(
+        Arc::clone(attachment),
+        policy,
+        alert_bus::BUDGET,
+        move |outcome| {
+            // The process reads the channel for the last time after the
+            // thread is joined, so no outcome is sent after it.
+            let _ = told.send(outcome);
+        },
+    );
+    (Alerting { alerter, troubles }, outcomes)
+}
+
+/// What the process does after the capture: the troubles of its ending
+/// sent through `alerting`, what is still `waiting` written, and
+/// `attachment` closed.
+struct After<'a> {
+    waiting: Waiting<'a>,
+    attachment: &'a Attachment,
+    alerting: Alerting,
+}
+
+/// `capture` run on `lines`; then `CaptureFailed` sent where `lines` wrote
+/// a `capture_failed`, and `Stopped` where the exit status is not zero; the
+/// alerts' thread finished, raising what is queued; every outcome and every
+/// deletion still waiting written; then the attachment closed. Returns
+/// `capture`'s exit status. The pipeline's finish runs after the capture's
+/// `Beside` has stopped, so a deletion made by a roll during the finish is
+/// found by this last read alone. An alert handed off is written to the bus
+/// before the close: the attachment takes its commands in order.
 fn served<W: Write>(
     lines: &mut CaptureLines<W>,
-    pruned: &Receiver<Pruned>,
-    attachment: &Attachment,
+    after: After<'_>,
     capture: impl FnOnce(&mut CaptureLines<W>) -> u8,
 ) -> u8 {
     let status = capture(lines);
-    write_pruned(pruned, lines.lines());
+    let After {
+        waiting,
+        attachment,
+        alerting: Alerting { alerter, troubles },
+    } = after;
+    if let Some(failed) = lines.failure() {
+        let _ = troubles.send(Trouble::CaptureFailed {
+            reason: failed.reason.name().to_owned(),
+            detail: failed.detail.clone(),
+        });
+    }
+    if status != 0 {
+        let _ = troubles.send(Trouble::Stopped { status });
+    }
+    drop(troubles);
+    alerter.finish();
+    waiting.write(lines.lines());
     attachment.close();
     status
 }
@@ -373,6 +460,14 @@ fn open_record(
     .map_err(|e| format!("the turn record: {e}"))
 }
 
+/// Every outcome waiting in `outcomes`, as `alert_handed_off` or
+/// `alert_not_handed_off`.
+fn write_outcomes<W: Write>(outcomes: &Receiver<Outcome>, lines: &mut Lines<W>) {
+    for outcome in outcomes.try_iter() {
+        alert_bus::line(lines, &outcome);
+    }
+}
+
 /// Every deletion waiting in `pruned`, as `turn_record_pruned`.
 fn write_pruned<W: Write>(pruned: &Receiver<Pruned>, lines: &mut Lines<W>) {
     for (file, bytes) in pruned.try_iter() {
@@ -404,7 +499,9 @@ type Wired<'p, O, F, N> = Running<Assisting<'p, O>, Live<F, N>, Announcement>;
 /// by [`Live::start`]. Behind the capture: the [`Live`], the relay's queue,
 /// [`Announcement`] and [`OnEnd::Stop`]. Beside it: [`Assisting`], playing
 /// replies through `out`, the device `device` names, and writing the
-/// record's deletions it reads from `pruned`. `Err` is the refusal's text.
+/// alerts' outcomes and the record's deletions it reads from `waiting`. The
+/// pipeline's and the replies' troubles go to `troubles`. `Err` is the
+/// refusal's text.
 ///
 /// **Clocks.** `now` is read through `//io/alsa_pcm`: this host's
 /// `CLOCK_MONOTONIC`, from one reading taken here, which the record's header
@@ -421,7 +518,8 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
     out: O,
     device: Device,
     record: F,
-    pruned: &'p Receiver<Pruned>,
+    troubles: Sender<Trouble>,
+    waiting: Waiting<'p>,
 ) -> Result<Wired<'p, O, F, impl FnMut() -> Duration + Send + 'static + use<O, F>>, String> {
     let settings = &args.settings;
     let card = &args.card;
@@ -481,6 +579,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         &started,
         served.inbox,
         served.asks,
+        troubles.clone(),
         now,
     )?;
     let replies = Replies::new(
@@ -490,12 +589,13 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         served.spoken,
         served.cuts,
         served.voices,
+        troubles,
         clock_pair as fn() -> ClockPair,
     );
     Ok(Running {
         beside: Some(Assisting {
             replies,
-            pruned,
+            waiting,
             workers: served.workers,
         }),
         front: Some(Front {
@@ -542,8 +642,26 @@ impl Announce for Announcement {
     }
 }
 
-/// What runs beside the capture: the bus's end checked, the turn record's
-/// deletions written, and the replies played.
+/// What the capture's thread writes at each step: the alerts' outcomes and
+/// the turn record's deletions, each read here and by the process once more
+/// after the session.
+#[derive(Clone, Copy)]
+struct Waiting<'p> {
+    pruned: &'p Receiver<Pruned>,
+    outcomes: &'p Receiver<Outcome>,
+}
+
+impl Waiting<'_> {
+    /// Every outcome waiting, then every deletion.
+    fn write<W: Write>(&self, lines: &mut Lines<W>) {
+        write_outcomes(self.outcomes, lines);
+        write_pruned(self.pruned, lines);
+    }
+}
+
+/// What runs beside the capture: the bus's end checked, the alerts'
+/// outcomes and the turn record's deletions written, and the replies
+/// played.
 ///
 /// **Clocks.** `at_frame` is the capture's position, a frame index of its
 /// clock in the session's epoch; the replies are on the playback device's
@@ -551,9 +669,8 @@ impl Announce for Announcement {
 /// through `//io/alsa_pcm`.
 struct Assisting<'p, O: FramesOut> {
     replies: Replies<O, fn() -> ClockPair>,
-    /// The record's deletions, read here at each step and at the stop, and
-    /// by the process once more after the session.
-    pruned: &'p Receiver<Pruned>,
+    /// Read here at each step and at the stop.
+    waiting: Waiting<'p>,
     /// Held so that the bus's reader lives as long as the capture's loop and
     /// is stopped and joined when this is dropped.
     workers: Workers,
@@ -561,22 +678,23 @@ struct Assisting<'p, O: FramesOut> {
 
 impl<O: FramesOut> Beside for Assisting<'_, O> {
     /// The bus's end first: once the attachment is over for good,
-    /// `assistant_stopping` and a halt. Then the deletions, then one step of
-    /// the replies, whose stream dying is a halt.
+    /// `assistant_stopping` and a halt. Then the outcomes and the deletions,
+    /// then one step of the replies, whose stream dying is a halt.
     fn step<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
         if self.workers.bus_ended() {
             turn_lines::assistant_stopping(lines, Stopping::BusEnded);
             return Err(halt(AFTER_BUS_ENDED));
         }
-        write_pruned(self.pruned, lines);
+        self.waiting.write(lines);
         self.replies
             .step(at_frame, lines)
             .map_err(|_| halt(AFTER_PLAYBACK_FAILED))
     }
 
-    /// The deletions, then everything the replies hold ended.
+    /// The outcomes and the deletions, then everything the replies hold
+    /// ended.
     fn stop<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
-        write_pruned(self.pruned, lines);
+        self.waiting.write(lines);
         self.replies
             .stop(at_frame, lines)
             .map_err(|_| halt(AFTER_PLAYBACK_FAILED))

@@ -212,3 +212,11 @@ detail = "decisions"
 # past budget_bytes, at least twice the file size.
 budget_bytes = 16777216
 file_bytes = 4194304
+
+[alerts]
+# The least time between two operator alerts of one kind of trouble, in
+# milliseconds; 0 alerts every trouble. An ending is alerted whatever this
+# is. The bus's server gives each connection five alerts and one more every
+# 300 seconds and drops the rest without a word, so a figure under 900000
+# can lose alerts once three kinds are in trouble.
+repeat_after_ms = 900000

@@ -1,0 +1,66 @@
+"""Alert bus: a process's troubles raised as operator alerts on an attachment
+to brenn's bus.
+
+An I/O library: one thread takes each trouble sent to it, asks
+//sansio/alert_policy whether it is an alert, raises the alert on the
+attachment and hands back what became of it; and the two event lines that
+state it. It names no type of brenn's.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "alert_bus",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/bus_attachment",
+        "//io/event_lines",
+        "//sansio/alert_policy",
+        "//sansio/bus",
+        "@brenn_voice_crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "alert_bus_test",
+    size = "small",
+    crate = ":alert_bus",
+    deps = [
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+# Each test speaks to a bus server it binds on the loopback address.
+rust_test(
+    name = "raising_test",
+    size = "small",
+    srcs = ["tests/raising.rs"],
+    edition = "2024",
+    deps = [
+        ":alert_bus",
+        "//io/bus_attachment",
+        "//io/event_lines",
+        "//io/secret_file",
+        "//sansio/alert_policy",
+        "//sansio/bus",
+        "//sansio/source_failure",
+        "//tools/loopback_bus",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":alert_bus",
+        ":alert_bus_test",
+        ":raising_test",
+    ],
+)

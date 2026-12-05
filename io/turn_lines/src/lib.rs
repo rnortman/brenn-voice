@@ -685,8 +685,8 @@ pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, said: u32, gain: &Re
 /// the run adds; `front_end_queue_blocks`, `relay.queue_blocks`. Every other
 /// field holds one setting: a key of `[front_end]` or `[turn]` under its own
 /// name; a key of `[wake]`, `[gate]`, `[[route]]`, `[bus]`, `[speech]`,
-/// `[volume]` or `[turn_record]` under its section's name and its own, as
-/// `wake_mic` holds `wake.mic`, but `[speech]`'s three notices, which are
+/// `[volume]`, `[turn_record]` or `[alerts]` under its section's name and its
+/// own, as `wake_mic` holds `wake.mic`, but `[speech]`'s three notices, which are
 /// `notice_unsent`, `notice_unanswered` and `notice_unfinished`; the word's
 /// `name`, `threshold`, `level_floor_db` and `phrase` as `wake_word`,
 /// `wake_threshold`, `wake_level_floor_db` and `wake_phrase`, and its
@@ -782,6 +782,7 @@ pub struct PipelineStarted<'a> {
     pub turn_record_detail: Detail,
     pub turn_record_budget_bytes: u64,
     pub turn_record_file_bytes: u64,
+    pub alerts_repeat_after_ms: u64,
 }
 
 /// `turn_pipeline_started`: `s`, every field, as given.

@@ -1,5 +1,5 @@
 //! The glue every process that runs `turn_pipeline` shares: the turn's own
-//! eight sections of a settings statement, which with the front end's and
+//! nine sections of a settings statement, which with the front end's and
 //! the wake scoring's [`Settings::read`] reads into [`Settings`]; [`build`],
 //! the pipeline they configure, with [`pipeline_started`], the line that
 //! states them; [`Record`], the
@@ -13,7 +13,9 @@
 //! their own, so the pipeline's thread waits for no service. [`Replies`]
 //! plays what the synthesiser made through a playback stream's queue, on
 //! the capture's thread, takes each cut the pipeline asks for, and tells
-//! each turn what became of it.
+//! each turn what became of it. [`Live`] and [`Replies`] each send the
+//! process's troubles they see to a sender of `alert_policy`'s
+//! [`Trouble`](alert_policy::Trouble)s, judging none.
 //!
 //! Glue as a library: it names nothing that opens a device. The lines'
 //! writer, the recording's walk, the record's lines, the bus attachment and
@@ -69,4 +71,6 @@ pub use record::Record;
 pub use replay::replay;
 pub use replies::{Died, Replies};
 pub use serve::{Asks, Served, Services, Spoken, Workers, serve};
-pub use settings::{BusArgs, Notices, RecordArgs, RouteArgs, Settings, SpeechArgs, TurnArgs};
+pub use settings::{
+    AlertArgs, BusArgs, Notices, RecordArgs, RouteArgs, Settings, SpeechArgs, TurnArgs,
+};

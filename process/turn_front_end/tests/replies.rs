@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use alert_policy::Trouble;
 use alsa_pcm::{Opened, StreamGranted};
 use audio_input::{ClockPair, SampleFormat};
 use brain_codec::TurnRef;
@@ -70,6 +71,7 @@ struct Rig {
     spoken: Sender<Spoken>,
     cuts: Sender<TurnRef>,
     voices: Receiver<Input>,
+    troubles: Receiver<Trouble>,
     lines: Lines<Vec<u8>>,
 }
 
@@ -81,6 +83,7 @@ fn rig_with(out: FakeOut, clocks: Box<dyn FnMut() -> ClockPair>) -> Rig {
     let (spoken, spoken_rx) = mpsc::channel();
     let (cuts, cuts_rx) = mpsc::channel();
     let (voices_tx, voices) = mpsc::channel();
+    let (troubles_tx, troubles) = mpsc::channel();
     let replies = Replies::new(
         out,
         device(),
@@ -88,6 +91,7 @@ fn rig_with(out: FakeOut, clocks: Box<dyn FnMut() -> ClockPair>) -> Rig {
         spoken_rx,
         cuts_rx,
         voices_tx,
+        troubles_tx,
         clocks,
     );
     Rig {
@@ -95,6 +99,7 @@ fn rig_with(out: FakeOut, clocks: Box<dyn FnMut() -> ClockPair>) -> Rig {
         spoken,
         cuts,
         voices,
+        troubles,
         lines: Lines::new("test", Vec::new()),
     }
 }
@@ -128,6 +133,11 @@ impl Rig {
                 other => panic!("not a fate: {other:?}"),
             })
             .collect()
+    }
+
+    /// Every trouble sent so far.
+    fn troubles(&self) -> Vec<Trouble> {
+        self.troubles.try_iter().collect()
     }
 }
 
@@ -199,6 +209,7 @@ fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played
             ("t-1".to_owned(), Voice::Played)
         ]
     );
+    assert_eq!(rig.troubles(), []);
 }
 
 #[test]
@@ -264,6 +275,22 @@ fn a_failed_synthesis_is_its_line_and_its_turn_told_lost() {
     assert_eq!(lines[0]["detail"], "no answer");
     assert_eq!(lines[0]["elapsed_us"], 15_000_000);
     assert_eq!(lines[1]["kind"], "shape");
+    assert_eq!(
+        rig.troubles(),
+        [
+            Trouble::Synthesis(Failure {
+                kind: FailureKind::TimedOut,
+                detail: "no answer".to_owned(),
+            }),
+            Trouble::SynthesisShape {
+                detail: ClipError::Rate {
+                    clip_hz: 24_000,
+                    stream_hz: RATE,
+                }
+                .to_string(),
+            },
+        ]
+    );
     assert_eq!(
         rig.fates(),
         [
@@ -365,6 +392,12 @@ fn a_stream_that_dies_tells_lost_for_the_running_the_waiting_and_the_kept() {
     assert_eq!(lines[5]["reason"], "stream_died");
     assert_eq!(lines[5]["play"], 1);
     assert_eq!(lines[5]["at_frame"], 320);
+    assert_eq!(
+        rig.troubles(),
+        [Trouble::PlaybackDied {
+            detail: lines[5]["detail"].as_str().unwrap().to_owned(),
+        }]
+    );
     let fates = rig.fates();
     assert_eq!(
         fates,

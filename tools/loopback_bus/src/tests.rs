@@ -299,8 +299,8 @@ fn a_frame_with_no_script_is_read_as_unexpected() {
     let server = Server::start(Script::default());
     let (mut client, _) = attached(&server);
     let alert = ClientFrame::Alert {
-        attribution: None,
-        severity: brenn_attach_proto::AlertSeverity::Info,
+        attribution: Some("someone-else".to_string()),
+        severity: AlertSeverity::Info,
         title: "t".to_string(),
         body: "b".to_string(),
     };
@@ -310,4 +310,38 @@ fn a_frame_with_no_script_is_read_as_unexpected() {
         matches!(&reads[..], [Read::Unexpected { frame }] if frame.starts_with("Alert")),
         "{reads:?}"
     );
+}
+
+#[test]
+fn an_alert_with_no_attribution_is_read_as_one_and_the_connection_stays_up() {
+    let server = Server::start(Script::default());
+    let (mut client, _) = attached(&server);
+    server.wait_attachments(1, WAIT);
+    let alert = ClientFrame::Alert {
+        attribution: None,
+        severity: AlertSeverity::Critical,
+        title: "pod-kitchen".to_string(),
+        body: "the mic array is mute".to_string(),
+    };
+    write(&mut client, codec().encode_client(&alert));
+    assert_eq!(
+        server.wait_reads(1, WAIT),
+        vec![Read::Alert {
+            severity: Severity::Critical,
+            title: "pod-kitchen".to_string(),
+            body: "the mic array is mute".to_string(),
+        }]
+    );
+    // Unanswered and still up: a publish after it is answered as the first
+    // frame the client reads.
+    let frame = publish("brenn:out", "after", WireUrgency::Normal, 3);
+    write(&mut client, codec().encode_client(&frame));
+    assert_eq!(
+        read_frame(&mut client),
+        ServerFrame::PublishResult {
+            correlation: Some(3),
+            outcome: PublishOutcome::Ok,
+        }
+    );
+    assert_eq!(server.state.lock().live.len(), 1);
 }

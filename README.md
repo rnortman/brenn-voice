@@ -267,6 +267,14 @@ Fifty-eight libraries and six processes:
   from the reference what of each play was heard when the turn ends, and
   hands the estimate to the next dispatch, or says it alone after a decline
   or a wait.
+- `//sansio/alert_policy`, a sans-I/O library: which of a process's
+  troubles is an operator alert, at what severity, with what title and
+  body. Each kind of trouble alerts on its first failure and again no sooner
+  than a stated time later, stating how many went unalerted between; a loss
+  of the bus is alerted at the attachment after it, with how long it
+  lasted; every ending on a failure is critical, and a bare exit status is
+  alerted only when nothing before it said why. It takes the time as an
+  argument and allocates.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -287,7 +295,9 @@ Fifty-eight libraries and six processes:
 - `//io/event_lines`, an I/O library: JSON event lines, one per event.
 - `//io/capture_lines`, an I/O library: a capture's events as event lines,
   naming the directory, files and budget of a recorded capture and the device
-  state its headers state, each file it rolls to and each it deletes.
+  state its headers state, each file it rolls to and each it deletes. It
+  keeps the reason and detail of the `capture_failed` it wrote, for its
+  caller to read.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines.
 - `//io/playback_lines`, an I/O library: the plays of a queue through a
@@ -372,9 +382,11 @@ Fifty-eight libraries and six processes:
   remote, over brenn's blocking client, with TLS on rustls. It holds the
   attachment up and reconnects, subscribes and unsubscribes, publishes text,
   and hands over deliveries, every attachment and detachment, and where it
-  stands. Its parameters are read from a token file, refused if other
-  accounts can read it, and an optional certificate file. It raises no
-  operator alert: brenn's blocking client has no call for one.
+  stands, and raises an operator alert of a stated severity with a title and
+  a body on a live attachment granted the alert plane; an alert handed off
+  is not confirmed, and none is held across a detachment. Its parameters
+  are read from a token file, refused if other accounts can read it, and an
+  optional certificate file.
 - `//io/brain_bus`, an I/O library: the brain link carried over an
   attachment. Each call the link asks for runs on a thread of its own, so a
   slow answer holds up no read; its caller pumps it. For a caller that holds
@@ -382,6 +394,12 @@ Fifty-eight libraries and six processes:
   thread of its own with its answer handed to the caller's closure, and
   `Reader`, one thread handing every event and then the end to the caller's
   closure.
+- `//io/alert_bus`, an I/O library: a process's troubles raised as operator
+  alerts on an attachment. One thread takes each trouble sent to it, asks
+  `//sansio/alert_policy`, raises what the policy says, one alert at a time
+  in the order sent, and hands back what became of each; its lines,
+  `alert_handed_off` and `alert_not_handed_off`, carry the whole alert.
+  Finished, it tries every alert still queued before it joins.
 - `//io/brain_lines`, an I/O library: what the brain link says, as event
   lines.
 - `//io/turn_lines`, an I/O library: the turn's record as event lines. Its
@@ -499,7 +517,10 @@ Fifty-eight libraries and six processes:
   `bus.first_attach_ms` is
   exit status 1 before the card is looked for. A pipeline that ends, a
   playback stream that dies and a bus attachment over for good each stop
-  the capture with exit status 1, the last after `assistant_stopping`. It
+  the capture with exit status 1, the last after `assistant_stopping`.
+  Once the bus is attached, its troubles are raised as operator alerts on
+  the attachment through `//io/alert_bus`, as `//sansio/alert_policy`
+  decides, under `[alerts]`. It
   and `flex_capture` cannot hold the card together. It embeds openWakeWord's
   graphs and links ONNX Runtime, as `flex_capture` does.
 - `//process/frame_log_summary`, a process: prints what one frame log holds
@@ -717,9 +738,9 @@ Fifty-eight libraries and six processes:
   is said unread. It names nothing under `io/`, reads no clock, and
   allocates. `//process/flex_assistant` runs it.
 - `//process/turn_front_end`, glue as a library: the turn's configuration
-  and its record. `Settings::read` reads a live turn's sections: eight no
+  and its record. `Settings::read` reads a live turn's sections: nine no
   other package has, `[gate]`, `[turn]`, `[own_playback]`, one `[[route]]`,
-  `[bus]`, `[speech]`, `[volume]` and `[turn_record]`, with the front end's
+  `[bus]`, `[speech]`, `[volume]`, `[turn_record]` and `[alerts]`, with the front end's
   and the wake scoring's, each of them required, into `Settings`; `build`
   makes the pipeline from them, one word and one route, each refusal
   naming its key, and `pipeline_started` writes them as one line.
@@ -754,7 +775,11 @@ Fifty-eight libraries and six processes:
   the queue against the stream, writes each play's lines and tells each
   turn what became of what it asked to be said. A cut takes everything held
   of its turn, playing, queued or kept, and drops every clip of it that
-  arrives until its marker. It names nothing that opens a device; it reads the
+  arrives until its marker. `Live` and `Replies` each send the process's
+  troubles they see, a transcription or a synthesis that failed, the bus
+  lost, attached or ended, the pipeline's thread ended and the playback
+  stream died, to a sender of `//sansio/alert_policy`'s troubles, judging
+  none. It names nothing that opens a device; it reads the
   bus's token and certificate files when asked for the attachment's
   parameters, and speaks to the bus through an attachment its caller made.
   It links `//io/alsa_pcm` through `//io/playback_lines`, so a process
@@ -821,6 +846,7 @@ The rules of the statement, the same for every section:
 | `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` | `//process/turn_front_end` |
 | `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
 | `[turn_record]` | `detail` (`"decisions"` or `"everything"`) `budget_bytes` `file_bytes` | `//process/turn_front_end` |
+| `[alerts]` | `repeat_after_ms` | `//process/turn_front_end` |
 
 Bracketed keys are optional. The form states words and routes as arrays of
 tables, and a run takes one of each: any other number is refused. A word
@@ -915,8 +941,9 @@ What it writes, and where:
   `front_end_failed` and `front_end_stopped`; the
   playback's lines, `speech_synthesised`, `speech_not_synthesised`,
   `playback_started`, `playback_ended` and the rest; `turn_record_pruned`
-  for each turn-record file deleted to keep its budget; and
-  `assistant_stopping`.
+  for each turn-record file deleted to keep its budget;
+  `assistant_stopping`; and `alert_handed_off` or `alert_not_handed_off`
+  for each operator alert raised, each with the whole alert.
 - `recording.dir`: the recording of every captured channel, under
   `recording.budget_bytes`, as `flex_capture` records it; and beside it the
   turn record, `<run>-<record_id>-<seq>.turn.jsonl`, every message of the
@@ -937,7 +964,37 @@ Exit statuses:
 
 A bus that is merely detached is not an end: the attachment reconnects, and
 a turn meanwhile is answered with the `speech.notice_unsent` text if one is
-given. The assistant and `flex_capture` cannot hold the card together: the
+given.
+
+Once the bus is attached, the assistant raises its troubles as operator
+alerts on the attachment, as `//sansio/alert_policy` decides, each body
+starting `flex_assistant, pod <recording.pod_id>`:
+
+| Trouble | Kind | Severity | Title | When |
+|---|---|---|---|---|
+| a transcription failed | `transcriber` | warning | `speech-to-text failed: <kind>` | held down |
+| a synthesis failed, or its frames are not for the stream | `synthesiser` | warning | `text-to-speech failed: <kind>`, or `: shape` | held down |
+| the bus was lost and attached again | `bus` | warning | `the bus was lost for <n> s` | held down, at the attachment after the loss |
+| the bus attachment ended for good | `stop` | critical | `stopping: the bus attachment ended` | always |
+| the pipeline's thread ended | `stop` | critical | `stopping: the turn pipeline ended` | always |
+| the playback stream died | `stop` | critical | `stopping: playback failed` | always |
+| `capture_failed` | `stop` | critical | `stopping: capture failed: <reason>` | always |
+| any other exit status but 0 | `stop` | critical | `stopping: exit status <status>` | when no `stop` alert came before it |
+
+A kind held down is alerted on its first trouble and again no sooner than
+`alerts.repeat_after_ms` after its last alert, stating how many of its
+troubles went unalerted between; zero alerts every trouble. An alert that
+was not handed off, as on a bus not attached or an attachment not granted
+the alert plane, holds nothing down. The server gives each connection five
+alerts and one more every 300 s and drops the rest without a word, so
+`alert_handed_off` says `"delivery": "unconfirmed"`; the example states
+`repeat_after_ms = 900000`. A playback device, a mixer or a routing that
+refuses at the session's start is alerted as `stopping: exit status 1`,
+its reason on its own line on stdout (tracked as
+`card-session-returns-a-bare-status`). Nothing is raised before the bus is
+attached, so a bus that never attaches is alerted to nobody, and an alert
+raised after the bus has ended for good is received by nobody: its line
+says so. The assistant and `flex_capture` cannot hold the card together: the
 second to start fails to open the card or the record directory.
 
 ## Building

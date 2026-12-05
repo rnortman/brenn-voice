@@ -199,6 +199,7 @@ pub fn pipeline_started<W: Write>(
         speech,
         volume,
         record,
+        alerts,
     } = settings;
     let meaning = match &deciding.meaning {
         MeaningArg::Command => "command".to_owned(),
@@ -277,6 +278,7 @@ pub fn pipeline_started<W: Write>(
             turn_record_detail: record.detail,
             turn_record_budget_bytes: record.limits.budget_bytes(),
             turn_record_file_bytes: record.limits.file_bytes(),
+            alerts_repeat_after_ms: alerts.repeat_after.as_millis() as u64,
         },
     );
 }

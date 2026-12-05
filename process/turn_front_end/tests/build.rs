@@ -104,6 +104,9 @@ auto_max_db = 6
 detail = "decisions"
 budget_bytes = 1048576
 file_bytes = 65536
+
+[alerts]
+repeat_after_ms = 900000
 "#,
         beams = BEAMS.0,
     );
@@ -306,6 +309,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("turn_record_detail", json!("decisions")),
         ("turn_record_budget_bytes", json!(1_048_576)),
         ("turn_record_file_bytes", json!(65_536)),
+        ("alerts_repeat_after_ms", json!(900_000)),
     ] {
         assert_eq!(line[field], value, "{field}: {line}");
     }

@@ -318,6 +318,7 @@ fn configured() -> PipelineStarted<'static> {
         turn_record_detail: Detail::Decisions,
         turn_record_budget_bytes: 1 << 20,
         turn_record_file_bytes: 1 << 16,
+        alerts_repeat_after_ms: 900_000,
     }
 }
 
@@ -371,6 +372,7 @@ fn the_pipeline_s_start_states_every_figure() {
         "turn_record_detail": "decisions",
         "turn_record_budget_bytes": 1_048_576,
         "turn_record_file_bytes": 65_536,
+        "alerts_repeat_after_ms": 900_000,
     });
     assert_eq!(
         body(&written(|l| pipeline_started(l, &configured()))),

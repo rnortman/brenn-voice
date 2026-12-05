@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
+use alert_policy::Trouble;
 use audio_input::ClockPair;
 use audio_output::FramesOut;
 use brain_codec::TurnRef;
 use event_lines::Lines;
-use playback_lines::{At, Device, NotSynthesised, Source, Synthesised};
+use playback_lines::{At, Device, NotSynthesised, Source, Synthesised, Unsynthesised};
 use reply_playback::{Clip, CutRefused, Ending, Event, PORTED_WAITING, Rejected, ReplyPlayback};
 use turn_ledger::Voice;
 use turn_lines::Input;
@@ -86,8 +87,13 @@ struct Kept {
 /// `speech_synthesised`, `playback_dropped` and `Lost`. The marker ends the
 /// holding.
 ///
-/// One value, driven from one thread; no call waits. A send into an inbox
-/// whose receiver is gone is dropped.
+/// A synthesis that failed is also sent as a [`Trouble::Synthesis`], or a
+/// [`Trouble::SynthesisShape`] where the service's frames are not for the
+/// stream, and a stream that died as a [`Trouble::PlaybackDied`] with the
+/// device's reason, each after its line is written.
+///
+/// One value, driven from one thread; no call waits. A send into an inbox,
+/// or of a trouble, whose receiver is gone is dropped.
 ///
 /// **Clocks.** `at_frame` is a frame index of the capture's clock, in its
 /// epoch; the plays are on the playback device's clock, which nothing here
@@ -106,6 +112,7 @@ pub struct Replies<O, C> {
     spoken: Receiver<Spoken>,
     cuts: Receiver<TurnRef>,
     voices: Sender<Input>,
+    troubles: Sender<Trouble>,
     kept: VecDeque<Kept>,
     /// The turns cut whose marker has not been read.
     cut: Vec<TurnRef>,
@@ -119,7 +126,8 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
     /// The replies through `out`, the stream `device` names, on a queue of
     /// its shape that holds [`PORTED_WAITING`] plays beyond the one running.
     /// `speech` names the synthesiser on the lines; `spoken`, `cuts` and
-    /// `voices` are [`crate::serve`]'s.
+    /// `voices` are [`crate::serve`]'s; the troubles go to `troubles`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         out: O,
         device: Device,
@@ -127,6 +135,7 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
         spoken: Receiver<Spoken>,
         cuts: Receiver<TurnRef>,
         voices: Sender<Input>,
+        troubles: Sender<Trouble>,
         clocks: C,
     ) -> Self {
         let queue = ReplyPlayback::new(device.shape(), PORTED_WAITING)
@@ -138,6 +147,7 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
             spoken,
             cuts,
             voices,
+            troubles,
             kept: VecDeque::new(),
             cut: Vec::new(),
             clocks,
@@ -286,6 +296,12 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                         },
                         (self.clocks)(),
                     );
+                    let _ = self.troubles.send(match why {
+                        Unsynthesised::Source(f) => Trouble::Synthesis(f),
+                        Unsynthesised::Shape(e) => Trouble::SynthesisShape {
+                            detail: e.to_string(),
+                        },
+                    });
                     self.tell(turn, Voice::Lost);
                 }
                 Spoken::Ready {
@@ -380,6 +396,7 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
             device,
             queue,
             voices,
+            troubles,
             clocks,
             ..
         } = self;
@@ -416,7 +433,16 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                 frame: at_frame,
                 clocks: clocks(),
             };
+            let trouble = match said {
+                Event::Died { reason, .. } => Some(Trouble::PlaybackDied {
+                    detail: reason.to_owned(),
+                }),
+                _ => None,
+            };
             playback_lines::event(lines, said, |owner| &owner.source, device, at);
+            if let Some(trouble) = trouble {
+                let _ = troubles.send(trouble);
+            }
             if let Some((turn, voice)) = fate {
                 let _ = voices.send(Input::Voice { turn, voice });
             }

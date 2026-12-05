@@ -35,7 +35,7 @@ use alsa_pcm::{Opened, StreamGranted};
 use audio_input::{ChannelLevel, ChannelRole, SampleFormat};
 use audio_output::{Drained, PlaybackFault};
 use bus::Body;
-use loopback_bus::{Delivery, Script, Server as BusServer};
+use loopback_bus::{Delivery, Read, Script, Server as BusServer};
 use loopback_http::{Behavior, Server as HttpServer};
 use recorded_series::{Shared, of, parsed, without_ts};
 use scripted_card::{
@@ -104,6 +104,9 @@ enum Ending {
     /// The turn record's writer fails every write once it has written this
     /// many lines.
     RecordFailsAfter(usize),
+    /// The test raises the stop once the record holds what the transcriber
+    /// answered.
+    StopOnceHeard,
 }
 
 /// The turn record's limits in a run, and where the test reads it back.
@@ -215,6 +218,8 @@ fn playback_opened() -> Opened {
 struct Ran {
     status: u8,
     out: Vec<Value>,
+    /// The bus server, to read what it read.
+    bus: Arc<BusServer>,
     record: Vec<Value>,
     played: Vec<i16>,
     args: Args,
@@ -311,6 +316,11 @@ impl Watch {
             return;
         }
         let record = self.record.lines();
+        if self.ending == Ending::StopOnceHeard && record.iter().any(input("transcript")) {
+            self.ended = true;
+            self.stop.store(true, Ordering::Release);
+            return;
+        }
         if !self.replied && first(&record, "brenn_utterance_sent").is_some() {
             let started = first(&record, "turn_started").expect("a turn sent its utterance");
             let turn = started["turn"].as_str().unwrap();
@@ -331,7 +341,7 @@ impl Watch {
                     self.bus.reject_from_now(401);
                     self.bus.drop_connections();
                 }
-                Ending::RecordFailsAfter(_) => {}
+                Ending::RecordFailsAfter(_) | Ending::StopOnceHeard => {}
             }
         }
     }
@@ -345,10 +355,28 @@ fn whole_run(ending: Ending, limits: Record) -> Ran {
 
 /// [`whole_run`] with `mark` before the reply's text.
 fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
+    run_over(
+        ending,
+        limits,
+        mark,
+        Behavior::Ok(TRANSCRIPT),
+        Script::default(),
+    )
+}
+
+/// [`marked_run`] with the transcriber answering as `transcribing` says and
+/// the bus server as `script` says.
+fn run_over(
+    ending: Ending,
+    limits: Record,
+    mark: &'static str,
+    transcribing: Behavior,
+    script: Script,
+) -> Ran {
     let dir = tempfile::tempdir().unwrap();
     let (_token_dir, token) = token_file();
-    let bus = Arc::new(BusServer::start(Script::default()));
-    let transcriber = HttpServer::start(Behavior::Ok(TRANSCRIPT));
+    let bus = Arc::new(BusServer::start(script));
+    let transcriber = HttpServer::start(transcribing);
     let synthesiser = HttpServer::start(Behavior::Sized(
         "audio/wav",
         wav(REPLY_SAMPLE, REPLY_FRAMES),
@@ -416,13 +444,15 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
     let run_number = record.series.run();
 
     let (deleting, pruned) = mpsc::channel();
+    let (alerts, outcomes) = alerting(&attachment, &args);
+    let troubles = alerts.troubles.clone();
     let series = open_record(dir.path(), run_number, RECORD_ID, &args.settings, deleting).unwrap();
     let writer = Tee {
         series,
         copy,
         lines_left: match ending {
             Ending::RecordFailsAfter(lines) => Some(lines),
-            Ending::Stop | Ending::BusRejects => None,
+            Ending::Stop | Ending::BusRejects | Ending::StopOnceHeard => None,
         },
     };
     let out = SharedOut::default();
@@ -430,6 +460,10 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
         epoch: EpochId(EPOCH_ID),
         timebase: &timebase,
         record_id: RECORD_ID,
+    };
+    let waiting = Waiting {
+        pruned: &pruned,
+        outcomes: &outcomes,
     };
     let Running { beside, front } = assist(
         &args,
@@ -440,7 +474,8 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
         out.clone(),
         Device::from(&playback_opened()),
         writer,
-        &pruned,
+        troubles,
+        waiting,
     )
     .unwrap();
     let mut beside = beside.expect("the wiring runs beside the capture");
@@ -457,7 +492,12 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
 
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
     let mut levels = [ChannelLevel::default(); ROLES.len()];
-    let status = served(&mut lines, &pruned, &attachment, |lines| {
+    let after = After {
+        waiting,
+        attachment: &attachment,
+        alerting: alerts,
+    };
+    let status = served(&mut lines, after, |lines| {
         let status = flex_card::run(
             &mut stream,
             &mut levels,
@@ -485,6 +525,7 @@ fn marked_run(ending: Ending, limits: Record, mark: &'static str) -> Ran {
     Ran {
         status,
         out: parsed(&lines.into_inner()),
+        bus,
         record,
         played,
         args,
@@ -622,6 +663,9 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
     let stopped = of(&ran.out, "front_end_stopped");
     assert_eq!(stopped.len(), 1, "{:#?}", ran.out);
     assert_eq!(stopped[0]["end"], "stopped", "{}", stopped[0]);
+    for event in ["alert_handed_off", "alert_not_handed_off"] {
+        assert!(of(&ran.out, event).is_empty(), "{event}: {:#?}", ran.out);
+    }
 
     assert_replays(&ran);
 }
@@ -755,11 +799,20 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
     let text = restated(&text, "[turn_record]", "file_bytes", "1");
     let text = restated(&text, "[turn_record]", "budget_bytes", "2");
     let args = parsed_args(&text);
-    let attachment = attach(&args.settings, &AtomicBool::new(false)).unwrap();
+    let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
     let (deleting, pruned) = mpsc::channel();
+    let (alerting, outcomes) = alerting(&attachment, &args);
 
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
-    let status = served(&mut lines, &pruned, &attachment, |lines| {
+    let after = After {
+        waiting: Waiting {
+            pruned: &pruned,
+            outcomes: &outcomes,
+        },
+        attachment: &attachment,
+        alerting,
+    };
+    let status = served(&mut lines, after, |lines| {
         let mut series = open_record(dir.path(), 1, RECORD_ID, &args.settings, deleting).unwrap();
         for n in 0..3 {
             writeln!(series, "{{\"n\":{n}}}").unwrap();
@@ -790,4 +843,202 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
     assert_eq!(pruned_files(&out[last_of_capture..]), deleted, "{out:#?}");
     let bytes = of(&out, "turn_record_pruned")[0]["bytes"].as_u64().unwrap();
     assert!(bytes > 0, "{out:#?}");
+}
+
+/// The alerts `bus` has read, by severity and title, once it has read
+/// `count` of them; panics past ten seconds. The server reads a frame on a
+/// thread of its own, so an alert written before the close may be read
+/// after the process has returned.
+fn alerts_read(bus: &BusServer, count: usize) -> Vec<(bus::Severity, String)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let alerts: Vec<_> = bus
+            .reads()
+            .into_iter()
+            .filter_map(|read| match read {
+                Read::Alert {
+                    severity, title, ..
+                } => Some((severity, title)),
+                _ => None,
+            })
+            .collect();
+        if alerts.len() >= count {
+            return alerts;
+        }
+        assert!(Instant::now() < deadline, "{} alerts read", alerts.len());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_transcriber_that_fails_is_alerted_on_a_bus_that_grants_alerts() {
+    let ran = run_over(
+        Ending::StopOnceHeard,
+        Record::Kept,
+        "",
+        Behavior::Status(500, "the model is not loaded"),
+        Script {
+            alert_granted: true,
+            ..Script::default()
+        },
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    let handed = of(&ran.out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{:#?}", ran.out);
+    assert_eq!(handed[0]["kind"], "transcriber", "{}", handed[0]);
+    assert_eq!(handed[0]["severity"], "warning", "{}", handed[0]);
+    let title = handed[0]["title"].as_str().unwrap();
+    assert!(title.starts_with("speech-to-text failed: "), "{title}");
+    let body = handed[0]["body"].as_str().unwrap();
+    assert!(body.starts_with("flex_assistant, pod "), "{body}");
+    assert!(
+        of(&ran.out, "alert_not_handed_off").is_empty(),
+        "{:#?}",
+        ran.out
+    );
+    assert_eq!(
+        alerts_read(&ran.bus, 1),
+        [(bus::Severity::Warning, title.to_owned())]
+    );
+}
+
+#[test]
+fn a_transcriber_that_fails_on_a_bus_that_grants_no_alert_is_not_handed_off() {
+    let ran = run_over(
+        Ending::StopOnceHeard,
+        Record::Kept,
+        "",
+        Behavior::Status(500, "the model is not loaded"),
+        Script::default(),
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    let refused = of(&ran.out, "alert_not_handed_off");
+    assert_eq!(refused.len(), 1, "{:#?}", ran.out);
+    assert_eq!(refused[0]["kind"], "transcriber", "{}", refused[0]);
+    assert_eq!(refused[0]["reason"], "not_granted", "{}", refused[0]);
+    assert_eq!(refused[0]["may_still_page"], false, "{}", refused[0]);
+    assert!(
+        of(&ran.out, "alert_handed_off").is_empty(),
+        "{:#?}",
+        ran.out
+    );
+    assert_eq!(alerts_read(&ran.bus, 0), []);
+}
+
+/// The directories a statement names, held for as long as it is used.
+type Held = (tempfile::TempDir, tempfile::TempDir);
+
+/// A bus server that grants alerts, the attachment to it, and the
+/// arguments of a statement attaching to it.
+fn granted_bus() -> (BusServer, Arc<Attachment>, Args, Held) {
+    let dir = tempfile::tempdir().unwrap();
+    let (token_dir, token) = token_file();
+    let bus = BusServer::start(Script {
+        alert_granted: true,
+        ..Script::default()
+    });
+    let text = whole(
+        dir.path().to_str().unwrap(),
+        bus.url(),
+        token.to_str().unwrap(),
+    );
+    let args = parsed_args(&restated(&text, "[bus]", "first_attach_ms", "5000"));
+    let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
+    (bus, attachment, args, (dir, token_dir))
+}
+
+/// `capture` served over `attachment` with no deletions: its exit status
+/// and the lines written.
+fn served_alone(
+    attachment: &Arc<Attachment>,
+    args: &Args,
+    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> u8,
+) -> (u8, Vec<Value>) {
+    let (_deleting, pruned) = mpsc::channel();
+    let (alerting, outcomes) = alerting(attachment, args);
+    let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
+    let after = After {
+        waiting: Waiting {
+            pruned: &pruned,
+            outcomes: &outcomes,
+        },
+        attachment,
+        alerting,
+    };
+    let status = served(&mut lines, after, capture);
+    (status, parsed(&lines.into_inner()))
+}
+
+#[test]
+fn a_session_that_fails_without_saying_why_is_alerted_with_its_status_before_the_close() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_alone(&attachment, &args, |_| flex_card::FAILED);
+    assert_eq!(status, flex_card::FAILED);
+    assert!(
+        matches!(attachment.status(), bus::Status::Ended(_)),
+        "{:?}",
+        attachment.status()
+    );
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(handed[0]["kind"], "stop", "{}", handed[0]);
+    assert_eq!(
+        handed[0]["title"], "stopping: exit status 1",
+        "{}",
+        handed[0]
+    );
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(
+            bus::Severity::Critical,
+            "stopping: exit status 1".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_capture_failed_is_alerted_with_its_reason_and_the_status_is_not() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_alone(&attachment, &args, |lines| {
+        lines.failed_as(
+            capture_lines::FailReason::DestinationFull,
+            "under the floor",
+            Some(320),
+            clock_pair(),
+        );
+        flex_card::FAILED
+    });
+    assert_eq!(status, flex_card::FAILED);
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(
+        handed[0]["title"], "stopping: capture failed: destination_full",
+        "{}",
+        handed[0]
+    );
+    assert!(
+        handed[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("under the floor"),
+        "{}",
+        handed[0]
+    );
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(
+            bus::Severity::Critical,
+            "stopping: capture failed: destination_full".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_clean_stop_raises_nothing() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_alone(&attachment, &args, |_| flex_card::STOPPED);
+    assert_eq!(status, flex_card::STOPPED);
+    assert!(of(&out, "alert_handed_off").is_empty(), "{out:#?}");
+    assert!(of(&out, "alert_not_handed_off").is_empty(), "{out:#?}");
+    assert_eq!(alerts_read(&bus, 0), []);
 }

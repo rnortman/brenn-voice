@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use aec_beams_front_end::replay::{EndKind, ReplayEnd};
+use alert_policy::Trouble;
 use alsa_pcm::{Opened, StreamGranted};
 use audio_input::{ClockPair, Gap, InputBlock, LossCause, SampleFormat};
 use block_relay::{Consumer, Handed};
@@ -228,6 +229,7 @@ struct Rig {
     voices: Sender<Input>,
     spoken: Receiver<Spoken>,
     cuts: Receiver<TurnRef>,
+    troubles: Receiver<Trouble>,
     workers: Workers,
     wave: VecDeque<[i16; 3]>,
     next: u64,
@@ -260,6 +262,7 @@ impl Rig {
         let mut config = turn_script::config(turn_script::Mode::Wake);
         config.ledger.tag = started.turn_tag.clone();
         let pipeline = Pipeline::new(config, turn_script::spec(), turn_script::models()).unwrap();
+        let (troubles_tx, troubles) = mpsc::channel();
         let live = Live::start(
             pipeline,
             started.epoch_id,
@@ -267,6 +270,7 @@ impl Rig {
             started,
             inbox,
             asks,
+            troubles_tx,
             clock(),
         )
         .unwrap();
@@ -279,6 +283,7 @@ impl Rig {
             voices,
             spoken,
             cuts,
+            troubles,
             workers,
             wave,
             next: 0,
@@ -347,6 +352,15 @@ impl Rig {
 
     fn input(&self, input: Input) {
         self.voices.send(input).unwrap();
+    }
+
+    /// Every trouble sent so far but the bus's attachment, which the
+    /// bus's reader hands at a time of its own.
+    fn troubles(&self) -> Vec<Trouble> {
+        self.troubles
+            .try_iter()
+            .filter(|t| *t != Trouble::BusAttached)
+            .collect()
     }
 }
 
@@ -573,6 +587,7 @@ fn a_refused_input_ends_the_consumer_with_the_reason() {
     rig.input(unasked());
     let error = rig.block().unwrap_err();
     assert!(error.contains("refused"), "{error}");
+    assert_eq!(rig.troubles(), [Trouble::PipelineEnded { detail: error }]);
 }
 
 #[test]
@@ -584,6 +599,15 @@ fn a_record_that_cannot_be_written_ends_the_consumer() {
     rig.input(detached("unwritten"));
     let error = rig.block().unwrap_err();
     assert!(error.contains("turn record"), "{error}");
+    assert_eq!(
+        rig.troubles(),
+        [
+            Trouble::BusDetached {
+                detail: "unwritten".to_owned()
+            },
+            Trouble::PipelineEnded { detail: error }
+        ]
+    );
 }
 
 #[test]
@@ -595,6 +619,12 @@ fn finish_hands_what_is_left_in_the_inbox_into_the_record() {
     rig.live.finish().unwrap();
     let last = detached_line(&rig.lines(), "last");
     assert_eq!(last["at_frame"], BLOCK as u64, "{last}");
+    assert_eq!(
+        rig.troubles(),
+        [Trouble::BusDetached {
+            detail: "last".to_owned()
+        }]
+    );
 }
 
 #[test]
@@ -603,7 +633,9 @@ fn finish_returns_a_refusal_left_in_the_inbox_and_a_record_that_failed() {
     let mut rig = Rig::new(served);
     rig.block().unwrap();
     rig.input(unasked());
-    assert!(rig.live.finish().unwrap_err().contains("refused"));
+    let error = rig.live.finish().unwrap_err();
+    assert!(error.contains("refused"), "{error}");
+    assert_eq!(rig.troubles(), [Trouble::PipelineEnded { detail: error }]);
 
     let (_server, served) = quiet_services();
     let mut rig = Rig::new(served);
@@ -848,6 +880,7 @@ fn a_notice_with_no_text_between_two_texts_leaves_the_second_told_started_as_the
         spoken,
         cuts,
         voices,
+        mpsc::channel().0,
         || ClockPair {
             mono_us: 0,
             wall_us: 0,

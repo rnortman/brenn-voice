@@ -8,15 +8,17 @@ beside the recording. The pipeline's requests are answered on threads the
 capture never waits for: a transcriber and a synthesiser over HTTP, and
 brenn's bus through //io/bus_attachment. Beside the capture, on its thread,
 it plays each reply through the card's playback device and tells the
-pipeline what became of it.
+pipeline what became of it. Once the bus is attached, its troubles are
+raised as operator alerts on the attachment through //io/alert_bus, as
+//sansio/alert_policy decides.
 
 A process: it wires //process/flex_card, //process/turn_front_end,
-//io/bus_attachment, //io/http_transcriber, //io/http_synthesiser and
+//io/bus_attachment, //io/alert_bus, //io/http_transcriber, //io/http_synthesiser and
 //io/line_series together and owns its configuration: --settings names a
 statement read through //io/settings_file, every section of which is a
 library's: the card's, the recording's and the relay's
 //process/flex_card's, the front end's //process/aec_beams_front_end's, the
-wake scoring's //process/wake_scoring_front_end's, and the turn's eight
+wake scoring's //process/wake_scoring_front_end's, and the turn's nine
 //process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's three
 graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
 README.md): the built binary carries them. It links ONNX Runtime, so it
@@ -57,6 +59,7 @@ rust_binary(
     },
     visibility = ["//visibility:public"],
     deps = [
+        "//io/alert_bus",
         "//io/alsa_pcm",
         "//io/brain_bus",
         "//io/bus_attachment",
@@ -74,6 +77,7 @@ rust_binary(
         "//process/turn_front_end",
         "//process/turn_pipeline",
         "//process/wake_scoring_front_end",
+        "//sansio/alert_policy",
         "//sansio/audio_input",
         "//sansio/audio_output",
         "//sansio/flag_words",

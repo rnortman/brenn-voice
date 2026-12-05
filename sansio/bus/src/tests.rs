@@ -81,3 +81,76 @@ fn refusal_texts_are_the_legacy_ones() {
         "the peer accepted the frame but the publish failed"
     );
 }
+
+#[test]
+fn each_severity_and_alert_failure_has_its_name() {
+    for (severity, name) in [
+        (Severity::Info, "info"),
+        (Severity::Warning, "warning"),
+        (Severity::Critical, "critical"),
+    ] {
+        assert_eq!(severity.name(), name);
+    }
+    for (failure, name) in [
+        (AlertFailure::NotAttached, "not_attached"),
+        (AlertFailure::NotGranted, "not_granted"),
+        (AlertFailure::TimedOut, "timed_out"),
+        (AlertFailure::Interrupted, "interrupted"),
+        (AlertFailure::Ended(End::Closed), "ended"),
+        (
+            AlertFailure::Fault {
+                detail: "odd".to_string(),
+            },
+            "fault",
+        ),
+    ] {
+        assert_eq!(failure.name(), name, "{failure:?}");
+    }
+}
+
+#[test]
+fn may_still_page_is_false_only_where_nothing_was_sent() {
+    for (failure, pages) in [
+        (AlertFailure::NotAttached, false),
+        (AlertFailure::NotGranted, false),
+        (AlertFailure::Ended(End::Closed), false),
+        (AlertFailure::TimedOut, true),
+        (AlertFailure::Interrupted, true),
+        (
+            AlertFailure::Fault {
+                detail: "odd".to_string(),
+            },
+            true,
+        ),
+    ] {
+        assert_eq!(failure.may_still_page(), pages, "{failure:?}");
+    }
+}
+
+#[test]
+fn each_alert_failure_says_what_it_is() {
+    for (failure, text) in [
+        (AlertFailure::NotAttached, "no live attachment"),
+        (
+            AlertFailure::NotGranted,
+            "the live attachment is not granted the alert plane",
+        ),
+        (
+            AlertFailure::TimedOut,
+            "the attachment did not take the alert within the budget",
+        ),
+        (AlertFailure::Interrupted, "the wait was interrupted"),
+        (
+            AlertFailure::Ended(End::Closed),
+            "the attachment is over: the attachment was closed",
+        ),
+        (
+            AlertFailure::Fault {
+                detail: "odd".to_string(),
+            },
+            "an answer with no reading: odd",
+        ),
+    ] {
+        assert_eq!(failure.to_string(), text, "{failure:?}");
+    }
+}

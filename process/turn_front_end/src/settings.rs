@@ -1,9 +1,9 @@
 //! A live turn pipeline's settings, [`Settings`], read out of a statement
 //! by [`Settings::read`]: the front end's `[front_end]`, the wake scoring's
 //! `[wake]`, `[[word]]`, `[deciding]`, `[listening]` and `[transcription]`,
-//! each required here, and the turn's own eight sections, `[gate]`,
-//! `[turn]`, `[own_playback]`, `[[route]]`, `[bus]`, `[speech]`, `[volume]`
-//! and `[turn_record]`.
+//! each required here, and the turn's own nine sections, `[gate]`,
+//! `[turn]`, `[own_playback]`, `[[route]]`, `[bus]`, `[speech]`, `[volume]`,
+//! `[turn_record]` and `[alerts]`.
 //!
 //! Every key is required but `route[0].wake`, `route[0].contract`,
 //! `bus.ca_file` and the three `speech.notice_*`, each absent saying what it
@@ -13,7 +13,8 @@
 //! **Clocks.** `turn.quiet_frames` is frames of the captured stream's clock;
 //! `turn.response_wait_ms`, `turn.continuation_wait_s`,
 //! `turn.audible_wait_ms`, `turn.interruption_wait_s` and
-//! `bus.first_attach_ms` are durations on the host's monotonic clock; a
+//! `bus.first_attach_ms` and `alerts.repeat_after_ms` are durations on the
+//! host's monotonic clock; a
 //! gain, a threshold, a byte count and a name are on no clock. The front
 //! end's and the wake scoring's keys are on the clocks their readers state.
 
@@ -114,6 +115,16 @@ pub struct RecordArgs {
     pub limits: Limits,
 }
 
+/// How often the process's troubles are alerted.
+///
+/// **Clocks.** `repeat_after` is a duration on the host's monotonic clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertArgs {
+    /// The least time between two alerts of one kind; zero alerts every
+    /// trouble.
+    pub repeat_after: Duration,
+}
+
 /// A live turn pipeline's configuration and the services around it: what
 /// [`Settings::read`] reads out of a statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +142,7 @@ pub struct Settings {
     /// The volume state at start, as `reply_volume` accepts it. On no clock.
     pub volume: reply_volume::Config,
     pub record: RecordArgs,
+    pub alerts: AlertArgs,
 }
 
 impl Settings {
@@ -138,7 +150,7 @@ impl Settings {
     /// section missing or the key at fault, in the order `[front_end]`, the
     /// wake scoring's sections, `word[0].phrase`, `[gate]`,
     /// `[own_playback]`, `[turn]`, `[[route]]`, `[bus]`, `[speech]`,
-    /// `[volume]`, `[turn_record]`; more or fewer routes than one are
+    /// `[volume]`, `[turn_record]`, `[alerts]`; more or fewer routes than one are
     /// refused. The caller calls [`Statement::finish`] after its own
     /// sections. The pipeline and the clients refuse what they cannot take
     /// when they are built.
@@ -191,6 +203,7 @@ impl Settings {
             speech: statement.section("speech", read_speech)?,
             volume: statement.section("volume", read_volume)?,
             record: statement.section("turn_record", read_record)?,
+            alerts: statement.section("alerts", read_alerts)?,
         })
     }
 }
@@ -385,6 +398,14 @@ fn read_record(record: &mut Section) -> Result<RecordArgs, String> {
     Ok(RecordArgs { detail, limits })
 }
 
+/// `[alerts]`: `repeat_after_ms`, a whole number of milliseconds, zero
+/// taken.
+fn read_alerts(alerts: &mut Section) -> Result<AlertArgs, String> {
+    Ok(AlertArgs {
+        repeat_after: Duration::from_millis(alerts.count("repeat_after_ms")?),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use statement_text::{added, cut, restated, without};
@@ -477,10 +498,13 @@ auto_max_db = 6
 detail = "everything"
 budget_bytes = 1048576
 file_bytes = 65536
+
+[alerts]
+repeat_after_ms = 900000
 "#;
 
     /// The headers of the turn's own sections, as `WHOLE` states them.
-    const OWN: [&str; 8] = [
+    const OWN: [&str; 9] = [
         "[gate]",
         "[turn]",
         "[own_playback]",
@@ -489,6 +513,7 @@ file_bytes = 65536
         "[speech]",
         "[volume]",
         "[turn_record]",
+        "[alerts]",
     ];
 
     /// The settings read out of `text` as a process reads them, every
@@ -596,6 +621,9 @@ file_bytes = 65536
                 record: RecordArgs {
                     detail: Detail::Everything,
                     limits: Limits::new(65_536, 1_048_576).unwrap(),
+                },
+                alerts: AlertArgs {
+                    repeat_after: Duration::from_secs(900),
                 },
             }
         );
@@ -848,6 +876,21 @@ file_bytes = 65536
     }
 
     #[test]
+    fn the_alerts_repeat_after_whole_milliseconds() {
+        let zero = with("[alerts]", "repeat_after_ms", "0").unwrap();
+        assert_eq!(zero.alerts.repeat_after, Duration::ZERO);
+        for (value, why) in [
+            ("1.5", "alerts.repeat_after_ms 1.5 is not a whole number"),
+            (
+                "-1",
+                "alerts.repeat_after_ms -1 is not a whole number that fits u64",
+            ),
+        ] {
+            assert_eq!(with("[alerts]", "repeat_after_ms", value).unwrap_err(), why);
+        }
+    }
+
+    #[test]
     fn each_section_is_required() {
         for (header, why) in [
             ("[front_end]", "[front_end] is required"),
@@ -859,6 +902,7 @@ file_bytes = 65536
             ("[speech]", "[speech] is required"),
             ("[volume]", "[volume] is required"),
             ("[turn_record]", "[turn_record] is required"),
+            ("[alerts]", "[alerts] is required"),
         ] {
             assert_eq!(settings(&cut(WHOLE, header)).unwrap_err(), why);
         }
@@ -904,6 +948,7 @@ file_bytes = 65536
                 ],
             ),
             ("[turn_record]", &["detail", "budget_bytes", "file_bytes"]),
+            ("[alerts]", &["repeat_after_ms"]),
         ] {
             let section = header.trim_matches(['[', ']']);
             let section = if section == "route" {

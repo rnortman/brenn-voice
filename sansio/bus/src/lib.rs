@@ -1,6 +1,6 @@
 //! What crosses an attachment to brenn's bus, as values: the subscriptions a
-//! holder states, the publishes it makes, what it is handed back, and why a
-//! call or an attachment failed.
+//! holder states, the publishes and operator alerts it makes, what it is
+//! handed back, and why a call or an attachment failed.
 //!
 //! No I/O and no voice type. No type of brenn's appears here: an I/O library
 //! translates between these values and the client it is built on.
@@ -56,6 +56,38 @@ pub struct Publish {
     pub urgency: Urgency,
 }
 
+/// How grave an operator alert is, in brenn's three levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    /// The severity's word on a line: `info`, `warning` or `critical`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+/// One operator alert.
+///
+/// A remote alerts as itself: there is no attribution. The client cuts the
+/// title to 256 bytes and the body to 4096, on a character boundary and with
+/// a marker; the server puts the remote's name before the title the operator
+/// sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub severity: Severity,
+    pub title: String,
+    pub body: String,
+}
+
 /// A delivery's body, handed over uninterpreted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
@@ -95,8 +127,9 @@ pub struct Facts {
     pub protocol: u32,
     /// The largest publish body the server takes, in bytes.
     pub max_body_bytes: u64,
-    /// Whether the server granted this attachment the alert plane. A fact the
-    /// server reports, passed on as one: no call here raises an alert.
+    /// Whether the server granted this attachment the alert plane. An alert
+    /// raised on an attachment without the grant is refused before anything
+    /// is sent.
     pub alert_granted: bool,
 }
 
@@ -267,6 +300,66 @@ impl fmt::Display for CallFailure {
             CallFailure::Interrupted => f.write_str("the wait was interrupted"),
             CallFailure::Ended(end) => write!(f, "the attachment is over: {end}"),
             CallFailure::Fault { detail } => write!(f, "an answer with no reading: {detail}"),
+        }
+    }
+}
+
+/// Why an alert was not handed to an attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertFailure {
+    /// No live attachment: nothing was sent, and nothing is held for the next
+    /// one.
+    NotAttached,
+    /// The live attachment was not granted the alert plane: nothing was sent.
+    NotGranted,
+    /// The attachment's supervisor did not take the alert within the budget;
+    /// it stays queued and may still be sent.
+    TimedOut,
+    /// The wait was given up; the alert stays queued and may still be sent.
+    Interrupted,
+    /// The attachment is over.
+    Ended(End),
+    /// An answer the attachment has no reading for; nothing is vouched for.
+    Fault { detail: String },
+}
+
+impl AlertFailure {
+    /// The failure's word on a line: `not_attached`, `not_granted`,
+    /// `timed_out`, `interrupted`, `ended` or `fault`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            AlertFailure::NotAttached => "not_attached",
+            AlertFailure::NotGranted => "not_granted",
+            AlertFailure::TimedOut => "timed_out",
+            AlertFailure::Interrupted => "interrupted",
+            AlertFailure::Ended(_) => "ended",
+            AlertFailure::Fault { .. } => "fault",
+        }
+    }
+
+    /// Whether an alert that failed so may still reach an operator. `false`
+    /// only where nothing was sent.
+    pub fn may_still_page(&self) -> bool {
+        match self {
+            AlertFailure::NotAttached | AlertFailure::NotGranted | AlertFailure::Ended(_) => false,
+            AlertFailure::TimedOut | AlertFailure::Interrupted | AlertFailure::Fault { .. } => true,
+        }
+    }
+}
+
+impl fmt::Display for AlertFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AlertFailure::NotAttached => f.write_str("no live attachment"),
+            AlertFailure::NotGranted => {
+                f.write_str("the live attachment is not granted the alert plane")
+            }
+            AlertFailure::TimedOut => {
+                f.write_str("the attachment did not take the alert within the budget")
+            }
+            AlertFailure::Interrupted => f.write_str("the wait was interrupted"),
+            AlertFailure::Ended(end) => write!(f, "the attachment is over: {end}"),
+            AlertFailure::Fault { detail } => write!(f, "an answer with no reading: {detail}"),
         }
     }
 }

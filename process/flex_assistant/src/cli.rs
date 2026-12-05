@@ -115,6 +115,7 @@ pub(crate) mod tests {
         assert_eq!(s.volume.held_db, -6.0);
         assert!(!s.volume.auto.enabled);
         assert_eq!(s.record.limits.file_bytes(), 4_194_304);
+        assert_eq!(s.alerts.repeat_after, std::time::Duration::from_secs(900));
     }
 
     #[test]
@@ -144,7 +145,7 @@ pub(crate) mod tests {
 
     /// Every required key of every section this process reads, by header,
     /// as the example states them.
-    const REQUIRED: [(&str, &str, &[&str]); 18] = [
+    const REQUIRED: [(&str, &str, &[&str]); 19] = [
         (
             "[card]",
             "card",
@@ -234,6 +235,7 @@ pub(crate) mod tests {
             "turn_record",
             &["detail", "budget_bytes", "file_bytes"],
         ),
+        ("[alerts]", "alerts", &["repeat_after_ms"]),
         ("[[word]]", "word[0]", &["route"]),
     ];
 
@@ -255,7 +257,7 @@ pub(crate) mod tests {
 
     #[test]
     fn each_section_is_required() {
-        for (header, _, _) in &REQUIRED[..17] {
+        for (header, _, _) in &REQUIRED[..18] {
             let refused = read_text(&cut(&statement(), header)).unwrap_err();
             let name = header.trim_matches(['[', ']']);
             assert!(refused.contains(&format!("{name}]")), "{header}: {refused}");
@@ -306,6 +308,7 @@ pub(crate) mod tests {
             ("[volume]", "db", "\"loud\""),
             ("[volume]", "auto", "\"on\""),
             ("[turn_record]", "detail", "\"some\""),
+            ("[alerts]", "repeat_after_ms", "\"15m\""),
         ] {
             let path = match header {
                 "[[word]]" => "word[0]".to_owned(),

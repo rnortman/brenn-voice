@@ -295,6 +295,7 @@ fn configured() -> PipelineStarted<'static> {
         route_replies: "pod.replies",
         route_wake: Some("pod.wake"),
         route_contract: None,
+        route_announcements: Some("pod.announcements"),
         bus_url: "ws://127.0.0.1:9/attach",
         bus_token_file: "/run/token",
         bus_ident: "flex-1",
@@ -357,7 +358,7 @@ fn the_pipeline_s_start_states_every_figure() {
         "own_playback": "mute", "own_playback_tail_frames": 6_400,
         "route_name": "assistant", "route_utterances": "pod.utterances",
         "route_replies": "pod.replies", "route_wake": "pod.wake",
-        "route_contract": null,
+        "route_contract": null, "route_announcements": "pod.announcements",
     });
     let services = json!({
         "bus_url": "ws://127.0.0.1:9/attach", "bus_token_file": "/run/token",
@@ -623,10 +624,12 @@ fn every_input() -> Vec<Input> {
         length: Duration::from_micros(1_234_567),
     };
     for voice in [started, Voice::Played, Voice::Cut, Voice::Lost] {
-        inputs.push(Input::Voice {
-            turn: turn("run7-1"),
-            voice,
-        });
+        for owner in [
+            Owner::Turn(turn("run7-1")),
+            Owner::Announcement(announcements::Id::new(NonZeroU64::new(12).unwrap())),
+        ] {
+            inputs.push(Input::Voice { owner, voice });
+        }
     }
     inputs.push(Input::Time);
     inputs
@@ -718,7 +721,7 @@ fn an_input_line_states_its_place_and_its_input() {
         now: Duration::new(2, 5),
     };
     let input = Input::Voice {
-        turn: turn("run7-1"),
+        owner: Owner::Turn(turn("run7-1")),
         voice: Voice::Played,
     };
     assert_eq!(
@@ -731,6 +734,14 @@ fn an_input_line_states_its_place_and_its_input() {
             "now_ns": 2_000_000_005u64,
             "input": {"kind": "voice", "turn": "run7-1", "voice": "played"},
         })
+    );
+    let input = Input::Voice {
+        owner: Owner::Announcement(announcements::Id::new(NonZeroU64::new(4).unwrap())),
+        voice: Voice::Lost,
+    };
+    assert_eq!(
+        body(&written(|l| super::input(l, &placed, &input)))["input"],
+        json!({"kind": "voice", "announcement": 4, "voice": "lost"})
     );
     let before = Placed {
         at: None,
@@ -883,6 +894,22 @@ fn an_input_whose_fields_hold_no_value_is_refused() {
         m["input"] = json!({"kind": "voice", "turn": "", "voice": "played"});
     });
     assert!(invalid(&line), "an empty token: {:?}", read(&line));
+    for (input, why) in [
+        (json!({"kind": "voice", "voice": "played"}), "neither owner"),
+        (
+            json!({"kind": "voice", "turn": "run7-1", "announcement": 2, "voice": "played"}),
+            "both owners",
+        ),
+        (
+            json!({"kind": "voice", "announcement": 0, "voice": "played"}),
+            "announcement 0",
+        ),
+    ] {
+        let line = edited_input(|m| {
+            m["input"] = input;
+        });
+        assert!(invalid(&line), "{why}: {:?}", read(&line));
+    }
     let line = edited_input(|m| {
         m["input"] = json!({
             "kind": "transcript", "stream_key": 1, "epoch_id": "00000000000000ab",
@@ -1204,7 +1231,7 @@ fn a_gain_states_how_it_was_resolved() {
     assert_eq!(
         body(&written(|l| gain(
             l,
-            &turn("run7-1"),
+            &Owner::Turn(turn("run7-1")),
             1,
             &off.resolve(None, None)
         ))),
@@ -1218,7 +1245,7 @@ fn a_gain_states_how_it_was_resolved() {
     assert_eq!(
         body(&written(|l| gain(
             l,
-            &turn("run7-1"),
+            &Owner::Turn(turn("run7-1")),
             1,
             &off.resolve(Some(-40.0), None)
         ))),
@@ -1260,7 +1287,12 @@ fn a_gain_states_how_it_was_resolved() {
         ),
     ] {
         assert_eq!(
-            body(&written(|l| gain(l, &turn("run7-2"), 2, &resolution))),
+            body(&written(|l| gain(
+                l,
+                &Owner::Turn(turn("run7-2")),
+                2,
+                &resolution
+            ))),
             json!({
                 "event": "turn_gain",
                 "turn": "run7-2", "said": 2,
@@ -1279,8 +1311,31 @@ fn a_gain_states_how_it_was_resolved() {
     .unwrap();
     let rejected = raw_only.resolve(None, Some(&level(1_000, brain_codec::LevelSource::Beam)));
     assert_eq!(
-        body(&written(|l| gain(l, &turn("run7-2"), 2, &rejected)))["auto"],
+        body(&written(|l| gain(
+            l,
+            &Owner::Turn(turn("run7-2")),
+            2,
+            &rejected
+        )))["auto"],
         json!("source_rejected")
+    );
+    // An announcement's gain names the announcement, and no turn.
+    let announced = body(&written(|l| {
+        gain(
+            l,
+            &Owner::Announcement(announcements::Id::new(NonZeroU64::new(5).unwrap())),
+            1,
+            &off.resolve(None, None),
+        )
+    }));
+    assert_eq!(
+        announced,
+        json!({
+            "event": "turn_gain",
+            "announcement": 5, "said": 1,
+            "held_db": -4.0, "auto_db": 0.0, "auto": "off",
+            "ambient_weight": null, "override_db": null, "applied_db": -4.0,
+        })
     );
 }
 
@@ -1522,7 +1577,7 @@ fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
     };
     assert_eq!(
         line(barge::Said::Cut {
-            owner: turn("run7-1"),
+            owner: Owner::Turn(turn("run7-1")),
             by,
         }),
         with("barge_cut", None)
@@ -1533,7 +1588,7 @@ fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
     ] {
         assert_eq!(
             line(barge::Said::Spared {
-                owner: turn("run7-1"),
+                owner: Owner::Turn(turn("run7-1")),
                 by,
                 why,
             }),
@@ -1541,9 +1596,129 @@ fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
         );
     }
     assert_eq!(
-        body(&written(|l| cut_asked(l, &turn("run7-1")))),
+        body(&written(|l| cut_asked(l, &Owner::Turn(turn("run7-1"))))),
         json!({"event": "cut_asked", "turn": "run7-1"})
     );
+
+    // An announcement's: `announcement` in the turn's place, and no `turn`.
+    let announcement = || Owner::Announcement(announcements::Id::new(NonZeroU64::new(2).unwrap()));
+    let announced = |event: &str, reason: Option<&str>| {
+        let mut value = with(event, reason);
+        let object = value.as_object_mut().unwrap();
+        object.remove("turn");
+        object.insert("announcement".to_owned(), json!(2));
+        value
+    };
+    assert_eq!(
+        line(barge::Said::Cut {
+            owner: announcement(),
+            by,
+        }),
+        announced("barge_cut", None)
+    );
+    assert_eq!(
+        line(barge::Said::Spared {
+            owner: announcement(),
+            by,
+            why: barge::Spared::SaysWord,
+        }),
+        announced("barge_spared", Some("says_word"))
+    );
+    assert_eq!(
+        body(&written(|l| cut_asked(l, &announcement()))),
+        json!({"event": "cut_asked", "announcement": 2})
+    );
+}
+
+#[test]
+fn each_announcements_line_states_every_field() {
+    use announcements::{DropReason, Id, Said};
+    let id = Id::new(NonZeroU64::new(3).unwrap());
+    let line = |said: Said| body(&written(|l| announcements(l, &said)));
+    let (reply, reply_fields) = reply();
+    assert_eq!(
+        line(Said::Taken {
+            announcement: id,
+            route: "assistant".to_owned(),
+            reply: reply.clone(),
+        }),
+        with(
+            json!({"event": "announcement_taken", "announcement": 3, "route": "assistant"}),
+            reply_fields.clone()
+        )
+    );
+    assert_eq!(
+        line(Said::Dropped {
+            route: "assistant".to_owned(),
+            reply,
+            reason: DropReason::Backlogged,
+        }),
+        with(
+            json!({"event": "announcement_dropped", "route": "assistant", "reason": "backlogged"}),
+            reply_fields
+        )
+    );
+    assert_eq!(
+        line(Said::Began {
+            announcement: id,
+            volume: None,
+        }),
+        json!({"event": "announcement_began", "announcement": 3, "volume": null})
+    );
+    let mark = VolumeMark {
+        db: Some(-6.0),
+        hold_db: None,
+        auto: None,
+        k_ambient: None,
+        ambient_ref_dbfs: None,
+        auto_min_db: None,
+        auto_max_db: None,
+    };
+    assert_eq!(
+        line(Said::Began {
+            announcement: id,
+            volume: Some(mark),
+        })["volume"],
+        serde_json::to_value(VolumeMarkFields::of(&mark)).unwrap()
+    );
+    assert_eq!(
+        line(Said::Say {
+            announcement: id,
+            text: "The timer is done.".to_owned(),
+            db: Some(-6.0),
+        }),
+        json!({
+            "event": "announcement_say", "announcement": 3,
+            "text": "The timer is done.", "db": -6.0,
+        })
+    );
+    assert_eq!(
+        line(Said::Cut { announcement: id }),
+        json!({"event": "announcement_cut", "announcement": 3})
+    );
+    for (by, name) in [(By::Wake, "wake"), (By::Turn, "turn")] {
+        assert_eq!(
+            line(Said::Interrupted {
+                announcement: id,
+                by,
+            }),
+            json!({"event": "announcement_interrupted", "announcement": 3, "by": name})
+        );
+    }
+    for (how, name) in [
+        (How::Played, "played"),
+        (How::Cut, "cut"),
+        (How::Lost, "lost"),
+        (How::Silent, "silent"),
+    ] {
+        assert_eq!(
+            line(Said::Ended {
+                announcement: id,
+                how,
+            }),
+            json!({"event": "announcement_ended", "announcement": 3, "how": name})
+        );
+    }
 }
 
 #[test]

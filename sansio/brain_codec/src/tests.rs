@@ -660,6 +660,7 @@ fn help_channels() -> ContractChannels {
         utterances: "brenn:pod.utterance".into(),
         replies: "brenn:pod.speak".into(),
         wake: Some("brenn:pod.wake".into()),
+        announcements: None,
     }
 }
 
@@ -911,6 +912,77 @@ fn an_unconfigured_wake_channel_is_absent_from_the_help_document() {
     assert!(!help.contains("brenn:pod.wake"));
     assert!(!help.contains("\"type\": \"wake\""));
     assert!(help.contains("brenn:pod.utterance"));
+}
+
+/// The announcements section as the document renders it for the help
+/// channels with `brenn:pod.announce`.
+fn announcements_section() -> String {
+    let with = contract(
+        &ContractChannels {
+            announcements: Some("brenn:pod.announce".into()),
+            ..help_channels()
+        },
+        &help_cues(),
+    );
+    let start = with.find("# Announcements").expect("the section is there");
+    let end = start + with[start..].find("One reply per turn").expect("the tail");
+    with[start..end].to_owned()
+}
+
+#[test]
+fn an_announcements_channel_adds_its_section_and_nothing_else() {
+    let without = contract(&help_channels(), &help_cues());
+    let with = contract(
+        &ContractChannels {
+            announcements: Some("brenn:pod.announce".into()),
+            ..help_channels()
+        },
+        &help_cues(),
+    );
+    let section = announcements_section();
+    assert!(section.contains("publish it on the channel `brenn:pod.announce`"));
+    assert!(section.contains("never on `brenn:pod.speak`"));
+    // The section is the only difference: the rest is the document a route
+    // with no announcements channel gets.
+    assert_eq!(with.replacen(&section, "", 1), without);
+    assert!(with.find("# Volume") < with.find("# Announcements"));
+}
+
+#[test]
+fn the_announcements_section_says_what_befalls_an_announcement() {
+    let section = announcements_section();
+    for needle in [
+        // A reply for no turn is dropped, said where unasked speech is sent.
+        "A message published\non `brenn:pod.speak` when no turn is pending is dropped and never spoken.",
+        "Do not start it with\n`<reply/>`",
+        "`<volume/>` works in it as in a reply.",
+        "`<continued/>` and `<listen/>` do nothing there",
+        "the pod does not listen after it",
+        "so it may wait",
+        "A few may wait; one more beyond those is dropped.",
+        "published while the pod is not connected is never spoken",
+        "cut it\noff with the wake word",
+        "Nothing is sent back about what became of it.",
+    ] {
+        assert!(section.contains(needle), "{needle:?} in {section}");
+    }
+}
+
+#[test]
+fn a_contract_with_no_announcements_channel_says_nothing_of_them() {
+    let help = contract(&help_channels(), &help_cues());
+    assert!(!help.contains("nnouncement"), "{help}");
+}
+
+#[test]
+fn an_announcement_body_is_read_as_a_reply_body() {
+    let reply = read_reply("<volume db=\"-6\"/>Dinner is ready.<continued/><listen/>");
+    assert_eq!(reply.answers(), Answers::Unnamed);
+    assert_eq!(reply.speech, "Dinner is ready.");
+    assert!(reply.volume().is_some());
+    assert!(reply.continued());
+    assert!(reply.listen());
+    assert_eq!(reply.unknown().count(), 0);
 }
 
 #[test]

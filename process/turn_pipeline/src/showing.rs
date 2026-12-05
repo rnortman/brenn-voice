@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
+use announcements::{Announcements, Engaged, Owner};
 use barge::Barge;
 use brain_codec::{TurnRef, Wake};
 use brain_link::{Action, Link, Outbound};
@@ -106,8 +107,8 @@ impl LinkOuts {
 }
 
 /// Everything after the policy: the listening, the utterances waiting to be
-/// lent, the gate, the ledger, the volume state, the link, and the table of
-/// clocks with each clock's epoch beside it.
+/// lent, the gate, Barge, the ledger, the announcements, the volume state,
+/// the link, and the table of clocks with each clock's epoch beside it.
 ///
 /// **Clocks.** The table holds the capture's stream, which is also the
 /// reference's, and the beams'. `shown` is the span the beams' ring held at
@@ -120,9 +121,10 @@ pub(crate) struct Turn {
     pub(crate) listening: Listening,
     pub(crate) lending: Lending,
     pub(crate) gate: transcript_gate::Rule,
-    /// Barge's floor, of the ledger's turns.
-    pub(crate) barge: Barge<TurnRef>,
+    /// Barge's floor, of the ledger's turns and the announcements.
+    pub(crate) barge: Barge<Owner>,
     pub(crate) ledger: Ledger,
+    pub(crate) announcements: Announcements,
     /// The volume state, for the pipeline's life, across epochs.
     pub(crate) volume: Volume,
     pub(crate) link: Link,
@@ -154,8 +156,8 @@ impl Turn {
     /// A request the arbiter granted: to Barge, with no prior; then to the
     /// ledger, then to capture, listening on the claim's own stream, channel
     /// and direction. What Barge says is passed on, and a cut is asked of
-    /// whatever plays as [`Said::Cut`], then handed to the ledger as the
-    /// turn's interruption.
+    /// whatever plays as [`Said::Cut`], then handed to the ledger as a turn's
+    /// interruption or to the announcements as an announcement's.
     fn granted(&mut self, granted: Sourced<'_>, said: &mut impl Sink) -> Result<(), PipelineError> {
         let mut barged = Vec::new();
         self.barge
@@ -165,11 +167,21 @@ impl Turn {
             said.emit(Said::Barge(b.clone()));
             if let barge::Said::Cut { owner, .. } = b.body {
                 said.emit(Said::Cut {
-                    turn: owner.clone(),
+                    owner: owner.clone(),
                 });
-                let mut out = Vec::new();
-                self.ledger.interrupted(&owner, &mut |s| out.push(s));
-                self.turn_said(out, said)?;
+                match owner {
+                    Owner::Turn(turn) => {
+                        let mut out = Vec::new();
+                        self.ledger.interrupted(&turn, &mut |s| out.push(s));
+                        self.turn_said(out, said)?;
+                    }
+                    Owner::Announcement(announcement) => {
+                        let mut out = Vec::new();
+                        self.announcements
+                            .interrupted(announcement, &mut |s| out.push(s));
+                        self.announced(out, said);
+                    }
+                }
             }
         }
         let mut out = Vec::new();
@@ -194,6 +206,59 @@ impl Turn {
             .granted(request, on)
             .map_err(PipelineError::Capture)?;
         self.capture_said(out, said)
+    }
+
+    /// What the device is doing with a person, read off the other stages for
+    /// the announcements: whether a window is being read, whether an
+    /// utterance waits to be lent or is lent and unanswered, and whether the
+    /// ledger has a turn open. Read, not decided on: what the three mean
+    /// together is the announcements' rule.
+    pub(crate) fn engaged(&self) -> Engaged {
+        Engaged {
+            listening: self.listening.reading(),
+            deciding: self.lending.pending(),
+            turn: self.ledger.open().is_some(),
+        }
+    }
+
+    /// What the announcements said: passed on, then routed. A `<volume/>`
+    /// mark an announcement comes up with goes to the volume state before its
+    /// speech is asked; a thing asked to be said goes to Barge with its text
+    /// and is asked again as [`Said::Say`], owned by the announcement, with
+    /// the gain the volume state resolved for it; a cut is asked as
+    /// [`Said::Cut`]; an interruption and an end go to Barge as the
+    /// announcement's speech over.
+    pub(crate) fn announced(&mut self, out: Vec<announcements::Said>, said: &mut impl Sink) {
+        for s in out {
+            said.emit(Said::Announcements(s.clone()));
+            match s {
+                announcements::Said::Began {
+                    volume: Some(mark), ..
+                } => {
+                    self.volume.mark(&mark, &mut |v| said.emit(Said::Volume(v)));
+                }
+                announcements::Said::Say {
+                    announcement,
+                    text,
+                    db,
+                } => self.say(
+                    Owner::Announcement(announcement),
+                    1,
+                    What::Text(text),
+                    true,
+                    db,
+                    said,
+                ),
+                announcements::Said::Cut { announcement } => said.emit(Said::Cut {
+                    owner: Owner::Announcement(announcement),
+                }),
+                announcements::Said::Interrupted { announcement, .. }
+                | announcements::Said::Ended { announcement, .. } => {
+                    self.barge.over(&Owner::Announcement(announcement));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// What capture said: passed on, then an utterance, a withdrawal and a
@@ -245,7 +310,9 @@ impl Turn {
     /// [`Said::Say`] with the gain the volume state resolved for it. A
     /// segment comes before its own `Say`, so a standing change in a reply
     /// governs that reply's speech. A reply over goes to Barge, and a cut is
-    /// asked as [`Said::Cut`].
+    /// asked as [`Said::Cut`]. A turn's start goes to the announcements,
+    /// before anything the turn asks to be said, so Barge's floor has left an
+    /// announcement the start cuts before the turn takes it.
     fn turn_said(
         &mut self,
         out: Vec<turn_ledger::Said>,
@@ -289,32 +356,51 @@ impl Turn {
                     what,
                     interruptible,
                     db,
-                } => {
-                    let text = match &what {
-                        What::Text(text) => Some(text.as_str()),
-                        What::Notice(_) => None,
-                    };
-                    self.barge.saying(&turn, text);
-                    // TODO(room-level-for-volume): nothing measures the
-                    // room's level, so every gain is resolved with none.
-                    let gain = self.volume.resolve(db, None);
-                    said.emit(Said::Say {
-                        turn,
-                        said: asked,
-                        what,
-                        interruptible,
-                        gain,
-                    });
-                }
+                } => self.say(Owner::Turn(turn), asked, what, interruptible, db, said),
                 turn_ledger::Said::Interruption { route, body } => {
                     self.send(&route, Outbound::Interruption(&body), said);
                 }
-                turn_ledger::Said::ReplyOver { turn } => self.barge.over(&turn),
-                turn_ledger::Said::Cut { turn } => said.emit(Said::Cut { turn }),
+                turn_ledger::Said::ReplyOver { turn } => self.barge.over(&Owner::Turn(turn)),
+                turn_ledger::Said::Cut { turn } => said.emit(Said::Cut {
+                    owner: Owner::Turn(turn),
+                }),
+                turn_ledger::Said::Started { .. } => {
+                    let mut out = Vec::new();
+                    self.announcements.turn_began(&mut |s| out.push(s));
+                    self.announced(out, said);
+                }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// One thing `owner` asks to be said, the `asked`th, emitted as
+    /// [`Said::Say`] after Barge is told of it.
+    fn say(
+        &mut self,
+        owner: Owner,
+        asked: u32,
+        what: What,
+        interruptible: bool,
+        db: Option<f32>,
+        said: &mut impl Sink,
+    ) {
+        let text = match &what {
+            What::Text(text) => Some(text.as_str()),
+            What::Notice(_) => None,
+        };
+        self.barge.saying(&owner, text);
+        // TODO(room-level-for-volume): nothing measures the room's level, so
+        // every gain is resolved with none.
+        let gain = self.volume.resolve(db, None);
+        said.emit(Said::Say {
+            owner,
+            said: asked,
+            what,
+            interruptible,
+            gain,
+        });
     }
 
     /// One body sent on `route`: its publish leaves as a request.
@@ -329,7 +415,8 @@ impl Turn {
 
     /// What the link asked for and said, in order: each request leaves, each
     /// message is passed on, a reply goes to the ledger with its route and a
-    /// failed send to the ledger, at `now`.
+    /// failed send to the ledger, at `now`, and an announcement to the
+    /// announcements with its route.
     fn link_out(
         &mut self,
         out: Vec<LinkOut>,
@@ -353,6 +440,12 @@ impl Turn {
                         brain_link::Said::SendFailed { turn, .. } => {
                             let now = now.expect("a failed send is told at a reading");
                             self.ledger.send_failed(&turn, now, &mut |s| told.push(s));
+                        }
+                        brain_link::Said::Announcement { route, reply, .. } => {
+                            let mut out = Vec::new();
+                            self.announcements
+                                .taken(&route, reply, &mut |s| out.push(s));
+                            self.announced(out, said);
                         }
                         _ => {}
                     }

@@ -241,6 +241,7 @@ fn say(given: &mut Given) -> Result<Say, String> {
         replies: given.required_channel("--replies")?,
         wake: given.channel("--wake")?,
         contract: given.channel("--contract")?,
+        announcements: None,
     };
     let wakes = channels.wake.is_some();
     let routes = Routes::new(vec![(route.clone(), channels)]).map_err(|e| e.to_string())?;
@@ -347,6 +348,7 @@ mod tests {
                 replies: "brenn:pod.replies".to_owned(),
                 wake: None,
                 contract: None,
+                announcements: None,
             }
         );
         assert_eq!(say.wake, None);

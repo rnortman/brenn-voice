@@ -160,6 +160,10 @@ replies = "ephemeral:pod.replies"
 # Optional: the route's wake and contract channels.
 # wake = "ephemeral:pod.wake"
 # contract = "ephemeral:pod.contract"
+# Optional: the channel the brain publishes announcements on, speech nobody
+# asked for. Set it only once the bus server declares the channel and grants
+# this device subscribe on it with a push depth of at least 1.
+# announcements = "ephemeral:pod.announcements"
 
 [bus]
 # The bus's URL, with no user information.

@@ -16,6 +16,10 @@ pub struct ContractChannels {
     pub replies: String,
     /// Where wake nudges are published, when they are published at all.
     pub wake: Option<String>,
+    /// Where the reader publishes announcements, speech nobody asked for;
+    /// `None` when the pod takes none, and the document then says nothing of
+    /// them.
+    pub announcements: Option<String>,
 }
 
 /// Whether the caller measures a level for its utterances.
@@ -144,13 +148,44 @@ Motions you may name: {motions}.
         .as_ref()
         .map(volume_section)
         .unwrap_or_default();
+    let announcements = channels
+        .announcements
+        .as_deref()
+        .map(|channel| announcements_section(channel, &channels.replies))
+        .unwrap_or_default();
     format!(
         "{INTRO}\n\
          Utterances from the pods arrive on the channel `{utterances}`.\n\
          Publish every reply on the channel `{replies}`.\n\
-         {wake_section}{BODY}\n{markers}\n{volume}{TAIL}",
+         {wake_section}{BODY}\n{markers}\n{volume}{announcements}{TAIL}",
         utterances = channels.utterances,
         replies = channels.replies,
+    )
+}
+
+/// The `# Announcements` section: where speech nobody asked for is
+/// published, how it is written, when it is spoken and what can befall it,
+/// and that a reply for no pending turn is dropped.
+fn announcements_section(channel: &str, replies: &str) -> String {
+    format!(
+        "\
+# Announcements
+
+To say something nobody asked for (a timer that ran out, a reminder, dinner),
+publish it on the channel `{channel}`, never on `{replies}`. A message published
+on `{replies}` when no turn is pending is dropped and never spoken.
+
+Write an announcement as you write a reply: plain speech. Do not start it with
+`<reply/>`: it answers no utterance. `<volume/>` works in it as in a reply.
+`<continued/>` and `<listen/>` do nothing there: an announcement is one
+message, and the pod does not listen after it.
+
+The pod speaks an announcement once nobody is talking to it or being answered
+by it, so it may wait. A few may wait; one more beyond those is dropped. One
+published while the pod is not connected is never spoken. A person can cut it
+off with the wake word. Nothing is sent back about what became of it.
+
+",
     )
 }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use alert_policy::Trouble;
 use alsa_pcm::{Opened, StreamGranted};
+use announcements::{Id, Owner};
 use audio_input::{ClockPair, SampleFormat};
 use brain_codec::TurnRef;
 use event_lines::Lines;
@@ -65,7 +66,7 @@ fn counting() -> impl FnMut() -> ClockPair {
 struct Rig {
     replies: Replies<FakeOut, Box<dyn FnMut() -> ClockPair>>,
     spoken: Sender<Spoken>,
-    cuts: Sender<TurnRef>,
+    cuts: Sender<Owner>,
     voices: Receiver<Input>,
     troubles: Receiver<Trouble>,
     lines: Lines<Vec<u8>>,
@@ -120,12 +121,20 @@ impl Rig {
             .collect()
     }
 
-    /// Every fate told so far, as its turn's token and the fate.
+    /// Every fate told so far, as its owner, a turn's token or
+    /// `announcement` and the number, and the fate.
     fn fates(&self) -> Vec<(String, Voice)> {
         self.voices
             .try_iter()
             .map(|input| match input {
-                Input::Voice { turn, voice } => (turn.as_str().to_owned(), voice),
+                Input::Voice {
+                    owner: Owner::Turn(turn),
+                    voice,
+                } => (turn.as_str().to_owned(), voice),
+                Input::Voice {
+                    owner: Owner::Announcement(id),
+                    voice,
+                } => (format!("announcement {}", id.get()), voice),
                 other => panic!("not a fate: {other:?}"),
             })
             .collect()
@@ -141,16 +150,27 @@ fn events(lines: &[Value]) -> Vec<&str> {
     lines.iter().map(|l| l["event"].as_str().unwrap()).collect()
 }
 
-fn turn(token: &str) -> TurnRef {
-    TurnRef::new(token).unwrap()
+/// The turn of `token`, as a play's owner.
+fn turn(token: &str) -> Owner {
+    Owner::Turn(TurnRef::new(token).unwrap())
+}
+
+/// The announcement numbered `number`, as a play's owner.
+fn announcement(number: u64) -> Owner {
+    Owner::Announcement(Id::new(number.try_into().unwrap()))
 }
 
 /// A clip of `frames` frames for the stream, each frame's samples `mark`,
 /// of the thing `token` asked `said`th.
 fn ready(token: &str, said: u32, text: &str, frames: usize, mark: i16) -> Spoken {
+    ready_for(turn(token), said, text, frames, mark)
+}
+
+/// [`ready`], of the thing `owner` asked `said`th.
+fn ready_for(owner: Owner, said: u32, text: &str, frames: usize, mark: i16) -> Spoken {
     let samples: Vec<i16> = vec![mark; frames * OUT_CHANNELS];
     Spoken::Ready {
-        turn: turn(token),
+        owner,
         said,
         text: text.to_owned(),
         interruptible: true,
@@ -208,12 +228,77 @@ fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played
     assert_eq!(rig.troubles(), []);
 }
 
+#[test]
+fn an_announcement_s_clip_is_played_and_its_fate_told_under_the_announcement() {
+    let mut rig = rig(FakeOut::default());
+    rig.spoken
+        .send(ready_for(announcement(3), 1, "Dinner is ready.", 100, 7))
+        .unwrap();
+    rig.step(0, 4).unwrap();
+    let lines = rig.lines();
+    assert_eq!(
+        events(&lines),
+        ["speech_synthesised", "playback_started", "playback_ended"]
+    );
+    assert_eq!(lines[1]["text"], "Dinner is ready.");
+    assert_eq!(lines[2]["reason"], "played");
+    assert_eq!(
+        rig.fates(),
+        [
+            (
+                "announcement 3".to_owned(),
+                Voice::Started {
+                    said: 1,
+                    length: Duration::from_micros(6_250)
+                }
+            ),
+            ("announcement 3".to_owned(), Voice::Played)
+        ]
+    );
+}
+
+#[test]
+fn a_cut_naming_an_announcement_takes_its_play_and_no_turn_s() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 4]);
+    let mut rig = rig(out);
+    // The announcement runs; a turn's play waits behind it.
+    rig.spoken
+        .send(ready_for(announcement(1), 1, "The timer is done.", 500, 1))
+        .unwrap();
+    rig.spoken.send(ready("t-a", 1, "Words.", 500, 2)).unwrap();
+    rig.step(0, 2).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(announcement(1)).unwrap();
+    rig.step(640, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_ended", "playback_started"]);
+    assert_eq!(lines[0]["reason"], "cut");
+    assert_eq!(lines[0]["play"], 1);
+    assert_eq!(lines[1]["play"], 2);
+    assert_eq!(lines[1]["text"], "Words.");
+    assert_eq!(
+        rig.fates(),
+        [
+            ("announcement 1".to_owned(), Voice::Cut),
+            (
+                "t-a".to_owned(),
+                Voice::Started {
+                    said: 1,
+                    length: Duration::from_micros(31_250)
+                }
+            ),
+        ]
+    );
+}
+
 /// A file's clip of `frames` frames for the stream, each sample `mark`, of
 /// the thing `token` asked `said`th.
 fn loaded(token: &str, said: u32, frames: usize, mark: i16) -> Spoken {
     let samples: Vec<i16> = vec![mark; frames * OUT_CHANNELS];
     Spoken::Clip {
-        turn: turn(token),
+        owner: turn(token),
         said,
         path: "/srv/could-not-hear.wav".to_owned(),
         file_channels: 1,
@@ -283,7 +368,7 @@ fn a_clip_made_at_a_saturating_gain_states_the_gain_and_its_count() {
     let gain = Gain::from_db(6.0).unwrap();
     rig.spoken
         .send(Spoken::Ready {
-            turn: turn("t-9"),
+            owner: turn("t-9"),
             said: 1,
             text: "Loud.".to_owned(),
             interruptible: true,
@@ -305,7 +390,7 @@ fn a_failed_synthesis_is_its_line_and_its_turn_told_lost() {
     let mut rig = rig(FakeOut::default());
     rig.spoken
         .send(Spoken::Failed {
-            turn: turn("t-2"),
+            owner: turn("t-2"),
             text: "It is noon.".to_owned(),
             why: Unsynthesised::Source(Failure {
                 kind: FailureKind::TimedOut,
@@ -316,7 +401,7 @@ fn a_failed_synthesis_is_its_line_and_its_turn_told_lost() {
         .unwrap();
     rig.spoken
         .send(Spoken::Failed {
-            turn: turn("t-3"),
+            owner: turn("t-3"),
             text: "It is one.".to_owned(),
             why: Unsynthesised::Shape(ClipError::Rate {
                 clip_hz: 24_000,
@@ -637,7 +722,7 @@ fn a_clip_arriving_after_its_turns_cut_is_dropped_until_the_marker_passes() {
 
     // After the marker the turn is forgotten: a clip of it plays.
     rig.spoken
-        .send(Spoken::CutPassed { turn: turn("t-a") })
+        .send(Spoken::CutPassed { owner: turn("t-a") })
         .unwrap();
     rig.spoken.send(ready("t-a", 2, "Again.", 50, 2)).unwrap();
     rig.step(640, 1).unwrap();
@@ -649,7 +734,7 @@ fn a_clip_arriving_after_its_turns_cut_is_dropped_until_the_marker_passes() {
 
 #[test]
 fn a_cut_and_its_marker_sent_within_one_step_drop_the_clip_kept_in_it_and_forget_the_turn() {
-    let (cut_tx, cut_rx) = mpsc::channel::<(Sender<Spoken>, Sender<TurnRef>)>();
+    let (cut_tx, cut_rx) = mpsc::channel::<(Sender<Spoken>, Sender<Owner>)>();
     let mut count = counting();
     let mut senders = None;
     let clocks = Box::new(move || {
@@ -660,7 +745,7 @@ fn a_cut_and_its_marker_sent_within_one_step_drop_the_clip_kept_in_it_and_forget
         {
             cuts.send(turn("t-a")).unwrap();
             spoken
-                .send(Spoken::CutPassed { turn: turn("t-a") })
+                .send(Spoken::CutPassed { owner: turn("t-a") })
                 .unwrap();
             senders = Some((spoken, cuts));
         }
@@ -720,7 +805,7 @@ fn a_stream_that_dies_at_a_cut_ends_the_step_and_tells_lost_for_everything_held(
 
 #[test]
 fn a_stream_that_dies_at_a_cut_taken_at_its_marker_reads_nothing_behind_the_marker() {
-    let (cut_tx, cut_rx) = mpsc::channel::<(Sender<Spoken>, Sender<TurnRef>)>();
+    let (cut_tx, cut_rx) = mpsc::channel::<(Sender<Spoken>, Sender<Owner>)>();
     let mut count = counting();
     let mut senders = None;
     let clocks = Box::new(move || {
@@ -731,7 +816,7 @@ fn a_stream_that_dies_at_a_cut_taken_at_its_marker_reads_nothing_behind_the_mark
         {
             cuts.send(turn("t-a")).unwrap();
             spoken
-                .send(Spoken::CutPassed { turn: turn("t-a") })
+                .send(Spoken::CutPassed { owner: turn("t-a") })
                 .unwrap();
             spoken.send(ready("t-d", 1, "Behind.", 50, 5)).unwrap();
             senders = Some((spoken, cuts));
@@ -803,7 +888,7 @@ fn a_cut_of_a_play_that_may_not_be_interrupted_is_refused_and_changes_nothing() 
     out.writes.extend([OutWrite::Take(10); 4]);
     let mut rig = rig(out);
     let Spoken::Ready {
-        turn: owner,
+        owner,
         said,
         text,
         clip,
@@ -817,7 +902,7 @@ fn a_cut_of_a_play_that_may_not_be_interrupted_is_refused_and_changes_nothing() 
     };
     rig.spoken
         .send(Spoken::Ready {
-            turn: owner,
+            owner,
             said,
             text,
             interruptible: false,

@@ -44,7 +44,7 @@ use scripted_card::{
 };
 use serde_json::Value;
 use settings::quoted;
-use statement_text::{restated, written};
+use statement_text::{added, restated, written};
 
 use super::*;
 use crate::cli::tests::whole;
@@ -107,7 +107,17 @@ enum Ending {
     /// The test raises the stop once the record holds what the transcriber
     /// answered.
     StopOnceHeard,
+    /// Once the turn has ended and the record holds the announcements
+    /// hold's answer, the test publishes [`ANNOUNCEMENT`] on
+    /// [`ANNOUNCEMENTS`], and raises the stop once the announcement has
+    /// ended. The route states the channel.
+    Announce,
 }
+
+/// The route's announcements channel, stated in a run that ends
+/// [`Ending::Announce`], and the announcement published on it.
+const ANNOUNCEMENTS: &str = "ephemeral:pod.announcements";
+const ANNOUNCEMENT: &str = "Dinner is ready.";
 
 /// The turn record's limits in a run, and where the test reads it back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -303,10 +313,39 @@ struct Watch {
     ending: Ending,
     deadline: Instant,
     replied: bool,
+    announced: bool,
     ended: bool,
 }
 
 impl Watch {
+    /// Under [`Ending::Announce`], after the turn: publishes the
+    /// announcement once the record holds its hold's answer, since a row
+    /// that outruns the answer is dropped; raises the stop once the record
+    /// holds its end. Whether the run is ended.
+    fn announce(&mut self, record: &[Value]) -> bool {
+        if !self.announced {
+            if record
+                .iter()
+                .any(|l| l["event"] == "brenn_subscribed" && l["channel"] == ANNOUNCEMENTS)
+            {
+                self.bus.deliver(&Delivery {
+                    channel: ANNOUNCEMENTS.to_owned(),
+                    body: Body::Text(ANNOUNCEMENT.to_owned()),
+                    label: "announcement".to_owned(),
+                    seq: 1,
+                    dropped: 0,
+                });
+                self.announced = true;
+            }
+            return false;
+        }
+        if first(record, "announcement_ended").is_some() {
+            self.stop.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
     fn turn(&mut self) {
         if Instant::now() > self.deadline {
             self.stop.store(true, Ordering::Release);
@@ -341,6 +380,7 @@ impl Watch {
                     self.bus.reject_from_now(401);
                     self.bus.drop_connections();
                 }
+                Ending::Announce => self.ended = self.announce(&record),
                 Ending::RecordFailsAfter(_) | Ending::StopOnceHeard => {}
             }
         }
@@ -390,6 +430,14 @@ fn run_over(
             synthesiser.url(),
             retain,
         );
+        let text = match ending {
+            Ending::Announce => added(
+                &text,
+                "[[route]]",
+                &format!("announcements = {}", quoted(ANNOUNCEMENTS)),
+            ),
+            _ => text,
+        };
         match limits {
             Record::Kept => text,
             Record::Rolled => restated(
@@ -419,6 +467,7 @@ fn run_over(
         ending,
         deadline: Instant::now() + DEADLINE,
         replied: false,
+        announced: false,
         ended: false,
     }));
     let mut script: Vec<Turn> = Vec::new();
@@ -452,7 +501,7 @@ fn run_over(
         copy,
         lines_left: match ending {
             Ending::RecordFailsAfter(lines) => Some(lines),
-            Ending::Stop | Ending::BusRejects | Ending::StopOnceHeard => None,
+            Ending::Stop | Ending::BusRejects | Ending::StopOnceHeard | Ending::Announce => None,
         },
     };
     let out = SharedOut::default();
@@ -691,6 +740,56 @@ fn a_replys_volume_marker_reaches_the_played_samples_and_its_record_replays() {
     assert_eq!(synthesised.len(), 1, "{:#?}", ran.out);
     assert_eq!(synthesised[0]["gain_db"], -12.0, "{}", synthesised[0]);
     assert_eq!(synthesised[0]["clipped_samples"], 0, "{}", synthesised[0]);
+
+    assert_replays(&ran);
+}
+
+#[test]
+fn an_announcement_with_no_turn_open_is_synthesised_and_played_and_its_record_replays() {
+    let ran = run_over(
+        Ending::Announce,
+        Record::Kept,
+        "",
+        Behavior::Ok(TRANSCRIPT),
+        Script::default(),
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+
+    let record = &ran.record;
+    in_order(
+        record,
+        &[
+            ("the turn's end", &event("turn_ended")),
+            ("the announcement read", &event("brenn_announcement")),
+            ("the announcement taken", &event("announcement_taken")),
+            ("its moment", &event("announcement_began")),
+            ("its say", &event("announcement_say")),
+            ("the play started", &voice("started")),
+            ("the play played", &voice("played")),
+            ("its end", &event("announcement_ended")),
+        ],
+    );
+    let say = first(record, "announcement_say").unwrap();
+    assert_eq!(say["text"], ANNOUNCEMENT, "{say}");
+    let ended = first(record, "announcement_ended").unwrap();
+    assert_eq!(ended["how"], "played", "{ended}");
+    let started = first(&ran.out, "turn_pipeline_started").unwrap();
+    assert_eq!(started["route_announcements"], ANNOUNCEMENTS, "{started}");
+
+    // The reply's frames and then the announcement's, on both channels, at
+    // the standing gain.
+    assert_eq!(ran.played.len(), REPLY_FRAMES * 2 * 2);
+    assert!(
+        ran.played.iter().all(|s| REPLY_PLAYED.contains(s)),
+        "{:?}",
+        &ran.played[..8]
+    );
+    assert_eq!(
+        of(&ran.out, "speech_synthesised").len(),
+        2,
+        "{:#?}",
+        ran.out
+    );
 
     assert_replays(&ran);
 }

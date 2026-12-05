@@ -15,6 +15,7 @@ const UTTERANCES: &str = "brenn:pod.utterances";
 const REPLIES: &str = "brenn:pod.replies";
 const WAKE: &str = "brenn:pod.wake";
 const HELP: &str = "brenn:pod.help";
+const ANNOUNCE: &str = "brenn:pod.announce";
 
 const OTHER: &str = "den";
 const OTHER_UTTERANCES: &str = "brenn:den.utterances";
@@ -26,6 +27,16 @@ fn channels(wake: bool, contract: bool) -> RouteChannels {
         replies: REPLIES.to_owned(),
         wake: wake.then(|| WAKE.to_owned()),
         contract: contract.then(|| HELP.to_owned()),
+        announcements: None,
+    }
+}
+
+/// A route with no wake or contract channel that names an announcements
+/// channel.
+fn announcing() -> RouteChannels {
+    RouteChannels {
+        announcements: Some(ANNOUNCE.to_owned()),
+        ..channels(false, false)
     }
 }
 
@@ -35,6 +46,7 @@ fn other_channels() -> RouteChannels {
         replies: OTHER_REPLIES.to_owned(),
         wake: None,
         contract: None,
+        announcements: None,
     }
 }
 
@@ -1562,4 +1574,433 @@ fn an_unasked_purposes_message_names_its_route_and_field() {
     .to_string();
     assert!(channel.contains("\"den\""), "{channel}");
     assert!(channel.contains("contract"), "{channel}");
+}
+
+// --- the announcements hold ---
+
+fn announcements_hold() -> Hold {
+    Hold {
+        channel: ANNOUNCE.to_owned(),
+        push_depth: 4,
+        retain_depth: 0,
+        resume: Resume::Cursorless,
+    }
+}
+
+fn open_with(replay_count: u32) -> Result<Subscribed, CallFailure> {
+    Ok(Subscribed::Open {
+        replay_count,
+        gap: None,
+    })
+}
+
+/// An announcing route attached, its replies hold answered open, its
+/// announcements hold asked for and unanswered.
+fn announcing_asked() -> Run {
+    let mut run = Run::one(announcing());
+    run.attach(s(0));
+    run.subscribed(REPLIES, open(), s(0));
+    run.take();
+    run
+}
+
+/// What a text delivery on the announcements channel at `seq` is said as:
+/// `Ok(seq)` an announcement, `Err(reason)` a drop.
+fn announced(run: &mut Run, seq: u64) -> Result<u64, DropReason> {
+    run.event(delivery(ANNOUNCE, text("Dinner is ready."), seq, 0), s(1));
+    match <[Said; 1]>::try_from(run.take_said()) {
+        Ok(
+            [
+                Said::Announcement {
+                    route,
+                    channel,
+                    reply,
+                    seq,
+                    ..
+                },
+            ],
+        ) => {
+            assert_eq!((route.as_str(), channel.as_str()), (ROUTE, ANNOUNCE));
+            assert_eq!(reply.speech, "Dinner is ready.");
+            Ok(seq)
+        }
+        Ok(
+            [
+                Said::Dropped {
+                    channel, reason, ..
+                },
+            ],
+        ) => {
+            assert_eq!(channel, ANNOUNCE);
+            Err(reason)
+        }
+        other => panic!("one announcement or drop, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_table_refuses_a_bad_or_doubled_announcements_channel() {
+    let mut shaped = announcing();
+    shaped.announcements = Some("pod.announce".to_owned());
+    assert!(matches!(
+        refused(vec![(ROUTE, shaped)]),
+        InvalidRoutes::Channel {
+            field: "announcements",
+            ..
+        }
+    ));
+
+    let mut within = announcing();
+    within.announcements = Some(REPLIES.to_owned());
+    assert_eq!(
+        refused(vec![(ROUTE, within)]),
+        InvalidRoutes::ChannelTwice {
+            channel: REPLIES.to_owned(),
+            first_route: ROUTE.to_owned(),
+            first_field: "replies",
+            second_route: ROUTE.to_owned(),
+            second_field: "announcements",
+        }
+    );
+
+    let mut across = other_channels();
+    across.announcements = Some(ANNOUNCE.to_owned());
+    assert_eq!(
+        refused(vec![(ROUTE, announcing()), (OTHER, across)]),
+        InvalidRoutes::ChannelTwice {
+            channel: ANNOUNCE.to_owned(),
+            first_route: ROUTE.to_owned(),
+            first_field: "announcements",
+            second_route: OTHER.to_owned(),
+            second_field: "announcements",
+        }
+    );
+}
+
+#[test]
+fn an_attachment_asks_for_the_replies_hold_then_the_announcements_hold() {
+    let mut other = other_channels();
+    other.announcements = Some("brenn:den.announce".to_owned());
+    let mut run = Run::new(vec![(ROUTE, announcing()), (OTHER, other)]);
+    run.attach(s(0));
+    assert_eq!(
+        run.take_actions(),
+        vec![
+            Action::Subscribe(replies_hold(REPLIES)),
+            Action::Subscribe(announcements_hold()),
+            Action::Subscribe(replies_hold(OTHER_REPLIES)),
+            Action::Subscribe(Hold {
+                channel: "brenn:den.announce".to_owned(),
+                ..announcements_hold()
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_route_with_no_announcements_channel_holds_one_channel() {
+    let mut run = Run::listening(channels(false, false));
+    run.event(delivery(ANNOUNCE, text("Dinner is ready."), 1, 0), s(1));
+    assert!(matches!(
+        run.take_said().as_slice(),
+        [Said::Dropped {
+            reason: DropReason::UnexpectedChannel,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn each_hold_is_asked_again_after_its_own_trouble_and_leaves_the_other_alone() {
+    // Unavailable: the announcements hold, with the replies hold held.
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, Ok(Subscribed::Unavailable), s(10));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NotListening {
+            route: ROUTE.to_owned(),
+            channel: ANNOUNCE.to_owned(),
+            retry_in: RESUBSCRIBE_AFTER,
+            failure: None,
+        }]
+    );
+    run.time(s(40));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(announcements_hold())]
+    );
+    run.event(
+        delivery(REPLIES, text("<reply to=\"7\"/>Yes."), 1, 0),
+        s(41),
+    );
+    assert!(matches!(run.take_said().as_slice(), [Said::Reply { .. }]));
+
+    // Failed: the announcements hold, then dropped: the replies hold.
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, Err(CallFailure::TimedOut), s(10));
+    run.take();
+    run.event(
+        Event::SubscriptionDropped {
+            channel: REPLIES.to_owned(),
+        },
+        s(20),
+    );
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NotListening {
+            route: ROUTE.to_owned(),
+            channel: REPLIES.to_owned(),
+            retry_in: RESUBSCRIBE_AFTER,
+            failure: None,
+        }]
+    );
+    run.time(s(42));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(announcements_hold())],
+        "the announcements hold's retry is its own"
+    );
+    run.time(s(50));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(replies_hold(REPLIES))]
+    );
+
+    // Dropped: the announcements hold, with the replies hold held.
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open(), s(1));
+    run.take();
+    run.event(
+        Event::SubscriptionDropped {
+            channel: ANNOUNCE.to_owned(),
+        },
+        s(10),
+    );
+    assert!(matches!(
+        run.take_said().as_slice(),
+        [Said::NotListening { channel, .. }] if channel == ANNOUNCE
+    ));
+    run.time(s(40));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(announcements_hold())]
+    );
+}
+
+#[test]
+fn a_superseded_answer_on_one_hold_leaves_the_other_alone() {
+    let mut run = Run::one(announcing());
+    run.attach(s(0));
+    run.event(
+        Event::SubscriptionDropped {
+            channel: REPLIES.to_owned(),
+        },
+        s(1),
+    );
+    run.take();
+    run.subscribed(REPLIES, open(), s(2));
+    assert_eq!(run.take(), (vec![], vec![]), "the drop is the newer fact");
+    run.subscribed(ANNOUNCE, open(), s(2));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::Listening {
+            route: ROUTE.to_owned(),
+            channel: ANNOUNCE.to_owned(),
+            replay_count: 0,
+            gap: None,
+        }]
+    );
+}
+
+#[test]
+fn a_delivery_on_each_inbound_channel_is_said_as_its_kind() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open(), s(0));
+    run.take();
+    run.event(delivery(REPLIES, text("<reply to=\"7\"/>Yes."), 1, 0), s(1));
+    assert!(matches!(
+        run.take_said().as_slice(),
+        [Said::Reply { channel, .. }] if channel == REPLIES
+    ));
+    run.event(delivery(ANNOUNCE, text("Dinner is ready."), 1, 3), s(1));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::Announcement {
+            route: ROUTE.to_owned(),
+            channel: ANNOUNCE.to_owned(),
+            reply: brain_codec::read_reply("Dinner is ready."),
+            message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+            seq: 1,
+            dropped: 3,
+        }]
+    );
+}
+
+#[test]
+fn the_contract_names_the_announcements_channel() {
+    let mut run = Run::one(RouteChannels {
+        contract: Some(HELP.to_owned()),
+        ..announcing()
+    });
+    run.attach(s(0));
+    let (publish, _) = only_publish(
+        run.take_actions()
+            .into_iter()
+            .filter(|action| matches!(action, Action::Publish { .. }))
+            .collect(),
+    );
+    assert!(
+        publish
+            .text
+            .contains(&format!("publish it on the channel `{ANNOUNCE}`")),
+        "{}",
+        publish.text
+    );
+}
+
+// The replay rule: nothing published before the hold was granted is handed
+// on.
+
+#[test]
+fn rows_at_or_below_the_replay_count_are_dropped_replayed() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(3), s(1));
+    run.take();
+    for seq in 1..=3 {
+        assert_eq!(announced(&mut run, seq), Err(DropReason::Replayed));
+    }
+    assert_eq!(announced(&mut run, 4), Ok(4));
+}
+
+#[test]
+fn with_a_replay_count_of_zero_the_first_row_is_an_announcement() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(0), s(1));
+    run.take();
+    assert_eq!(announced(&mut run, 1), Ok(1));
+}
+
+#[test]
+fn rows_before_the_subscribes_answer_are_dropped_hold_not_open() {
+    let mut run = announcing_asked();
+    for seq in [1, 2, 7] {
+        assert_eq!(announced(&mut run, seq), Err(DropReason::HoldNotOpen));
+    }
+    run.subscribed(ANNOUNCE, open_with(2), s(1));
+    run.take();
+    assert_eq!(announced(&mut run, 2), Err(DropReason::Replayed));
+    assert_eq!(announced(&mut run, 3), Ok(3));
+}
+
+#[test]
+fn a_resubscribe_sets_the_count_of_its_new_span() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(0), s(1));
+    run.take();
+    assert_eq!(announced(&mut run, 5), Ok(5));
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(2),
+    );
+    run.attach(s(3));
+    run.event(
+        Event::Resubscribed {
+            channel: ANNOUNCE.to_owned(),
+            replay_count: 2,
+            gap: None,
+        },
+        s(3),
+    );
+    run.take();
+    assert_eq!(announced(&mut run, 1), Err(DropReason::Replayed));
+    assert_eq!(announced(&mut run, 2), Err(DropReason::Replayed));
+    assert_eq!(announced(&mut run, 3), Ok(3));
+}
+
+#[test]
+fn rows_while_the_hold_is_not_held_are_dropped_and_the_new_count_governs() {
+    let troubles: [fn(&mut Run); 3] = [
+        |run| run.subscribed(ANNOUNCE, Ok(Subscribed::Unavailable), s(10)),
+        |run| run.subscribed(ANNOUNCE, Err(CallFailure::TimedOut), s(10)),
+        |run| {
+            run.subscribed(ANNOUNCE, open_with(0), s(5));
+            run.event(
+                Event::SubscriptionDropped {
+                    channel: ANNOUNCE.to_owned(),
+                },
+                s(10),
+            )
+        },
+    ];
+    for trouble in troubles {
+        let mut run = announcing_asked();
+        trouble(&mut run);
+        run.take();
+        assert_eq!(announced(&mut run, 1), Err(DropReason::HoldNotOpen));
+        run.time(s(40));
+        assert_eq!(
+            run.take_actions(),
+            vec![Action::Subscribe(announcements_hold())]
+        );
+        assert_eq!(announced(&mut run, 9), Err(DropReason::HoldNotOpen));
+        run.subscribed(ANNOUNCE, open_with(1), s(40));
+        run.take();
+        assert_eq!(announced(&mut run, 1), Err(DropReason::Replayed));
+        assert_eq!(announced(&mut run, 2), Ok(2));
+    }
+}
+
+#[test]
+fn a_superseded_answer_does_not_set_the_count() {
+    let mut run = announcing_asked();
+    run.event(
+        Event::Resubscribed {
+            channel: ANNOUNCE.to_owned(),
+            replay_count: 2,
+            gap: None,
+        },
+        s(1),
+    );
+    run.take();
+    run.subscribed(ANNOUNCE, open_with(0), s(2));
+    assert_eq!(run.take(), (vec![], vec![]));
+    assert_eq!(announced(&mut run, 2), Err(DropReason::Replayed));
+    assert_eq!(announced(&mut run, 3), Ok(3));
+}
+
+#[test]
+fn a_non_text_row_on_the_announcements_channel_is_not_text_at_any_seq() {
+    let mut run = announcing_asked();
+    let other = || Body::Other {
+        content_type: Some("application/octet-stream".to_owned()),
+        bytes: vec![1, 2, 3],
+    };
+    run.event(delivery(ANNOUNCE, other(), 1, 0), s(1));
+    run.subscribed(ANNOUNCE, open_with(1), s(1));
+    run.event(delivery(ANNOUNCE, other(), 1, 0), s(1));
+    run.event(delivery(ANNOUNCE, other(), 2, 0), s(1));
+    let reasons: Vec<_> = run
+        .take_said()
+        .into_iter()
+        .filter_map(|said| match said {
+            Said::Dropped { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, vec![DropReason::NotText; 3]);
+}
+
+#[test]
+fn a_replies_hold_says_a_replayed_row_as_a_reply() {
+    let mut run = Run::one(announcing());
+    run.attach(s(0));
+    run.subscribed(REPLIES, open_with(3), s(0));
+    run.take();
+    run.event(delivery(REPLIES, text("<reply to=\"7\"/>Yes."), 1, 0), s(1));
+    assert!(matches!(
+        run.take_said().as_slice(),
+        [Said::Reply { seq: 1, .. }]
+    ));
 }

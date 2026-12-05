@@ -5,9 +5,14 @@
 //! [`Utterance`], [`Wake`] and [`Interruption`], and the [`contract`] document
 //! that tells the brain what to send back. **Inbound** bodies are composed by
 //! a language model with no harness code stamping envelopes, so strict parsing
-//! would fail routinely: a reply body is the speech itself, with control
+//! would fail routinely: a body is the speech itself, with control
 //! information in tag-shaped islands that [`read_reply`] lifts out and
-//! everything else passed through verbatim.
+//! everything else passed through verbatim. Two kinds arrive, told apart by
+//! the channel they arrive on and not by anything in the body: a reply,
+//! which names the turn it answers, and an announcement, speech nobody asked
+//! for, which [`read_reply`] reads as it reads a reply. In an announcement
+//! `<reply/>`, `<continued/>` and `<listen/>` are read as the marks they are;
+//! what follows from them is the caller's.
 //!
 //! No I/O, no transport and no turn: which turn is pending, whether a reply
 //! answers it and what is done with its marks are the caller's. Names such as

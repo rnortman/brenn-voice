@@ -8,12 +8,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use aec_beams_pipeline::Said as FrontSaid;
+use announcements::{Id, Owner};
 use brain_codec::TurnRef;
 use brenn_stage::{Address, Addressed, Message, Span};
-use bus::{Event, Facts};
+use bus::{Event, Facts, Subscribed};
 use event_lines::Lines;
 use recorded_series::{Shared, without_ts};
 use serde_json::Value;
@@ -97,6 +99,16 @@ fn event(rec: &Rec) -> String {
             turn_ledger::Said::Interruption { .. } => "turn_interruption",
         }
         .into(),
+        Rec::Announcements(a) => match a {
+            announcements::Said::Taken { .. } => "announcement_taken",
+            announcements::Said::Dropped { .. } => "announcement_dropped",
+            announcements::Said::Began { .. } => "announcement_began",
+            announcements::Said::Say { .. } => "announcement_say",
+            announcements::Said::Cut { .. } => "announcement_cut",
+            announcements::Said::Interrupted { .. } => "announcement_interrupted",
+            announcements::Said::Ended { .. } => "announcement_ended",
+        }
+        .into(),
         Rec::Volume(reply_volume::Said::Set { .. }) => "turn_volume_set".into(),
         Rec::Volume(reply_volume::Said::Refused { .. }) => "turn_volume_refused".into(),
         Rec::Say { .. } => "turn_gain".into(),
@@ -150,6 +162,21 @@ fn recorded() -> Recorded {
         max_body_bytes: 65_536,
         alert_granted: false,
     })));
+
+    // An announcement, its hold open first: taken, said at the next
+    // reading, and played whole.
+    run.taken(Taken::Subscribed {
+        channel: turn_script::ANNOUNCEMENTS.to_owned(),
+        answer: Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+    });
+    run.announce("Dinner is ready.");
+    run.taken(Taken::Time);
+    let announced = Owner::Announcement(run.announcement());
+    run.voice_of(announced.clone(), turn_script::started(1));
+    run.voice_of(announced, turn_ledger::Voice::Played);
 
     // An utterance settled across a loss is unread.
     run.phrase_and_command();
@@ -256,7 +283,13 @@ fn every_message_is_its_line_and_decisions_leaves_out_exactly_four() {
         "turn_answered",
         "turn_ended",
         "turn_listen",
+        "announcement_taken",
+        "announcement_began",
+        "announcement_say",
+        "announcement_ended",
+        "turn_gain",
         "brenn_attached",
+        "brenn_announcement",
         "transcribe_asked",
         "subscribe_asked",
         "publish_asked",
@@ -327,7 +360,8 @@ fn each_input_reads_back_as_it_was_taken() {
 
 /// The messages the scripted run never says: a crossing, a clipping, a
 /// drop, a refusal, a speech clipping, Barge's cut and sparing, and a cut
-/// asked, all at one address of the captured stream in [`EPOCH`].
+/// asked, all at one address of the captured stream in [`EPOCH`]; and an
+/// announcement dropped, cut and interrupted.
 fn unreached() -> Vec<Said<'static>> {
     let span = Span::new(14_400, 46_240).unwrap();
     let address = Address {
@@ -354,7 +388,8 @@ fn unreached() -> Vec<Said<'static>> {
             },
         },
     };
-    let owner = || TurnRef::new("t-1").unwrap();
+    let owner = || Owner::Turn(TurnRef::new("t-1").unwrap());
+    let announcement = Id::new(NonZeroU64::new(2).unwrap());
     vec![
         Said::Wake(wake_scoring_pipeline::Said::Crossing(Addressed {
             address,
@@ -419,7 +454,17 @@ fn unreached() -> Vec<Said<'static>> {
                 why: barge::Spared::SaysWord,
             },
         }),
-        Said::Cut { turn: owner() },
+        Said::Cut { owner: owner() },
+        Said::Announcements(announcements::Said::Dropped {
+            route: "assistant".to_owned(),
+            reply: brain_codec::read_reply("Dinner is ready."),
+            reason: announcements::DropReason::Backlogged,
+        }),
+        Said::Announcements(announcements::Said::Cut { announcement }),
+        Said::Announcements(announcements::Said::Interrupted {
+            announcement,
+            by: announcements::By::Turn,
+        }),
     ]
 }
 
@@ -447,7 +492,8 @@ fn unreached_lines() -> Vec<Value> {
                 },
             ),
             Said::Barge(b) => turn_lines::barge(&mut lines, &b),
-            Said::Cut { turn } => turn_lines::cut_asked(&mut lines, &turn),
+            Said::Cut { owner } => turn_lines::cut_asked(&mut lines, &owner),
+            Said::Announcements(a) => turn_lines::announcements(&mut lines, &a),
             other => panic!("not one of the unreached: {other:?}"),
         }
     }
@@ -469,6 +515,9 @@ fn the_messages_no_run_says_are_their_lines() {
             "barge_cut",
             "barge_spared",
             "cut_asked",
+            "announcement_dropped",
+            "announcement_cut",
+            "announcement_interrupted",
         ]
     );
     for detail in [Detail::Everything, Detail::Decisions] {

@@ -25,6 +25,7 @@ use std::time::Duration;
 use aec_beams_front_end::replay::{EndKind, ReplayEnd};
 use alert_policy::Trouble;
 use alsa_pcm::{Opened, StreamGranted};
+use announcements::Owner;
 use audio_input::{ClockPair, Gap, InputBlock, LossCause, SampleFormat};
 use block_relay::{Consumer, Handed};
 use brain_codec::TurnRef;
@@ -229,7 +230,7 @@ struct Rig {
     broken: Arc<AtomicBool>,
     voices: Sender<Input>,
     spoken: Receiver<Spoken>,
-    cuts: Receiver<TurnRef>,
+    cuts: Receiver<Owner>,
     troubles: Receiver<Trouble>,
     workers: Workers,
     wave: VecDeque<[i16; 3]>,
@@ -351,6 +352,28 @@ impl Rig {
         panic!("no {event} line in {:?}", self.lines());
     }
 
+    /// Blocks until both of the route's holds are answered in the record,
+    /// so no answer of the bus's is handed after this.
+    fn holds_answered(&mut self) {
+        self.answered(2);
+    }
+
+    /// Blocks until the record holds `count` answers or events about the
+    /// route's holds.
+    fn answered(&mut self, count: usize) {
+        for _ in 0..(turn_script::BUDGET / BLOCK) {
+            let lines = self.lines();
+            let answered = of(&lines, "brenn_subscribed").len()
+                + of(&lines, "brenn_channel_unavailable").len();
+            if answered >= count {
+                return;
+            }
+            self.block().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the holds were not answered: {:?}", self.lines());
+    }
+
     fn input(&self, input: Input) {
         self.voices.send(input).unwrap();
     }
@@ -452,12 +475,22 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
     );
     let mut rig = Rig::new(served);
 
-    // The bus's first event, handed at a block, subscribes the replies
-    // channel through the calls.
+    // The bus's first event, handed at a block, subscribes the replies and
+    // the announcements channels through the calls, which the server reads
+    // in either order.
     rig.until("subscribe_asked");
-    let reads = server.wait_reads(1, WAIT);
-    assert!(
-        matches!(&reads[0], Read::Subscribe { channel, .. } if channel == turn_script::REPLIES),
+    let reads = server.wait_reads(2, WAIT);
+    let mut channels: Vec<&str> = reads
+        .iter()
+        .map(|read| match read {
+            Read::Subscribe { channel, .. } => channel.as_str(),
+            other => panic!("not a subscribe: {other:?}"),
+        })
+        .collect();
+    channels.sort_unstable();
+    assert_eq!(
+        channels,
+        [turn_script::ANNOUNCEMENTS, turn_script::REPLIES],
         "{reads:?}"
     );
 
@@ -506,7 +539,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
     release_synthesiser.send(()).unwrap();
     match rig.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Ready {
-            turn: said_for,
+            owner: said_for,
             said,
             text,
             interruptible,
@@ -515,7 +548,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
             frames,
             took,
         } => {
-            assert_eq!(said_for.as_str(), turn);
+            assert_eq!(token(&said_for), turn);
             assert_eq!(said, 1);
             assert_eq!(text, "It is noon.");
             assert!(interruptible);
@@ -554,7 +587,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
     turn_script::phrase_and_command(&mut rig.wave);
     let asked = rig.until("cut_asked");
     assert_eq!(asked["turn"], turn.as_str());
-    assert_eq!(rig.cuts.recv_timeout(WAIT).unwrap().as_str(), turn);
+    assert_eq!(token(&rig.cuts.recv_timeout(WAIT).unwrap()), turn);
     assert!(rig.spoken.try_recv().is_err());
     release_synthesiser.send(()).unwrap();
     match rig.spoken.recv_timeout(WAIT).unwrap() {
@@ -565,7 +598,7 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
         other => panic!("{other:?}"),
     }
     match rig.spoken.recv_timeout(WAIT).unwrap() {
-        Spoken::CutPassed { turn: cut } => assert_eq!(cut.as_str(), turn),
+        Spoken::CutPassed { owner: cut } => assert_eq!(token(&cut), turn),
         other => panic!("{other:?}"),
     }
     rig.workers.stop();
@@ -596,6 +629,7 @@ fn a_record_that_cannot_be_written_ends_the_consumer() {
     let (_server, served) = quiet_services();
     let mut rig = Rig::new(served);
     rig.block().unwrap();
+    rig.holds_answered();
     rig.broken.store(true, Ordering::Release);
     rig.input(detached("unwritten"));
     let error = rig.block().unwrap_err();
@@ -726,8 +760,16 @@ fn synthesising(answer: Answer, notices: Notices) -> (Server, Served, Receiver<S
     (server, served, saw)
 }
 
-fn turn() -> TurnRef {
-    TurnRef::new("t-1").unwrap()
+fn turn() -> Owner {
+    Owner::Turn(TurnRef::new("t-1").unwrap())
+}
+
+/// The token of `owner`, a turn.
+fn token(owner: &Owner) -> &str {
+    match owner {
+        Owner::Turn(turn) => turn.as_str(),
+        Owner::Announcement(_) => panic!("an announcement, not a turn: {owner:?}"),
+    }
 }
 
 #[test]
@@ -759,7 +801,7 @@ fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_aske
         .unwrap();
     assert!(matches!(
         &answers(&served.inbox, 1)[..],
-        [Input::Voice { turn: t, voice: Voice::Lost }] if *t == turn()
+        [Input::Voice { owner: t, voice: Voice::Lost }] if *t == turn()
     ));
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Ready {
@@ -853,7 +895,7 @@ fn a_failed_wake_s_clip_is_sent_at_the_gain_asked_and_the_service_is_asked_nothi
         .unwrap();
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Clip {
-            turn: t,
+            owner: t,
             said,
             path: named,
             file_channels,
@@ -894,8 +936,8 @@ fn a_cut_turns_requests_still_queued_are_lost_with_nothing_asked_and_the_next_tu
         },
         Notices::default(),
     );
-    let other = TurnRef::new("t-2").unwrap();
-    let say = |turn: TurnRef, said: u32, text: &str| {
+    let other = Owner::Turn(TurnRef::new("t-2").unwrap());
+    let say = |turn: Owner, said: u32, text: &str| {
         served
             .asks
             .say(turn, said, What::Text(text.to_owned()), true, reply_gain())
@@ -913,15 +955,15 @@ fn a_cut_turns_requests_still_queued_are_lost_with_nothing_asked_and_the_next_tu
     let mut got = Vec::new();
     for _ in 0..3 {
         got.push(match served.spoken.recv_timeout(WAIT).unwrap() {
-            Spoken::Ready { turn, text, .. } => format!("{turn} {text}"),
-            Spoken::CutPassed { turn } => format!("{turn} passed"),
+            Spoken::Ready { owner, text, .. } => format!("{} {text}", token(&owner)),
+            Spoken::CutPassed { owner } => format!("{} passed", token(&owner)),
             other => panic!("{other:?}"),
         });
     }
     assert_eq!(got, ["t-1 One.", "t-1 passed", "t-2 Other."]);
     assert!(matches!(
         &answers(&served.inbox, 1)[..],
-        [Input::Voice { turn: t, voice: Voice::Lost }] if *t == turn()
+        [Input::Voice { owner: t, voice: Voice::Lost }] if *t == turn()
     ));
     assert_eq!(saw.try_iter().collect::<Vec<_>>(), ["Other."]);
 }
@@ -1053,7 +1095,7 @@ fn a_failed_synthesis_and_speech_not_for_the_stream_are_failures_with_their_turn
         .unwrap();
     match served.spoken.recv_timeout(WAIT).unwrap() {
         Spoken::Failed {
-            turn: t,
+            owner: t,
             text,
             why,
             took,
@@ -1125,6 +1167,108 @@ fn the_bus_s_end_reaches_the_inbox_and_raises_the_flag() {
         assert!(std::time::Instant::now() < deadline, "the flag is raised");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// A text row on the announcements channel at `seq`.
+fn announcement_row(seq: u64, text: &str) -> loopback_bus::Delivery {
+    loopback_bus::Delivery {
+        channel: turn_script::ANNOUNCEMENTS.to_owned(),
+        body: bus::Body::Text(text.to_owned()),
+        label: format!("announcement {seq}: {text}"),
+        seq,
+        dropped: 0,
+    }
+}
+
+/// The `seq` of each `brenn_delivery_dropped` line of `lines` on the
+/// announcements channel, with its reason.
+fn announcements_dropped(lines: &[Value]) -> Vec<(u64, String)> {
+    of(lines, "brenn_delivery_dropped")
+        .into_iter()
+        .filter(|l| l["channel"] == turn_script::ANNOUNCEMENTS)
+        .map(|l| {
+            (
+                l["seq"].as_u64().unwrap(),
+                l["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn announcements_the_server_replays_are_dropped_at_each_attachment_and_a_live_one_is_taken() {
+    let open = |replay_count| bus::Subscribed::Open {
+        replay_count,
+        gap: None,
+    };
+    // The two holds are asked for on threads of their own and read in either
+    // order, so each attachment answers both with one count; a replies hold
+    // says a reply whatever its count.
+    let server = Server::start(Script {
+        subscribes: vec![open(2), open(2), open(1), open(1)],
+        ..Script::default()
+    });
+    let (asked, _) = mpsc::channel();
+    let served = served(
+        &server,
+        Delayed {
+            delays: VecDeque::new(),
+            n: 0,
+        },
+        ScriptedSynth {
+            asked,
+            release: None,
+            answer: Answer::Fails,
+        },
+        Notices::default(),
+    );
+    let mut rig = Rig::new(served);
+    rig.wave.clear();
+    rig.holds_answered();
+    let subscribed = of(&rig.lines(), "brenn_subscribed")
+        .into_iter()
+        .find(|l| l["channel"] == turn_script::ANNOUNCEMENTS)
+        .expect("the announcements hold is open")
+        .clone();
+    assert_eq!(subscribed["replay_count"], 2, "{subscribed}");
+
+    for (seq, text) in [
+        (1, "Old news."),
+        (2, "Older news."),
+        (3, "Dinner is ready."),
+    ] {
+        server.deliver(&announcement_row(seq, text));
+    }
+    rig.until("announcement_taken");
+    let lines = rig.lines();
+    assert_eq!(
+        announcements_dropped(&lines),
+        [(1, "replayed".to_owned()), (2, "replayed".to_owned())]
+    );
+    let read = of(&lines, "brenn_announcement");
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0]["seq"], 3, "{}", read[0]);
+    assert_eq!(of(&lines, "announcement_taken").len(), 1);
+
+    // The connection drops; the client attaches again and resubscribes on
+    // its own, each hold answered with a count of 1.
+    server.drop_connections();
+    rig.answered(4);
+    server.deliver(&announcement_row(1, "Stale news."));
+    for _ in 0..(turn_script::BUDGET / BLOCK) {
+        if announcements_dropped(&rig.lines()).len() == 3 {
+            break;
+        }
+        rig.block().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lines = rig.lines();
+    assert_eq!(
+        announcements_dropped(&lines)[2..],
+        [(1, "replayed".to_owned())]
+    );
+    assert_eq!(of(&lines, "brenn_announcement").len(), 1);
+    assert_eq!(of(&lines, "announcement_taken").len(), 1);
 }
 
 /// A transcriber that hears `what time is it` at once.
@@ -1213,9 +1357,9 @@ fn live_turn(detail: Detail, losses: Losses, message: &str) -> LiveRun {
         matches!(rig.spoken.recv_timeout(WAIT).unwrap(), Spoken::Ready { .. }),
         "the reply is synthesised"
     );
-    let turn = TurnRef::new(&turn).unwrap();
+    let turn = Owner::Turn(TurnRef::new(&turn).unwrap());
     rig.input(Input::Voice {
-        turn: turn.clone(),
+        owner: turn.clone(),
         voice: turn_script::started(1),
     });
     if losses == Losses::BetweenInputs {
@@ -1226,7 +1370,7 @@ fn live_turn(detail: Detail, losses: Losses, message: &str) -> LiveRun {
         rig.block().unwrap();
     }
     rig.input(Input::Voice {
-        turn,
+        owner: turn,
         voice: Voice::Played,
     });
     rig.until("turn_ended");

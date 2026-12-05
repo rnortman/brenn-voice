@@ -172,7 +172,23 @@ Fifty-eight libraries and six processes:
   be said and when it is over, it says for a grant over one a cut naming the
   reply's owner, or a sparing when the reply's own words said the granted
   word's phrase or a prior says nobody is present; one cut per reply. Speech
-  over a reply cuts nothing. It is not a stage: it reads no frame.
+  over a reply cuts nothing. A reply here is whatever one owner asked to be
+  said: a turn's answer or an announcement. It is not a stage: it reads no
+  frame.
+- `//sansio/announcements`, a sans-I/O library: when speech nobody asked
+  for is said. It takes each announcement read on a route's announcements
+  channel and keeps it waiting, at most `PORTED_WAITING` (4) beyond the one
+  in progress, dropping one more as backlogged. At each reading its caller
+  offers it, it brings up the oldest waiting once nothing is in progress and
+  the device is not engaged with a person: no capture window open, no
+  settled utterance awaiting its decision, no turn open. It then asks for
+  the announcement's text to be said, owned by the announcement and not by
+  a turn, with its `<volume/>` mark applied as it comes up. One is in
+  progress at a time, across every route. A turn that begins cuts the one in
+  progress; a wake's cut, by way of Barge, interrupts it; what became of its
+  play ends it, and nothing cut or lost is said again. It names the owner of
+  a play, a turn or an announcement, for every library that carries one. It
+  reads no clock and no frame, and allocates.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
   XVF3800, the chip on the reSpeaker Flex, over any transport, and the read
   of its state: firmware identity, routing and gains, seventeen registers in
@@ -253,12 +269,18 @@ Fifty-eight libraries and six processes:
   asked for at the gain it resolves, with no level of the room, since
   nothing measures one, and each utterance carries its state.
 - `//sansio/brain_link`, a sans-I/O library: the brain link's own knowledge
-  for a table of routes, each its channels: the replies channel it holds and
-  asks for again when it is not held, the contract document it publishes at
+  for a table of routes, each its channels: the replies channel and, where
+  the route names one, the announcements channel, each held on its own and
+  asked for again when it is not held; the contract document it publishes at
   each attachment until one is accepted, where each outbound body goes and
   at what urgency, and what each delivery and each call's outcome becomes.
-  It asks its caller for every subscribe and publish and says what happened;
-  it holds no decision about a turn.
+  A text on a replies channel is a reply and one on an announcements channel
+  an announcement, whatever its markup. The server replays retained rows to
+  every fresh subscribe; on an announcements channel the link drops each
+  row the subscribe's answer counts as replayed, and each row that reaches
+  it before that answer, so nothing published before the hold was granted
+  is said. It asks its caller for every subscribe and publish and says what
+  happened; it holds no decision about a turn or an announcement.
 - `//sansio/turn_ledger`, a sans-I/O library: the one open turn, from the
   utterance that begins it to the end of its reply's audio. It takes grants,
   capture's utterances, the gate's decisions, the brain's replies, what
@@ -411,7 +433,9 @@ Fifty-eight libraries and six processes:
   `alert_handed_off` and `alert_not_handed_off`, carry the whole alert.
   Finished, it tries every alert still queued before it joins.
 - `//io/brain_lines`, an I/O library: what the brain link says, as event
-  lines.
+  lines: an announcement read as `brenn_announcement`, and a row dropped as
+  `brenn_delivery_dropped` with its reason, `replayed` and `hold_not_open`
+  among them.
 - `//io/turn_lines`, an I/O library: the turn's record as event lines. Its
   header, `turn_record_started`, and each outside input the turn pipeline
   took, `turn_input`, with its frame stamp and its reading of the host's
@@ -420,7 +444,11 @@ Fifty-eight libraries and six processes:
   It also writes the lines for the turn pipeline's requests to transcribe,
   subscribe and publish, an utterance not lent and a listen not placed, and
   one line for each message of the turn ledger, replies and the utterance
-  bodies published whole; and, for the process's own lines, a file of the
+  bodies published whole; one line for each message of the announcements
+  stage, `announcement_taken`, `announcement_dropped`, `announcement_began`,
+  `announcement_say`, `announcement_cut`, `announcement_interrupted` and
+  `announcement_ended`; every line that names a play's owner names it by
+  `turn` or by `announcement`, never both; and, for the process's own lines, a file of the
   record deleted to keep its budget and a live pipeline's whole
   configuration, `turn_pipeline_started`, with the token file's path and
   never the token, and `assistant_stopping`, a process stopping its
@@ -520,6 +548,12 @@ Fifty-eight libraries and six processes:
   for: a transcriber and a synthesiser over HTTP and brenn's bus. Beside the
   capture it plays each reply through the card, and stops it there when
   the wake word is granted over it or a new command supersedes its turn.
+  It speaks only when spoken to, except for what the brain publishes on the
+  route's announcements channel, where one is set: such an announcement is
+  said once nobody is talking to the device or being answered, and is cut
+  by the wake word or by a turn that begins. A reply published for no turn
+  pending is dropped and never said; the announcements channel is where
+  speech nobody asked for goes.
   Its settings are one statement, given with `--settings <FILE>`, every
   section of it required, each a library's; a command line or a statement
   not understood, or a configuration the pipeline refuses, is exit status 2
@@ -727,10 +761,14 @@ Fifty-eight libraries and six processes:
   `//process/aec_beams_pipeline` and `//process/wake_scoring_pipeline`
   behind it, and calls the wake policy, the arbiter, `//sansio/barge`,
   utterance capture with the speech scorer, the transcript gate,
-  `//sansio/turn_ledger` and `//sansio/brain_link` in one fixed order,
-  routing what each says to the next. A grant goes to Barge first; a cut it
-  says leaves as a request to cut the turn's speech and goes to the ledger
-  as the turn's interruption. Every word needs a phrase in Barge's
+  `//sansio/turn_ledger`, `//sansio/brain_link` and
+  `//sansio/announcements` in one fixed order, routing what each says to
+  the next. A grant goes to Barge first; a cut it says leaves as a request
+  to cut the owner's speech and goes to the ledger as the turn's
+  interruption, or to the announcements stage for an announcement. At each
+  reading of the time it offers the announcements stage what it reads off
+  the listening, the utterances lent and the ledger, deciding nothing from
+  it; a turn's start goes to the stage too. Every word needs a phrase in Barge's
   configuration, or the pipeline is refused when built. The reference's
   blocks go to the ledger, then to the wake policy and capture, both handed
   the one own-playback rule made from its configuration; a window is read
@@ -858,7 +896,7 @@ The rules of the statement, the same for every section:
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
 | `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` | `//process/turn_front_end` |
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) | `//process/turn_front_end` |
-| `[[route]]`, one | `name` `utterances` `replies` `[wake]` `[contract]` | `//process/turn_front_end` |
+| `[[route]]`, one | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
 | `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` `[notice_untranscribed]` `[notice_untranscribed_clip]` (at most one of the last two) | `//process/turn_front_end` |
 | `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
@@ -884,6 +922,31 @@ a letter or a digit: a grant of the word over a reply in progress cuts the
 reply, unless the reply's own words have said the phrase.
 `front_end.reference_block_frames` above the wake scorer's lag plus the
 beams' lag plus one, 1 299 with four microphones, is refused.
+
+`route[0].announcements` names the channel the brain publishes
+announcements on, speech nobody asked for; a route that does not state it
+subscribes none, and the assistant only answers. The brenn server the
+device attaches to must provide three things before the key is set: the
+channel exists, declared in the server's configuration; the device's
+remote may subscribe to it with a push depth of at least 1 (the device
+asks for 4); and whatever publishes announcements may publish on it. A
+channel the device may subscribe to but that does not exist is answered
+unavailable, written `brenn_channel_unavailable`, and asked for again every
+30 s; it harms nothing else. A channel the device has not been granted, or
+a grant whose push depth is 0, or a remote allowed one subscription only,
+is a violation to the server: it drops the device's connection each time
+the channel is asked for, and the replies channel with it, and after three
+attachments in a row that end so the client gives the attachment up,
+`brenn_ended` with cause `futile`. The device's record cannot name the
+cause, since a refused subscribe and a network drop look the same from the
+client; the signature is `brenn_channel_unavailable` naming the
+announcements channel with the failed call's `detail`, repeating, with
+`brenn_detached` beside it. An announcement published while the device is
+not attached, or before its subscription is open, is never said: the
+server replays the newest retained rows to each subscribe, and such rows
+are written `brenn_delivery_dropped` with the reason `replayed`, or
+`hold_not_open` for one that reached the device before the subscribe's
+answer.
 
 `own_playback.mode`, which has no default, says what the device does with
 sound heard over its own playback, as the reference channel states it.

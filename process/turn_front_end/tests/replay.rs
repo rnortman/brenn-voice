@@ -14,6 +14,7 @@ use std::io::{self, Write};
 use std::rc::Rc;
 
 use aec_beams_front_end::replay::{EndKind, Recorded, ReplayEnd};
+use announcements::Owner;
 use brenn_stage::{ClockId, EpochId, StreamKey};
 use bus::{End, Event, Facts};
 use event_lines::Lines;
@@ -400,6 +401,150 @@ fn a_declined_wake_and_its_retry_replay_as_recorded() {
         assert_whole(&replay.end);
         assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
     }
+}
+
+#[test]
+fn an_announcement_behind_a_turn_and_one_cut_by_a_wake_replay_as_recorded() {
+    let mut live = Live::new(Mode::Wake);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.attached();
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    // Taken while the transcript is awaited: it waits behind the turn.
+    run.announce("<volume hold=\"-12\"/>The timer is done.");
+    run.now = s(2);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(published(run));
+    run.taken(Taken::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>It is noon."
+    ))));
+    run.voice(turn_script::started(1));
+    run.sound(3_200);
+    run.feed(3_200);
+    run.now = s(3);
+    run.voice(turn_ledger::Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    run.now = s(4);
+    run.taken(Taken::Time);
+    let behind = Owner::Announcement(run.announcement());
+    run.voice_of(behind.clone(), turn_script::started(1));
+    run.voice_of(behind, turn_ledger::Voice::Played);
+
+    // Said with the device idle, then cut by a wake.
+    run.announce("Dinner is ready, and it is getting cold.");
+    run.now = s(5);
+    run.taken(Taken::Time);
+    let cut = Owner::Announcement(run.announcement());
+    run.voice_of(cut.clone(), turn_script::started(1));
+    run.phrase_and_command();
+    run.until(|r| matches!(r, Rec::Barge { .. }));
+    run.voice_of(cut, turn_ledger::Voice::Cut);
+    run.now = s(6);
+    run.taken(Taken::BusEnded(End::Closed));
+
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        let ended: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "announcement_ended")
+            .map(|l| &l["how"])
+            .collect();
+        assert_eq!(ended, [&json!("played"), &json!("cut")], "{detail:?}");
+        let interrupted: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "announcement_interrupted")
+            .map(|l| &l["by"])
+            .collect();
+        assert_eq!(interrupted, [&json!("wake")], "{detail:?}");
+        let voices: Vec<&Value> = inputs(&wrote)
+            .into_iter()
+            .filter(|l| l["input"]["kind"] == "voice" && !l["input"]["announcement"].is_null())
+            .collect();
+        assert_eq!(voices.len(), 4, "{detail:?}");
+
+        let replay = replayed_lines(&files, record, detail);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
+    }
+}
+
+#[test]
+fn a_recorded_announcement_fate_the_replay_does_not_hold_ends_the_replay_refused_at_its_line() {
+    let mut live = Live::new(Mode::Wake);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.attached();
+    run.announce("The timer is done.");
+    run.taken(Taken::Time);
+    let owner = Owner::Announcement(run.announcement());
+    run.voice_of(owner.clone(), turn_script::started(1));
+    run.voice_of(owner, turn_ledger::Voice::Played);
+    run.now = s(2);
+    run.taken(Taken::BusEnded(End::Closed));
+
+    let files = live.recording();
+    let record = live.record(Detail::Decisions);
+    let wrote = parsed(&record);
+    let played = 1 + wrote
+        .iter()
+        .position(|l| {
+            event_of(l) == turn_lines::INPUT_EVENT
+                && l["input"]["kind"] == "voice"
+                && !l["input"]["announcement"].is_null()
+                && l["input"]["voice"] == "played"
+        })
+        .expect("the announcement's played voice line");
+
+    // A pipeline whose route has no announcements channel drops the
+    // delivery, takes the play's start, and refuses its fate.
+    let out = Shared::default();
+    let lines = Shared::default();
+    let given = lines.clone();
+    let end = replay(
+        walk_of(&files),
+        record.into_iter().map(Ok),
+        &mut Lines::new("test", out),
+        |recorded, header| {
+            let mut config = turn_script::config(Mode::Wake);
+            config.ledger.tag = header.turn_tag.clone();
+            config.routes = brain_link::Routes::new(vec![(
+                turn_script::ROUTE.to_owned(),
+                brain_link::RouteChannels {
+                    utterances: turn_script::UTTERANCES.to_owned(),
+                    replies: turn_script::REPLIES.to_owned(),
+                    wake: Some(turn_script::WAKE.to_owned()),
+                    contract: None,
+                    announcements: None,
+                },
+            )])
+            .unwrap();
+            let pipeline = Pipeline::new(config, recorded.spec, turn_script::models())
+                .map_err(|e| e.to_string())?;
+            Ok((pipeline, Lines::new("test", given), Detail::Decisions))
+        },
+    );
+    let text = assert_refused(&end);
+    assert!(
+        text.starts_with(&format!(
+            "the turn replay refused: line {played} of the turn record: "
+        )),
+        "{text}"
+    );
+    assert!(text.contains("an announcement not in progress"), "{text}");
+    let replayed = lines.lines();
+    assert!(
+        replayed.iter().any(|l| event_of(l) == "brenn_delivery_dropped"
+            && l["reason"] == "unexpected_channel"),
+        "{replayed:?}"
+    );
+    assert!(
+        !replayed.iter().any(|l| event_of(l) == "announcement_taken"),
+        "{replayed:?}"
+    );
 }
 
 /// A turn whose reply asks to keep listening, played whole, then after its

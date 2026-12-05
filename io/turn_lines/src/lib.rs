@@ -29,15 +29,22 @@
 //!   body, and `why`: `epoch_ended`, `before_floor` or `not_held`.
 //! - `turn_unplaced`: a turn's listen that opened no window: the turn's
 //!   token.
-//! - `barge_cut`, `barge_spared`: what Barge said of a grant over a turn's
-//!   reply, by [`barge`].
-//! - `cut_asked`: a request that everything held to be said of a turn go:
-//!   the turn's token.
+//! - `barge_cut`, `barge_spared`: what Barge said of a grant over a play's
+//!   owner in progress, by [`barge`].
+//! - `cut_asked`: a request that everything held to be said of an owner go.
 //! - What the turn ledger says, one line for each of its messages, `turn_nudge`
 //!   to `turn_reply_dropped`, by [`ledger`].
+//! - What the announcements stage says, one line for each of its messages,
+//!   `announcement_taken` to `announcement_ended`, by [`announcements`].
 //! - What the volume state says of a mark, `turn_volume_set` or
 //!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
 //!   asked to be said, `turn_gain`, by [`gain`].
+//!
+//! A line that names a play's owner names it by `turn`, a turn's token, or
+//! by `announcement`, an announcement's number, and never both:
+//! `barge_cut`, `barge_spared`, `cut_asked`, `turn_gain`, and `turn_input` of
+//! kind `voice`. A turn's lines are what they were before an announcement
+//! could own a play, so an older record reads as it did.
 //!
 //! Written beside the record, on the lines of the process that keeps it:
 //!
@@ -66,8 +73,10 @@
 //! stamp and no part of the record's content.
 
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
+use announcements::{By, How, Owner};
 use brain_codec::{LevelAdmission, TurnRef, VolumeState};
 use brain_lines::{EndFields, ReplyFields, VolumeMarkFields};
 use brain_link::Purpose;
@@ -178,8 +187,9 @@ pub enum Input {
         purpose: Purpose,
         outcome: Result<(), CallFailure>,
     },
+    /// What became of something `owner` asked to be said.
     Voice {
-        turn: TurnRef,
+        owner: Owner,
         voice: Voice,
     },
     Time,
@@ -260,11 +270,43 @@ enum InputWire {
         purpose: PurposeWire,
         outcome: OutcomeWire,
     },
+    /// Exactly one of `turn` and `announcement` is written; a key that is
+    /// absent reads as `None`, so a voice line written before an
+    /// announcement could own a play reads as it did.
     Voice {
-        turn: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        announcement: Option<u64>,
         voice: VoiceWire,
     },
     Time,
+}
+
+/// A play's owner on a line, flattened into it: `turn`, a turn's token, or
+/// `announcement`, an announcement's number.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OwnerLine<'a> {
+    Turn { turn: &'a TurnRef },
+    Announcement { announcement: u64 },
+}
+
+impl<'a> OwnerLine<'a> {
+    fn of(owner: &'a Owner) -> Self {
+        match owner {
+            Owner::Turn(turn) => OwnerLine::Turn { turn },
+            Owner::Announcement(id) => OwnerLine::Announcement {
+                announcement: id.get(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OwnedLine<'a> {
+    #[serde(flatten)]
+    owner: OwnerLine<'a>,
 }
 
 #[derive(Serialize)]
@@ -427,10 +469,17 @@ pub fn input<W: Write>(lines: &mut Lines<W>, placed: &Placed, input: &Input) {
             purpose: purpose.into(),
             outcome: outcome.into(),
         },
-        Input::Voice { turn, voice } => InputWire::Voice {
-            turn: turn.as_str().to_owned(),
-            voice: (*voice).into(),
-        },
+        Input::Voice { owner, voice } => {
+            let (turn, announcement) = match owner {
+                Owner::Turn(turn) => (Some(turn.as_str().to_owned()), None),
+                Owner::Announcement(id) => (None, Some(id.get())),
+            };
+            InputWire::Voice {
+                turn,
+                announcement,
+                voice: (*voice).into(),
+            }
+        }
         Input::Time => InputWire::Time,
     };
     lines.emit(
@@ -529,7 +578,8 @@ enum SparedName {
 
 #[derive(Serialize)]
 struct BargeLine<'a> {
-    turn: &'a TurnRef,
+    #[serde(flatten)]
+    owner: OwnerLine<'a>,
     word: &'a str,
     source: u32,
     #[serde(flatten)]
@@ -538,12 +588,12 @@ struct BargeLine<'a> {
     reason: Option<SparedName>,
 }
 
-/// What Barge said of a grant over a turn's reply in progress, as its line,
-/// under the grant's address: `barge_cut` or `barge_spared`, with `turn`,
-/// the granted `word`, its `source`, and for a sparing `reason`,
-/// `says_word` or `nobody`.
-pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, TurnRef>>) {
-    let (event, turn, by, reason) = match &said.body {
+/// What Barge said of a grant over an owner's speech in progress, as its
+/// line, under the grant's address: `barge_cut` or `barge_spared`, with the
+/// owner (`turn` or `announcement`), the granted `word`, its `source`, and
+/// for a sparing `reason`, `says_word` or `nobody`.
+pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, Owner>>) {
+    let (event, owner, by, reason) = match &said.body {
         barge::Said::Cut { owner, by } => ("barge_cut", owner, by, None),
         barge::Said::Spared { owner, by, why } => (
             "barge_spared",
@@ -558,7 +608,7 @@ pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, Tu
     lines.emit(
         event,
         &BargeLine {
-            turn,
+            owner: OwnerLine::of(owner),
             word: by.request.body.claim.word,
             source: by.source.0,
             at: AddressLine::of(&said.address),
@@ -567,9 +617,15 @@ pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, Tu
     );
 }
 
-/// `cut_asked`: a request that everything held to be said of `turn` go.
-pub fn cut_asked<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
-    lines.emit("cut_asked", &TurnLine { turn });
+/// `cut_asked`: a request that everything held to be said of `owner` go,
+/// with the owner, `turn` or `announcement`.
+pub fn cut_asked<W: Write>(lines: &mut Lines<W>, owner: &Owner) {
+    lines.emit(
+        "cut_asked",
+        &OwnedLine {
+            owner: OwnerLine::of(owner),
+        },
+    );
 }
 
 #[derive(Serialize)]
@@ -636,7 +692,8 @@ enum AutoName {
 
 #[derive(Serialize)]
 struct GainLine<'a> {
-    turn: &'a TurnRef,
+    #[serde(flatten)]
+    owner: OwnerLine<'a>,
     said: u32,
     held_db: f32,
     auto_db: f32,
@@ -646,16 +703,17 @@ struct GainLine<'a> {
     applied_db: f32,
 }
 
-/// `turn_gain`: the gain resolved for one thing `turn` asked to be said, the
-/// one its `turn_say` just before states: `said`, which thing `turn` asked,
+/// `turn_gain`: the gain resolved for one thing `owner` asked to be said, the
+/// one its `turn_say` or `announcement_say` just before states: the owner
+/// (`turn` or `announcement`), `said`, which thing the owner asked,
 /// `held_db`, `auto_db`, `auto` (`applied`, `off`, `no_level`, `stale`,
 /// `source_rejected` or `overridden`), `ambient_weight` and `override_db`
 /// (each `null` where there is none), and `applied_db`. On no clock.
-pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, said: u32, gain: &Resolution) {
+pub fn gain<W: Write>(lines: &mut Lines<W>, owner: &Owner, said: u32, gain: &Resolution) {
     lines.emit(
         "turn_gain",
         &GainLine {
-            turn,
+            owner: OwnerLine::of(owner),
             said,
             held_db: gain.held_db,
             auto_db: gain.auto_db,
@@ -759,6 +817,7 @@ pub struct PipelineStarted<'a> {
     pub route_replies: &'a str,
     pub route_wake: Option<&'a str>,
     pub route_contract: Option<&'a str>,
+    pub route_announcements: Option<&'a str>,
     pub bus_url: &'a str,
     /// The file's path; the token is never written.
     pub bus_token_file: &'a str,
@@ -1149,6 +1208,172 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
     }
 }
 
+#[derive(Serialize)]
+struct AnnouncementLine {
+    announcement: u64,
+}
+
+#[derive(Serialize)]
+struct AnnouncementTakenLine<'a> {
+    announcement: u64,
+    route: &'a str,
+    #[serde(flatten)]
+    reply: ReplyFields<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnnouncementDropName {
+    Backlogged,
+}
+
+#[derive(Serialize)]
+struct AnnouncementDroppedLine<'a> {
+    route: &'a str,
+    #[serde(flatten)]
+    reply: ReplyFields<'a>,
+    reason: AnnouncementDropName,
+}
+
+#[derive(Serialize)]
+struct AnnouncementBeganLine {
+    announcement: u64,
+    volume: Option<VolumeMarkFields>,
+}
+
+#[derive(Serialize)]
+struct AnnouncementSayLine<'a> {
+    announcement: u64,
+    text: &'a str,
+    db: Option<f32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ByName {
+    Wake,
+    Turn,
+}
+
+#[derive(Serialize)]
+struct AnnouncementInterruptedLine {
+    announcement: u64,
+    by: ByName,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HowName {
+    Played,
+    Cut,
+    Lost,
+    Silent,
+}
+
+#[derive(Serialize)]
+struct AnnouncementEndedLine {
+    announcement: u64,
+    how: HowName,
+}
+
+/// What the announcements stage said, as its line. `announcement` is an
+/// announcement's number, counted from 1 in the order the stage took them.
+///
+/// - `announcement_taken`: `announcement`, `route`, and the body whole with
+///   its marks, as `brenn_reply` states one.
+/// - `announcement_dropped`: `route`, the body, and `reason`: `backlogged`.
+/// - `announcement_began`: `announcement`, and `volume`, its `<volume/>`
+///   mark's attributes as `turn_volume_set`'s `asked`, or `null`.
+/// - `announcement_say`: `announcement`, `text`, and `db`, the gain the body
+///   asked for this speech alone, or `null`.
+/// - `announcement_cut`: `announcement`.
+/// - `announcement_interrupted`: `announcement`, and `by`: `wake` or `turn`.
+/// - `announcement_ended`: `announcement`, and `how`: `played`, `cut`,
+///   `lost` or `silent`.
+///
+/// On no clock: a number, a route, a text and a mark.
+pub fn announcements<W: Write>(lines: &mut Lines<W>, said: &announcements::Said) {
+    use announcements::{DropReason, Said};
+    match said {
+        Said::Taken {
+            announcement,
+            route,
+            reply,
+        } => lines.emit(
+            "announcement_taken",
+            &AnnouncementTakenLine {
+                announcement: announcement.get(),
+                route,
+                reply: ReplyFields::of(reply),
+            },
+        ),
+        Said::Dropped {
+            route,
+            reply,
+            reason,
+        } => lines.emit(
+            "announcement_dropped",
+            &AnnouncementDroppedLine {
+                route,
+                reply: ReplyFields::of(reply),
+                reason: match reason {
+                    DropReason::Backlogged => AnnouncementDropName::Backlogged,
+                },
+            },
+        ),
+        Said::Began {
+            announcement,
+            volume,
+        } => lines.emit(
+            "announcement_began",
+            &AnnouncementBeganLine {
+                announcement: announcement.get(),
+                volume: volume.as_ref().map(VolumeMarkFields::of),
+            },
+        ),
+        Said::Say {
+            announcement,
+            text,
+            db,
+        } => lines.emit(
+            "announcement_say",
+            &AnnouncementSayLine {
+                announcement: announcement.get(),
+                text,
+                db: *db,
+            },
+        ),
+        Said::Cut { announcement } => lines.emit(
+            "announcement_cut",
+            &AnnouncementLine {
+                announcement: announcement.get(),
+            },
+        ),
+        Said::Interrupted { announcement, by } => lines.emit(
+            "announcement_interrupted",
+            &AnnouncementInterruptedLine {
+                announcement: announcement.get(),
+                by: match by {
+                    By::Wake => ByName::Wake,
+                    By::Turn => ByName::Turn,
+                },
+            },
+        ),
+        Said::Ended { announcement, how } => lines.emit(
+            "announcement_ended",
+            &AnnouncementEndedLine {
+                announcement: announcement.get(),
+                how: match how {
+                    How::Played => HowName::Played,
+                    How::Cut => HowName::Cut,
+                    How::Lost => HowName::Lost,
+                    How::Silent => HowName::Silent,
+                },
+            },
+        ),
+    }
+}
+
 /// One line of a record, read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Read {
@@ -1274,8 +1499,28 @@ fn read_input(line: &str) -> Result<(Placed, Input), ReadError> {
             purpose: purpose.try_into().map_err(invalid)?,
             outcome: outcome.into(),
         },
-        InputWire::Voice { turn, voice } => Input::Voice {
-            turn: wire::turn_ref(turn).map_err(invalid)?,
+        InputWire::Voice {
+            turn,
+            announcement,
+            voice,
+        } => Input::Voice {
+            owner: match (turn, announcement) {
+                (Some(turn), None) => Owner::Turn(wire::turn_ref(turn).map_err(invalid)?),
+                (None, Some(number)) => Owner::Announcement(announcements::Id::new(
+                    NonZeroU64::new(number)
+                        .ok_or_else(|| invalid("announcement 0, which is not one".to_owned()))?,
+                )),
+                (None, None) => {
+                    return Err(invalid(
+                        "a voice naming neither turn nor announcement".to_owned(),
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(invalid(
+                        "a voice naming both a turn and an announcement".to_owned(),
+                    ));
+                }
+            },
             voice: voice.into(),
         },
         InputWire::Time => Input::Time,

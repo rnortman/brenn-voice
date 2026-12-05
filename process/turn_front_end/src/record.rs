@@ -28,6 +28,7 @@ use wake_scoring_pipeline::Clipped;
 /// | `Gate` | `transcript_gate` | written |
 /// | `Link` | the `brenn_*` lines | written |
 /// | `Turn` | `turn_nudge` … `turn_reply_dropped` | written |
+/// | `Announcements` | `announcement_taken` … `announcement_ended` | written |
 /// | `Volume` | `turn_volume_set`, `turn_volume_refused` | written |
 /// | `Say` | `turn_gain` | written |
 /// | `Transcribe` | `transcribe_asked` | written |
@@ -92,7 +93,7 @@ impl<F: Write> Record<F> {
             },
             Said::Ruling(r) => wake_lines::ruling(lines, r),
             Said::Barge(s) => turn_lines::barge(lines, s),
-            Said::Cut { turn } => turn_lines::cut_asked(lines, turn),
+            Said::Cut { owner } => turn_lines::cut_asked(lines, owner),
             Said::Speech {
                 channel,
                 probability,
@@ -117,10 +118,11 @@ impl<F: Write> Record<F> {
             Said::Capture { epoch, said } => wake_lines::listened(lines, *epoch, said),
             Said::Gate(d) => wake_lines::transcript_gate(lines, d),
             Said::Turn(s) => turn_lines::ledger(lines, s),
+            Said::Announcements(s) => turn_lines::announcements(lines, s),
             Said::Volume(s) => turn_lines::volume(lines, s),
             Said::Say {
-                turn, said, gain, ..
-            } => turn_lines::gain(lines, turn, *said, gain),
+                owner, said, gain, ..
+            } => turn_lines::gain(lines, owner, *said, gain),
             Said::Link(s) => brain_lines::emit(lines, s),
             Said::Transcribe {
                 utterance,
@@ -181,8 +183,8 @@ fn owned(input: Input<'_>) -> turn_lines::Input {
             purpose: purpose.clone(),
             outcome: outcome.clone(),
         },
-        Input::Voice { turn, voice } => turn_lines::Input::Voice {
-            turn: turn.clone(),
+        Input::Voice { owner, voice } => turn_lines::Input::Voice {
+            owner: owner.clone(),
             voice,
         },
         Input::Time => turn_lines::Input::Time,
@@ -200,8 +202,8 @@ pub(crate) fn borrowed(input: &turn_lines::Input) -> Input<'_> {
         turn_lines::Input::BusEnded(end) => Input::BusEnded(end),
         turn_lines::Input::Subscribed { channel, answer } => Input::Subscribed { channel, answer },
         turn_lines::Input::Published { purpose, outcome } => Input::Published { purpose, outcome },
-        turn_lines::Input::Voice { turn, voice } => Input::Voice {
-            turn,
+        turn_lines::Input::Voice { owner, voice } => Input::Voice {
+            owner,
             voice: *voice,
         },
         turn_lines::Input::Time => Input::Time,

@@ -250,10 +250,53 @@ fn a_reply_that_names_no_turn_answers_null() {
 }
 
 #[test]
+fn an_announcement_line_carries_the_fields_a_reply_line_has() {
+    let said = Said::Announcement {
+        route: ROUTE.to_owned(),
+        channel: "brenn:pod.announce".to_owned(),
+        reply: read_reply("<volume hold=\"-10\"/>Dinner is ready.<listen/>"),
+        message_id: ID.to_owned(),
+        seq: 4,
+        dropped: 1,
+    };
+    assert_eq!(
+        rendered(&said),
+        (
+            "brenn_announcement",
+            json!({
+                "route": ROUTE,
+                "channel": "brenn:pod.announce",
+                "message_id": ID,
+                "seq": 4,
+                "dropped": 1,
+                "speech": "Dinner is ready.",
+                "answers": null,
+                "marks": [
+                    {
+                        "at": 0,
+                        "mark": "volume",
+                        "db": null,
+                        "hold_db": -10.0,
+                        "auto": null,
+                        "k_ambient": null,
+                        "ambient_ref_dbfs": null,
+                        "auto_min_db": null,
+                        "auto_max_db": null,
+                    },
+                    { "at": 16, "mark": "listen" },
+                ],
+            })
+        )
+    );
+}
+
+#[test]
 fn a_dropped_line_carries_its_seq_dropped_and_reason() {
     for (reason, text) in [
         (DropReason::NotText, "not_text"),
         (DropReason::UnexpectedChannel, "unexpected_channel"),
+        (DropReason::Replayed, "replayed"),
+        (DropReason::HoldNotOpen, "hold_not_open"),
     ] {
         let said = Said::Dropped {
             channel: REPLIES.to_owned(),

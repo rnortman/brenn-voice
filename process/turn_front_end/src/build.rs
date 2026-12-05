@@ -94,9 +94,15 @@ pub fn build(
         volume: settings.volume,
         routes,
         barge,
+        announcements: announcements::Config::new(announcements::PORTED_WAITING)
+            .expect("the ported bound is above zero"),
     };
     Pipeline::new(config, spec, models).map_err(|e| refusal(&e))
 }
+
+// The server pushes no more announcements in one burst than the stage keeps
+// waiting.
+const _: () = assert!(brain_link::ANNOUNCEMENTS_PUSH_DEPTH == announcements::PORTED_WAITING as u64);
 
 /// The own-playback figures of `mode`: the tail is a fixed figure, frames
 /// of the captured stream's clock at a nominal 16 kHz, and not a setting.
@@ -168,6 +174,7 @@ fn channel_key(field: &str) -> Option<&'static str> {
         "replies" => "route[0].replies",
         "wake" => "route[0].wake",
         "contract" => "route[0].contract",
+        "announcements" => "route[0].announcements",
         _ => return None,
     })
 }
@@ -258,6 +265,7 @@ pub fn pipeline_started<W: Write>(
             route_replies: &route.channels.replies,
             route_wake: route.channels.wake.as_deref(),
             route_contract: route.channels.contract.as_deref(),
+            route_announcements: route.channels.announcements.as_deref(),
             bus_url: &bus.url,
             bus_token_file: &bus.token_file,
             bus_ident: &bus.ident,

@@ -265,9 +265,9 @@ fn read_turn(
     })
 }
 
-/// One `[[route]]`: `name`, `utterances` and `replies`, and `wake` and
-/// `contract` where stated. The link's table refuses a channel it cannot
-/// carry when the pipeline is built.
+/// One `[[route]]`: `name`, `utterances` and `replies`, and `wake`,
+/// `contract` and `announcements` where stated. The link's table refuses a
+/// channel it cannot carry when the pipeline is built.
 fn read_route(route: &mut Section) -> Result<RouteArgs, String> {
     Ok(RouteArgs {
         name: route.text("name")?,
@@ -276,6 +276,7 @@ fn read_route(route: &mut Section) -> Result<RouteArgs, String> {
             replies: route.text("replies")?,
             wake: route.optional_text("wake")?,
             contract: route.optional_text("contract")?,
+            announcements: route.optional_text("announcements")?,
         },
     })
 }
@@ -639,6 +640,7 @@ repeat_after_ms = 900000
                         replies: "pod.r".to_owned(),
                         wake: None,
                         contract: None,
+                        announcements: None,
                     },
                 },
                 bus: BusArgs {
@@ -768,15 +770,27 @@ repeat_after_ms = 900000
     #[test]
     fn a_route_s_optional_channels_are_none_when_not_stated() {
         let route = settings(WHOLE).unwrap().route;
-        assert_eq!((route.channels.wake, route.channels.contract), (None, None));
-        let both = added(
-            &added(WHOLE, "[[route]]", "wake = \"pod.w\""),
-            "[[route]]",
-            "contract = \"pod.c\"",
+        assert_eq!(
+            (
+                route.channels.wake,
+                route.channels.contract,
+                route.channels.announcements
+            ),
+            (None, None, None)
         );
-        let both = settings(&both).unwrap().route;
-        assert_eq!(both.channels.wake.as_deref(), Some("pod.w"));
-        assert_eq!(both.channels.contract.as_deref(), Some("pod.c"));
+        let all = added(
+            &added(
+                &added(WHOLE, "[[route]]", "wake = \"pod.w\""),
+                "[[route]]",
+                "contract = \"pod.c\"",
+            ),
+            "[[route]]",
+            "announcements = \"pod.a\"",
+        );
+        let all = settings(&all).unwrap().route;
+        assert_eq!(all.channels.wake.as_deref(), Some("pod.w"));
+        assert_eq!(all.channels.contract.as_deref(), Some("pod.c"));
+        assert_eq!(all.channels.announcements.as_deref(), Some("pod.a"));
     }
 
     #[test]

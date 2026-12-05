@@ -1,7 +1,7 @@
 //! The turn pipeline: the front end, the wake scoring, the wake policy, the
 //! arbiter, Barge, utterance capture with the speech scorer, the transcript
-//! gate, the turn ledger, the volume state and the brain link, called in one
-//! fixed order.
+//! gate, the turn ledger, the announcements, the volume state and the brain
+//! link, called in one fixed order.
 //!
 //! The reference's blocks, the playback statement, go to the ledger, then to
 //! the wake policy and capture, each built with the one own-playback rule
@@ -10,8 +10,20 @@
 //!
 //! Barge is handed every grant before the ledger and capture are; a cut it
 //! says is asked of whatever plays as [`Said::Cut`] and handed to the ledger
-//! as the turn's interruption. It is told each thing the ledger asks to be
-//! said and each reply the ledger says is over.
+//! as a turn's interruption, or to the announcements as an announcement's.
+//! It is told each thing the ledger or the announcements ask to be said, each
+//! reply the ledger says is over, and each announcement interrupted or
+//! ended. A play's owner is an [`announcements::Owner`]: a turn or an
+//! announcement.
+//!
+//! The announcements are handed each announcement the link reads, each
+//! turn's start the ledger says, each cut of Barge's that names an
+//! announcement and each fate of an announcement's play. At a reading of the
+//! host's clock, after what the link and the ledger said at it is routed,
+//! they are offered the device as the pipeline reads it off the other stages
+//! ([`announcements::Engaged`]): whether a window is being read, whether an
+//! utterance waits to be lent or is lent and unanswered, and whether the
+//! ledger has a turn open. The pipeline decides nothing from the three.
 //!
 //! A transcript goes to the gate, the gate's decision to the ledger, and a
 //! decline then to capture, with the least frame a window can be read from
@@ -81,15 +93,17 @@
 //!   the index a [`Stamp`] names start again in the new epoch.
 //! - Barge is handed grants under the address the arbiter ruled on, and
 //!   nothing else of a clock.
-//! - A transcript, a bus event, a route, a turn's token and a phrase are on
-//!   no clock.
+//! - A transcript, a bus event, a route, a turn's token, an announcement's
+//!   number and a phrase are on no clock. The announcements are offered the
+//!   device at readings of the host's clock and handed none.
 
 use std::time::Duration;
 
 use aec_beams_pipeline::PipelineError as FrontError;
+use announcements::{Announcements, Fate, Owner};
 use audio_input::{Gap, InputBlock, StreamSpec};
 use barge::Barge;
-use brain_codec::{ContractLevels, ContractTerms, TurnRef};
+use brain_codec::{ContractLevels, ContractTerms};
 use brain_link::{Link, Purpose, Routes};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
 use bus::{CallFailure, End, Event, Subscribed};
@@ -174,6 +188,8 @@ pub struct Config<'a> {
     pub routes: Routes,
     /// Barge's phrases: one for every word of `words`.
     pub barge: barge::Config,
+    /// How many announcements wait beyond the one in progress.
+    pub announcements: announcements::Config,
 }
 
 /// The models the two scorers run: resources handed in at construction.
@@ -415,6 +431,7 @@ impl Pipeline {
                 pod: config.ledger.pod.clone(),
                 barge: Barge::new(config.barge),
                 ledger,
+                announcements: Announcements::new(config.announcements),
                 volume,
                 link,
                 clocks,
@@ -539,12 +556,15 @@ impl Pipeline {
     /// - [`Input::Published`]: the outcome of a [`Said::Publish`] asked with
     ///   `purpose`, to the link. Refuses, saying nothing and changing
     ///   nothing, a purpose the link could not have asked with.
-    /// - [`Input::Voice`]: what became of something a turn asked to be said,
-    ///   to the ledger. Refuses, saying nothing, a play's fate the ledger
-    ///   refuses.
+    /// - [`Input::Voice`]: what became of something an owner asked to be
+    ///   said: a turn's to the ledger; an announcement's `Played`, `Cut` and
+    ///   `Lost` to the announcements, as the fate of the same name, and its
+    ///   `Started` to no stage. Refuses, saying nothing, a play's fate the
+    ///   ledger or the announcements refuse.
     /// - [`Input::Time`]: the host's clock read `now`, to the link and the
-    ///   ledger. Says nothing when neither says anything and the ledger did
-    ///   not keep the reading.
+    ///   ledger, and then, once what they said is routed, the device offered
+    ///   to the announcements. Says nothing when none of the three says
+    ///   anything and the ledger did not keep the reading.
     ///
     /// **Clocks.** `now` is a reading of the host's monotonic clock from the
     /// caller's origin, as on every operation that takes one; the input is
@@ -566,7 +586,7 @@ impl Pipeline {
             Input::Published { purpose, outcome } => {
                 self.published(purpose.clone(), outcome.clone(), now, said)
             }
-            Input::Voice { turn, voice } => self.voice(turn, voice, now, said),
+            Input::Voice { owner, voice } => self.voice(owner, voice, now, said),
             Input::Time => self.time(now, said),
         }
     }
@@ -686,23 +706,48 @@ impl Pipeline {
     /// [`Input::Voice`].
     fn voice(
         &mut self,
-        turn: &TurnRef,
+        owner: &Owner,
         voice: Voice,
         now: Duration,
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
-        let mut out = Vec::new();
-        self.turn
-            .ledger
-            .voice(turn, voice, now, &mut |s| out.push(s))
-            .map_err(PipelineError::Voice)?;
-        said.emit(Said::Outside {
-            stamp: self.stamp(now),
-            input: Input::Voice { turn, voice },
-        });
-        let done = self.turn.told(out, said);
-        self.fault(done)
+        match owner {
+            Owner::Turn(turn) => {
+                let mut out = Vec::new();
+                self.turn
+                    .ledger
+                    .voice(turn, voice, now, &mut |s| out.push(s))
+                    .map_err(PipelineError::Voice)?;
+                said.emit(Said::Outside {
+                    stamp: self.stamp(now),
+                    input: Input::Voice { owner, voice },
+                });
+                let done = self.turn.told(out, said);
+                self.fault(done)
+            }
+            Owner::Announcement(announcement) => {
+                let fate = match voice {
+                    Voice::Started { .. } => None,
+                    Voice::Played => Some(Fate::Played),
+                    Voice::Cut => Some(Fate::Cut),
+                    Voice::Lost => Some(Fate::Lost),
+                };
+                let mut out = Vec::new();
+                if let Some(fate) = fate {
+                    self.turn
+                        .announcements
+                        .voice(*announcement, fate, &mut |s| out.push(s))
+                        .map_err(PipelineError::AnnouncementVoice)?;
+                }
+                said.emit(Said::Outside {
+                    stamp: self.stamp(now),
+                    input: Input::Voice { owner, voice },
+                });
+                self.turn.announced(out, said);
+                Ok(())
+            }
+        }
     }
 
     /// [`Input::Time`].
@@ -713,18 +758,34 @@ impl Pipeline {
             .ask_link(|link, mut act, _| link.time(now, &mut act));
         let mut out = Vec::new();
         let kept = self.turn.ledger.time(now, &mut |s| out.push(s));
-        if asked.is_empty() && out.is_empty() && !kept {
+        let quiet = asked.is_empty() && out.is_empty() && !kept;
+        if !quiet {
+            said.emit(Said::Outside {
+                stamp: self.stamp(now),
+                input: Input::Time,
+            });
+            let done = self
+                .turn
+                .route_link(asked, now, said)
+                .and_then(|()| self.turn.told(out, said));
+            self.fault(done)?;
+        }
+        let engaged = self.turn.engaged();
+        let mut offered = Vec::new();
+        self.turn
+            .announcements
+            .offer(engaged, &mut |s| offered.push(s));
+        if offered.is_empty() {
             return Ok(());
         }
-        said.emit(Said::Outside {
-            stamp: self.stamp(now),
-            input: Input::Time,
-        });
-        let done = self
-            .turn
-            .route_link(asked, now, said)
-            .and_then(|()| self.turn.told(out, said));
-        self.fault(done)
+        if quiet {
+            said.emit(Said::Outside {
+                stamp: self.stamp(now),
+                input: Input::Time,
+            });
+        }
+        self.turn.announced(offered, said);
+        Ok(())
     }
 
     /// Where the capture stream stands, beside `now`.

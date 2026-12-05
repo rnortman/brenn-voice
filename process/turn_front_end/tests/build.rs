@@ -353,6 +353,7 @@ fn verdict_of(settings: &Settings, heard: Result<Transcript, Failure>) -> Verdic
         calls: Vec::new(),
         now: Duration::ZERO,
         tee: None,
+        announced: 0,
     };
     run.epoch(EPOCH);
     run.phrase_and_command();

@@ -22,8 +22,10 @@
 //! in progress is of a word that ended while the device was silent: between
 //! two segments, or while the next is being made. Such a grant cuts.
 //!
-//! `O` is whatever owns a reply; Barge compares owners for equality only and
-//! names them in what it says.
+//! A reply here is whatever one owner asked to be said, a turn's answer or
+//! speech nobody asked for, such as an announcement. `O` is whatever owns
+//! it; Barge compares owners for equality only and names them in what it
+//! says.
 //!
 //! Not a `brenn_stage` stage: it reads no frame and consumes no span. It does
 //! no I/O, reads no clock and holds no reference to whatever plays or keeps

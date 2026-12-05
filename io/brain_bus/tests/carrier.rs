@@ -48,6 +48,7 @@ fn channels(wake: bool, contract: bool) -> RouteChannels {
         replies: REPLIES.to_owned(),
         wake: wake.then(|| WAKE.to_owned()),
         contract: contract.then(|| HELP.to_owned()),
+        announcements: None,
     }
 }
 
@@ -161,6 +162,7 @@ fn a_pump_subscribes_publishes_the_contract_and_reports_listening() {
             utterances: UTTERANCES.to_owned(),
             replies: REPLIES.to_owned(),
             wake: None,
+            announcements: None,
         },
         &terms(),
     );

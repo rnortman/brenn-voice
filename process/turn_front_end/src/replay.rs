@@ -72,14 +72,29 @@ use crate::record::borrowed;
 /// that names both tokens. A recorded reply that names no turn is taken by
 /// such a waiting turn, as it was in the run, and no line names both tokens;
 /// that turn's plays are then settled by no recorded fate, each of which
-/// names the run's token, so it does not end as the run's did. A play's fate
-/// settles no turn of the replay's. A failed publish's outcome and a play's
-/// fate each apply their reading as the clock's does, so either may end the
-/// replay's own turn by its deadline. Likewise, under a changed
-/// configuration, a recorded outcome of a publish the replay's pipeline did
-/// not make is refused only where its purpose names a route, or a wake or
-/// contract channel, the pipeline's table does not hold, and is otherwise
-/// taken.
+/// names the run's token, so it does not end as the run's did. A turn's
+/// play's fate settles no turn of the replay's. A failed publish's outcome
+/// and a turn's play's fate each apply their reading as the clock's does, so
+/// either may end the replay's own turn by its deadline. Likewise, under a
+/// changed configuration, a recorded outcome of a publish the replay's
+/// pipeline did not make is refused only where its purpose names a route, or
+/// a wake or contract channel, the pipeline's table does not hold, and is
+/// otherwise taken.
+///
+/// **Announcements.** An announcement is named by its number, which no tag
+/// changes. A recorded play's start naming an announcement is taken whatever
+/// the replay's pipeline holds, and applies no reading. A recorded play's
+/// end naming an announcement is refused, and ends the replay refused at its
+/// line, unless that announcement is the one the replay's pipeline has in
+/// progress; where taken, it applies no reading. A replay whose pipeline
+/// takes, holds or says announcements otherwise than the run's did, as one
+/// whose route has no announcements channel, or whose turns end or listen
+/// at other moments, therefore ends at the first recorded end of a play
+/// whose announcement its pipeline is not saying.
+///
+/// TODO(replay-stops-at-moved-announcement): how a replay takes a recorded
+/// end of a play whose announcement its pipeline is not saying is not
+/// designed; today it ends there.
 ///
 /// **Clocks.** One replay is one recording and one turn record: one stream on
 /// one clock in one epoch, as both headers state them. The pipeline is told

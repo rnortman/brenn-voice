@@ -7,10 +7,11 @@
 //! in the epoch the test last stated; every reading is a [`Duration`] the
 //! test keeps from zero. The scripted turn is `turn_script`'s.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, PipelineError as FrontError, Said as FrontSaid};
+use announcements::Owner;
 use audio_input::{Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brain_codec::TurnRef;
 use brain_link::{Purpose, RouteChannels, Routes};
@@ -813,13 +814,13 @@ fn barged(run: &mut Run, turn: &TurnRef, spared: Option<barge::Spared>) -> usize
     let at = run.until(|r| matches!(r, Rec::Barge { .. }));
     let Rec::Barge {
         address,
-        turn: owner,
+        owner,
         spared: why,
     } = &run.said[at]
     else {
         unreachable!()
     };
-    assert_eq!((owner, *why), (turn, spared));
+    assert_eq!((owner, *why), (&Owner::Turn(turn.clone()), spared));
     assert_eq!((address.stream, address.epoch), (BEAMS, EPOCH));
     // Barge speaks of a grant, after its ruling.
     assert!(matches!(run.said[at - 1], Rec::Ruling { granted: true }));
@@ -838,7 +839,7 @@ fn cut_by_a_wake() -> Run {
     run.phrase_and_command();
     let at = barged(&mut run, &turn, None);
     let said = &run.said;
-    assert!(matches!(&said[at + 1], Rec::Cut(t) if *t == turn));
+    assert!(matches!(&said[at + 1], Rec::Cut(Owner::Turn(t)) if *t == turn));
     let interrupted = first(
         said,
         at,
@@ -878,7 +879,7 @@ fn a_wake_over_the_readback_cuts_it() {
         .said
         .iter()
         .find_map(|r| match r {
-            Rec::Cut(t) => Some(t.clone()),
+            Rec::Cut(Owner::Turn(t)) => Some(t.clone()),
             _ => None,
         })
         .unwrap();
@@ -997,7 +998,11 @@ fn a_reply_that_says_the_wake_phrase_is_not_cut_by_its_own_words() {
     run.now += s(1);
     run.transcript("stop");
     let said = &run.said;
-    let cut = first(said, from, |r| matches!(r, Rec::Cut(t) if *t == turn));
+    let cut = first(
+        said,
+        from,
+        |r| matches!(r, Rec::Cut(Owner::Turn(t)) if *t == turn),
+    );
     first(
         said,
         cut,
@@ -1459,7 +1464,7 @@ fn refusals_change_nothing_and_say_nothing() {
     });
     assert!(matches!(refused, PipelineError::Purpose(_)), "{refused}");
     let refused = run.refused(Taken::Voice {
-        turn: turn.clone(),
+        owner: Owner::Turn(turn.clone()),
         voice: Voice::Played,
     });
     assert!(
@@ -1546,7 +1551,7 @@ fn a_scorer_s_failure_leaves_the_pipeline_unusable_and_every_call_refuses() {
             outcome: Ok(()),
         },
         Taken::Voice {
-            turn: turn.clone(),
+            owner: Owner::Turn(turn.clone()),
             voice: Voice::Played,
         },
         Taken::Time,
@@ -1913,6 +1918,7 @@ fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() 
             replies: REPLIES.to_owned(),
             wake: Some(WAKE.to_owned()),
             contract: Some("brenn:pod.contract".to_owned()),
+            announcements: None,
         },
     )])
     .unwrap();
@@ -2059,7 +2065,7 @@ fn under_mute_a_wake_in_a_pause_longer_than_the_tail_is_granted_and_cuts_the_rep
     run.phrase_and_command();
     let from = run.said.len();
     let at = barged(&mut run, &turn, None);
-    assert!(matches!(&run.said[at + 1], Rec::Cut(t) if *t == turn));
+    assert!(matches!(&run.said[at + 1], Rec::Cut(Owner::Turn(t)) if *t == turn));
     run.until(Rec::is_transcribe);
     assert!(
         run.said[from..].iter().all(|r| !dropped_for_playback(r)),
@@ -2077,7 +2083,7 @@ fn under_wake_a_wake_over_the_sounding_reply_cuts_it_and_its_command_is_marked()
     run.phrase_and_command();
     let from = run.said.len();
     let at = barged(&mut run, &turn, None);
-    assert!(matches!(&run.said[at + 1], Rec::Cut(t) if *t == turn));
+    assert!(matches!(&run.said[at + 1], Rec::Cut(Owner::Turn(t)) if *t == turn));
     run.until(Rec::is_transcribe);
     assert!(run.said[from..].iter().all(|r| !dropped_for_playback(r)));
     assert_eq!(run.lent().body.over_playback, Some(true));
@@ -2165,7 +2171,7 @@ fn under_mute_a_command_the_awaited_reply_sounds_over_is_not_heard() {
     assert!(
         run.said[ruled..]
             .iter()
-            .all(|r| !r.is_transcribe() && !matches!(r, Rec::Cut(t) if *t == waiting))
+            .all(|r| !r.is_transcribe() && !matches!(r, Rec::Cut(Owner::Turn(t)) if *t == waiting))
     );
 }
 
@@ -2191,7 +2197,7 @@ fn under_mute_a_command_the_awaited_reply_starts_over_is_cut_short_where_it_bega
     first(
         &run.said,
         from,
-        |r| matches!(r, Rec::Cut(t) if *t == waiting),
+        |r| matches!(r, Rec::Cut(Owner::Turn(t)) if *t == waiting),
     );
 }
 
@@ -2211,7 +2217,7 @@ fn under_wake_a_command_the_awaited_reply_sounds_over_is_heard_and_cuts_it() {
     first(
         &run.said,
         from,
-        |r| matches!(r, Rec::Cut(t) if *t == waiting),
+        |r| matches!(r, Rec::Cut(Owner::Turn(t)) if *t == waiting),
     );
 }
 
@@ -2228,7 +2234,7 @@ fn under_mute_a_segment_that_starts_before_the_cut_lands_leaves_the_command_whol
     run.sound_at(BEFORE + phrase.len() + 2_048, 768);
     let from = run.said.len();
     let at = barged(&mut run, &turn, None);
-    assert!(matches!(&run.said[at + 1], Rec::Cut(t) if *t == turn));
+    assert!(matches!(&run.said[at + 1], Rec::Cut(Owner::Turn(t)) if *t == turn));
     let lent = run.until(Rec::is_transcribe);
     let word_end = base + (BEFORE + phrase.len()) as u64;
     let speech_end = word_end + oww_test_data::COMMAND_AUDIBLE_END as u64;
@@ -2272,4 +2278,338 @@ fn a_window_is_read_no_further_than_the_playback_statement() {
     }
     let lent = run.lent();
     assert_eq!(lent.body.over_playback, Some(false));
+}
+
+/// What the announcements said among `said`, in order.
+fn announced(said: &[Rec]) -> Vec<announcements::Said> {
+    said.iter()
+        .filter_map(|r| r.announcements().cloned())
+        .collect()
+}
+
+/// The first announcement a run takes: number 1.
+fn first_announcement() -> announcements::Id {
+    announcements::Id::new(NonZeroU64::new(1).unwrap())
+}
+
+#[test]
+fn an_announcement_with_the_device_idle_is_said_at_the_next_reading() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    let said = run.announce("<volume db=\"-6\"/>Dinner is ready.").to_vec();
+    let id = first_announcement();
+    assert!(matches!(
+        said[1].link(),
+        Some(brain_link::Said::Announcement { .. })
+    ));
+    assert!(matches!(
+        &announced(&said)[..],
+        [announcements::Said::Taken { announcement, .. }] if *announcement == id
+    ));
+    assert!(said.iter().all(|r| r.say().is_none()), "{said:?}");
+
+    run.now = s(1);
+    let said = run.taken(Taken::Time).to_vec();
+    assert!(matches!(said[0], Rec::Outside { .. }), "{said:?}");
+    let owner = Owner::Announcement(id);
+    let asked = first(&said, 0, |r| r.say().is_some());
+    let Rec::Say {
+        owner: asked_by,
+        said: count,
+        what,
+        interruptible,
+        gain,
+    } = &said[asked]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (asked_by, *count, what, *interruptible),
+        (&owner, 1, &What::Text("Dinner is ready.".to_owned()), true)
+    );
+    assert_eq!(
+        (gain.auto, gain.applied_db()),
+        (AutoStatus::Overridden, -6.0)
+    );
+    assert!(matches!(
+        &announced(&said)[..],
+        [
+            announcements::Said::Began {
+                volume: Some(_),
+                ..
+            },
+            announcements::Said::Say { db: Some(-6.0), .. },
+        ]
+    ));
+
+    // Its play's start goes to no stage; its end ends it, and a reading
+    // after says nothing.
+    let said = run.voice_of(owner.clone(), started(1)).to_vec();
+    assert_eq!(said.len(), 1, "{said:?}");
+    let said = run.voice_of(owner, Voice::Played).to_vec();
+    assert!(matches!(
+        &announced(&said)[..],
+        [announcements::Said::Ended {
+            how: announcements::How::Played,
+            ..
+        }]
+    ));
+    run.now = s(2);
+    assert!(run.taken(Taken::Time).is_empty());
+}
+
+#[test]
+fn an_announcement_waits_through_a_window_a_transcript_and_a_turn() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    run.phrase_and_command();
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Opened(_))));
+    let from = run.said.len();
+    run.announce("<volume hold=\"-12\"/>The timer is done.");
+    // A reading at which the announcement is not said.
+    let nothing_said = |run: &mut Run| {
+        run.now += s(1);
+        let said = run.taken(Taken::Time);
+        assert!(announced(said).is_empty(), "{said:?}");
+    };
+    // A window is open.
+    nothing_said(&mut run);
+    // A transcript is awaited.
+    run.until(Rec::is_transcribe);
+    nothing_said(&mut run);
+    // A turn is open, answered, and its reply played.
+    run.transcript("what time is it");
+    nothing_said(&mut run);
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/>It is noon."
+    ))));
+    run.voice(started(1));
+    nothing_said(&mut run);
+    run.sound(3_200);
+    run.feed(3_200);
+    run.voice(Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    assert!(
+        matches!(
+            &announced(&run.said[from..])[..],
+            [announcements::Said::Taken { .. }]
+        ),
+        "{:?}",
+        announced(&run.said[from..])
+    );
+    // The mark changed nothing in the turn: its speech had the held volume.
+    let turn_gain = run.said[from..]
+        .iter()
+        .find_map(|r| match r {
+            Rec::Say {
+                owner: Owner::Turn(_),
+                gain,
+                ..
+            } => Some(*gain),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(turn_gain.held_db, -3.0);
+    assert!(run.said[from..].iter().all(|r| r.volume().is_none()));
+
+    // The first reading after the turn ends says it, its mark first.
+    let at = run.said.len();
+    run.now += s(1);
+    run.taken(Taken::Time);
+    let began = first(&run.said, at, |r| {
+        matches!(r.announcements(), Some(announcements::Said::Began { .. }))
+    });
+    assert!(matches!(
+        run.said[began + 1].volume(),
+        Some(reply_volume::Said::Set { .. })
+    ));
+    let Some((_, gain)) = run.said[began + 1..].iter().find_map(Rec::say) else {
+        panic!("not asked: {:?}", &run.said[at..])
+    };
+    assert_eq!(gain.held_db, -12.0);
+}
+
+#[test]
+fn an_announcement_waits_while_the_window_a_reply_asked_for_is_open() {
+    let mut run = answered(Mode::Wake, "Anything else?<listen/>");
+    run.attached();
+    run.announce("The timer is done.");
+    run.sound(3_200);
+    run.feed(3_200);
+    run.voice(Voice::Played);
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Opened(_))));
+    run.now += s(1);
+    run.taken(Taken::Time);
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Closed(_))));
+    assert!(
+        run.said
+            .iter()
+            .all(|r| !matches!(r.announcements(), Some(announcements::Said::Began { .. })))
+    );
+    run.now += s(1);
+    let said = run.taken(Taken::Time).to_vec();
+    assert!(matches!(
+        &announced(&said)[..],
+        [
+            announcements::Said::Began { .. },
+            announcements::Said::Say { .. }
+        ]
+    ));
+}
+
+/// A run with one announcement taken, said and its play started.
+fn announcing(body: &str) -> Run {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    run.announce(body);
+    run.now = s(1);
+    run.taken(Taken::Time);
+    run.voice_of(Owner::Announcement(first_announcement()), started(1));
+    run
+}
+
+#[test]
+fn a_wake_over_an_announcement_cuts_it() {
+    let mut run = announcing("Dinner is ready, and it is getting cold.");
+    let owner = Owner::Announcement(first_announcement());
+    run.phrase_and_command();
+    let at = run.until(|r| matches!(r, Rec::Barge { .. }));
+    assert!(matches!(
+        &run.said[at],
+        Rec::Barge { owner: o, spared: None, .. } if *o == owner
+    ));
+    assert!(matches!(&run.said[at + 1], Rec::Cut(o) if *o == owner));
+    assert!(matches!(
+        run.said[at + 2].announcements(),
+        Some(announcements::Said::Interrupted {
+            by: announcements::By::Wake,
+            ..
+        })
+    ));
+    let said = run.voice_of(owner, Voice::Cut).to_vec();
+    assert!(matches!(
+        &announced(&said)[..],
+        [announcements::Said::Ended {
+            how: announcements::How::Cut,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn an_announcement_that_says_the_wake_phrase_is_spared_and_cut_by_the_turn_after() {
+    let mut run = announcing("Say hey jarvis to hear the news.");
+    let owner = Owner::Announcement(first_announcement());
+    run.phrase_and_command();
+    let at = run.until(|r| matches!(r, Rec::Barge { .. }));
+    assert!(matches!(
+        &run.said[at],
+        Rec::Barge { owner: o, spared: Some(barge::Spared::SaysWord), .. } if *o == owner
+    ));
+    run.until(Rec::is_transcribe);
+    let said = run.transcript("what is the news").to_vec();
+    let started = first(&said, 0, |r| {
+        matches!(r.turn(), Some(turn_ledger::Said::Started { .. }))
+    });
+    assert!(matches!(
+        &said[started + 1],
+        Rec::Announcements(announcements::Said::Cut { .. })
+    ));
+    assert!(matches!(&said[started + 2], Rec::Cut(o) if *o == owner));
+    assert!(matches!(
+        said[started + 3].announcements(),
+        Some(announcements::Said::Interrupted {
+            by: announcements::By::Turn,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_silent_announcement_ends_silent_and_the_next_comes_up_at_once() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    run.announce("<volume hold=\"-9\"/>");
+    run.announce("Hello.");
+    run.now = s(1);
+    let said = run.taken(Taken::Time).to_vec();
+    assert!(matches!(
+        &announced(&said)[..],
+        [
+            announcements::Said::Began { .. },
+            announcements::Said::Ended {
+                how: announcements::How::Silent,
+                ..
+            },
+            announcements::Said::Began { .. },
+            announcements::Said::Say { .. },
+        ]
+    ));
+    let asked: Vec<_> = said.iter().filter_map(Rec::say).collect();
+    assert_eq!(asked.len(), 1, "{said:?}");
+    assert_eq!(asked[0].1.held_db, -9.0);
+}
+
+#[test]
+fn five_announcements_while_a_transcript_is_awaited_take_four_and_drop_one() {
+    let mut run = lent(Mode::Wake);
+    run.attached();
+    let mut taken = 0;
+    let mut dropped = 0;
+    for i in 0..5 {
+        for said in announced(run.announce(&format!("Number {i}."))) {
+            match said {
+                announcements::Said::Taken { .. } => taken += 1,
+                announcements::Said::Dropped {
+                    reason: announcements::DropReason::Backlogged,
+                    ..
+                } => dropped += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!((taken, dropped), (4, 1));
+}
+
+#[test]
+fn a_fate_for_no_announcement_in_progress_is_refused_and_a_reply_for_no_turn_dropped() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    let refused = run.refused(Taken::Voice {
+        owner: Owner::Announcement(first_announcement()),
+        voice: Voice::Played,
+    });
+    assert!(
+        matches!(
+            refused,
+            PipelineError::AnnouncementVoice(announcements::Misuse::Unasked)
+        ),
+        "{refused}"
+    );
+    let said = run.taken(Taken::BusEvent(reply("Hello there.".to_owned())));
+    assert!(said.iter().any(|r| matches!(
+        r.turn(),
+        Some(turn_ledger::Said::Dropped {
+            reason: turn_ledger::DropReason::NoTurn,
+            ..
+        })
+    )));
+    // The pipeline is still usable: an announcement is taken and said.
+    run.announce("Still here.");
+    run.now = s(1);
+    assert!(run.taken(Taken::Time).iter().any(|r| matches!(
+        r,
+        Rec::Say {
+            owner: Owner::Announcement(_),
+            ..
+        }
+    )));
 }

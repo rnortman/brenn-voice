@@ -7,12 +7,23 @@ use std::fmt;
 pub struct RouteChannels {
     /// Where utterances and interruptions are published.
     pub utterances: String,
-    /// Where the brain's replies arrive; the one channel the route holds.
+    /// Where the brain's replies arrive; one of the two channels the route
+    /// holds.
     pub replies: String,
     /// Where wake nudges are published; `None` publishes none.
     pub wake: Option<String>,
     /// Where the contract document is published; `None` publishes none.
     pub contract: Option<String>,
+    /// Where announcements arrive, speech the brain sends that answers no
+    /// turn; the other channel the route holds. `None` subscribes none.
+    pub announcements: Option<String>,
+}
+
+/// Which of a route's inbound channels a channel is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Inbound {
+    Replies,
+    Announcements,
 }
 
 impl RouteChannels {
@@ -25,6 +36,9 @@ impl RouteChannels {
             self.contract
                 .as_deref()
                 .map(|channel| ("contract", channel)),
+            self.announcements
+                .as_deref()
+                .map(|channel| ("announcements", channel)),
         ]
         .into_iter()
         .flatten()
@@ -87,10 +101,6 @@ impl Routes {
             .map(|(name, channels)| (name.as_str(), channels))
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.routes.len()
-    }
-
     pub(crate) fn index_of(&self, route: &str) -> Option<usize> {
         self.routes.iter().position(|(name, _)| name == route)
     }
@@ -103,11 +113,33 @@ impl Routes {
         &self.routes[index].1
     }
 
-    /// The route whose replies channel is `channel`.
-    pub(crate) fn by_replies(&self, channel: &str) -> Option<usize> {
+    /// The route one of whose inbound channels is `channel`, and which of
+    /// them it is.
+    pub(crate) fn by_inbound(&self, channel: &str) -> Option<(usize, Inbound)> {
         self.routes
             .iter()
-            .position(|(_, channels)| channels.replies == channel)
+            .enumerate()
+            .find_map(|(index, (_, channels))| {
+                if channels.replies == channel {
+                    Some((index, Inbound::Replies))
+                } else if channels.announcements.as_deref() == Some(channel) {
+                    Some((index, Inbound::Announcements))
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// A route's inbound channel.
+    pub(crate) fn inbound(&self, index: usize, kind: Inbound) -> &str {
+        let channels = self.channels(index);
+        match kind {
+            Inbound::Replies => &channels.replies,
+            Inbound::Announcements => channels
+                .announcements
+                .as_deref()
+                .expect("a hold exists only for a channel its route names"),
+        }
     }
 }
 

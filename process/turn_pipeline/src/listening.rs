@@ -366,6 +366,11 @@ impl Lending {
     pub(crate) fn answered(&mut self) -> Option<Addressed<Utterance>> {
         self.asked.pop_front()
     }
+
+    /// Whether an utterance waits to be lent or is lent and unanswered.
+    pub(crate) fn pending(&self) -> bool {
+        !self.waiting.is_empty() || !self.asked.is_empty()
+    }
 }
 
 #[cfg(test)]

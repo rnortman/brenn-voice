@@ -232,20 +232,20 @@ fn sink<'r, F: Write>(
                 Ok(())
             }
             Said::Say {
-                turn,
+                owner,
                 said,
                 what,
                 interruptible,
                 gain,
             } => asks.say(
-                turn,
+                owner,
                 said,
                 what,
                 interruptible,
                 Gain::from_db(gain.applied_db())
                     .expect("a resolved gain lies inside finite bounds"),
             ),
-            Said::Cut { turn } => asks.cut(turn),
+            Said::Cut { owner } => asks.cut(owner),
             _ => Ok(()),
         };
         if let Err(e) = sent {

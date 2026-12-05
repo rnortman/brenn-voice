@@ -22,6 +22,7 @@ rust_library(
         "//io/brain_lines",
         "//io/event_lines",
         "//io/wake_lines",
+        "//sansio/announcements",
         "//sansio/audio_input",
         "//sansio/barge",
         "//sansio/brain_codec",

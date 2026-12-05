@@ -9,9 +9,9 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
 use alert_policy::Trouble;
+use announcements::Owner;
 use audio_input::ClockPair;
 use audio_output::FramesOut;
-use brain_codec::TurnRef;
 use event_lines::Lines;
 use playback_lines::{At, Device, NotSynthesised, Source, Synthesised, Unsynthesised};
 use reply_playback::{Clip, CutRefused, Ending, Event, PORTED_WAITING, Rejected, ReplyPlayback};
@@ -26,23 +26,24 @@ use crate::serve::Spoken;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Died;
 
-/// Whose a play is: the turn that asked for it, and what its lines name it.
-/// Shared, so that a clip offered again to a full queue copies neither.
-type Owner = Arc<Whose>;
+/// One play's record, the queue's owner type: whose it is and what its lines
+/// name it. Shared, so that a clip offered again to a full queue copies
+/// neither.
+type Play = Arc<Whose>;
 
-/// Compares equal by its turn alone, so a cut naming a turn names every play
-/// of it.
+/// Compares equal by its owner alone, so a cut naming an owner, a turn or an
+/// announcement, names every play of it.
 #[derive(Debug)]
 struct Whose {
-    turn: TurnRef,
-    /// Which thing `turn` asked, counted from 1.
+    owner: Owner,
+    /// Which thing `owner` asked, counted from 1.
     said: u32,
     source: Source,
 }
 
 impl PartialEq for Whose {
     fn eq(&self, other: &Self) -> bool {
-        self.turn == other.turn
+        self.owner == other.owner
     }
 }
 
@@ -50,7 +51,7 @@ impl Eq for Whose {}
 
 /// A clip received and not yet accepted by the queue.
 struct Kept {
-    owner: Owner,
+    play: Play,
     clip: Clip,
     interruptible: bool,
 }
@@ -61,10 +62,11 @@ struct Kept {
 /// and the cuts channel ([`crate::Served::cuts`]), keeps each clip in the
 /// order received until the queue accepts it, turns the queue against `out`
 /// once a step, writes every line of a play through `playback_lines`, and
-/// sends each fate the ledger has a word for into the inbox
-/// ([`crate::Served::voices`]) as `Input::Voice`:
+/// sends each fate there is a word for into the inbox
+/// ([`crate::Served::voices`]) as `Input::Voice`, under the play's owner, a
+/// turn or an announcement:
 ///
-/// | The queue says | The turn is told |
+/// | The queue says | The owner is told |
 /// |---|---|
 /// | `Started` | [`Voice::Started`], with the thing asked and the play's frames at the device's nominal rate as its length |
 /// | `Ended` with `Played` | [`Voice::Played`] |
@@ -78,15 +80,16 @@ struct Kept {
 /// `speech_not_synthesised` and `Lost`; a clip the
 /// queue refuses as dead or of another shape is `playback_rejected` and
 /// `Lost`. A clip the queue refuses as full is kept for the next step, so a
-/// turn's long answer is played whole however many parts it has.
+/// turn's long answer is played whole however many parts it has. A turn's
+/// plays and an announcement's share the one queue.
 ///
-/// A cut takes everything held of its turn. Every cut waiting is taken at
+/// A cut takes everything held of its owner. Every cut waiting is taken at
 /// the start of a step, and again on reading a [`Spoken::CutPassed`] before
-/// the marker is handled, so a turn's marker is handled only after its cut.
-/// For each cut: the turn is held as cut until its marker; every clip of it
-/// kept is `playback_dropped` and `Lost`; the queue is cut for it, its events
-/// written and told as above, and a refusal as not interruptible or dead is
-/// `playback_cut_refused`. A clip of a turn held as cut is
+/// the marker is handled, so an owner's marker is handled only after its
+/// cut. For each cut: the owner is held as cut until its marker; every clip
+/// of it kept is `playback_dropped` and `Lost`; the queue is cut for it, its
+/// events written and told as above, and a refusal as not interruptible or
+/// dead is `playback_cut_refused`. A clip of an owner held as cut is
 /// `speech_synthesised`, `playback_dropped` and `Lost`. The marker ends the
 /// holding.
 ///
@@ -111,14 +114,14 @@ struct Kept {
 pub struct Replies<O, C> {
     out: O,
     device: Device,
-    queue: ReplyPlayback<Owner>,
+    queue: ReplyPlayback<Play>,
     spoken: Receiver<Spoken>,
-    cuts: Receiver<TurnRef>,
+    cuts: Receiver<Owner>,
     voices: Sender<Input>,
     troubles: Sender<Trouble>,
     kept: VecDeque<Kept>,
-    /// The turns cut whose marker has not been read.
-    cut: Vec<TurnRef>,
+    /// The owners cut whose marker has not been read.
+    cut: Vec<Owner>,
     clocks: C,
     url: String,
     model: String,
@@ -136,7 +139,7 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
         device: Device,
         speech: &SpeechArgs,
         spoken: Receiver<Spoken>,
-        cuts: Receiver<TurnRef>,
+        cuts: Receiver<Owner>,
         voices: Sender<Input>,
         troubles: Sender<Trouble>,
         clocks: C,
@@ -204,33 +207,33 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
     /// is taken after a death.
     fn take_cuts<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> bool {
         loop {
-            let turn = match self.cuts.try_recv() {
-                Ok(turn) => turn,
+            let owner = match self.cuts.try_recv() {
+                Ok(owner) => owner,
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return false,
             };
-            if self.cut_one(turn, at_frame, lines) {
+            if self.cut_one(owner, at_frame, lines) {
                 return true;
             }
         }
     }
 
-    /// One cut of `turn`: held as cut, its kept clips dropped, the queue cut
+    /// One cut of `owner`: held as cut, its kept clips dropped, the queue cut
     /// for it; whether the stream died.
-    fn cut_one<W: Write>(&mut self, turn: TurnRef, at_frame: u64, lines: &mut Lines<W>) -> bool {
-        if !self.cut.contains(&turn) {
-            self.cut.push(turn.clone());
+    fn cut_one<W: Write>(&mut self, owner: Owner, at_frame: u64, lines: &mut Lines<W>) -> bool {
+        if !self.cut.contains(&owner) {
+            self.cut.push(owner.clone());
         }
         let mut kept = std::mem::take(&mut self.kept);
         kept.retain(|k| {
-            if k.owner.turn != turn {
+            if k.play.owner != owner {
                 return true;
             }
-            self.drop_clip(&k.owner, at_frame, lines);
+            self.drop_clip(&k.play, at_frame, lines);
             false
         });
         self.kept = kept;
         let named = Whose {
-            turn,
+            owner,
             said: 0,
             source: Source::Speech {
                 text: String::new(),
@@ -253,21 +256,21 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
         died
     }
 
-    /// A clip of `owner`'s never offered to the queue, written
+    /// A clip of `play`'s never offered to the queue, written
     /// `playback_dropped` and told `Lost`.
-    fn drop_clip<W: Write>(&mut self, owner: &Whose, at_frame: u64, lines: &mut Lines<W>) {
+    fn drop_clip<W: Write>(&mut self, play: &Whose, at_frame: u64, lines: &mut Lines<W>) {
         let at = At {
             frame: at_frame,
             clocks: (self.clocks)(),
         };
-        playback_lines::dropped(lines, &owner.source, at);
-        self.tell(owner.turn.clone(), Voice::Lost);
+        playback_lines::dropped(lines, &play.source, at);
+        self.tell(play.owner.clone(), Voice::Lost);
     }
 
     /// Everything on the spoken channel: a failure written and told `Lost`; a
     /// clip the service made written and kept, a clip loaded from a file
-    /// kept, each dropped where its turn is held as cut; a
-    /// marker, after every cut waiting is taken, ending its turn's holding.
+    /// kept, each dropped where its owner is held as cut; a
+    /// marker, after every cut waiting is taken, ending its owner's holding.
     /// Whether the stream died at a cut; nothing more is taken after it.
     fn take_spoken<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> bool {
         loop {
@@ -276,14 +279,14 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return false,
             };
             match spoken {
-                Spoken::CutPassed { turn } => {
+                Spoken::CutPassed { owner } => {
                     if self.take_cuts(at_frame, lines) {
                         return true;
                     }
-                    self.cut.retain(|t| *t != turn);
+                    self.cut.retain(|o| *o != owner);
                 }
                 Spoken::Failed {
-                    turn,
+                    owner,
                     text,
                     why,
                     took,
@@ -306,10 +309,10 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                             detail: e.to_string(),
                         },
                     });
-                    self.tell(turn, Voice::Lost);
+                    self.tell(owner, Voice::Lost);
                 }
                 Spoken::Ready {
-                    turn,
+                    owner,
                     said,
                     text,
                     interruptible,
@@ -334,51 +337,51 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                         },
                         (self.clocks)(),
                     );
-                    let owner = Whose {
-                        turn,
+                    let play = Whose {
+                        owner,
                         said,
                         source: Source::Speech { text },
                     };
-                    self.keep(owner, clip, interruptible, at_frame, lines);
+                    self.keep(play, clip, interruptible, at_frame, lines);
                 }
                 Spoken::Clip {
-                    turn,
+                    owner,
                     said,
                     path,
                     file_channels,
                     interruptible,
                     clip,
                 } => {
-                    let owner = Whose {
-                        turn,
+                    let play = Whose {
+                        owner,
                         said,
                         source: Source::File {
                             path,
                             file_channels,
                         },
                     };
-                    self.keep(owner, clip, interruptible, at_frame, lines);
+                    self.keep(play, clip, interruptible, at_frame, lines);
                 }
             }
         }
     }
 
-    /// A clip of `owner`'s kept for the queue, or dropped where its turn is
+    /// A clip of `play`'s kept for the queue, or dropped where its owner is
     /// held as cut.
     fn keep<W: Write>(
         &mut self,
-        owner: Whose,
+        play: Whose,
         clip: Clip,
         interruptible: bool,
         at_frame: u64,
         lines: &mut Lines<W>,
     ) {
-        if self.cut.contains(&owner.turn) {
-            self.drop_clip(&owner, at_frame, lines);
+        if self.cut.contains(&play.owner) {
+            self.drop_clip(&play, at_frame, lines);
             return;
         }
         self.kept.push_back(Kept {
-            owner: Arc::new(owner),
+            play: Arc::new(play),
             clip,
             interruptible,
         });
@@ -389,21 +392,21 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
     fn offer<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) {
         while let Some(kept) = self.kept.pop_front() {
             let Kept {
-                owner,
+                play,
                 clip,
                 interruptible,
             } = kept;
-            // A clip shares its frames and an owner is shared, so the copies
-            // kept for a full queue copy neither.
+            // A clip shares its frames and a play's record is shared, so the
+            // copies kept for a full queue copy neither.
             let Err(why) = self
                 .queue
-                .enqueue(owner.clone(), clip.clone(), interruptible)
+                .enqueue(play.clone(), clip.clone(), interruptible)
             else {
                 continue;
             };
             if why == Rejected::QueueFull {
                 self.kept.push_front(Kept {
-                    owner,
+                    play,
                     clip,
                     interruptible,
                 });
@@ -413,8 +416,8 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                 frame: at_frame,
                 clocks: (self.clocks)(),
             };
-            playback_lines::rejected(lines, &owner.source, why, at);
-            self.tell(owner.turn.clone(), Voice::Lost);
+            playback_lines::rejected(lines, &play.source, why, at);
+            self.tell(play.owner.clone(), Voice::Lost);
         }
     }
 
@@ -424,7 +427,7 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
         &mut self,
         at_frame: u64,
         lines: &mut Lines<W>,
-        run: impl FnOnce(&mut ReplyPlayback<Owner>, &mut O, &mut dyn FnMut(Event<'_, Owner>)),
+        run: impl FnOnce(&mut ReplyPlayback<Play>, &mut O, &mut dyn FnMut(Event<'_, Play>)),
     ) -> bool {
         let Self {
             out,
@@ -439,10 +442,14 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
         let rate_hz = u128::from(device.shape().rate_hz);
         run(queue, out, &mut |said| {
             let fate = match said {
-                Event::Started { owner, frames, .. } => Some((
-                    owner.turn.clone(),
+                Event::Started {
+                    owner: play,
+                    frames,
+                    ..
+                } => Some((
+                    play.owner.clone(),
                     Voice::Started {
-                        said: owner.said,
+                        said: play.said,
                         length: Duration::from_nanos(
                             u64::try_from(u128::from(frames) * 1_000_000_000 / rate_hz)
                                 .unwrap_or(u64::MAX),
@@ -450,18 +457,20 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                     },
                 )),
                 Event::Underrun { .. } => None,
-                Event::Ended { owner, how, .. } => Some((
-                    owner.turn.clone(),
+                Event::Ended {
+                    owner: play, how, ..
+                } => Some((
+                    play.owner.clone(),
                     match how {
                         Ending::Played => Voice::Played,
                         Ending::Cut => Voice::Cut,
                         Ending::Stopped => Voice::Lost,
                     },
                 )),
-                Event::Evicted { owner, .. } => Some((owner.turn.clone(), Voice::Lost)),
+                Event::Evicted { owner: play, .. } => Some((play.owner.clone(), Voice::Lost)),
                 Event::Died { during, .. } => {
                     died = true;
-                    during.map(|d| (d.owner.turn.clone(), Voice::Lost))
+                    during.map(|running| (running.owner.owner.clone(), Voice::Lost))
                 }
             };
             let at = At {
@@ -474,12 +483,12 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                 }),
                 _ => None,
             };
-            playback_lines::event(lines, said, |owner| &owner.source, device, at);
+            playback_lines::event(lines, said, |play| &play.source, device, at);
             if let Some(trouble) = trouble {
                 let _ = troubles.send(trouble);
             }
-            if let Some((turn, voice)) = fate {
-                let _ = voices.send(Input::Voice { turn, voice });
+            if let Some((owner, voice)) = fate {
+                let _ = voices.send(Input::Voice { owner, voice });
             }
         });
         died
@@ -488,12 +497,12 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
     /// Every clip kept told `Lost`, and dropped.
     fn lose_kept(&mut self) {
         while let Some(kept) = self.kept.pop_front() {
-            self.tell(kept.owner.turn.clone(), Voice::Lost);
+            self.tell(kept.play.owner.clone(), Voice::Lost);
         }
     }
 
-    fn tell(&self, turn: TurnRef, voice: Voice) {
-        let _ = self.voices.send(Input::Voice { turn, voice });
+    fn tell(&self, owner: Owner, voice: Voice) {
+        let _ = self.voices.send(Input::Voice { owner, voice });
     }
 }
 

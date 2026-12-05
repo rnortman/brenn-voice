@@ -19,4 +19,10 @@ for; and when the turn replay's test under another tag holds that the
 replay ends refused at the first publish's outcome. Closing it also rewrites
 the **The tag** paragraph of `replay`'s documentation, which states today's
 behaviour: that a replay under another tag, or one handed the outcome of a
-publish its pipeline did not make, is not refused.
+publish its pipeline did not make, is not refused. The entry
+`replay-stops-at-moved-announcement` asks the other way of the same replay
+for a recorded end of an announcement's play its pipeline does not have in
+progress: that it be taken and the replay carry on, the live refusal
+unchanged. A replay under settings that move a publish as well as an
+announcement meets both, so what a replay under changed settings does with
+a recorded input its pipeline did not cause is one question for the two.

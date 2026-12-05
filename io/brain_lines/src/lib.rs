@@ -10,10 +10,16 @@
 //!   `detail` or `attachments` where the cause has one. Every
 //!   `retry_in_ms` an earlier line named is void after it: nothing is asked
 //!   for once an attachment has ended.
-//! - `brenn_subscribed`: a route's replies channel is listening;
+//! - `brenn_subscribed`: one of a route's inbound channels, its replies or
+//!   its announcements channel, named by `channel`, is listening;
 //!   `replay_count`, and `gap` as `null`, `epoch_changed` or
-//!   `beyond_retained`.
-//! - `brenn_channel_unavailable`: a route's replies channel is not held.
+//!   `beyond_retained`. On an announcements channel `replay_count` is how
+//!   many rows of the span the server replayed, each of them dropped: at
+//!   most that many lines that follow are `brenn_delivery_dropped` with
+//!   `replayed`, and a replayed row that reached the link before this line
+//!   was dropped `hold_not_open` instead.
+//! - `brenn_channel_unavailable`: one of a route's inbound channels, named by
+//!   `channel`, is not held.
 //!   `retry_in_ms` is an integer, never null: the milliseconds until it is
 //!   asked for again, or at the next attachment if that comes first; `0`
 //!   means the subscribe is already out again, sent with this line. `detail`
@@ -25,9 +31,14 @@
 //!   `message_id`, `seq` and `dropped` (a non-zero `dropped` is messages lost
 //!   ahead of it), the `speech`, each mark with its byte offset `at` into the
 //!   speech, and `answers`, the turn it names or `null`.
+//! - `brenn_announcement`: an announcement read on a route's announcements
+//!   channel that the server did not replay, with the fields `brenn_reply`
+//!   has.
 //! - `brenn_delivery_dropped`: a delivery handed to nobody; its `channel`,
-//!   `message_id`, `seq`, `dropped`, and `reason` as `not_text` or
-//!   `unexpected_channel`.
+//!   `message_id`, `seq`, `dropped`, and `reason` as `not_text`,
+//!   `unexpected_channel`, `replayed` (a row on an announcements channel the
+//!   server replayed) or `hold_not_open` (a row on an announcements channel
+//!   before its subscribe's answer was read, or while it is not held).
 //! - `brenn_utterance_sent`: an utterance publish was accepted.
 //! - `brenn_utterance_publish_failed`: an utterance publish failed; `detail`
 //!   and `may_have_landed`.
@@ -417,6 +428,24 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
                 reply: ReplyFields::of(reply),
             },
         ),
+        Said::Announcement {
+            route,
+            channel,
+            reply,
+            message_id,
+            seq,
+            dropped,
+        } => (
+            "brenn_announcement",
+            Inner::Reply {
+                route,
+                channel,
+                message_id,
+                seq: *seq,
+                dropped: *dropped,
+                reply: ReplyFields::of(reply),
+            },
+        ),
         Said::Dropped {
             channel,
             message_id,
@@ -433,6 +462,8 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
                 reason: match reason {
                     DropReason::NotText => "not_text",
                     DropReason::UnexpectedChannel => "unexpected_channel",
+                    DropReason::Replayed => "replayed",
+                    DropReason::HoldNotOpen => "hold_not_open",
                 },
             },
         ),

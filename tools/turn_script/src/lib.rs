@@ -14,12 +14,13 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use aec_beams_pipeline::Said as FrontSaid;
+use announcements::Owner;
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brain_codec::{LevelAdmission, TurnRef};
 use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_acoustics::array::LineArray;
 use brenn_stage::{Address, Addressed, ClockId, ClockSpec, EpochId, Span, StreamKey};
-use bus::{Body, CallFailure, Delivery, End, Event, Hold, Publish, Subscribed};
+use bus::{Body, CallFailure, Delivery, End, Event, Facts, Hold, Publish, Subscribed};
 use openwakeword::{OWW_TIMING, WAKE_HEARD_SAMPLES};
 pub use own_playback::Mode;
 use own_playback::PORTED_TAIL_FRAMES;
@@ -54,6 +55,7 @@ pub const ROUTE: &str = "assistant";
 pub const UTTERANCES: &str = "brenn:pod.utterances";
 pub const REPLIES: &str = "brenn:pod.replies";
 pub const WAKE: &str = "brenn:pod.wake";
+pub const ANNOUNCEMENTS: &str = "brenn:pod.announcements";
 
 /// The frames of each block handed.
 pub const BLOCK: usize = 640;
@@ -103,6 +105,7 @@ pub fn routes() -> Routes {
             replies: REPLIES.to_owned(),
             wake: Some(WAKE.to_owned()),
             contract: None,
+            announcements: Some(ANNOUNCEMENTS.to_owned()),
         },
     )])
     .unwrap()
@@ -158,6 +161,7 @@ pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
             phrase: PHRASE,
         }])
         .unwrap(),
+        announcements: announcements::Config::new(announcements::PORTED_WAITING).unwrap(),
     }
 }
 
@@ -246,6 +250,29 @@ pub fn reply(body: String) -> Event {
     })
 }
 
+/// A text delivery of `body` on [`ANNOUNCEMENTS`] at `seq` of its span.
+pub fn announcement(seq: u64, body: &str) -> Event {
+    Event::Delivery(Delivery {
+        channel: ANNOUNCEMENTS.to_owned(),
+        body: Body::Text(body.to_owned()),
+        message_id: format!("00000000-0000-0000-0000-{seq:012}"),
+        sender: "system:brain".to_owned(),
+        published_unix_ms: 1_700_000_000_000,
+        seq,
+        dropped: 0,
+    })
+}
+
+/// The facts of every attachment a run is handed.
+pub fn facts() -> Facts {
+    Facts {
+        session: "s-1".to_owned(),
+        protocol: 6,
+        max_body_bytes: 65_536,
+        alert_granted: false,
+    }
+}
+
 /// An outside input, owned, as [`Input`] carries it.
 // TODO(reuse-replay-hand-input-copies-run-take-dispatch): `turn_lines::Input`
 // is a second owned form with a conversion of its own from `Input`.
@@ -266,7 +293,7 @@ pub enum Taken {
         outcome: Result<(), CallFailure>,
     },
     Voice {
-        turn: TurnRef,
+        owner: Owner,
         voice: Voice,
     },
     Time,
@@ -289,8 +316,8 @@ impl Taken {
                 purpose: purpose.clone(),
                 outcome: outcome.clone(),
             },
-            Input::Voice { turn, voice } => Taken::Voice {
-                turn: turn.clone(),
+            Input::Voice { owner, voice } => Taken::Voice {
+                owner: owner.clone(),
                 voice,
             },
             Input::Time => Taken::Time,
@@ -308,8 +335,8 @@ impl Taken {
             Taken::BusEnded(end) => Input::BusEnded(end),
             Taken::Subscribed { channel, answer } => Input::Subscribed { channel, answer },
             Taken::Published { purpose, outcome } => Input::Published { purpose, outcome },
-            Taken::Voice { turn, voice } => Input::Voice {
-                turn,
+            Taken::Voice { owner, voice } => Input::Voice {
+                owner,
                 voice: *voice,
             },
             Taken::Time => Input::Time,
@@ -319,7 +346,7 @@ impl Taken {
 
 /// One thing the pipeline said, owned. A lent source is copied out: the
 /// frames of the utterance's span on its channel.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Rec {
     Front(FrontSaid),
     Wake {
@@ -330,14 +357,14 @@ pub enum Rec {
     Ruling {
         granted: bool,
     },
-    /// What Barge said: under the grant's address, of `turn`'s reply, `None`
-    /// for a cut and the reason for a sparing.
+    /// What Barge said: under the grant's address, of `owner`'s speech,
+    /// `None` for a cut and the reason for a sparing.
     Barge {
         address: Address,
-        turn: TurnRef,
+        owner: Owner,
         spared: Option<barge::Spared>,
     },
-    Cut(TurnRef),
+    Cut(Owner),
     Speech(Addressed<SpeechProbability>),
     SpeechClipped,
     Capture {
@@ -346,9 +373,10 @@ pub enum Rec {
     },
     Gate(Addressed<Decision>),
     Turn(turn_ledger::Said),
+    Announcements(announcements::Said),
     Volume(reply_volume::Said),
     Say {
-        turn: TurnRef,
+        owner: Owner,
         said: u32,
         what: What,
         interruptible: bool,
@@ -396,31 +424,32 @@ impl Rec {
                 granted: matches!(r, Ruling::Granted(_)),
             },
             Said::Barge(Addressed { address, body }) => {
-                let (turn, spared) = match body {
+                let (owner, spared) = match body {
                     barge::Said::Cut { owner, .. } => (owner, None),
                     barge::Said::Spared { owner, why, .. } => (owner, Some(why)),
                 };
                 Rec::Barge {
                     address,
-                    turn,
+                    owner,
                     spared,
                 }
             }
-            Said::Cut { turn } => Rec::Cut(turn),
+            Said::Cut { owner } => Rec::Cut(owner),
             Said::Speech { probability, .. } => Rec::Speech(probability),
             Said::SpeechClipped(_) => Rec::SpeechClipped,
             Said::Capture { epoch, said } => Rec::Capture { epoch, said },
             Said::Gate(d) => Rec::Gate(d),
             Said::Turn(s) => Rec::Turn(s),
+            Said::Announcements(s) => Rec::Announcements(s),
             Said::Volume(s) => Rec::Volume(s),
             Said::Say {
-                turn,
+                owner,
                 said,
                 what,
                 interruptible,
                 gain,
             } => Rec::Say {
-                turn,
+                owner,
                 said,
                 what,
                 interruptible,
@@ -471,6 +500,13 @@ impl Rec {
     pub fn turn(&self) -> Option<&turn_ledger::Said> {
         match self {
             Rec::Turn(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn announcements(&self) -> Option<&announcements::Said> {
+        match self {
+            Rec::Announcements(s) => Some(s),
             _ => None,
         }
     }
@@ -567,6 +603,9 @@ pub struct Run {
     pub now: Duration,
     /// Handed each thing said through the run's own operations, when given.
     pub tee: Option<Tee>,
+    /// The `seq` of the last delivery [`Run::announce`] handed in the span
+    /// [`Run::attached`] opened.
+    pub announced: u64,
 }
 
 /// The sink of one call: each thing said is handed to `tee`, when given,
@@ -614,6 +653,7 @@ impl Run {
             calls: Vec::new(),
             now: Duration::ZERO,
             tee,
+            announced: 0,
         };
         run.epoch(epoch);
         assert!(run.said.is_empty(), "{:?}", run.said);
@@ -804,8 +844,51 @@ impl Run {
     }
 
     pub fn voice(&mut self, voice: Voice) -> &[Rec] {
-        let turn = self.turn();
-        self.taken(Taken::Voice { turn, voice })
+        let owner = Owner::Turn(self.turn());
+        self.taken(Taken::Voice { owner, voice })
+    }
+
+    /// The bus attached and both of the route's holds answered open, nothing
+    /// replayed: what was said. A new span of the announcements hold starts.
+    pub fn attached(&mut self) -> &[Rec] {
+        let from = self.said.len();
+        self.taken(Taken::BusEvent(Event::Attached(facts())));
+        for channel in [REPLIES, ANNOUNCEMENTS] {
+            self.taken(Taken::Subscribed {
+                channel: channel.to_owned(),
+                answer: Ok(Subscribed::Open {
+                    replay_count: 0,
+                    gap: None,
+                }),
+            });
+        }
+        self.announced = 0;
+        &self.said[from..]
+    }
+
+    /// A delivery of `body` on [`ANNOUNCEMENTS`] at the next `seq` of the
+    /// span [`Run::attached`] opened: what was said.
+    pub fn announce(&mut self, body: &str) -> &[Rec] {
+        self.announced += 1;
+        let event = announcement(self.announced, body);
+        self.taken(Taken::BusEvent(event))
+    }
+
+    /// The announcement the stage last took.
+    pub fn announcement(&self) -> announcements::Id {
+        self.said
+            .iter()
+            .rev()
+            .find_map(|r| match r.announcements() {
+                Some(announcements::Said::Taken { announcement, .. }) => Some(*announcement),
+                _ => None,
+            })
+            .expect("an announcement taken")
+    }
+
+    /// What became of the thing `owner` asked to be said: what was said.
+    pub fn voice_of(&mut self, owner: Owner, voice: Voice) -> &[Rec] {
+        self.taken(Taken::Voice { owner, voice })
     }
 }
 

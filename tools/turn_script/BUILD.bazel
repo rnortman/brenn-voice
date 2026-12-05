@@ -22,6 +22,7 @@ rust_library(
         "//process/aec_beams_pipeline",
         "//process/turn_pipeline",
         "//process/wake_scoring_pipeline",
+        "//sansio/announcements",
         "//sansio/audio_input",
         "//sansio/barge",
         "//sansio/brain_codec",

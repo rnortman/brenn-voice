@@ -4,6 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use aec_beams_pipeline::{PipelineError as FrontError, Said as FrontSaid};
+use announcements::Owner;
 use brain_codec::TurnRef;
 use brain_link::{Purpose, UnaskedPurpose};
 use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink};
@@ -47,10 +48,10 @@ pub enum Said<'a> {
     },
     /// The arbiter's ruling on a request.
     Ruling(Ruling<'a>),
-    /// What Barge said of a grant over a turn's reply in progress, under the
-    /// grant's address; said after the grant's [`Said::Ruling`] and before
-    /// anything the grant leads to.
-    Barge(Addressed<barge::Said<'a, TurnRef>>),
+    /// What Barge said of a grant over an owner's speech in progress, a
+    /// turn's reply or an announcement, under the grant's address; said after
+    /// the grant's [`Said::Ruling`] and before anything the grant leads to.
+    Barge(Addressed<barge::Said<'a, Owner>>),
     /// One speech probability of `channel` of the stream listened on.
     Speech {
         channel: usize,
@@ -69,28 +70,34 @@ pub enum Said<'a> {
     /// What the turn ledger said, every one, for the record; the request its
     /// [`turn_ledger::Said::Say`] makes is [`Said::Say`], said after it.
     Turn(turn_ledger::Said),
-    /// What the volume state said of a `<volume/>` mark in a reply taken for
-    /// a turn, said after the reply's [`turn_ledger::Said::Segment`] and
-    /// before its speech's [`Said::Say`].
+    /// What the announcements stage said, every one, for the record; the
+    /// request its [`announcements::Said::Say`] makes is [`Said::Say`], said
+    /// after it, and its [`announcements::Said::Cut`] is [`Said::Cut`].
+    Announcements(announcements::Said),
+    /// What the volume state said of a `<volume/>` mark: one in a reply taken
+    /// for a turn, said after the reply's [`turn_ledger::Said::Segment`] and
+    /// before its speech's [`Said::Say`]; or one in an announcement, said
+    /// after its [`announcements::Said::Began`] and before its speech's
+    /// [`Said::Say`].
     Volume(reply_volume::Said),
-    /// A request: say `what`, owned by `turn`, at `gain`, the volume state's
+    /// A request: say `what`, owned by `owner`, at `gain`, the volume state's
     /// resolution of the gain of this one play. Answered through
     /// [`Input::Voice`] by exactly one of [`Voice::Played`], [`Voice::Cut`]
-    /// and [`Voice::Lost`], as the ledger's `Say` it answers for states.
-    /// `said` is the ledger's count of the things `turn` asked, which its
-    /// play's [`Voice::Started`] names.
+    /// and [`Voice::Lost`]. `said` is the owner's count of the things it
+    /// asked, which its play's [`Voice::Started`] names: the ledger's count
+    /// for a turn, and 1 for an announcement, which asks for one text.
     Say {
-        turn: TurnRef,
+        owner: Owner,
         said: u32,
         what: What,
         interruptible: bool,
         gain: Resolution,
     },
-    /// A request: everything held to be said of `turn` goes, whatever is
+    /// A request: everything held to be said of `owner` goes, whatever is
     /// playing and whatever waits. Answered by no message of its own: each
-    /// thing `turn` asked is still answered through [`Input::Voice`], as its
+    /// thing `owner` asked is still answered through [`Input::Voice`], as its
     /// [`Said::Say`] states.
-    Cut { turn: TurnRef },
+    Cut { owner: Owner },
     /// What the brain link said, every one.
     Link(brain_link::Said),
     /// A request: transcribe `utterance`. Answered by exactly one
@@ -160,22 +167,23 @@ impl fmt::Debug for Said<'_> {
                 .finish(),
             Self::Gate(s) => f.debug_tuple("Gate").field(s).finish(),
             Self::Turn(s) => f.debug_tuple("Turn").field(s).finish(),
+            Self::Announcements(s) => f.debug_tuple("Announcements").field(s).finish(),
             Self::Volume(s) => f.debug_tuple("Volume").field(s).finish(),
             Self::Say {
-                turn,
+                owner,
                 said,
                 what,
                 interruptible,
                 gain,
             } => f
                 .debug_struct("Say")
-                .field("turn", turn)
+                .field("owner", owner)
                 .field("said", said)
                 .field("what", what)
                 .field("interruptible", interruptible)
                 .field("gain", gain)
                 .finish(),
-            Self::Cut { turn } => f.debug_struct("Cut").field("turn", turn).finish(),
+            Self::Cut { owner } => f.debug_struct("Cut").field("owner", owner).finish(),
             Self::Link(s) => f.debug_tuple("Link").field(s).finish(),
             Self::Transcribe {
                 utterance,
@@ -276,8 +284,8 @@ pub enum Input<'a> {
         purpose: &'a Purpose,
         outcome: &'a Result<(), CallFailure>,
     },
-    /// What became of something a turn asked to be said.
-    Voice { turn: &'a TurnRef, voice: Voice },
+    /// What became of something `owner` asked to be said.
+    Voice { owner: &'a Owner, voice: Voice },
     /// A reading of the host's clock.
     Time,
 }
@@ -385,7 +393,8 @@ impl std::error::Error for BuildError {}
 /// Why a call of [`crate::Pipeline`]'s refused or failed.
 ///
 /// [`PipelineError::BlockTooLong`], [`PipelineError::NotOldest`],
-/// [`PipelineError::Purpose`], [`PipelineError::Voice`] and the front end's
+/// [`PipelineError::Purpose`], [`PipelineError::Voice`],
+/// [`PipelineError::AnnouncementVoice`] and the front end's
 /// refusals before anything changes leave the pipeline as it was. Every other
 /// error is a fault in the wiring or a scorer, after which every call answers
 /// [`PipelineError::Unusable`].
@@ -417,6 +426,8 @@ pub enum PipelineError {
     Purpose(UnaskedPurpose),
     /// A play's fate the ledger refused.
     Voice(Misuse),
+    /// A play's fate the announcements stage refused.
+    AnnouncementVoice(announcements::Misuse),
     /// The beams' ring no longer held `frame`, the next frame a window had to
     /// read.
     ListenUnread { frame: u64 },
@@ -449,6 +460,7 @@ impl fmt::Display for PipelineError {
             ),
             Self::Purpose(e) => write!(f, "the brain link: {e}"),
             Self::Voice(e) => write!(f, "the turn ledger: {e}"),
+            Self::AnnouncementVoice(e) => write!(f, "the announcements: {e}"),
             Self::ListenUnread { frame } => {
                 write!(
                     f,

@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
+use announcements::Owner;
 use brain_bus::{Answer, Budgets, Calls, Reader, Received};
-use brain_codec::TurnRef;
 use brain_link::Action;
 use brenn_stage::Address;
 use bus_attachment::Attachment;
@@ -47,9 +47,9 @@ pub struct Served {
     /// syntheses that failed and the markers of cuts, in the order asked,
     /// for the reply player.
     pub spoken: Receiver<Spoken>,
-    /// The turns whose speech is cut, in the order cut, for the reply
+    /// The owners whose speech is cut, in the order cut, for the reply
     /// player.
-    pub cuts: Receiver<TurnRef>,
+    pub cuts: Receiver<Owner>,
     /// A sender into the inbox, for the reply player's plays' fates.
     pub voices: Sender<Input>,
     /// The bus's reader, and whether the attachment is over.
@@ -66,7 +66,7 @@ pub struct Served {
 pub struct Asks {
     transcribe: Sender<Transcription>,
     say: Sender<Asked>,
-    cut: Sender<TurnRef>,
+    cut: Sender<Owner>,
     calls: Calls,
 }
 
@@ -92,13 +92,13 @@ impl Asks {
             .map_err(|_| "the transcriber's thread has ended".to_owned())
     }
 
-    /// Say `what`, the thing `turn` asked `said`th, at `gain`: its clip,
+    /// Say `what`, the thing `owner` asked `said`th, at `gain`: its clip,
     /// made at `gain`, or its failure goes down the spoken channel, or its
     /// `Lost` into the inbox, after every one asked before it. `Err` where
     /// the synthesiser's thread has ended. Does not wait.
     pub fn say(
         &self,
-        turn: TurnRef,
+        owner: Owner,
         said: u32,
         what: What,
         interruptible: bool,
@@ -106,7 +106,7 @@ impl Asks {
     ) -> Result<(), String> {
         self.say
             .send(Asked::Say(Say {
-                turn,
+                owner,
                 said,
                 what,
                 interruptible,
@@ -115,18 +115,18 @@ impl Asks {
             .map_err(|_| "the synthesiser's thread has ended".to_owned())
     }
 
-    /// Cut everything `turn` asked to be said: `turn` goes down the cuts
+    /// Cut everything `owner` asked to be said: `owner` goes down the cuts
     /// channel to the reply player at once, then a marker down the
     /// synthesiser's queue, behind every `Say` asked before it, which the
     /// synthesiser's thread passes on as [`Spoken::CutPassed`]. A `Say` of
-    /// `turn` still waiting in that queue is told `Lost` into the inbox and
+    /// `owner` still waiting in that queue is told `Lost` into the inbox and
     /// not synthesised; one already being synthesised is finished. `Err` where
     /// the synthesiser's thread has ended; a cut whose reply player is gone
     /// is dropped. Does not wait.
-    pub fn cut(&self, turn: TurnRef) -> Result<(), String> {
-        let _ = self.cut.send(turn.clone());
+    pub fn cut(&self, owner: Owner) -> Result<(), String> {
+        let _ = self.cut.send(owner.clone());
         self.say
-            .send(Asked::CutPassed(turn))
+            .send(Asked::CutPassed(owner))
             .map_err(|_| "the synthesiser's thread has ended".to_owned())
     }
 
@@ -146,22 +146,22 @@ struct Transcription {
 /// What the synthesiser's thread is handed, in the order asked.
 enum Asked {
     Say(Say),
-    /// Every `Say` of the turn's sent before its cut is ahead of this.
-    CutPassed(TurnRef),
+    /// Every `Say` of the owner's sent before its cut is ahead of this.
+    CutPassed(Owner),
 }
 
-/// One thing a turn asked to be said.
+/// One thing an owner, a turn or an announcement, asked to be said.
 struct Say {
-    turn: TurnRef,
+    owner: Owner,
     said: u32,
     what: What,
     interruptible: bool,
     gain: Gain,
 }
 
-/// What became of one thing a turn asked to be said that reached the
+/// What became of one thing an owner asked to be said that reached the
 /// synthesiser: a clip the service made or one loaded from a file, or why
-/// there is none; or the marker of a cut, behind every one the cut turn
+/// there is none; or the marker of a cut, behind every one the cut owner
 /// asked. In the order asked.
 ///
 /// **Clocks.** A clip's frames are on no clock until a device plays them.
@@ -170,8 +170,8 @@ struct Say {
 #[derive(Debug)]
 pub enum Spoken {
     Ready {
-        turn: TurnRef,
-        /// Which thing `turn` asked, counted from 1.
+        owner: Owner,
+        /// Which thing `owner` asked, counted from 1.
         said: u32,
         text: String,
         interruptible: bool,
@@ -184,8 +184,8 @@ pub enum Spoken {
     },
     /// A file's frames, loaded at start; the service was asked nothing.
     Clip {
-        turn: TurnRef,
-        /// Which thing `turn` asked, counted from 1.
+        owner: Owner,
+        /// Which thing `owner` asked, counted from 1.
         said: u32,
         /// The file's path as stated, and its channel count.
         path: String,
@@ -195,14 +195,14 @@ pub enum Spoken {
         clip: Clip,
     },
     Failed {
-        turn: TurnRef,
+        owner: Owner,
         text: String,
         why: Unsynthesised,
         took: Duration,
     },
-    /// Nothing more of `turn`'s comes down this channel: every clip or
+    /// Nothing more of `owner`'s comes down this channel: every clip or
     /// failure of a thing it asked before it was cut is ahead of this.
-    CutPassed { turn: TurnRef },
+    CutPassed { owner: Owner },
 }
 
 /// The bus's reader, kept running until stopped, and whether the attachment
@@ -240,7 +240,7 @@ impl Workers {
 ///   `Say` and sent down the spoken channel as [`Spoken::Clip`], the service
 ///   asked nothing. Otherwise it asks the service and sends a clip at the
 ///   gain asked with the `Say`, or the failure, down the spoken channel. A
-///   `Say` with its turn's cut marker already queued behind it is told
+///   `Say` with its owner's cut marker already queued behind it is told
 ///   [`Voice::Lost`] into the inbox and the service is asked nothing. A
 ///   cut's marker goes down the spoken channel as [`Spoken::CutPassed`].
 /// - The reader sends `Input::BusEvent` for each event and then
@@ -356,7 +356,7 @@ struct Synthesising<C> {
 impl<C: FnMut() -> Duration> Synthesising<C> {
     /// Each `Say` and marker in the order sent, until the sender is
     /// dropped. Before each `Say` everything sent so far is read; a `Say`
-    /// with its turn's marker among it was cut while it waited, and is told
+    /// with its owner's marker among it was cut while it waited, and is told
     /// `Lost` into the inbox with nothing asked of the service.
     fn run(mut self, asked: Receiver<Asked>) {
         let mut queued = VecDeque::new();
@@ -372,16 +372,16 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                 Asked::Say(say)
                     if queued
                         .iter()
-                        .any(|a| matches!(a, Asked::CutPassed(turn) if *turn == say.turn)) =>
+                        .any(|a| matches!(a, Asked::CutPassed(owner) if *owner == say.owner)) =>
                 {
                     let _ = self.inbox.send(Input::Voice {
-                        turn: say.turn,
+                        owner: say.owner,
                         voice: Voice::Lost,
                     });
                 }
                 Asked::Say(say) => self.say(say),
-                Asked::CutPassed(turn) => {
-                    let _ = self.spoken.send(Spoken::CutPassed { turn });
+                Asked::CutPassed(owner) => {
+                    let _ = self.spoken.send(Spoken::CutPassed { owner });
                 }
             }
         }
@@ -391,7 +391,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
     /// the clip or the failure down the spoken channel.
     fn say(&mut self, say: Say) {
         let Say {
-            turn,
+            owner,
             said,
             what,
             interruptible,
@@ -403,7 +403,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                 None => None,
                 Some(LoadedUntranscribed::Text(text)) => Some(text.clone()),
                 Some(LoadedUntranscribed::Clip(clip)) => {
-                    let spoken = self.clip(turn, said, clip, interruptible, gain);
+                    let spoken = self.clip(owner, said, clip, interruptible, gain);
                     let _ = self.spoken.send(spoken);
                     return;
                 }
@@ -414,7 +414,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
         };
         let Some(text) = text.filter(|t| Text::new(t).is_some()) else {
             let _ = self.inbox.send(Input::Voice {
-                turn,
+                owner,
                 voice: Voice::Lost,
             });
             return;
@@ -426,7 +426,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
         let took = (self.clock)().saturating_sub(before);
         let spoken = match made {
             Err(failure) => Spoken::Failed {
-                turn,
+                owner,
                 text,
                 why: Unsynthesised::Source(failure),
                 took,
@@ -444,7 +444,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                     gain,
                 ) {
                     Ok(clip) => Spoken::Ready {
-                        turn,
+                        owner,
                         said,
                         text,
                         interruptible,
@@ -454,7 +454,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                         took,
                     },
                     Err(e) => Spoken::Failed {
-                        turn,
+                        owner,
                         text,
                         why: Unsynthesised::Shape(e),
                         took,
@@ -468,7 +468,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
     /// A loaded clip made at `gain` for the stream, as [`Spoken::Clip`].
     fn clip(
         &self,
-        turn: TurnRef,
+        owner: Owner,
         said: u32,
         loaded: &NoticeClip,
         interruptible: bool,
@@ -479,7 +479,7 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
             "a loaded clip's frames are whole, not empty and for the stream it is held with",
         );
         Spoken::Clip {
-            turn,
+            owner,
             said,
             path: loaded.path.clone(),
             file_channels: loaded.file_channels,

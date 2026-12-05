@@ -140,7 +140,7 @@ use silero_vad::SileroModel;
 use synthesis::Synthesiser;
 use transcript::Transcriber;
 use turn_front_end::{Live, Replies, Run, Services, Settings, Workers, serve};
-use turn_lines::{Started, Stopping};
+use turn_lines::{RECORD_KIND, Started, Stopping};
 use turn_pipeline::Models;
 use wake_scoring_front_end::WordArgs;
 use xvf_routing::NotRestored;
@@ -165,9 +165,6 @@ const TAG_CHARS: usize = 8;
 
 /// The card's playback device's channels, for every reply.
 const PLAYBACK_CHANNELS: u32 = 2;
-
-/// The turn record's kind among the directory's series.
-const RECORD_KIND: &str = "turn";
 
 /// What a stream end says after the bus attachment ended for good.
 const AFTER_BUS_ENDED: &str = "the bus ended";

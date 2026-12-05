@@ -23,7 +23,7 @@
 //! the playback stream are its caller's; [`BusArgs::params`] reads the bus's token and
 //! certificate files when its caller asks.
 //!
-//! TODO(turn-replay-process): no process runs [`replay`] yet.
+//! `//process/turn_replay` is the process that runs [`replay`].
 //!
 //! **Its edge to `wake_scoring_front_end`.** A front-end glue package turns
 //! its pipeline's messages into lines, and the turn pipeline runs the front

@@ -437,6 +437,28 @@ fn replay_with_a_refused_start_is_unbuildable_and_writes_nothing() {
     assert_eq!(epoch, EpochId(EPOCH));
 }
 
+/// The recorded stream states the pod as the hello names it and the period
+/// as the first header grants it.
+#[test]
+fn the_recorded_stream_states_the_hello_s_pod_and_the_granted_period() {
+    for block in [BLOCK, 160] {
+        let mut c = Capture::with_block(&ROLES, block);
+        c.blocks(2);
+        let files = c.end();
+        let mut out = Lines::new("test", Vec::new());
+        let mut seen = None;
+        let end = replay_with(walk_of(&files), &mut out, |recorded| {
+            seen = Some((recorded.pod.to_owned(), recorded.period_frames));
+            Err::<Following, _>("no consumer".to_owned())
+        });
+        assert_eq!(end, ReplayEnd::Unbuildable("no consumer".to_owned()));
+        assert_eq!(
+            seen,
+            Some(("flex-bench".to_owned(), u32::try_from(block).unwrap()))
+        );
+    }
+}
+
 #[test]
 fn a_rolled_recording_replays_as_the_same_items_in_one_file() {
     let script = |rolls: &[usize]| {

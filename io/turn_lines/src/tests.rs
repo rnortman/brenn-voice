@@ -1004,6 +1004,7 @@ fn a_header_whose_fields_hold_no_value_is_refused() {
         ("host_boot_id", json!("0123456789abcdef0123456789abcdef")),
         ("now_clock", json!("CLOCK_REALTIME")),
         ("turn_tag", json!("no spaces")),
+        ("turn_tag", json!("ninebytes")),
         ("epoch_id", json!("xyz")),
     ] {
         let bad = edited(key, value);
@@ -1036,6 +1037,7 @@ fn a_header_read_would_refuse_is_refused_at_writing_and_nothing_is_written() {
         ("record_id", good.record_id.to_uppercase()),
         ("host_boot_id", good.host_boot_id.to_uppercase()),
         ("turn_tag", "no spaces".to_owned()),
+        ("turn_tag", "ninebytes".to_owned()),
     ];
     for (field, value) in bad {
         let mut h = good.clone();

@@ -29,7 +29,7 @@ use announcements::Owner;
 use audio_input::{ClockPair, Gap, InputBlock, LossCause, SampleFormat};
 use block_relay::{Consumer, Handed};
 use brain_codec::TurnRef;
-use brenn_stage::{Address, EpochId, Span};
+use brenn_stage::{Address, Span};
 use bus::Event;
 use bus_attachment::{Attachment, Params};
 use event_lines::Lines;
@@ -1283,20 +1283,7 @@ impl Transcriber for Hears {
 /// The header of a record of the recording [`recorded_series`] writes, of
 /// `detail`.
 fn recorded_header(detail: Detail) -> Started {
-    let timebase = recorded_series::recording(&recorded_series::ROLES).timebase;
-    Started {
-        record_id: recorded_series::ID.to_owned(),
-        stream_key: CAPTURED,
-        clock_id: CLOCK.id,
-        nominal_rate_hz: CLOCK.nominal_hz.get(),
-        epoch_id: EpochId(recorded_series::EPOCH),
-        epoch_first_seen_wall_us: timebase.epoch.first_seen_wall_us,
-        host_boot_id: timebase.host_boot_id,
-        now_origin_mono_us: 0,
-        turn_tag: "t".to_owned(),
-        earlier_epochs: 0,
-        detail,
-    }
+    turn_script::recorded_header(detail, "t", 0)
 }
 
 /// Where a run through [`live_turn`] puts a loss of the capture's.

@@ -30,9 +30,10 @@ use crate::record::borrowed;
 /// where the recording's first file is absent; where `record` holds no
 /// first line, cannot be read, or opens with no `turn_record_started`; where
 /// the header names another recording, stream, clock, epoch or boot than
-/// the recording's first header; and where the header states earlier
-/// epochs. Ends [`ReplayEnd::Unbuildable`], with nothing written, where the
-/// header's rate is not the recording's, where `start` answers `Err`, where
+/// the recording's first header; where the header states earlier epochs;
+/// and where the header's rate is not the recording's, `start` not being
+/// called. Ends [`ReplayEnd::Unbuildable`], with nothing written, where
+/// `start` answers `Err`, where
 /// the pipeline refuses the recorded epoch, and where the pipeline `start`
 /// gave is found not fresh: telling it the recorded epoch ends another, or
 /// its capture then stands at an index. A pipeline handed blocks in an
@@ -147,13 +148,19 @@ where
             header.earlier_epochs
         ));
     }
-    replay_with(walk, out, |recorded| {
+    // The recorded rate is the hello's, first in hand inside `replay_with`'s
+    // closure; a record that disagrees with it is refused there, unbuilt, and
+    // answered as not started.
+    let mut rate_differs = None;
+    let end = replay_with(walk, out, |recorded| {
         let hz = recorded.clock.nominal_hz.get();
         if hz != header.nominal_rate_hz {
-            return Err(format!(
+            let text = format!(
                 "the turn record states a rate of {} Hz and the recording {hz} Hz",
                 header.nominal_rate_hz
-            ));
+            );
+            rate_differs = Some(text.clone());
+            return Err(text);
         }
         let (mut pipeline, lines, detail) = start(recorded, &header)?;
         // The epoch is told before the record starts, so that a pipeline
@@ -198,7 +205,11 @@ where
                 next: None,
             },
         })
-    })
+    });
+    match rate_differs {
+        Some(text) => ReplayEnd::NotStarted(text),
+        None => end,
+    }
 }
 
 /// Where the header `h` and the recording's first header `meta` part, in

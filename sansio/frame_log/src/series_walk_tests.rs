@@ -898,6 +898,8 @@ fn runs_are_found_by_run_and_record_id_with_their_files_by_seq() {
     let s = Selection::of_run(&found[0]);
     assert_eq!(s.names(), [n(1, ID, 2), n(1, ID, 3)]);
     assert_eq!(s.missing_before(), Some(2));
+    assert_eq!(s.run(), Some((1, ID)));
+    assert_eq!(Selection::of_run(&found[1]).run(), Some((1, OTHER_ID)));
     assert!(s.missing_between().is_empty());
 }
 
@@ -941,9 +943,11 @@ fn every_selection_refusal() {
     let one = Selection::of_names(&["take.flog".to_owned()]).unwrap();
     assert_eq!(one.names(), ["take.flog"]);
     assert_eq!(one.missing_before(), None);
+    assert_eq!(one.run(), None);
     let s = Selection::of_names(&[n(1, ID, 5), n(1, ID, 1), n(1, ID, 2)]).unwrap();
     assert_eq!(s.names(), [n(1, ID, 1), n(1, ID, 2), n(1, ID, 5)]);
     assert_eq!(s.missing_before(), Some(1));
+    assert_eq!(s.run(), Some((1, ID)));
     assert_eq!(
         s.missing_between(),
         [MissingBetween {

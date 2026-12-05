@@ -25,7 +25,8 @@ use turn_front_end::{Record, replay};
 use turn_lines::{Detail, Started};
 use turn_pipeline::Pipeline;
 use turn_script::{
-    AUDIBLE_WAIT, BEFORE, BLOCK, CAPTURED, CLOCK, Call, Mode, NEXT_EPOCH, Rec, Run, Taken, s,
+    AUDIBLE_WAIT, BEFORE, BLOCK, CAPTURED, CLOCK, Mode, NEXT_EPOCH, Rec, Run, Taken, recording_of,
+    s,
 };
 
 /// The recording's epoch, which every run here is told.
@@ -33,20 +34,7 @@ const EPOCH: EpochId = EpochId(recorded_series::EPOCH);
 
 /// The header of a record of the recording [`recorded_series`] writes.
 fn header(detail: Detail) -> Started {
-    let timebase = recorded_series::recording(&recorded_series::ROLES).timebase;
-    Started {
-        record_id: recorded_series::ID.to_owned(),
-        stream_key: CAPTURED,
-        clock_id: CLOCK.id,
-        nominal_rate_hz: CLOCK.nominal_hz.get(),
-        epoch_id: EPOCH,
-        epoch_first_seen_wall_us: timebase.epoch.first_seen_wall_us,
-        host_boot_id: timebase.host_boot_id,
-        now_origin_mono_us: 5_000_000,
-        turn_tag: "t".to_owned(),
-        earlier_epochs: 0,
-        detail,
-    }
+    turn_script::recorded_header(detail, "t", 5_000_000)
 }
 
 /// The records a [`Live`] run writes its messages into, in turn.
@@ -136,41 +124,6 @@ fn lines_of(shared: &Shared) -> Vec<String> {
 /// `turn_script`'s.
 fn capture() -> Capture {
     Capture::with_block(&recorded_series::ROLES, BLOCK as u64)
-}
-
-/// `calls` written into `capture` as a recording, `before` given the
-/// capture before each call, by its position, and once more after the last.
-fn recording_of(
-    mut capture: Capture,
-    calls: &[Call],
-    mut before: impl FnMut(usize, &mut Capture),
-) -> Vec<(String, Vec<u8>)> {
-    for (i, call) in calls.iter().enumerate() {
-        before(i, &mut capture);
-        match call {
-            Call::Block(first, bytes) => {
-                assert_eq!(*first, capture.position());
-                let samples: Vec<i16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&b| i16::from_le_bytes(b))
-                    .collect();
-                capture.given(&samples);
-            }
-            Call::Gap(gap) => {
-                assert_eq!(gap.cause, audio_input::LossCause::Overrun);
-                capture.gap(wire_frames::wide::LossCause::Overrun, gap.frames);
-            }
-            Call::NotTaken(span) => {
-                assert_eq!(span.start(), capture.position());
-                assert_eq!(span.len(), BLOCK as u64);
-                capture.lost_block();
-            }
-        }
-    }
-    before(calls.len(), &mut capture);
-    capture.end()
 }
 
 /// What a replay gave: its end, its own lines and its record.
@@ -1357,11 +1310,24 @@ fn a_record_refused_part_way_ends_the_replay_refused_at_its_line() {
 }
 
 /// A replay of [`silence`] with `header`'s record, through the pipeline
-/// `start` gives, refused before anything is written: the refusal's text.
+/// `start` gives, refused before anything is written as unbuildable: the
+/// refusal's text.
 fn unbuildable(
     header: &Started,
     start: impl FnOnce(&Recorded<'_>) -> Result<Pipeline, String>,
 ) -> String {
+    match refused_unwritten(header, start) {
+        ReplayEnd::Unbuildable(text) => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A replay of [`silence`] with `header`'s record, through the pipeline
+/// `start` gives, that wrote nothing: its end.
+fn refused_unwritten(
+    header: &Started,
+    start: impl FnOnce(&Recorded<'_>) -> Result<Pipeline, String>,
+) -> ReplayEnd {
     let out = Shared::default();
     let lines = Shared::default();
     let given = lines.clone();
@@ -1379,28 +1345,28 @@ fn unbuildable(
     );
     assert!(out.lines().is_empty(), "{end:?}: {:?}", out.lines());
     assert!(lines.lines().is_empty(), "{end:?}: {:?}", lines.lines());
-    match end {
-        ReplayEnd::Unbuildable(text) => text,
-        other => panic!("{other:?}"),
-    }
+    end
 }
 
 #[test]
-fn a_replay_that_cannot_be_built_is_unbuildable_and_writes_nothing() {
+fn a_record_whose_rate_is_not_the_recording_s_is_not_started_and_writes_nothing() {
     let hz = CLOCK.nominal_hz.get();
     let other_rate = Started {
         nominal_rate_hz: hz + 1,
         ..header(Detail::Decisions)
     };
-    let text = unbuildable(&other_rate, |_| panic!("nothing is built"));
+    let end = refused_unwritten(&other_rate, |_| panic!("nothing is built"));
     assert_eq!(
-        text,
-        format!(
+        end,
+        ReplayEnd::NotStarted(format!(
             "the turn record states a rate of {} Hz and the recording {hz} Hz",
             hz + 1
-        )
+        ))
     );
+}
 
+#[test]
+fn a_replay_that_cannot_be_built_is_unbuildable_and_writes_nothing() {
     let good = header(Detail::Decisions);
     let text = unbuildable(&good, |_| Err("no pipeline".to_owned()));
     assert_eq!(text, "no pipeline");

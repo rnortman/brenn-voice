@@ -111,9 +111,13 @@ pub enum ReplayEnd {
     /// or no `timebase`, no hello or `Describe`, or channels that are not
     /// roles. The text says which.
     NotStarted(String),
-    /// The pipeline refused the front end the settings configure over the
-    /// recorded stream; the text is a usage error's, and nothing was
-    /// written.
+    /// Nothing was made over the recorded stream: the consumer's maker
+    /// refused, and nothing was written. From [`replay`], and from any maker
+    /// that only builds what settings configure, the text is a usage
+    /// error's; a caller whose maker does more states what else ends here.
+    // TODO(quality-side-channel-flags-classify-replay-start-errors): a
+    // maker's refusal is one text of no kind, so a caller whose maker refuses
+    // for causes of several kinds tells them apart by a flag of its own.
     Unbuildable(String),
     /// The replay ran and `replay_ended` states this.
     Ended(Ended),
@@ -257,17 +261,26 @@ enum LimitKind {
 }
 
 /// The recorded stream a replay presents: its key, clock, spec and epoch,
-/// as the recording's first header and its `Describe` state them.
+/// as the recording's first header and its `Describe` state them, and the
+/// pod and the period the recording states of the capture that made it.
 ///
 /// **Clocks.** `captured` is on `clock`, and `epoch` is that clock's epoch
 /// as the record states it, minted where the recording's counting started
 /// and nowhere here. One recording is one stream in one epoch.
+/// `period_frames` is frames of `clock`: the period the first header states
+/// as granted, the longest block the capture that made the recording
+/// handed. A recording some other writer made may hold a longer block,
+/// which a consumer built on the period then refuses.
 #[derive(Clone, Copy, Debug)]
 pub struct Recorded<'a> {
     pub captured: StreamKey,
     pub clock: ClockSpec,
     pub spec: StreamSpec<'a>,
     pub epoch: EpochId,
+    /// The pod's name as the recording's hello states it.
+    pub pod: &'a str,
+    /// The period the recording's first header states as granted.
+    pub period_frames: u32,
 }
 
 /// A consumer a replay can drive.
@@ -420,6 +433,8 @@ where
         clock,
         spec,
         epoch,
+        pod: hello.pod_id.as_str(),
+        period_frames: capture.granted.period_frames,
     };
     let mut consumer = match start(&recorded) {
         Ok(consumer) => consumer,

@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifty-eight libraries and six processes:
+Fifty-eight libraries and seven processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -660,6 +660,26 @@ Fifty-eight libraries and six processes:
   Runtime, with the wake sections or without: it starts only where
   `libonnxruntime.so.1` is found through its runfiles and a C++ runtime is
   installed.
+- `//process/turn_replay`, a process: replays a recording
+  `flex_assistant` made, with its turn record, through a fresh turn
+  pipeline, given `--settings <FILE>`, `--recording <DIR>`,
+  `--record-out <FILE>` and `[--run <N>]`. The directory holds the
+  recording and, beside it, the turn record of the same run and
+  `record_id`. Every section of a live turn pipeline is required, read by
+  `//process/turn_front_end`; a section it does not read, `[card]`,
+  `[recording]` and `[relay]` among them, is refused, exit 2.
+  `process/turn_replay/settings.example.toml` is a whole statement, and says
+  what a replay uses of it and what it reads and uses for nothing: it asks
+  no service and opens no device. The pipeline is built over the recorded
+  stream, with the pod the recording's hello names, the period its header
+  grants as the longest block, and the record's tag. The replay's turn
+  record goes to the file `--record-out` names, created new, and is the
+  run's line for line with `ts_ms` removed when the statement is the run's;
+  stdout carries `replay_started`, `turn_replay_started`, `replay_limit` and
+  `replay_ended`. A recording or a turn record whose first file is gone is
+  refused, exit 1, as is a record that disagrees with its recording and a
+  `--record-out` that exists. It embeds the five pinned openWakeWord graphs
+  and links ONNX Runtime.
 - `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
   by hand, against a real server. `--attach-only` reports the attachment's
   facts; `--say` runs the brain link for one route, sends a wake and an
@@ -831,8 +851,8 @@ Fifty-eight libraries and six processes:
   before it in the record, and the pipeline's messages are written as a
   record of its own, which a faithful replay makes equal to the live one.
   It starts only at a run's start and in a pipeline's first epoch, and a
-  record that goes on past its recording ends it refused. No process runs
-  it yet. `Live` is the relay's consumer that runs the pipeline behind a
+  record that goes on past its recording ends it refused.
+  `//process/turn_replay` runs it from the command line. `Live` is the relay's consumer that runs the pipeline behind a
   live capture: it starts the record, then before each capture call hands
   every outside input waiting in its inbox with a fresh reading, and sends
   each request the pipeline says to its worker after writing it. `serve`
@@ -1143,6 +1163,16 @@ attached, so a bus that never attaches is alerted to nobody, and an alert
 raised after the bus has ended for good is received by nobody: its line
 says so. The assistant and `flex_capture` cannot hold the card together: the
 second to start fails to open the card or the record directory.
+
+A recorded run is replayed with
+`bazel run //process/turn_replay -- --settings <FILE> --recording <DIR> --record-out <FILE>`,
+`<DIR>` being `recording.dir` and `--run <N>` naming the run where it holds
+several. The statement is the run's with `[card]`, `[recording]` and
+`[relay]` deleted; under it the replay's record, at `--record-out`, is the
+run's turn record line for line, and under a changed one it is what the
+changed pipeline would have said, from where the two part. A run whose
+recording or turn record has lost its first file to its budget is not
+replayable yet.
 
 ## Building
 

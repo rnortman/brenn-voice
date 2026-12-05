@@ -11,105 +11,13 @@ use transcript::{Confidence, Failure, FailureKind, Transcript};
 use transcript_gate::{Reason, Verdict};
 use turn_front_end::{Run, Settings, Untranscribed, build, pipeline_started};
 use turn_pipeline::Pipeline;
-use turn_script::{BEAMS, CAPTURED, CLOCK, EPOCH, ROUTE, Rec, Taken, models, spec};
+use turn_script::{CAPTURED, CLOCK, EPOCH, ROUTE, Rec, Taken, models, spec};
 use wake_scoring_front_end::MeaningArg;
 
 /// The settings of `turn_script`'s configuration, read out of a statement as
 /// a process reads them, the retention at `retain_frames`.
 fn settings(retain_frames: usize) -> Settings {
-    let text = format!(
-        r#"
-[front_end]
-cancelled_stream_key = 8
-beams_stream_key = {beams}
-canceller_partitions = 1
-canceller_drift = 0.99
-array_mics = 2
-array_spacing_frames = 4
-beam_angles_deg = [60, 120]
-retain_frames = {retain_frames}
-reference_block_frames = 256
-reference_floor = 0
-
-[wake]
-gain_db = 0
-mic = 1
-
-[[word]]
-name = "hey_jarvis"
-phrase = "hey jarvis"
-threshold = 0.5
-meaning = "address"
-route = "{ROUTE}"
-level_floor_db = "none"
-
-[deciding]
-saying_frames = 6400
-source = 5
-
-[listening]
-gain_db = 0
-wake_tail_frames = 8000
-command_wait_frames = 128000
-
-[transcription]
-url = "http://127.0.0.1:9/"
-model = "whisper"
-
-[gate]
-no_speech_max = 0.2
-avg_logprob_min = "none"
-
-[turn]
-room = "kitchen"
-response_wait_ms = 10000
-continuation_wait_s = 12
-quiet_frames = 1600
-audible_wait_ms = 5000
-interruption_wait_s = 30
-
-[own_playback]
-mode = "mute"
-
-[[route]]
-name = "{ROUTE}"
-utterances = "brenn:pod.utterances"
-replies = "brenn:pod.replies"
-wake = "brenn:pod.wake"
-
-[bus]
-url = "ws://127.0.0.1:9/attach"
-token_file = "/run/token"
-ident = "flex-1"
-first_attach_ms = 5000
-
-[speech]
-url = "http://127.0.0.1:8/"
-model = "kokoro"
-voice = "af_heart"
-notice_unsent = "Not sent."
-
-[volume]
-db = -3
-min_db = -30
-max_db = 6
-auto = false
-auto_source = "raw_mic"
-k_ambient = 0.5
-ambient_ref_dbfs = -50
-auto_min_db = -6
-auto_max_db = 6
-
-[turn_record]
-detail = "decisions"
-budget_bytes = 1048576
-file_bytes = 65536
-
-[alerts]
-repeat_after_ms = 900000
-"#,
-        beams = BEAMS.0,
-    );
+    let text = turn_script::statement(retain_frames);
     let mut statement = Statement::parse(&text).unwrap();
     let settings = Settings::read(&mut statement).unwrap();
     statement.finish().unwrap();

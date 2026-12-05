@@ -112,6 +112,12 @@ pub const MOST_TAG_BYTES: usize = 8;
 // length.
 const _: () = assert!(MOST_TAG_BYTES + 1 + 20 <= brain_codec::MAX_TURN_REF_BYTES);
 
+/// Whether `tag` is one [`Ledger::new`] takes as [`Config::tag`]: a
+/// [`TurnRef`] of at most [`MOST_TAG_BYTES`] bytes.
+pub fn is_tag(tag: &str) -> bool {
+    tag.len() <= MOST_TAG_BYTES && TurnRef::new(tag).is_ok()
+}
+
 /// The ledger's configuration. No default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -605,7 +611,7 @@ impl Ledger {
     /// that stream's clock. Refuses a tag outside its shape, a wait of zero
     /// and `quiet_frames` of zero, in that order.
     pub fn new(config: Config, reference_hz: NonZeroU32) -> Result<Ledger, InvalidConfig> {
-        if config.tag.len() > MOST_TAG_BYTES || TurnRef::new(&config.tag).is_err() {
+        if !is_tag(&config.tag) {
             return Err(InvalidConfig::Tag { tag: config.tag });
         }
         for (field, wait) in [

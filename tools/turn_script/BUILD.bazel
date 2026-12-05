@@ -2,7 +2,9 @@
 over the committed wake phrase and command across two microphones, its
 configuration, routes and models, the owned forms of what it says and of the
 outside inputs it takes, and a run that hands it blocks, gaps and inputs and
-keeps what it said.
+keeps what it said; the settings statement of its configuration, a run's
+calls written as a recording through //tools/recorded_series, and the header
+of a turn record of that recording.
 
 Test-only: a test of the turn pipeline, or of glue around it, takes its turn
 here in place of a harness of its own. It links ONNX Runtime through the
@@ -19,6 +21,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//io/turn_lines",
         "//process/aec_beams_pipeline",
         "//process/turn_pipeline",
         "//process/wake_scoring_pipeline",
@@ -39,7 +42,9 @@ rust_library(
         "//sansio/utterance_capture",
         "//sansio/wake_arbiter",
         "//sansio/wake_policy",
+        "//sansio/wire_frames",
         "//tools/oww_test_data",
+        "//tools/recorded_series",
         "@brenn_acoustics",
         "@brenn_acoustics//brenn_stage",
     ],

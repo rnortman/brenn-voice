@@ -101,6 +101,9 @@ use wire::{
 mod tests;
 mod wire;
 
+/// The kind a turn record's files are named under, in `line_series`' terms.
+pub const RECORD_KIND: &str = "turn";
+
 /// The record's first line's event.
 pub const STARTED_EVENT: &str = "turn_record_started";
 
@@ -146,7 +149,8 @@ pub struct Started {
     /// The kernel's boot identity, 8-4-4-4-12 lowercase hex digits.
     pub host_boot_id: String,
     pub now_origin_mono_us: u64,
-    /// The turn ledger's tag for the run: a turn token.
+    /// The turn ledger's tag for the run: a turn token of at most
+    /// [`turn_ledger::MOST_TAG_BYTES`] bytes.
     pub turn_tag: String,
     /// How many epochs the pipeline whose messages the record holds was told
     /// before this record's; zero for its first epoch's record.
@@ -403,10 +407,14 @@ fn header_fault(record_id: &str, host_boot_id: &str, turn_tag: &str) -> Result<(
             "host_boot_id {host_boot_id:?}, which is not a boot identity"
         ));
     }
-    match wire::turn_ref(turn_tag.to_owned()) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(format!("turn_tag {turn_tag:?}, which is not a turn token")),
+    if !turn_ledger::is_tag(turn_tag) {
+        return Err(format!(
+            "turn_tag {turn_tag:?}, which is not a turn ledger's tag: a turn token of at most {} \
+             bytes",
+            turn_ledger::MOST_TAG_BYTES
+        ));
     }
+    Ok(())
 }
 
 /// `turn_record_started`: the record's header, its first line. A header

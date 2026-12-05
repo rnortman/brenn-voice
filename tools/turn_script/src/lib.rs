@@ -24,12 +24,14 @@ use bus::{Body, CallFailure, Delivery, End, Event, Facts, Hold, Publish, Subscri
 use openwakeword::{OWW_TIMING, WAKE_HEARD_SAMPLES};
 pub use own_playback::Mode;
 use own_playback::PORTED_TAIL_FRAMES;
+use recorded_series::Capture;
 use reply_volume::Resolution;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use speech_probability::SpeechProbability;
 use transcript::{Failure, FailureKind, Transcript};
 use transcript_gate::Decision;
 use turn_ledger::{Voice, What};
+use turn_lines::{Detail, Started};
 use turn_pipeline::{
     Config, Input, Models, Pipeline, PipelineError, Said, Stamp, Unreadable, Word,
 };
@@ -228,6 +230,168 @@ pub fn models() -> Models {
         wake: oww_test_data::models(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH).unwrap(),
     }
+}
+
+/// A settings statement of [`configured`] under [`Mode::Mute`], the
+/// retention at `retain_frames`: every section a turn pipeline's process
+/// reads, its services on the loopback address at ports nothing answers.
+pub fn statement(retain_frames: usize) -> String {
+    format!(
+        r#"
+[front_end]
+cancelled_stream_key = 8
+beams_stream_key = {beams}
+canceller_partitions = 1
+canceller_drift = 0.99
+array_mics = 2
+array_spacing_frames = 4
+beam_angles_deg = [60, 120]
+retain_frames = {retain_frames}
+reference_block_frames = 256
+reference_floor = 0
+
+[wake]
+gain_db = 0
+mic = 1
+
+[[word]]
+name = "hey_jarvis"
+phrase = "hey jarvis"
+threshold = 0.5
+meaning = "address"
+route = "{ROUTE}"
+level_floor_db = "none"
+
+[deciding]
+saying_frames = 6400
+source = 5
+
+[listening]
+gain_db = 0
+wake_tail_frames = 8000
+command_wait_frames = 128000
+
+[transcription]
+url = "http://127.0.0.1:9/"
+model = "whisper"
+
+[gate]
+no_speech_max = 0.2
+avg_logprob_min = "none"
+
+[turn]
+room = "kitchen"
+response_wait_ms = 10000
+continuation_wait_s = 12
+quiet_frames = 1600
+audible_wait_ms = 5000
+interruption_wait_s = 30
+
+[own_playback]
+mode = "mute"
+
+[[route]]
+name = "{ROUTE}"
+utterances = "{UTTERANCES}"
+replies = "{REPLIES}"
+wake = "{WAKE}"
+
+[bus]
+url = "ws://127.0.0.1:9/attach"
+token_file = "/run/token"
+ident = "flex-1"
+first_attach_ms = 5000
+
+[speech]
+url = "http://127.0.0.1:8/"
+model = "kokoro"
+voice = "af_heart"
+notice_unsent = "Not sent."
+
+[volume]
+db = -3
+min_db = -30
+max_db = 6
+auto = false
+auto_source = "raw_mic"
+k_ambient = 0.5
+ambient_ref_dbfs = -50
+auto_min_db = -6
+auto_max_db = 6
+
+[turn_record]
+detail = "decisions"
+budget_bytes = 1048576
+file_bytes = 65536
+
+[alerts]
+repeat_after_ms = 900000
+"#,
+        beams = BEAMS.0,
+    )
+}
+
+/// The header of a turn record of the recording `recorded_series` writes,
+/// of `detail`, its ledger's tag `tag` and its readings' origin
+/// `now_origin_mono_us`.
+///
+/// **Clocks.** The stream is [`CAPTURED`] on [`CLOCK`], in the recording's
+/// epoch and boot as `recorded_series` states them; `now_origin_mono_us` is
+/// a reading of [`turn_lines::NOW_CLOCK`] in that boot.
+pub fn recorded_header(detail: Detail, tag: &str, now_origin_mono_us: u64) -> Started {
+    let timebase = recorded_series::recording(&recorded_series::ROLES).timebase;
+    Started {
+        record_id: recorded_series::ID.to_owned(),
+        stream_key: CAPTURED,
+        clock_id: CLOCK.id,
+        nominal_rate_hz: CLOCK.nominal_hz.get(),
+        epoch_id: EpochId(recorded_series::EPOCH),
+        epoch_first_seen_wall_us: timebase.epoch.first_seen_wall_us,
+        host_boot_id: timebase.host_boot_id,
+        now_origin_mono_us,
+        turn_tag: tag.to_owned(),
+        earlier_epochs: 0,
+        detail,
+    }
+}
+
+/// `calls` written into `capture` as a recording, `before` given the
+/// capture before each call, by its position, and once more after the last.
+///
+/// **Clocks.** Each block is written where the capture stands, which must be
+/// its first index; a gap is written as an overrun of the frames it lost; a
+/// block not taken is written as a lost block of [`BLOCK`] frames.
+pub fn recording_of(
+    mut capture: Capture,
+    calls: &[Call],
+    mut before: impl FnMut(usize, &mut Capture),
+) -> Vec<(String, Vec<u8>)> {
+    for (i, call) in calls.iter().enumerate() {
+        before(i, &mut capture);
+        match call {
+            Call::Block(first, bytes) => {
+                assert_eq!(*first, capture.position());
+                let samples: Vec<i16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| i16::from_le_bytes(b))
+                    .collect();
+                capture.given(&samples);
+            }
+            Call::Gap(gap) => {
+                assert_eq!(gap.cause, LossCause::Overrun);
+                capture.gap(wire_frames::wide::LossCause::Overrun, gap.frames);
+            }
+            Call::NotTaken(span) => {
+                assert_eq!(span.start(), capture.position());
+                assert_eq!(span.len(), BLOCK as u64);
+                capture.lost_block();
+            }
+        }
+    }
+    before(calls.len(), &mut capture);
+    capture.end()
 }
 
 pub fn s(seconds: u64) -> Duration {

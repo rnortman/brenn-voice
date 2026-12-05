@@ -38,6 +38,13 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
 load("//third_party/alsa:defs.bzl", "alsa_rust_test")
 load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
 
+# turn_replay's test holds its example to this one, without [card],
+# [recording] and [relay].
+exports_files(
+    ["settings.example.toml"],
+    visibility = ["//process/turn_replay:__pkg__"],
+)
+
 rust_binary(
     name = "flex_assistant",
     srcs = [

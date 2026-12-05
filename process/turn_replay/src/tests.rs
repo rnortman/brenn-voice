@@ -1,0 +1,620 @@
+//! The process's tests, in-process through [`main_with`], on recordings and
+//! turn records written into a temporary directory.
+//!
+//! **Clocks.** Every recording here is of `recorded_series`' stream, clock
+//! and epoch, which are `turn_script`'s stream key and clock; the live run is
+//! told that epoch, and its readings are the [`Duration`]s it keeps from zero.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use brenn_stage::EpochId;
+use bus::{End, Event, Facts};
+use line_series::{Limits, LineSeries, Name};
+use recorded_series::{Capture, ROLES, of, parsed, without_ts};
+use serde_json::Value;
+use settings::{Statement, quoted};
+use statement_text::{restated, written};
+use turn_front_end::{Record, Settings};
+use turn_lines::{RECORD_KIND, Started};
+use turn_script::{BLOCK, Rec, Taken, s};
+
+use super::*;
+
+/// The pod the recording's hello names.
+const POD: &str = "flex-bench";
+/// The live run's ledger tag, which its record's header states.
+const TAG: &str = "t";
+
+/// The statement of the live run and of every replay: `turn_script`'s
+/// configuration, its retention at `retain_frames`.
+fn statement_at(retain_frames: usize) -> String {
+    turn_script::statement(retain_frames)
+}
+
+/// The pipeline `turn_front_end::build` builds from `text` over
+/// `turn_script`'s stream, for the recording's pod with `turn_script`'s
+/// block as its longest.
+fn built(text: &str) -> turn_pipeline::Pipeline {
+    turn_front_end::build(
+        &settings_of(text),
+        turn_script::CAPTURED,
+        turn_script::CLOCK,
+        turn_script::spec(),
+        turn_script::models(),
+        &Run {
+            longest_block: BLOCK as u64,
+            pod: POD,
+            tag: TAG,
+        },
+    )
+    .unwrap()
+}
+
+/// The least retention the statement's pipeline takes over `turn_script`'s
+/// stream, measured on a pipeline built once for the whole binary.
+fn least() -> usize {
+    static LEAST: OnceLock<usize> = OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let least = built(&statement_at(2_000_000)).least_retain_frames();
+        usize::try_from(least).unwrap()
+    })
+}
+
+fn statement() -> String {
+    statement_at(least())
+}
+
+fn settings_of(text: &str) -> Settings {
+    let mut statement = Statement::parse(text).unwrap();
+    let settings = Settings::read(&mut statement).unwrap();
+    statement.finish().unwrap();
+    settings
+}
+
+/// The header of the live run's record.
+fn header() -> Started {
+    turn_script::recorded_header(turn_lines::Detail::Decisions, TAG, 5_000_000)
+}
+
+/// What a process run gave: its status, stdout's lines and stderr.
+struct Exit {
+    code: u8,
+    out: Vec<Value>,
+    err: String,
+}
+
+impl Exit {
+    fn shows_usage(&self) -> bool {
+        self.err.contains(&cli::usage())
+    }
+}
+
+/// The process run on `text` as its statement, with `flags` after
+/// `--settings <FILE>`.
+fn run_with(text: &str, flags: &[&OsString]) -> Exit {
+    let line = written(text).with(flags.iter().copied().cloned());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = main_with(&line.line, &mut out, &mut err);
+    Exit {
+        code,
+        out: parsed(&out),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+fn word(s: &str) -> OsString {
+    OsString::from(s)
+}
+
+/// The process run on `text` over the directory `dir`, its record to
+/// `record_out`, with `extra` flags.
+fn replay_in(text: &str, dir: &Path, record_out: &Path, extra: &[&OsString]) -> Exit {
+    let mut flags = vec![
+        word("--recording"),
+        dir.as_os_str().to_owned(),
+        word("--record-out"),
+        record_out.as_os_str().to_owned(),
+    ];
+    flags.extend(extra.iter().copied().cloned());
+    run_with(text, &flags.iter().collect::<Vec<_>>())
+}
+
+/// The bus attached.
+fn attached() -> Taken {
+    Taken::BusEvent(Event::Attached(Facts {
+        session: "s-1".to_owned(),
+        protocol: 6,
+        max_body_bytes: 65_536,
+        alert_granted: false,
+    }))
+}
+
+/// The publish of the turn the run last started, accepted.
+fn published(run: &turn_script::Run) -> Taken {
+    Taken::Published {
+        purpose: brain_link::Purpose::Utterance {
+            route: turn_script::ROUTE.to_owned(),
+            turn: run.turn(),
+        },
+        outcome: Ok(()),
+    }
+}
+
+/// A whole turn, with the bus attached before the first block and ended
+/// after the last: wake, a granted address, the utterance, a transcript,
+/// the publish and its outcome, a reply, the play's start and end, the
+/// turn's end.
+fn whole_turn(run: &mut turn_script::Run) {
+    run.now = s(1);
+    run.taken(attached());
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.now = s(2);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(published(run));
+    run.taken(Taken::BusEvent(turn_script::reply(format!(
+        "<reply to=\"{turn}\"/>It is noon."
+    ))));
+    run.voice(turn_script::started(1));
+    run.sound(3_200);
+    run.feed(3_200);
+    run.now = s(3);
+    run.voice(turn_ledger::Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    run.now = s(4);
+    run.taken(Taken::BusEnded(End::Closed));
+}
+
+/// `files` written into `dir`.
+fn write_files(dir: &Path, files: &[(String, Vec<u8>)]) {
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+/// The turn record of run 1 of the recording in `dir`, rolled at 2 KiB.
+fn record_series(dir: &Path) -> LineSeries {
+    LineSeries::open(
+        dir,
+        Name::first(RECORD_KIND, 1, recorded_series::ID).unwrap(),
+        Limits::new(2_048, 1 << 30).unwrap(),
+        |_: &Name, _| {},
+    )
+    .unwrap()
+}
+
+/// Every line of run 1's turn record in `dir`, parsed.
+fn record_in(dir: &Path) -> Vec<Value> {
+    let selected = line_series::select(dir, RECORD_KIND, 1, recorded_series::ID).unwrap();
+    line_series::lines(&selected)
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect()
+}
+
+/// A live run of a whole turn on the pipeline [`built`] from
+/// [`statement`]: its messages written as run 1's turn record into `dir`
+/// and its calls as run 1's recording, both rolled into several files. The
+/// record's lines.
+fn live_run(dir: &Path) -> Vec<Value> {
+    let pipeline = built(&statement());
+    let record = Rc::new(RefCell::new(
+        Record::start(Lines::new("test", record_series(dir)), &header()).unwrap(),
+    ));
+    let tee = record.clone();
+    let mut run = turn_script::Run {
+        pipeline,
+        said: Vec::new(),
+        wave: VecDeque::new(),
+        next: 0,
+        calls: Vec::new(),
+        now: Duration::ZERO,
+        tee: Some(Box::new(move |said| tee.borrow_mut().said(said))),
+        announced: 0,
+    };
+    run.epoch(EpochId(recorded_series::EPOCH));
+    whole_turn(&mut run);
+    assert!(!record.borrow().failed());
+    let files = turn_script::recording_of(capture(), &run.calls, |i, capture| {
+        if i > 0 && i % 40 == 0 {
+            capture.roll();
+        }
+    });
+    assert!(files.len() > 2, "{}", files.len());
+    write_files(dir, &files);
+    let lines = record_in(dir);
+    let selected = line_series::select(dir, RECORD_KIND, 1, recorded_series::ID).unwrap();
+    assert!(selected.files.len() > 2, "{selected:?}");
+    lines
+}
+
+/// A capture of `recorded_series`' stream in `turn_script`'s blocks.
+fn capture() -> Capture {
+    Capture::with_block(&ROLES, BLOCK as u64)
+}
+
+/// A short run in `dir`: a recording of `blocks` silent blocks, rolled
+/// before each of `rolls`, and a turn record of [`header`] alone.
+fn short_run(dir: &Path, blocks: u64, rolls: &[u64]) {
+    let mut c = capture();
+    for i in 0..blocks {
+        if rolls.contains(&i) {
+            c.roll();
+        }
+        c.blocks(1);
+    }
+    write_files(dir, &c.end());
+    let record = Record::start(Lines::new("test", record_series(dir)), &header()).unwrap();
+    assert!(!record.failed());
+}
+
+/// `lines` appended, each with a newline, to file `name` in `dir`.
+fn append_lines(dir: &Path, name: &Name, lines: &[&str]) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(name.to_string()))
+        .unwrap();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+fn reproducible(lines: &[Value]) -> Vec<Value> {
+    lines.iter().map(without_ts).collect()
+}
+
+#[test]
+fn a_live_run_s_record_and_its_replay_s_are_the_same_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrote = live_run(dir.path());
+    let out_dir = tempfile::tempdir().unwrap();
+    let record_out = out_dir.path().join("replayed.jsonl");
+
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(exit.err, "");
+    let replayed: Vec<Value> = std::fs::read_to_string(&record_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(reproducible(&replayed), reproducible(&wrote));
+
+    // The pod came from the recording: the statement names none, and the pod
+    // is in what the turn published.
+    let asked = of(&wrote, "publish_asked");
+    assert!(!asked.is_empty());
+    assert!(
+        asked.iter().any(|l| l.to_string().contains(POD)),
+        "{asked:?}"
+    );
+    for event in ["turn_started", "turn_say", "turn_ended"] {
+        assert!(!of(&wrote, event).is_empty(), "{event}");
+    }
+
+    assert_eq!(of(&exit.out, "replay_started").len(), 1);
+    let started = of(&exit.out, "turn_replay_started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["record_id"], recorded_series::ID);
+    assert_eq!(started[0]["turn_tag"], TAG);
+    assert_eq!(started[0]["detail"], "decisions");
+    let ended = of(&exit.out, "replay_ended");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["end"], "recording_end");
+}
+
+#[test]
+fn the_longest_block_is_the_recording_s_granted_period() {
+    // A recording granted a longer period than `turn_script`'s block: the
+    // least retention for `turn_script`'s block is below the least for the
+    // recording's, which the statement does not state.
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Capture::with_block(&ROLES, 2 * BLOCK as u64);
+    c.blocks(2);
+    write_files(dir.path(), &c.end());
+    Record::start(Lines::new("test", record_series(dir.path())), &header()).unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(
+        exit.err.contains(&format!(
+            "front_end.retain_frames {} is below the least that would do",
+            least()
+        )),
+        "{}",
+        exit.err
+    );
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_torn_last_recording_file_is_replayed_to_its_tear_and_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 4, &[2]);
+    let last = dir.path().join(recorded_series::name(1));
+    let mut bytes = std::fs::read(&last).unwrap();
+    bytes.truncate(bytes.len() - 3);
+    std::fs::write(&last, bytes).unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    let ended = of(&exit.out, "replay_ended");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["end"], "recording_end");
+    assert_eq!(ended[0]["tail"]["end"], "torn");
+}
+
+/// A writer that refuses every write.
+struct Refusing;
+
+impl std::io::Write for Refusing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("refused"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_write_on_stdout_runs_the_replay_on_and_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let record_out = dir.path().join("out.jsonl");
+    let line = written(&statement()).with([
+        word("--recording"),
+        dir.path().as_os_str().to_owned(),
+        word("--record-out"),
+        record_out.as_os_str().to_owned(),
+    ]);
+    let mut err = Vec::new();
+    let code = main_with(&line.line, Refusing, &mut err);
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, EXIT_FAILED, "{err}");
+    assert_eq!(
+        err,
+        format!("{PROGRAM}: the replay is not whole: a write of the lines failed\n")
+    );
+    // The record's own file was written whole.
+    let replayed = std::fs::read_to_string(&record_out).unwrap();
+    assert!(
+        replayed.starts_with("{") && replayed.contains(turn_lines::STARTED_EVENT),
+        "{replayed}"
+    );
+}
+
+#[test]
+fn a_command_line_not_understood_is_exit_2_with_the_usage_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, "").unwrap();
+    let exit = replay_in(&statement(), &file, &dir.path().join("out.jsonl"), &[]);
+    assert_eq!(exit.code, EXIT_USAGE);
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(exit.err.contains("is not a directory"), "{}", exit.err);
+    assert!(exit.out.is_empty());
+
+    let exit = run_with(&statement(), &[&word("--recording")]);
+    assert_eq!(exit.code, EXIT_USAGE);
+    assert!(exit.shows_usage(), "{}", exit.err);
+}
+
+#[test]
+fn a_word_naming_no_pinned_head_is_exit_2_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let text = restated(&statement(), "[[word]]", "name", &quoted("no_such_head"));
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&text, dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(exit.err.contains("word[0].name: "), "{}", exit.err);
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_pipeline_the_recorded_stream_refuses_is_exit_2_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement_at(least() - 1), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(
+        exit.err.contains("is below the least that would do"),
+        "{}",
+        exit.err
+    );
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_record_out_that_exists_is_exit_1_and_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let record_out = dir.path().join("out.jsonl");
+    std::fs::write(&record_out, "kept\n").unwrap();
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert!(
+        exit.err
+            .starts_with(&format!("{PROGRAM}: {}: ", record_out.display())),
+        "{}",
+        exit.err
+    );
+    assert!(!exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert_eq!(std::fs::read(&record_out).unwrap(), b"kept\n");
+}
+
+#[test]
+fn a_record_whose_rate_is_not_the_recording_s_is_exit_1_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = capture();
+    c.blocks(2);
+    write_files(dir.path(), &c.end());
+    let other_rate = Started {
+        nominal_rate_hz: 16_001,
+        ..header()
+    };
+    Record::start(Lines::new("test", record_series(dir.path())), &other_rate).unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert_eq!(
+        exit.err,
+        format!(
+            "{PROGRAM}: the turn record states a rate of 16001 Hz and the recording 16000 Hz\n"
+        )
+    );
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_record_whose_tag_no_ledger_takes_is_exit_1_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let first = dir.path().join(
+        Name::first(RECORD_KIND, 1, recorded_series::ID)
+            .unwrap()
+            .to_string(),
+    );
+    let text = std::fs::read_to_string(&first).unwrap();
+    let edited = text.replace(r#""turn_tag":"t""#, r#""turn_tag":"ninebytes""#);
+    assert_ne!(edited, text);
+    std::fs::write(&first, edited).unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert!(
+        exit.err
+            .contains(r#"turn_tag "ninebytes", which is not a turn ledger's tag"#),
+        "{}",
+        exit.err
+    );
+    assert!(!exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_missing_record_or_a_missing_first_file_is_exit_1_and_writes_nothing() {
+    let first = Name::first(RECORD_KIND, 1, recorded_series::ID).unwrap();
+    let refused = |dir: &Path, reason: &str| {
+        let record_out = dir.join("out.jsonl");
+        let exit = replay_in(&statement(), dir, &record_out, &[]);
+        assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+        assert!(exit.err.contains(reason), "{reason}: {}", exit.err);
+        assert!(!exit.shows_usage(), "{}", exit.err);
+        assert!(!record_out.exists());
+    };
+
+    // No turn record beside the recording.
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = capture();
+    c.blocks(2);
+    write_files(dir.path(), &c.end());
+    refused(
+        dir.path(),
+        &format!(
+            "the turn record: no file of run 1 of {} of kind turn is in the directory",
+            recorded_series::ID
+        ),
+    );
+
+    // The record's first file removed.
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let second = first.next().unwrap();
+    std::fs::rename(
+        dir.path().join(first.to_string()),
+        dir.path().join(second.to_string()),
+    )
+    .unwrap();
+    refused(
+        dir.path(),
+        "the turn record: the run's first file present is 1; file 0 is missing",
+    );
+
+    // The recording's first file removed.
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 4, &[2]);
+    std::fs::remove_file(dir.path().join(recorded_series::name(0))).unwrap();
+    refused(dir.path(), "a turn replay starts at a run's start");
+}
+
+#[test]
+fn two_runs_need_a_run_and_the_other_run_s_record_is_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    // Run 2: the first file of run 1's recording under run 2's name, and a
+    // turn record no reader could read.
+    let run_2 = frame_log::capture_stream::SeriesName {
+        run: 2,
+        record_id: recorded_series::ID.to_owned(),
+        seq: 0,
+    };
+    std::fs::copy(
+        dir.path().join(recorded_series::name(0)),
+        dir.path().join(run_2.to_string()),
+    )
+    .unwrap();
+    let record_2 = Name::first(RECORD_KIND, 2, recorded_series::ID).unwrap();
+    std::fs::write(dir.path().join(record_2.to_string()), "not a line\n").unwrap();
+
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(exit.err.contains("holds several runs"), "{}", exit.err);
+    assert!(!exit.shows_usage(), "{}", exit.err);
+    let id = recorded_series::ID;
+    for run in [1, 2] {
+        assert!(
+            exit.err.contains(&format!("run {run} record {id}")),
+            "{}",
+            exit.err
+        );
+    }
+    assert!(!record_out.exists());
+
+    let exit = replay_in(
+        &statement(),
+        dir.path(),
+        &record_out,
+        &[&word("--run"), &word("1")],
+    );
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    let replayed = std::fs::read_to_string(&record_out).unwrap();
+    assert!(!replayed.contains("not a line"));
+}
+
+#[test]
+fn a_record_line_that_cannot_be_read_ends_the_replay_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let first = Name::first(RECORD_KIND, 1, recorded_series::ID).unwrap();
+    append_lines(dir.path(), &first, &["{"]);
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert!(
+        exit.err
+            .starts_with(&format!("{PROGRAM}: the replay is not whole: ")),
+        "{}",
+        exit.err
+    );
+    let ended = of(&exit.out, "replay_ended");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["end"], "refused");
+}

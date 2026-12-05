@@ -200,6 +200,14 @@ impl Selection {
         self.series.as_ref().map(|s| s[0].seq)
     }
 
+    /// The run and the `record_id` the files are of; `None` for a file whose
+    /// name is not a series name.
+    pub fn run(&self) -> Option<(u32, &str)> {
+        self.series
+            .as_ref()
+            .map(|s| (s[0].run, s[0].record_id.as_str()))
+    }
+
     /// Each run of absent files between two present ones.
     pub fn missing_between(&self) -> &[MissingBetween] {
         &self.missing_between

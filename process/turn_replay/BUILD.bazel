@@ -1,0 +1,87 @@
+"""turn_replay replays a recording flex_assistant made, with the turn record
+beside it, through a fresh turn pipeline: the replay's own turn record to the
+file --record-out names, and the replay's own lines (what it replays, where
+it stops being the live run's, how it ended) on stdout.
+
+Its settings are a statement, read through //io/settings_file from the file
+--settings names: every section of a live turn pipeline, read by
+//process/turn_front_end, and no other. settings.example.toml beside it is a
+whole one. The pipeline is built over the recorded stream, with the pod and
+the longest block the recording states and the record's tag. It asks no
+service and opens no device.
+
+A process: it wires //io/frame_log_file's selection and walk of a recording
+and //io/line_series' selection of its turn record to
+//process/turn_front_end's replay, and owns the command line. It embeds
+openWakeWord's five pinned graphs, through //sansio/openwakeword_graphs,
+which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the
+built binary carries them. It links ONNX Runtime, and //io/alsa_pcm through
+//process/turn_front_end, so it starts only where libonnxruntime.so.1 is
+found through its runfiles and a C++ runtime is installed, and loads the
+libasound of the machine it runs on. Started with
+`bazel run //process/turn_replay -- <args>` or from bazel-bin.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_binary(
+    name = "turn_replay",
+    srcs = [
+        "src/cli.rs",
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/event_lines",
+        "//io/frame_log_file",
+        "//io/line_series",
+        "//io/settings_file",
+        "//io/turn_lines",
+        "//process/aec_beams_front_end",
+        "//process/turn_front_end",
+        "//process/turn_pipeline",
+        "//process/wake_scoring_front_end",
+        "//sansio/flag_words",
+        "//sansio/openwakeword_graphs",
+        "//sansio/settings",
+        "//sansio/silero_vad",
+    ],
+)
+
+# Opens no PCM. Declared through both runtime macros, since the binary links
+# both runtimes through //process/turn_front_end.
+alsa_rust_test(
+    name = "turn_replay_test",
+    size = "small",
+    compile_data = [
+        "settings.example.toml",
+        "//process/flex_assistant:settings.example.toml",
+    ],
+    crate = ":turn_replay",
+    rule = onnxruntime_rust_test,
+    deps = [
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/frame_log",
+        "//sansio/turn_ledger",
+        "//tools/recorded_series",
+        "//tools/statement_text",
+        "//tools/turn_script",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:serde_json",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":turn_replay",
+        ":turn_replay_test",
+    ],
+)

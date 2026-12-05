@@ -19,7 +19,7 @@ use bus::{End, Event, Facts};
 use event_lines::Lines;
 use line_series::{Limits, LineSeries, Name};
 use recorded_series::{Capture, Shared, walk_of, without_ts};
-use serde_json::Value;
+use serde_json::{Value, json};
 use turn_front_end::{Record, replay};
 use turn_lines::{Detail, Started};
 use turn_pipeline::Pipeline;
@@ -356,6 +356,49 @@ fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_r
         assert_eq!(started[0]["turn_tag"], "t");
         assert_eq!(started[0]["now_origin_mono_us"], 5_000_000);
         assert_eq!(started[0]["detail"], serde_json::to_value(detail).unwrap());
+    }
+}
+
+#[test]
+fn a_declined_wake_and_its_retry_replay_as_recorded() {
+    let mut live = Live::new(Mode::Wake);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.taken(attached());
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.now = s(2);
+    run.transcript("  ");
+    run.say(4_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    run.now = s(3);
+    run.transcript("what time is it");
+    run.taken(published(run));
+    run.now = s(4);
+    run.taken(Taken::BusEnded(End::Closed));
+
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        let given_back: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "listen_opened" && !l["restored_start_frame"].is_null())
+            .collect();
+        assert_eq!(given_back.len(), 1, "{detail:?}");
+        let verdicts: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "transcript_gate")
+            .map(|l| &l["verdict"])
+            .collect();
+        assert_eq!(
+            verdicts,
+            [&json!("decline"), &json!("dispatch")],
+            "{detail:?}"
+        );
+        let replay = replayed_lines(&files, record, detail);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
     }
 }
 

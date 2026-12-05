@@ -1042,3 +1042,64 @@ fn a_clean_stop_raises_nothing() {
     assert!(of(&out, "alert_not_handed_off").is_empty(), "{out:#?}");
     assert_eq!(alerts_read(&bus, 0), []);
 }
+
+#[test]
+fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_token_dir, token) = token_file();
+    let bus = BusServer::start(Script::default());
+    let missing = dir.path().join("could-not-hear.wav");
+    let missing = missing.to_str().unwrap();
+    let text = restated(
+        &whole(
+            dir.path().to_str().unwrap(),
+            bus.url(),
+            token.to_str().unwrap(),
+        ),
+        "[bus]",
+        "first_attach_ms",
+        "5000",
+    );
+    let text = statement_text::added(
+        &text,
+        "[speech]",
+        &format!("notice_untranscribed_clip = {}", quoted(missing)),
+    );
+    let args = parsed_args(&text);
+    let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
+    let (_deleting, pruned) = mpsc::channel();
+    let (_told, outcomes) = mpsc::channel();
+    let (troubles, _seen) = mpsc::channel();
+    let timebase = Timebase {
+        stream_key: args.card.stream_key().0,
+        clock_id: args.card.clock().id.0,
+        epoch: frame_log::Epoch {
+            id: "0123456789abcdef".to_owned(),
+            first_seen_wall_us: 1,
+        },
+        host_boot_id: "01234567-89ab-cdef-0123-456789abcdef".to_owned(),
+    };
+    let refused = assist(
+        &args,
+        &Facts {
+            epoch: EpochId(EPOCH_ID),
+            timebase: &timebase,
+            record_id: RECORD_ID,
+        },
+        models(&GRAPHS).unwrap(),
+        Clients::new(&args).unwrap(),
+        attachment,
+        SharedOut::default(),
+        Device::from(&playback_opened()),
+        Vec::new(),
+        troubles,
+        Waiting {
+            pruned: &pruned,
+            outcomes: &outcomes,
+        },
+    );
+    let Err(why) = refused else {
+        panic!("a clip that cannot be read starts the assistant");
+    };
+    assert!(why.starts_with(&format!("{missing}: ")), "{why}");
+}

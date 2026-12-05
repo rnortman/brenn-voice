@@ -72,7 +72,10 @@ struct Kept {
 /// | `Ended` with `Stopped`, `Evicted`, `Died` naming its play | [`Voice::Lost`] |
 /// | `Underrun` | nothing |
 ///
-/// A synthesis that failed is `speech_not_synthesised` and `Lost`; a clip the
+/// A clip the service made is `speech_synthesised` and its plays' source is
+/// its text; a [`Spoken::Clip`], loaded from a file, has no line of its own
+/// and its plays' source is the file. A synthesis that failed is
+/// `speech_not_synthesised` and `Lost`; a clip the
 /// queue refuses as dead or of another shape is `playback_rejected` and
 /// `Lost`. A clip the queue refuses as full is kept for the next step, so a
 /// turn's long answer is played whole however many parts it has.
@@ -262,7 +265,8 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
     }
 
     /// Everything on the spoken channel: a failure written and told `Lost`; a
-    /// clip written and kept, or dropped where its turn is held as cut; a
+    /// clip the service made written and kept, a clip loaded from a file
+    /// kept, each dropped where its turn is held as cut; a
     /// marker, after every cut waiting is taken, ending its turn's holding.
     /// Whether the stream died at a cut; nothing more is taken after it.
     fn take_spoken<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> bool {
@@ -335,18 +339,49 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                         said,
                         source: Source::Speech { text },
                     };
-                    if self.cut.contains(&owner.turn) {
-                        self.drop_clip(&owner, at_frame, lines);
-                        continue;
-                    }
-                    self.kept.push_back(Kept {
-                        owner: Arc::new(owner),
-                        clip,
-                        interruptible,
-                    });
+                    self.keep(owner, clip, interruptible, at_frame, lines);
+                }
+                Spoken::Clip {
+                    turn,
+                    said,
+                    path,
+                    file_channels,
+                    interruptible,
+                    clip,
+                } => {
+                    let owner = Whose {
+                        turn,
+                        said,
+                        source: Source::File {
+                            path,
+                            file_channels,
+                        },
+                    };
+                    self.keep(owner, clip, interruptible, at_frame, lines);
                 }
             }
         }
+    }
+
+    /// A clip of `owner`'s kept for the queue, or dropped where its turn is
+    /// held as cut.
+    fn keep<W: Write>(
+        &mut self,
+        owner: Whose,
+        clip: Clip,
+        interruptible: bool,
+        at_frame: u64,
+        lines: &mut Lines<W>,
+    ) {
+        if self.cut.contains(&owner.turn) {
+            self.drop_clip(&owner, at_frame, lines);
+            return;
+        }
+        self.kept.push_back(Kept {
+            owner: Arc::new(owner),
+            clip,
+            interruptible,
+        });
     }
 
     /// The kept clips handed to the queue, oldest first, until it is full. A

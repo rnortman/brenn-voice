@@ -34,6 +34,7 @@ rust_library(
         "src/build.rs",
         "src/lib.rs",
         "src/live.rs",
+        "src/notices.rs",
         "src/record.rs",
         "src/replay.rs",
         "src/replies.rs",
@@ -75,6 +76,7 @@ rust_library(
         "//sansio/turn_ledger",
         "//sansio/wake_arbiter",
         "//sansio/wake_policy",
+        "//sansio/wav_frames",
         "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde",
     ],
@@ -88,6 +90,8 @@ alsa_rust_test(
     deps = [
         "//sansio/bus",
         "//tools/statement_text",
+        "@brenn_voice_crates//:hound",
+        "@brenn_voice_crates//:tempfile",
     ],
 )
 
@@ -146,6 +150,7 @@ alsa_rust_test(
         "//tools/scripted_card",
         "//tools/turn_script",
         "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:serde_json",
         "@brenn_voice_crates//:tempfile",
     ],

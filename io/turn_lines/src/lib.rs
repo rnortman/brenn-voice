@@ -686,8 +686,10 @@ pub fn gain<W: Write>(lines: &mut Lines<W>, turn: &TurnRef, said: u32, gain: &Re
 /// field holds one setting: a key of `[front_end]` or `[turn]` under its own
 /// name; a key of `[wake]`, `[gate]`, `[[route]]`, `[bus]`, `[speech]`,
 /// `[volume]`, `[turn_record]` or `[alerts]` under its section's name and its
-/// own, as `wake_mic` holds `wake.mic`, but `[speech]`'s three notices, which are
-/// `notice_unsent`, `notice_unanswered` and `notice_unfinished`; the word's
+/// own, as `wake_mic` holds `wake.mic`, but `[speech]`'s notices, which are
+/// `notice_unsent`, `notice_unanswered`, `notice_unfinished`,
+/// `notice_untranscribed` and `notice_untranscribed_clip`, each `null` when
+/// not stated; the word's
 /// `name`, `threshold`, `level_floor_db` and `phrase` as `wake_word`,
 /// `wake_threshold`, `wake_level_floor_db` and `wake_phrase`, and its
 /// `meaning` and `route` together as `wake_meaning`; `[deciding]`'s keys as
@@ -779,6 +781,9 @@ pub struct PipelineStarted<'a> {
     pub notice_unsent: Option<&'a str>,
     pub notice_unanswered: Option<&'a str>,
     pub notice_unfinished: Option<&'a str>,
+    pub notice_untranscribed: Option<&'a str>,
+    /// The clip's path.
+    pub notice_untranscribed_clip: Option<&'a str>,
     pub turn_record_detail: Detail,
     pub turn_record_budget_bytes: u64,
     pub turn_record_file_bytes: u64,
@@ -837,6 +842,7 @@ struct DispatchLine<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NoticeName {
+    Untranscribed,
     Unsent,
     Unanswered,
     Unfinished,
@@ -904,6 +910,7 @@ struct SegmentLine<'a> {
 enum AnswerLine {
     Final { listen: bool },
     Capped,
+    Untranscribed,
     Unsent,
     Unanswered { waited_ns: u128 },
     Unfinished { waited_ns: u128 },
@@ -960,8 +967,8 @@ struct DroppedLine<'a> {
 /// - `turn_transcribe`: the utterance's address and body.
 /// - `turn_dispatch`: `route`, and `body`, the utterance body published.
 /// - `turn_say`: `turn`, `said`, the count of things the turn has asked,
-///   `what` as `text` with `text` or `notice` with `notice` (`unsent`,
-///   `unanswered` or `unfinished`), `interruptible`, and `db`, the gain the
+///   `what` as `text` with `text` or `notice` with `notice` (`untranscribed`,
+///   `unsent`, `unanswered` or `unfinished`), `interruptible`, and `db`, the gain the
 ///   reply asked for this speech alone, or `null`.
 /// - `turn_cut`, `turn_interrupted`, `turn_reply_over`: `turn`.
 /// - `turn_interruption`: `route`, and `body`, the interruption body
@@ -973,7 +980,7 @@ struct DroppedLine<'a> {
 ///   and `provenance`, `wake` or `listen`.
 /// - `turn_segment`: `turn`, `index`, `assumed`, and the reply.
 /// - `turn_answered`: `turn`, and `answer`: `final` with `listen`, `capped`,
-///   `unsent`, `interrupted`, or `unanswered` or `unfinished` with
+///   `untranscribed`, `unsent`, `interrupted`, or `unanswered` or `unfinished` with
 ///   `waited_ns`.
 /// - `turn_horizon`: `turn`, and the audible span's address.
 /// - `turn_ended`: `turn`, `superseded_by` or `null`, `asked` and `played`.
@@ -1012,6 +1019,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                     What::Text(text) => WhatLine::Text { text },
                     What::Notice(notice) => WhatLine::Notice {
                         notice: match notice {
+                            Notice::Untranscribed => NoticeName::Untranscribed,
                             Notice::Unsent => NoticeName::Unsent,
                             Notice::Unanswered => NoticeName::Unanswered,
                             Notice::Unfinished => NoticeName::Unfinished,
@@ -1078,6 +1086,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                 answer: match *answer {
                     Answer::Final { listen } => AnswerLine::Final { listen },
                     Answer::Capped => AnswerLine::Capped,
+                    Answer::Untranscribed => AnswerLine::Untranscribed,
                     Answer::Unsent => AnswerLine::Unsent,
                     Answer::Unanswered { waited } => AnswerLine::Unanswered {
                         waited_ns: waited.as_nanos(),

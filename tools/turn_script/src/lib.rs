@@ -26,7 +26,7 @@ use own_playback::PORTED_TAIL_FRAMES;
 use reply_volume::Resolution;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use speech_probability::SpeechProbability;
-use transcript::{Failure, Transcript};
+use transcript::{Failure, FailureKind, Transcript};
 use transcript_gate::Decision;
 use turn_ledger::{Voice, What};
 use turn_pipeline::{
@@ -206,6 +206,14 @@ pub fn least(config: &Config<'_>) -> u64 {
 pub fn config(mode: Mode) -> Config<'static> {
     let least = least(&configured(1_000_000, mode));
     configured(least as usize, mode)
+}
+
+/// [`config`] under `mode` with the gate answering a failed wake with a
+/// notice.
+pub fn noticing(mode: Mode) -> Config<'static> {
+    let mut config = config(mode);
+    config.gate.notice_failed_wake = true;
+    config
 }
 
 pub fn models() -> Models {
@@ -768,6 +776,18 @@ impl Run {
         self.taken(Taken::Transcript {
             utterance,
             heard: Ok(spoken(text)),
+        })
+    }
+
+    /// The transcriber's failure of `kind` on the utterance last lent.
+    pub fn failed(&mut self, kind: FailureKind) -> &[Rec] {
+        let utterance = self.lent().address;
+        self.taken(Taken::Transcript {
+            utterance,
+            heard: Err(Failure {
+                kind,
+                detail: "connection refused".to_owned(),
+            }),
         })
     }
 

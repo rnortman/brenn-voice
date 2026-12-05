@@ -13,6 +13,11 @@
 //! as the turn's interruption. It is told each thing the ledger asks to be
 //! said and each reply the ledger says is over.
 //!
+//! A transcript goes to the gate, the gate's decision to the ledger, and a
+//! decline then to capture, with the least frame a window can be read from
+//! at the next showing; capture gives back the wait the declined utterance
+//! spent. A dispatch and a notice are handed to capture as nothing.
+//!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
 //! holds the stages' states, calls them in a fixed order, routes what each
 //! says to the next, and holds no decision: no threshold, timer or choice of
@@ -54,7 +59,9 @@
 //!   capture's stream, which is also the reference's, and the beams', and
 //!   each clock's epoch beside it. It asks the table before it hands a grant
 //!   to capture, before it places a listen window, before it lends an
-//!   utterance, and before it hands a reference block to the wake policy and
+//!   utterance, before it hands a decline to capture, which it does only
+//!   while the utterance's stream's clock is in the epoch the utterance was
+//!   said in, and before it hands a reference block to the wake policy and
 //!   capture: the reference's stream and the beams' share a clock. A block
 //!   is handed under the epoch that clock is in; the block cut short at an
 //!   epoch's end comes before the epoch's discontinuity, under the epoch

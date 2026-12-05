@@ -1848,6 +1848,7 @@ fn with_the_transcribing_the_opening_lines_end_with_transcribing_started() {
             "rate_hz": 16_000,
             "no_speech_max": 0.2,
             "avg_logprob_min": null,
+            "notice_failed_wake": false,
         })
     );
 }

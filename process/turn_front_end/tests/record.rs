@@ -75,6 +75,7 @@ fn event(rec: &Rec) -> String {
             utterance_capture::Said::Withdrawn(_) => "utterance_withdrawn",
             utterance_capture::Said::Settled(_) => "utterance_settled",
             utterance_capture::Said::Closed(_) => "listen_closed",
+            utterance_capture::Said::Unopened(_) => "listen_unopened",
         }
         .into(),
         Rec::Gate(_) => "transcript_gate".into(),

@@ -42,7 +42,8 @@ use serde_json::Value;
 use synthesis::{Speech, Synthesiser, Text};
 use transcript::{Audio, Failure, FailureKind, Transcriber, Transcript};
 use turn_front_end::{
-    Live, Notices, Replies, Served, Services, SpeechArgs, Spoken, Workers, replay, serve,
+    Live, Notices, Replies, Served, Services, SpeechArgs, Spoken, Untranscribed, Workers, replay,
+    serve,
 };
 use turn_ledger::{Notice, Voice, What};
 use turn_lines::{Detail, Input, Started};
@@ -181,7 +182,8 @@ const STREAM: Shape = Shape {
     channels: 2,
 };
 
-/// The workers over `transcriber` and `synthesiser`, attached to `server`.
+/// The workers over `transcriber` and `synthesiser`, attached to `server`,
+/// with `notices` loaded for the stream.
 fn served(
     server: &Server,
     transcriber: impl Transcriber + Send + 'static,
@@ -196,8 +198,7 @@ fn served(
             synthesiser: Box::new(synthesiser),
             attachment: Arc::new(attachment),
             budgets: brain_bus::Budgets::default(),
-            notices,
-            stream: STREAM,
+            notices: notices.load(STREAM).unwrap(),
         },
         synthesis_clock(),
     )
@@ -739,6 +740,7 @@ fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_aske
         unsent: Some("I could not send that.".to_owned()),
         unanswered: None,
         unfinished: None,
+        untranscribed: None,
     };
     let (_server, served, saw) = synthesising(speech, notices);
     served
@@ -774,6 +776,101 @@ fn a_notice_with_a_text_is_synthesised_and_one_without_is_lost_with_nothing_aske
         saw.try_iter().collect::<Vec<_>>(),
         ["I could not send that."]
     );
+}
+
+/// A WAV file of one channel of 16-bit PCM at 16 kHz holding `samples`.
+fn one_channel_wav(samples: &[i16]) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut bytes = io::Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut bytes, spec).unwrap();
+    for &s in samples {
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn a_failed_wake_s_text_notice_is_synthesised() {
+    let speech = Answer::Speech {
+        rate_hz: 16_000,
+        channels: 2,
+    };
+    let notices = Notices {
+        untranscribed: Some(Untranscribed::Text("I could not hear that.".to_owned())),
+        ..Notices::default()
+    };
+    let (_server, served, saw) = synthesising(speech, notices);
+    served
+        .asks
+        .say(
+            turn(),
+            1,
+            What::Notice(Notice::Untranscribed),
+            true,
+            reply_gain(),
+        )
+        .unwrap();
+    match served.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Ready { text, .. } => assert_eq!(text, "I could not hear that."),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        saw.try_iter().collect::<Vec<_>>(),
+        ["I could not hear that."]
+    );
+}
+
+#[test]
+fn a_failed_wake_s_clip_is_sent_at_the_gain_asked_and_the_service_is_asked_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("could-not-hear.wav");
+    std::fs::write(&path, one_channel_wav(&[1_000, -1_000, 2_000])).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let notices = Notices {
+        untranscribed: Some(Untranscribed::Clip(path.clone())),
+        ..Notices::default()
+    };
+    let speech = Answer::Speech {
+        rate_hz: 16_000,
+        channels: 2,
+    };
+    let (_server, served, saw) = synthesising(speech, notices);
+    served
+        .asks
+        .say(
+            turn(),
+            2,
+            What::Notice(Notice::Untranscribed),
+            true,
+            reply_gain(),
+        )
+        .unwrap();
+    match served.spoken.recv_timeout(WAIT).unwrap() {
+        Spoken::Clip {
+            turn: t,
+            said,
+            path: named,
+            file_channels,
+            interruptible,
+            clip,
+        } => {
+            assert_eq!(t, turn());
+            assert_eq!(said, 2);
+            assert_eq!(named, path);
+            assert_eq!(file_channels, 1);
+            assert!(interruptible);
+            assert_eq!(clip.frames(), 3);
+            assert_eq!(clip.gain().db(), reply_gain().db());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(saw.try_iter().count(), 0);
 }
 
 #[test]

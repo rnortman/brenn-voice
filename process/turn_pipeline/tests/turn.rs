@@ -14,11 +14,11 @@ use aec_beams_pipeline::{Cause, PipelineError as FrontError, Said as FrontSaid};
 use audio_input::{Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brain_codec::TurnRef;
 use brain_link::{Purpose, RouteChannels, Routes};
-use brenn_stage::{Address, Addressed, EpochId, FrameSource, Span, StreamKey};
+use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, Span, StreamKey};
 use bus::{CallFailure, End, Event, Facts, Subscribed};
 use reply_volume::{AutoStatus, Resolution};
-use silero_vad::SileroModel;
-use transcript::{Failure, FailureKind};
+use silero_vad::{SILERO_TIMING, SileroModel};
+use transcript::{Confidence, Failure, FailureKind, Transcript};
 use transcript_gate::{Decision, Provenance, Reason, Verdict};
 use turn_ledger::{Answer, Notice, Voice, What};
 use turn_pipeline::{
@@ -27,10 +27,10 @@ use turn_pipeline::{
 use turn_script::{
     AUDIBLE_WAIT, BEAMS, BEFORE, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
     Mode, NEXT_EPOCH, PAUSE, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES,
-    WAKE, answered, config, configured, dispatched, first, least, lent, models, reply, s, spec,
-    spoken, started,
+    WAKE, answered, config, configured, dispatched, first, least, lent, models, noticing, reply, s,
+    spec, spoken, started,
 };
-use utterance_capture::{Closing, Opening, Utterance};
+use utterance_capture::{Closing, Opened, Opening, Utterance};
 use wake_policy::Meaning;
 use wake_scoring_pipeline::ScoringError;
 
@@ -280,13 +280,24 @@ fn listening_again_hears_a_second_command_with_the_listen_provenance() {
 }
 
 #[test]
-fn an_empty_transcript_and_a_failure_are_each_declined_and_start_no_turn() {
+fn each_decline_starts_no_turn_and_gives_capture_the_wait_back() {
     let failure = Failure {
         kind: FailureKind::Unreachable,
         detail: "connection refused".to_owned(),
     };
+    let unsure = Transcript {
+        text: "what time is it".to_owned(),
+        confidence: Some(Confidence::new(-0.3, 0.9, 1.2, 1).unwrap()),
+    };
     for (heard, reason) in [
         (Ok(spoken("  ")), Reason::Empty),
+        (
+            Ok(unsure),
+            Reason::LowConfidence {
+                no_speech_prob: 0.9,
+                avg_logprob: -0.3,
+            },
+        ),
         (Err(failure), Reason::Failed(FailureKind::Unreachable)),
     ] {
         let mut run = lent(Mode::Wake);
@@ -299,7 +310,320 @@ fn an_empty_transcript_and_a_failure_are_each_declined_and_start_no_turn() {
         assert_eq!(decision.body.verdict, Verdict::Decline(reason));
         assert_eq!(decision.address, utterance);
         assert!(said.iter().all(|r| r.turn().is_none()), "no turn: {said:?}");
+        assert!(given_back(said, utterance).is_some(), "{said:?}");
     }
+    // A dispatch gives nothing back.
+    let run = dispatched(Mode::Wake);
+    assert!(!run.said.iter().any(restoring));
+}
+
+#[test]
+fn a_failed_wake_with_a_notice_is_a_turn_that_says_it_and_dispatches_nothing() {
+    let mut run = Run::with(noticing(Mode::Wake));
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    let utterance = run.lent().address;
+    let from = run.said.len();
+    let said = run.failed(FailureKind::TimedOut);
+    let Rec::Gate(decision) = &said[1] else {
+        panic!("{said:?}")
+    };
+    assert_eq!(
+        decision.body,
+        Decision {
+            provenance: Provenance::Wake,
+            verdict: Verdict::Notice(FailureKind::TimedOut),
+        }
+    );
+    assert_eq!(decision.address, utterance);
+    let turn = run.turn();
+    let said = &run.said[from..];
+    assert!(said.iter().any(|r| matches!(
+        r.turn(),
+        Some(turn_ledger::Said::Answered {
+            answer: Answer::Untranscribed,
+            ..
+        })
+    )));
+    let asked: Vec<(&What, &Resolution)> = said.iter().filter_map(Rec::say).collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(*asked[0].0, What::Notice(Notice::Untranscribed));
+    assert_eq!(
+        (
+            asked[0].1.applied_db(),
+            asked[0].1.auto,
+            asked[0].1.override_db
+        ),
+        (-3.0, AutoStatus::Off, None)
+    );
+    assert!(
+        !said.iter().any(|r| matches!(
+            r,
+            Rec::Publish {
+                purpose: Purpose::Utterance { .. },
+                ..
+            }
+        ) || matches!(r.turn(), Some(turn_ledger::Said::Dispatch { .. }))),
+        "nothing dispatched: {said:?}"
+    );
+    assert!(said.iter().all(|r| !opened(r)), "no window: {said:?}");
+    // Its play ends it, once the reference has been quiet; it asks to listen
+    // to nothing.
+    run.voice(started(1));
+    run.voice(Voice::Played);
+    let from = run.said.len();
+    let at = run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    assert_eq!(
+        run.said[at].turn(),
+        Some(&turn_ledger::Said::Ended {
+            turn,
+            superseded_by: None,
+            asked: 1,
+            played: 1,
+        })
+    );
+    assert!(
+        !run.said[from..]
+            .iter()
+            .any(|r| matches!(r.turn(), Some(turn_ledger::Said::Listen { .. })))
+    );
+}
+
+/// The window capture opened giving back the wait `declined` spent, in
+/// `said`.
+fn given_back(said: &[Rec], declined: Address) -> Option<Message<Opened>> {
+    said.iter().find_map(|r| match r.capture() {
+        Some(utterance_capture::Said::Opened(m))
+            if m.stream == declined.stream && m.body.restores == Some(declined.span) =>
+        {
+            Some(m)
+        }
+        _ => None,
+    })
+}
+
+fn restoring(r: &Rec) -> bool {
+    matches!(
+        r.capture(),
+        Some(utterance_capture::Said::Opened(m)) if m.body.restores.is_some()
+    )
+}
+
+/// The retry after a declined wake, lent, transcribed and dispatched: a
+/// turn of the wake's.
+fn dispatched_as_the_wake_s(run: &mut Run, opened: &Message<Opened>) {
+    run.until(Rec::is_transcribe);
+    let retry = run.lent();
+    assert_eq!(retry.body.opening, opened.body.opening);
+    assert!(retry.address.span.start() >= opened.span.start());
+    let said = run.transcript("what time is it");
+    assert!(said.iter().any(|r| matches!(
+        r,
+        Rec::Gate(d) if d.body == Decision {
+            provenance: Provenance::Wake,
+            verdict: Verdict::Dispatch,
+        }
+    )));
+    assert!(said.iter().any(|r| matches!(
+        r.turn(),
+        Some(turn_ledger::Said::Started {
+            provenance: Provenance::Wake,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn a_declined_wake_gives_its_wait_back_and_the_command_after_it_is_the_wake_s() {
+    let mut run = lent(Mode::Wake);
+    let declined = run.lent().address;
+    let from = run.said.len();
+    run.transcript("  ");
+    let said = &run.said[from..];
+    let opened = given_back(said, declined).unwrap_or_else(|| panic!("{said:?}"));
+    assert!(matches!(opened.body.opening, Opening::Grant { .. }));
+    // The ring still holds every frame after the spent window: the window
+    // given back starts where the spent one stopped reading.
+    let read = run.said[..from]
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Rec::Speech(p) => Some(p.address.span.end()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(opened.span.start(), read, "{opened:?}");
+    assert!(opened.span.start() >= declined.span.end());
+    // Gate, ledger, capture: the window follows the gate's line.
+    let gate = first(said, 0, |r| matches!(r, Rec::Gate(_)));
+    assert!(first(said, 0, restoring) > gate);
+    run.say(4_000, oww_test_data::command_s16());
+    dispatched_as_the_wake_s(&mut run, &opened);
+}
+
+#[test]
+fn a_command_said_while_the_transcriber_answers_is_heard_whole_in_the_wait_given_back() {
+    let mut run = lent(Mode::Wake);
+    let declined = run.lent().address;
+    let command = oww_test_data::command_s16().len();
+    let spoken_at = run.next + 2_000;
+    run.say(2_000, oww_test_data::command_s16());
+    run.feed(2_000 + command + BLOCK);
+    let from = run.said.len();
+    run.transcript("  ");
+    let said = &run.said[from..];
+    let opened = given_back(said, declined).unwrap_or_else(|| panic!("{said:?}"));
+    assert!(opened.span.start() <= spoken_at);
+    dispatched_as_the_wake_s(&mut run, &opened);
+    let retry = run
+        .said
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Rec::Transcribe { utterance, .. } => Some(*utterance),
+            _ => None,
+        })
+        .unwrap();
+    assert!(retry.address.span.start() <= spoken_at, "{retry:?}");
+}
+
+#[test]
+fn a_decline_after_a_new_epoch_hands_capture_nothing() {
+    let mut run = lent(Mode::Wake);
+    run.epoch(NEXT_EPOCH);
+    let said = run.transcript("  ");
+    assert!(matches!(said[1], Rec::Gate(d) if d.body.verdict == Verdict::Decline(Reason::Empty)));
+    assert!(said.iter().all(|r| r.capture().is_none()), "{said:?}");
+    run.next = 0;
+    run.wave.clear();
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    assert_eq!(run.lent().address.epoch, NEXT_EPOCH);
+}
+
+#[test]
+fn a_decline_the_ring_outlived_opens_at_the_readable_bound_and_reading_goes_on() {
+    let front = config(Mode::Wake).front;
+    let retain = front.retain_frames as u64;
+    let front = aec_beams_pipeline::Pipeline::new(front, spec()).unwrap();
+    let lags = front.canceller_timing().lag + front.beams_timing().lag;
+    let mut run = lent(Mode::Wake);
+    let declined = run.lent().address;
+    run.feed(retain as usize + BLOCK);
+    let from = run.said.len();
+    run.transcript("  ");
+    let said = &run.said[from..];
+    let opened = given_back(said, declined).unwrap_or_else(|| panic!("{said:?}"));
+    // The frames after the spent window are gone; the wait is not. At the
+    // last showing the ring held `retain` frames ending at most the front
+    // end's lags before the last block's end; by the next its start moves
+    // by at most a block and those lags, and the window is first read from
+    // its start less the speech scorer's context. So the window starts in
+    // a stretch the lags wide, and not a frame the ring still holds after.
+    let least = run.next - retain + BLOCK as u64 + SILERO_TIMING.context;
+    assert!(
+        (least..=least + lags).contains(&opened.span.start()),
+        "{opened:?} not in {least}..={}",
+        least + lags
+    );
+    assert!(
+        !said
+            .iter()
+            .any(|r| matches!(r.capture(), Some(utterance_capture::Said::Closed(_)))),
+        "{said:?}"
+    );
+    // The window is read from there to its deadline.
+    let closed = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Closed(_))));
+    let Some(utterance_capture::Said::Closed(closed)) = run.said[closed].capture() else {
+        unreachable!()
+    };
+    assert_eq!(closed.body.reason, Closing::NothingHeard);
+    assert_eq!(closed.span.start(), opened.span.start());
+    assert!(closed.span.end() >= opened.span.end());
+}
+
+#[test]
+fn a_listen_request_a_wake_s_wait_outlasts_is_unopened_and_the_wake_s_window_stands() {
+    // The turn ends only after a long quiet, so a wake word said after its
+    // reply opens the grant's window before the turn asks to listen again.
+    let mut config = config(Mode::Wake);
+    config.ledger.quiet_frames = 48_000;
+    let mut run = Run::with(config);
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/>Anything else?<listen/>"
+    ))));
+    run.voice(started(1));
+    run.sound(3_200);
+    run.feed(3_200);
+    run.voice(Voice::Played);
+    run.say(0, oww_test_data::phrase_s16());
+    let granted = run.until(|r| {
+        matches!(
+            r.capture(),
+            Some(utterance_capture::Said::Opened(m)) if matches!(m.body.opening, Opening::Grant { .. })
+        )
+    });
+    let unopened = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Unopened(_))));
+    let said = &run.said;
+    let listen = first(said, granted, |r| {
+        matches!(r.turn(), Some(turn_ledger::Said::Listen { .. }))
+    });
+    assert!(listen < unopened);
+    let Some(turn_ledger::Said::Listen { after, .. }) = said[listen].turn() else {
+        unreachable!()
+    };
+    let after = after.expect("the reply was audible");
+    // The standing deadline is the grant window's latest: its opening's, or
+    // the word held alone's.
+    let deadline = said[granted..unopened]
+        .iter()
+        .rev()
+        .find_map(|r| match r.capture() {
+            Some(utterance_capture::Said::Opened(m)) => Some(m.span.end()),
+            Some(utterance_capture::Said::Held(m)) => Some(m.body.deadline),
+            _ => None,
+        })
+        .unwrap();
+    let Rec::Capture {
+        epoch,
+        said: utterance_capture::Said::Unopened(m),
+    } = &said[unopened]
+    else {
+        unreachable!()
+    };
+    assert_eq!(*epoch, EPOCH);
+    assert_eq!(m.stream, BEAMS);
+    assert_eq!(
+        m.span,
+        Span::new(after.span.end(), after.span.end()).unwrap()
+    );
+    assert_eq!(m.body.deadline, deadline);
+    assert!(
+        said[granted..].iter().all(|r| !matches!(
+            r.capture(),
+            Some(utterance_capture::Said::Opened(m)) if m.body.opening == Opening::Listen
+        ) && !matches!(
+            r.capture(),
+            Some(utterance_capture::Said::Closed(c)) if c.body.reason == Closing::Superseded
+        )),
+        "{:?}",
+        &said[granted..]
+    );
+    // The wake's window goes on reading: the command after it is the wake's.
+    run.say(2_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    assert!(matches!(run.lent().body.opening, Opening::Grant { .. }));
 }
 
 #[test]

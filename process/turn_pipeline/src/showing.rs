@@ -17,8 +17,9 @@ use own_playback::Playing;
 use reply_volume::Volume;
 use silero_vad::SILERO_TIMING;
 use transcript::{Failure, Transcript};
+use transcript_gate::Verdict;
 use turn_ledger::{Ledger, What};
-use utterance_capture::{Heard, Listen, Utterance};
+use utterance_capture::{Decline, Heard, Listen, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, WordPolicy};
@@ -211,6 +212,7 @@ impl Turn {
                 utterance_capture::Said::Withdrawn(m) => m.stream,
                 utterance_capture::Said::Settled(m) => m.stream,
                 utterance_capture::Said::Closed(m) => m.stream,
+                utterance_capture::Said::Unopened(m) => m.stream,
             };
             let epoch = self
                 .epoch_of(stream)
@@ -395,8 +397,29 @@ impl Turn {
         self.turn_said(out, said)
     }
 
+    /// The least frame a window opened now can be read from at the next
+    /// showing, `shown` being the span the beams' ring held at the last: the
+    /// ring's start moves by at most `advance` before then, and a window is
+    /// first read from its start less the speech scorer's context, raised to
+    /// the floor. A frame of the beams' clock in the epoch it is in.
+    fn readable_from(&self, shown: Span) -> u64 {
+        let floor = self
+            .listening
+            .floor()
+            .expect("a showing of the epoch sets the floor");
+        let start = shown.start().saturating_add(self.advance);
+        if floor >= start {
+            0
+        } else {
+            start.saturating_add(SILERO_TIMING.context)
+        }
+    }
+
     /// The transcript of `utterance`, the oldest lent: the gate's decision,
-    /// then the decision with the transcript's text to the ledger.
+    /// then the decision with the transcript's text to the ledger, then, for
+    /// a decline, the decline to capture where the table says the
+    /// utterance's stream's clock is still in the utterance's epoch, with
+    /// the least frame readable at the next showing.
     pub(crate) fn transcribed(
         &mut self,
         utterance: Addressed<Utterance>,
@@ -427,7 +450,24 @@ impl Turn {
                 &mut |s| out.push(s),
             )
             .map_err(PipelineError::Ledger)?;
-        self.turn_said(out, said)
+        self.turn_said(out, said)?;
+        if matches!(decision.body.verdict, Verdict::Decline(_))
+            && self.epoch_of(stream) == Some(epoch)
+        {
+            let shown = self
+                .shown
+                .expect("an utterance of the epoch was said after a showing of it");
+            let decline = Message {
+                stream,
+                span,
+                body: Decline {
+                    readable_from: self.readable_from(shown),
+                },
+            };
+            let out = self.listening.declined(decline);
+            self.capture_said(out, said)?;
+        }
+        Ok(())
     }
 
     /// A listen request of `turn`'s, placed as the ledger states for glue:
@@ -453,22 +493,12 @@ impl Turn {
             return Ok(());
         };
         let current = self.epoch_of(stream);
-        let floor = self
-            .listening
-            .floor()
-            .expect("a showing of the epoch sets the floor");
-        // The ring's start moves by at most `advance` before the next
-        // showing, where an opening is first read from, less the speech
-        // scorer's context and raised to the floor.
-        let readable = |at: u64| {
-            at.saturating_sub(SILERO_TIMING.context).max(floor)
-                >= shown.start().saturating_add(self.advance)
-        };
+        let readable_from = self.readable_from(shown);
         let at = after
             .filter(|after| {
                 self.clocks.shared(&[after.stream, stream]).is_ok()
                     && Some(after.epoch) == current
-                    && readable(after.span.end())
+                    && after.span.end() >= readable_from
             })
             .map_or(shown.end(), |after| after.span.end());
         let request = Message {

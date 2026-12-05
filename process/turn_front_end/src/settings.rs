@@ -6,9 +6,12 @@
 //! `[turn_record]` and `[alerts]`.
 //!
 //! Every key is required but `route[0].wake`, `route[0].contract`,
-//! `bus.ca_file` and the three `speech.notice_*`, each absent saying what it
+//! `bus.ca_file` and the five `speech.notice_*`, each absent saying what it
 //! says at [`RouteArgs`], [`BusArgs`] and [`Notices`]; a key a section does
-//! not have is refused by the statement, naming its path.
+//! not have is refused by the statement, naming its path. The gate's
+//! `notice_failed_wake` is no key: [`crate::build`] sets it from whether
+//! `[speech]` states what is said for a failed wake, so the turn and its
+//! notice cannot disagree.
 //!
 //! **Clocks.** `turn.quiet_frames` is frames of the captured stream's clock;
 //! `turn.response_wait_ms`, `turn.continuation_wait_s`,
@@ -89,13 +92,28 @@ impl BusArgs {
     }
 }
 
-/// The text said for each notice the turn ledger asks for; `None` says
+/// What is said for each notice the turn ledger asks for; `None` says
 /// nothing for it. Each given text has something besides white space.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Notices {
     pub unsent: Option<String>,
     pub unanswered: Option<String>,
     pub unfinished: Option<String>,
+    /// What is said for a wake whose transcription failed. Stated, the gate
+    /// makes such a wake a turn; `None`, the gate declines it.
+    pub untranscribed: Option<Untranscribed>,
+}
+
+/// What is said for a wake whose transcription failed: `speech.
+/// notice_untranscribed` or `speech.notice_untranscribed_clip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Untranscribed {
+    /// A text, said through the synthesiser; it has something besides white
+    /// space.
+    Text(String),
+    /// The path of a WAV file, not empty, played as it is. The reader opens
+    /// nothing; [`Notices::load`] reads it.
+    Clip(String),
 }
 
 /// The speech service and the notices. The service's client refuses what it
@@ -134,6 +152,8 @@ pub struct Settings {
     pub deciding: DecideArgs,
     pub listening: ListenArgs,
     pub transcribing: TranscribeArgs,
+    /// The gate's figures; `notice_failed_wake` is not read, [`crate::build`]
+    /// setting it from `speech`.
     pub gate: transcript_gate::Figures,
     pub turn: TurnArgs,
     pub route: RouteArgs,
@@ -190,6 +210,8 @@ impl Settings {
             ));
         }
         let route = routes.pop().expect("one route");
+        let bus = statement.section("bus", read_bus)?;
+        let speech = statement.section("speech", read_speech)?;
         Ok(Settings {
             front,
             wake: scoring,
@@ -199,8 +221,8 @@ impl Settings {
             gate,
             turn,
             route,
-            bus: statement.section("bus", read_bus)?,
-            speech: statement.section("speech", read_speech)?,
+            bus,
+            speech,
             volume: statement.section("volume", read_volume)?,
             record: statement.section("turn_record", read_record)?,
             alerts: statement.section("alerts", read_alerts)?,
@@ -210,11 +232,13 @@ impl Settings {
 
 /// `[gate]`: `no_speech_max`, a number, and `avg_logprob_min`, `"none"` or
 /// a number. The gate refuses a figure out of its range when the pipeline
-/// is built.
+/// is built. `notice_failed_wake` is no key: it is false here, and
+/// [`crate::build`] sets it from `[speech]`.
 fn read_gate(gate: &mut Section) -> Result<transcript_gate::Figures, String> {
     Ok(transcript_gate::Figures {
         no_speech_max: gate.finite("no_speech_max")?,
         avg_logprob_min: gate.finite_or_none("avg_logprob_min")?,
+        notice_failed_wake: false,
     })
 }
 
@@ -293,9 +317,11 @@ fn read_bus(bus: &mut Section) -> Result<BusArgs, String> {
 }
 
 /// `[speech]`: `url`, whose authority holds no user information, `model`
-/// and `voice`, and each notice where stated, with something besides white
-/// space. The service's client refuses what it cannot take when its caller
-/// builds it.
+/// and `voice`, and each notice where stated: a text with something besides
+/// white space, and `notice_untranscribed_clip` a path, not empty, which is
+/// not opened. `notice_untranscribed` and `notice_untranscribed_clip` are
+/// not both stated. The service's client refuses what it cannot take when
+/// its caller builds it.
 fn read_speech(speech: &mut Section) -> Result<SpeechArgs, String> {
     let url = speech.text("url")?;
     if holds_user_information(&url) {
@@ -313,10 +339,34 @@ fn read_speech(speech: &mut Section) -> Result<SpeechArgs, String> {
         )),
         text => Ok(text),
     };
+    let unsent = notice("notice_unsent")?;
+    let unanswered = notice("notice_unanswered")?;
+    let unfinished = notice("notice_unfinished")?;
+    let text = notice("notice_untranscribed")?;
+    let clip = speech.optional_text("notice_untranscribed_clip")?;
+    let untranscribed = match (text, clip) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{} and {} are both stated: one is said",
+                speech.name("notice_untranscribed"),
+                speech.name("notice_untranscribed_clip")
+            ));
+        }
+        (_, Some(path)) if path.is_empty() => {
+            return Err(format!(
+                "{} is empty",
+                speech.name("notice_untranscribed_clip")
+            ));
+        }
+        (Some(text), None) => Some(Untranscribed::Text(text)),
+        (None, Some(path)) => Some(Untranscribed::Clip(path)),
+        (None, None) => None,
+    };
     let notices = Notices {
-        unsent: notice("notice_unsent")?,
-        unanswered: notice("notice_unanswered")?,
-        unfinished: notice("notice_unfinished")?,
+        unsent,
+        unanswered,
+        unfinished,
+        untranscribed,
     };
     Ok(SpeechArgs {
         url,
@@ -570,6 +620,7 @@ repeat_after_ms = 900000
                 gate: transcript_gate::Figures {
                     no_speech_max: 0.5,
                     avg_logprob_min: None,
+                    notice_failed_wake: false,
                 },
                 turn: TurnArgs {
                     room: "kitchen".to_owned(),
@@ -780,6 +831,7 @@ repeat_after_ms = 900000
                 unsent: Some("Not sent.".to_owned()),
                 unanswered: None,
                 unfinished: None,
+                untranscribed: None,
             }
         );
         assert_eq!(
@@ -796,6 +848,48 @@ repeat_after_ms = 900000
             );
         }
         with("[speech]", "url", "\"http://127.0.0.1:8000/a@b\"").unwrap();
+    }
+
+    #[test]
+    fn a_failed_wake_s_notice_is_a_text_or_a_clip() {
+        for (key, value, untranscribed) in [
+            (
+                "notice_untranscribed",
+                "\"I could not hear that.\"",
+                Untranscribed::Text("I could not hear that.".to_owned()),
+            ),
+            (
+                "notice_untranscribed_clip",
+                "\"/srv/could-not-hear.wav\"",
+                Untranscribed::Clip("/srv/could-not-hear.wav".to_owned()),
+            ),
+        ] {
+            let read = settings(&added(WHOLE, "[speech]", &format!("{key} = {value}"))).unwrap();
+            assert_eq!(read.speech.notices.untranscribed, Some(untranscribed));
+            assert!(!read.gate.notice_failed_wake, "{key}");
+        }
+        let both = added(
+            &added(WHOLE, "[speech]", "notice_untranscribed = \"Again?\""),
+            "[speech]",
+            "notice_untranscribed_clip = \"/srv/a.wav\"",
+        );
+        for (text, why) in [
+            (
+                both,
+                "speech.notice_untranscribed and speech.notice_untranscribed_clip are both \
+                 stated: one is said",
+            ),
+            (
+                added(WHOLE, "[speech]", "notice_untranscribed_clip = \"\""),
+                "speech.notice_untranscribed_clip is empty",
+            ),
+            (
+                added(WHOLE, "[speech]", "notice_untranscribed = \"  \""),
+                "speech.notice_untranscribed has nothing but white space to say",
+            ),
+        ] {
+            assert_eq!(settings(&text).unwrap_err(), why);
+        }
     }
 
     #[test]

@@ -492,7 +492,9 @@ struct Facts<'a> {
 type Wired<'p, O, F, N> = Running<Assisting<'p, O>, Live<F, N>, Announcement>;
 
 /// The process's wiring, from its parsed arguments to what runs behind the
-/// capture and beside it. The pipeline `args` configure is built on
+/// capture and beside it. The notices are loaded for the stream `device`
+/// names first, so a failed wake's clip that cannot be read or is not
+/// frames for it refuses the start. The pipeline `args` configure is built on
 /// `models` under the run's tag, the first [`TAG_CHARS`] of `record_id`;
 /// the workers are served over `clients` and `attachment`; the record is
 /// started on `record` with its header, then the pipeline told `epoch`,
@@ -523,6 +525,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
 ) -> Result<Wired<'p, O, F, impl FnMut() -> Duration + Send + 'static + use<O, F>>, String> {
     let settings = &args.settings;
     let card = &args.card;
+    let notices = settings.speech.notices.load(device.shape())?;
     let tag = facts
         .record_id
         .get(..TAG_CHARS)
@@ -553,8 +556,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
             synthesiser: clients.synthesiser,
             attachment,
             budgets: brain_bus::Budgets::default(),
-            notices: settings.speech.notices.clone(),
-            stream: device.shape(),
+            notices,
         },
         now,
     );

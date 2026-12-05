@@ -1,14 +1,17 @@
 //! Capturing utterances allocates nothing: after the state and the sink's
 //! storage are made, a grant, a wake word alone, a command, a withdrawal, a
-//! settlement, a listen request closed by a play, a window muted by one, the
+//! settlement, its decline giving the wait back, a listen request the wait
+//! outlasts, a listen request closed by a play, a window muted by one, the
 //! blocks of a playback statement and a discontinuity are counted by a
 //! global allocator that counts this thread's allocations.
+
+use std::cell::Cell;
 
 use brenn_stage::{Message, Span, StreamKey};
 use counting_alloc::{Counting, allocations};
 use own_playback::{Mode, PORTED_TAIL_FRAMES, Playing};
 use speech_probability::SpeechProbability;
-use utterance_capture::{Capture, Closing, Figures, Heard, Listen, Rule, Said};
+use utterance_capture::{Capture, Closing, Decline, Figures, Heard, Listen, Rule, Said};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
 
@@ -68,8 +71,14 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
         (0.9, 6),
     ];
 
+    let settled = Cell::new(None);
     let ((), allocated) = allocations(|| {
-        let mut sink = |m| said.push(m);
+        let mut sink = |m: Said| {
+            if let Said::Settled(s) = &m {
+                settled.set(Some(s.span));
+            }
+            said.push(m)
+        };
         let mut stated = 0u64;
         // States blocks until the statement reaches `upto`, then hands one
         // probability of chunk `chunk`.
@@ -108,6 +117,25 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
                 chunk += 1;
             }
         }
+        // The command is declined: the wake's wait comes back, and a listen
+        // request it outlasts opens nothing.
+        let heard = settled.get().unwrap();
+        let decline = Message {
+            stream: STREAM,
+            span: heard,
+            body: Decline { readable_from: 0 },
+        };
+        capture.declined(decline, &mut sink);
+        let outlasted = Message {
+            stream: STREAM,
+            span: Span::new(heard.end() - 100, heard.end()).unwrap(),
+            body: Listen {
+                channel: 0,
+                direction: DIRECTION,
+                route: "assistant",
+            },
+        };
+        capture.listen(&rule, outlasted, &mut sink).unwrap();
         let listen = Message {
             stream: STREAM,
             span: Span::new(chunk * CHUNK - 100, chunk * CHUNK).unwrap(),
@@ -138,7 +166,16 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     assert_eq!(count(|s| matches!(s, Said::Utterance(_))), 2);
     assert_eq!(count(|s| matches!(s, Said::Withdrawn(_))), 1);
     assert_eq!(count(|s| matches!(s, Said::Settled(_))), 1);
-    assert_eq!(count(|s| matches!(s, Said::Opened(_))), 3);
+    assert_eq!(count(|s| matches!(s, Said::Opened(_))), 4);
+    assert_eq!(
+        count(|s| matches!(s, Said::Opened(m) if m.body.restores.is_some())),
+        1
+    );
+    assert_eq!(count(|s| matches!(s, Said::Unopened(_))), 1);
+    assert_eq!(
+        count(|s| matches!(s, Said::Closed(m) if m.body.reason == Closing::Superseded)),
+        1
+    );
     // Only the wake word onsets: the command resumes its run, and nothing
     // begins in the listen window or under the mute.
     assert_eq!(count(|s| matches!(s, Said::Onset(_))), 1);

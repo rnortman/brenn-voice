@@ -68,6 +68,7 @@ fn read(mut statement: Statement) -> Result<Args, String> {
 pub(crate) mod tests {
     use settings::quoted;
     use statement_text::{added, cut, restated, without, written};
+    use turn_front_end::Untranscribed;
 
     use super::*;
 
@@ -112,6 +113,7 @@ pub(crate) mod tests {
         assert_eq!(s.bus.ca_file, None);
         assert_eq!(s.speech.voice, "af_heart");
         assert_eq!(s.speech.notices.unsent, None);
+        assert_eq!(s.speech.notices.untranscribed, None);
         assert_eq!(s.volume.held_db, -6.0);
         assert!(!s.volume.auto.enabled);
         assert_eq!(s.record.limits.file_bytes(), 4_194_304);
@@ -141,6 +143,24 @@ pub(crate) mod tests {
         );
         assert_eq!(s.route.channels.wake.as_deref(), Some("ephemeral:pod.wake"));
         assert_eq!(s.bus.ca_file.as_deref(), Some("/scratch/ca.pem"));
+    }
+
+    #[test]
+    fn the_example_s_failed_wake_notices_each_read_as_written() {
+        for (line, said) in [
+            (
+                "notice_untranscribed = \"I could not hear that.\"",
+                Untranscribed::Text("I could not hear that.".to_owned()),
+            ),
+            (
+                "notice_untranscribed_clip = \"could-not-hear.wav\"",
+                Untranscribed::Clip("could-not-hear.wav".to_owned()),
+            ),
+        ] {
+            assert!(EXAMPLE.contains(&format!("# {line}\n")), "{line}");
+            let args = read_text(&added(&statement(), "[speech]", line)).unwrap();
+            assert_eq!(args.settings.speech.notices.untranscribed, Some(said));
+        }
     }
 
     /// Every required key of every section this process reads, by header,

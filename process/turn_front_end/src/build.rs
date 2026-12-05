@@ -15,7 +15,7 @@ use wake_arbiter::SourceId;
 use wake_policy::Meaning;
 use wake_scoring_front_end::MeaningArg;
 
-use crate::settings::Settings;
+use crate::settings::{Settings, Untranscribed};
 
 /// What a run adds to its [`Settings`]: the longest block its capture hands,
 /// the pod's name and the turn ledger's tag.
@@ -77,7 +77,10 @@ pub fn build(
         listen_gain: settings.listening.gain(),
         capture: settings.listening.figures(),
         own_playback: own_playback_figures(turn.own_playback),
-        gate: settings.gate,
+        gate: transcript_gate::Figures {
+            notice_failed_wake: settings.speech.notices.untranscribed.is_some(),
+            ..settings.gate
+        },
         ledger: turn_ledger::Config {
             pod: run.pod.to_owned(),
             room: turn.room.clone(),
@@ -275,6 +278,14 @@ pub fn pipeline_started<W: Write>(
             notice_unsent: speech.notices.unsent.as_deref(),
             notice_unanswered: speech.notices.unanswered.as_deref(),
             notice_unfinished: speech.notices.unfinished.as_deref(),
+            notice_untranscribed: match &speech.notices.untranscribed {
+                Some(Untranscribed::Text(text)) => Some(text.as_str()),
+                _ => None,
+            },
+            notice_untranscribed_clip: match &speech.notices.untranscribed {
+                Some(Untranscribed::Clip(path)) => Some(path.as_str()),
+                _ => None,
+            },
             turn_record_detail: record.detail,
             turn_record_budget_bytes: record.limits.budget_bytes(),
             turn_record_file_bytes: record.limits.file_bytes(),

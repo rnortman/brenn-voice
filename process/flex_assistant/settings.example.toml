@@ -185,6 +185,15 @@ voice = "af_heart"
 # notice_unsent = "I could not reach brenn."
 # notice_unanswered = "Brenn did not answer."
 # notice_unfinished = "Brenn did not finish."
+# Optional, at most one of the two: what is said when a wake word was heard
+# and the transcriber failed. Stated, such a wake becomes a turn the device
+# answers itself; not stated, it is declined and nothing is said. A text is
+# said through the speech service above, so it is lost when that service is
+# down with the transcriber; a clip, a 16-bit PCM WAV file at the playback
+# rate with one channel or the playback's channels, is read at start and
+# played whatever the services do.
+# notice_untranscribed = "I could not hear that."
+# notice_untranscribed_clip = "could-not-hear.wav"
 
 [volume]
 # The standing volume each reply plays at, in dB from the voice's natural

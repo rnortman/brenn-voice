@@ -13,8 +13,10 @@
 //! - Capture's utterance is held until it is settled, then asked to be
 //!   transcribed ([`Said::Transcribe`]).
 //! - The gate's dispatch begins a turn: [`Said::Started`] and
-//!   [`Said::Dispatch`]. A dispatch while a turn is open ends that turn,
-//!   superseded.
+//!   [`Said::Dispatch`]. Its notice, a wake that could not be transcribed,
+//!   begins a turn with no dispatch, whose brain's part is over at once
+//!   ([`Answer::Untranscribed`]) and which asks for its notice to be said.
+//!   Either, while a turn is open, ends that turn, superseded.
 //! - Each reply taken is a [`Said::Segment`] and, when it has speech, a
 //!   [`Said::Say`]. The brain's part ends with [`Said::Answered`], and after
 //!   a failure a notice is asked to be said.
@@ -223,11 +225,13 @@ pub enum Voice {
     Lost,
 }
 
-/// A notice a turn asks to be said after a failure of the brain's part.
-/// What is played for it, a text, a clip or nothing, is configuration of
-/// whatever plays it.
+/// A notice a turn asks to be said after a failure of the brain's part, or
+/// in place of it. What is played for it, a text, a clip or nothing, is
+/// configuration of whatever plays it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
+    /// The wake's utterance could not be transcribed.
+    Untranscribed,
     /// The utterance's publish failed.
     Unsent,
     /// No reply came within the response wait.
@@ -253,6 +257,9 @@ pub enum Answer {
     Final { listen: bool },
     /// The [`MOST_CONTINUATIONS`]th segment promised more.
     Capped,
+    /// The gate's [`Verdict::Notice`]: the wake's utterance could not be
+    /// transcribed, nothing was dispatched, and the device answers it.
+    Untranscribed,
     /// The utterance's publish failed before any reply.
     Unsent,
     /// No reply came; `waited` from the dispatch to the reading that found
@@ -270,6 +277,7 @@ impl Answer {
     fn notice(self) -> Option<Notice> {
         match self {
             Answer::Final { .. } | Answer::Capped | Answer::Interrupted => None,
+            Answer::Untranscribed => Some(Notice::Untranscribed),
             Answer::Unsent => Some(Notice::Unsent),
             Answer::Unanswered { .. } => Some(Notice::Unanswered),
             Answer::Unfinished { .. } => Some(Notice::Unfinished),
@@ -494,6 +502,25 @@ enum Phase {
 }
 
 impl Turn {
+    /// A turn begun, in `phase`, having asked nothing.
+    fn new(token: TurnRef, route: String, utterance: Addressed<Utterance>, phase: Phase) -> Turn {
+        Turn {
+            token,
+            route,
+            utterance,
+            phase,
+            settled: 0,
+            played: 0,
+            plays: Vec::new(),
+            running: None,
+            progress: ReplyState::Unasked,
+            interrupted: None,
+            audible: None,
+            quiet: 0,
+            done_at: None,
+        }
+    }
+
     fn awaiting(&self) -> bool {
         matches!(self.phase, Phase::Awaiting { .. })
     }
@@ -671,11 +698,20 @@ impl Ledger {
     /// nothing; [`Misuse::VolumeNotFinite`] for one whose `volume` holds a
     /// number that is not finite.
     ///
+    /// A notice begins a turn with no dispatch: an open turn ends superseded
+    /// as for a dispatch; the estimate waiting, the superseded turn's
+    /// included, is said alone as [`Said::Interruption`]; then
+    /// [`Said::Started`], [`Said::Answered`] with [`Answer::Untranscribed`],
+    /// and [`Said::Say`] of [`Notice::Untranscribed`]. The turn then ends by
+    /// the rules every answered turn has, and never asks to listen again.
+    /// `text` and `volume` are not read, and nothing is refused.
+    ///
     /// Decisions are taken to arrive in the order capture said their
-    /// utterances, at most one for each: a dispatch is the person's latest
-    /// words. The address is not compared with the open turn's, so a
-    /// dispatch handed out of that order supersedes the open turn all the
-    /// same, and a second dispatch for one utterance publishes it again.
+    /// utterances, at most one for each: a dispatch or a notice is the
+    /// person's latest words. The address is not compared with the open
+    /// turn's, so a dispatch handed out of that order supersedes the open turn
+    /// all the same, and a second dispatch for one utterance publishes it
+    /// again.
     pub fn decided(
         &mut self,
         utterance: &Addressed<Utterance>,
@@ -685,22 +721,43 @@ impl Ledger {
         now: Duration,
         said: &mut impl FnMut(Said),
     ) -> Result<(), Misuse> {
-        if let Verdict::Decline(_) = decision.verdict {
-            // TODO(transcript-failure-offline-reply): a declined wake whose
-            // transcription failed is answered with nothing.
-            self.apply(now, said);
-            if let Some(estimate) = self.estimate.take() {
-                self.say_estimate(estimate, said);
+        match decision.verdict {
+            Verdict::Decline(_) => {
+                self.apply(now, said);
+                if let Some(estimate) = self.estimate.take() {
+                    self.say_estimate(estimate, said);
+                }
+                return Ok(());
             }
-            return Ok(());
+            Verdict::Notice(_) => {
+                self.apply(now, said);
+                let token = self.supersede(said);
+                if let Some(estimate) = self.estimate.take() {
+                    self.say_estimate(estimate, said);
+                }
+                let route = utterance.body.route.as_str().to_owned();
+                said(Said::Started {
+                    turn: token.clone(),
+                    route: route.clone(),
+                    utterance: *utterance,
+                    provenance: decision.provenance,
+                });
+                self.open = Some(Turn::new(
+                    token,
+                    route,
+                    *utterance,
+                    Phase::Answered(Answer::Untranscribed),
+                ));
+                self.answer(Answer::Untranscribed, now, said);
+                return Ok(());
+            }
+            Verdict::Dispatch => {}
         }
         let Some(text) = text else {
             return Err(Misuse::NoText);
         };
-        let token = TurnRef::new(&format!("{}-{}", self.config.tag, self.minted + 1))
-            .expect("a tag, '-' and a decimal count make a token");
         let body = brain_codec::Utterance::new(
-            token.clone(),
+            self.next_token(),
             self.config.pod.as_str(),
             self.config.room.as_str(),
             text,
@@ -717,22 +774,7 @@ impl Ledger {
             None => body,
         };
         self.apply(now, said);
-        self.minted += 1;
-        if let Some(mut old) = self.open.take() {
-            if old.progress == ReplyState::InProgress {
-                said(Said::Cut {
-                    turn: old.token.clone(),
-                });
-                old.interrupt(false, said);
-            }
-            said(Said::Ended {
-                turn: old.token.clone(),
-                superseded_by: Some(token.clone()),
-                asked: old.asked(),
-                played: old.played,
-            });
-            self.estimate_of(&old);
-        }
+        let token = self.supersede(said);
         let route = utterance.body.route.as_str().to_owned();
         let body = match self.estimate.take() {
             Some(estimate) if estimate.route == route => {
@@ -754,26 +796,48 @@ impl Ledger {
             route: route.clone(),
             body,
         });
-        self.open = Some(Turn {
+        self.open = Some(Turn::new(
             token,
             route,
-            utterance: *utterance,
-            phase: Phase::Awaiting {
+            *utterance,
+            Phase::Awaiting {
                 deadline: now.saturating_add(self.config.response_wait),
                 since: now,
                 segments: 0,
             },
-            settled: 0,
-            played: 0,
-            plays: Vec::new(),
-            running: None,
-            progress: ReplyState::Unasked,
-            interrupted: None,
-            audible: None,
-            quiet: 0,
-            done_at: None,
-        });
+        ));
         Ok(())
+    }
+
+    /// The token the next turn is minted with.
+    fn next_token(&self) -> TurnRef {
+        TurnRef::new(&format!("{}-{}", self.config.tag, self.minted + 1))
+            .expect("a tag, '-' and a decimal count make a token")
+    }
+
+    /// Mints [`Ledger::next_token`] and ends the open turn, if any,
+    /// superseded by it: interrupted first when its reply is in progress
+    /// ([`Said::Cut`], [`Said::Interrupted`], [`Said::ReplyOver`]), then
+    /// [`Said::Ended`], and its estimate made.
+    fn supersede(&mut self, said: &mut impl FnMut(Said)) -> TurnRef {
+        let token = self.next_token();
+        self.minted += 1;
+        if let Some(mut old) = self.open.take() {
+            if old.progress == ReplyState::InProgress {
+                said(Said::Cut {
+                    turn: old.token.clone(),
+                });
+                old.interrupt(false, said);
+            }
+            said(Said::Ended {
+                turn: old.token.clone(),
+                superseded_by: Some(token.clone()),
+                asked: old.asked(),
+                played: old.played,
+            });
+            self.estimate_of(&old);
+        }
+        token
     }
 
     /// A reply read on `route`, at `now`, which is first applied as

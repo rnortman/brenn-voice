@@ -35,7 +35,9 @@
 //! - `listen_opened`: a window opened, from where listening begins to its
 //!   deadline; the channel, direction and route, and what opened it: a
 //!   grant, with the granted claim's stream, span and `wake_end_frame`, or a
-//!   listen request.
+//!   listen request; for a window a decline gave back, and for no other,
+//!   `restored_start_frame` and `restored_end_frame`, the declined
+//!   utterance's span.
 //! - `speech_onset`: speech began; the speech so far.
 //! - `listen_held`: a run that was the wake word alone, with the window's
 //!   new deadline.
@@ -47,6 +49,9 @@
 //!   is withdrawn, or will not be.
 //! - `listen_closed`: a window closed, and why: `heard`, `nothing_heard`,
 //!   `superseded`, `discontinuity` or `playback`.
+//! - `listen_unopened`: a listen request that opened no window, under the
+//!   request's address, with `deadline_frame`, the deadline of the window a
+//!   grant opened that stood.
 //! - `transcribing_started`: the transcribing's service, model and rate, and
 //!   the transcript gate's figures, once.
 //! - `utterance_unread`: a settled utterance whose audio was no longer held
@@ -57,7 +62,8 @@
 //! - `transcript_failed`: a transcriber gave no transcript of a settled
 //!   utterance: the kind of failure and its detail.
 //! - `transcript_gate`: the transcript gate's decision on an utterance: its
-//!   provenance, and dispatch or decline with the reason.
+//!   provenance, and dispatch, a notice with the failure's kind, or decline
+//!   with the reason.
 //!
 //! **What a comparison may use.** Of the nine per-frame and per-saying
 //! events ([`WAKE_EVENTS`]), two runs that cut the same frames into calls
@@ -70,7 +76,7 @@
 //! among themselves; where those fall among the score lines depends on the
 //! cuts. Two runs with the same cuts agree on every line in order.
 //!
-//! Of the nine per-frame events of the listening ([`LISTEN_EVENTS`]), two
+//! Of the ten per-frame events of the listening ([`LISTEN_EVENTS`]), two
 //! runs that cut the same frames into calls differently agree on the lines
 //! in order among themselves, except `speech_clipped`'s spans and counts,
 //! and except where an opening found a window open, since which frames the
@@ -109,9 +115,11 @@
 //! frames of the claims' streams' clock. A threshold, a gain, a score, a level, a level floor and
 //! a source are on no clock. A listening line's address is of the stream
 //! listened on; a grant's `claim_stream_key`, `claim_start_frame`,
-//! `claim_end_frame` and `wake_end_frame`, and `listen_held`'s
-//! `wake_end_frame` and `deadline_frame`, are indices of the same clock in
-//! the same epoch, which the listening's caller holds.
+//! `claim_end_frame` and `wake_end_frame`, `listen_held`'s
+//! `wake_end_frame` and `deadline_frame`, `listen_opened`'s
+//! `restored_start_frame` and `restored_end_frame`, and `listen_unopened`'s
+//! `deadline_frame`, are indices of the same clock in the same epoch, which
+//! the listening's caller holds.
 //! `listening_started`'s timing, every length of its rule and its
 //! `tail_frames` are frames of the stream listened on's clock. A probability and a route are on no
 //! clock. A transcribing line's address is its utterance's, as `utterance`
@@ -150,7 +158,7 @@ pub const WAKE_EVENTS: [&str; 9] = [
 
 /// The per-frame events the listening writes: a comparison of two runs'
 /// listening lines reads these, each without its `ts_ms`.
-pub const LISTEN_EVENTS: [&str; 9] = [
+pub const LISTEN_EVENTS: [&str; 10] = [
     "speech_probability",
     "speech_clipped",
     "listen_opened",
@@ -160,6 +168,7 @@ pub const LISTEN_EVENTS: [&str; 9] = [
     "utterance_withdrawn",
     "utterance_settled",
     "listen_closed",
+    "listen_unopened",
 ];
 
 /// The events the transcribing writes for each settled utterance: a
@@ -812,6 +821,17 @@ struct OpenedLine<'r> {
     at: AddressLine,
     #[serde(flatten)]
     window: WindowFields<'r>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored_start_frame: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored_end_frame: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct UnopenedLine {
+    #[serde(flatten)]
+    at: AddressLine,
+    deadline_frame: u64,
 }
 
 #[derive(Serialize)]
@@ -966,7 +986,8 @@ pub fn speech_clipped<W: Write>(lines: &mut Lines<W>, clipped: &Addressed<Clippe
 /// One thing utterance capture said, as its line, under its stream and span
 /// and `epoch`, the epoch of the stream listened on's clock when it was
 /// said: `listen_opened`, `speech_onset`, `listen_held`, `utterance`,
-/// `utterance_withdrawn`, `utterance_settled` or `listen_closed`.
+/// `utterance_withdrawn`, `utterance_settled`, `listen_closed` or
+/// `listen_unopened`.
 pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
     let at = |stream: StreamKey, span| {
         AddressLine::of(&Address {
@@ -986,6 +1007,8 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
                     body.route.as_str(),
                     body.opening,
                 ),
+                restored_start_frame: body.restores.map(|s| s.start()),
+                restored_end_frame: body.restores.map(|s| s.end()),
             },
         ),
         Said::Onset(Message { stream, span, .. }) => lines.emit("speech_onset", &at(stream, span)),
@@ -1019,6 +1042,13 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
                     Closing::Discontinuity => ClosingName::Discontinuity,
                     Closing::Playback => ClosingName::Playback,
                 },
+            },
+        ),
+        Said::Unopened(Message { stream, span, body }) => lines.emit(
+            "listen_unopened",
+            &UnopenedLine {
+                at: at(stream, span),
+                deadline_frame: body.deadline,
             },
         ),
     }
@@ -1057,6 +1087,7 @@ pub struct Unread;
 struct GateFiguresLine {
     no_speech_max: f32,
     avg_logprob_min: Option<f32>,
+    notice_failed_wake: bool,
 }
 
 #[derive(Serialize)]
@@ -1107,6 +1138,7 @@ enum ProvenanceName {
 #[serde(rename_all = "snake_case")]
 enum VerdictName {
     Dispatch,
+    Notice,
     Decline,
 }
 
@@ -1136,7 +1168,7 @@ struct GateLine {
 
 /// `transcribing_started`: the service and model transcribed with, the rate
 /// of the frames handed to it, and the transcript gate's figures,
-/// `avg_logprob_min` `null` when there is none.
+/// `avg_logprob_min` `null` when there is none, and `notice_failed_wake`.
 pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>) {
     lines.emit(
         "transcribing_started",
@@ -1147,6 +1179,7 @@ pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>
             gate: GateFiguresLine {
                 no_speech_max: t.gate.no_speech_max,
                 avg_logprob_min: t.gate.avg_logprob_min,
+                notice_failed_wake: t.gate.notice_failed_wake,
             },
         },
     );
@@ -1198,7 +1231,8 @@ pub fn transcribed<W: Write>(lines: &mut Lines<W>, heard: &Addressed<Heard<'_>>)
 }
 
 /// `transcript_gate`: the transcript gate's decision, under the address of
-/// the utterance it decided on. A decline states its reason: `failed` with
+/// the utterance it decided on. Its verdict is `dispatch`, `notice` with the
+/// failure's kind, or `decline`. A decline states its reason: `failed` with
 /// the failure's kind, `empty`, or `low_confidence` with both figures.
 pub fn transcript_gate<W: Write>(lines: &mut Lines<W>, decision: &Addressed<Decision>) {
     let Decision {
@@ -1217,23 +1251,30 @@ pub fn transcript_gate<W: Write>(lines: &mut Lines<W>, decision: &Addressed<Deci
         no_speech_prob: None,
         avg_logprob: None,
     };
-    if let Verdict::Decline(reason) = verdict {
-        line.verdict = VerdictName::Decline;
-        line.reason = Some(match reason {
-            transcript_gate::Reason::Failed(kind) => {
-                line.failure = Some(kind.name());
-                DeclineName::Failed
-            }
-            transcript_gate::Reason::Empty => DeclineName::Empty,
-            transcript_gate::Reason::LowConfidence {
-                no_speech_prob,
-                avg_logprob,
-            } => {
-                line.no_speech_prob = Some(no_speech_prob);
-                line.avg_logprob = Some(avg_logprob);
-                DeclineName::LowConfidence
-            }
-        });
+    match verdict {
+        Verdict::Dispatch => {}
+        Verdict::Notice(kind) => {
+            line.verdict = VerdictName::Notice;
+            line.failure = Some(kind.name());
+        }
+        Verdict::Decline(reason) => {
+            line.verdict = VerdictName::Decline;
+            line.reason = Some(match reason {
+                transcript_gate::Reason::Failed(kind) => {
+                    line.failure = Some(kind.name());
+                    DeclineName::Failed
+                }
+                transcript_gate::Reason::Empty => DeclineName::Empty,
+                transcript_gate::Reason::LowConfidence {
+                    no_speech_prob,
+                    avg_logprob,
+                } => {
+                    line.no_speech_prob = Some(no_speech_prob);
+                    line.avg_logprob = Some(avg_logprob);
+                    DeclineName::LowConfidence
+                }
+            });
+        }
     }
     lines.emit("transcript_gate", &line);
 }
@@ -1866,10 +1907,27 @@ mod tests {
                 direction,
                 route,
                 opening,
+                restores: None,
             };
             assert_eq!(
                 one(|l| listened(l, EPOCH, &Said::Opened(message(16_000, 168_000, opened)))),
                 address("listen_opened", 16_000, 168_000, window(opening, json!({})))
+            );
+            let restored = utterance_capture::Opened {
+                restores: Some(Span::new(30_000, 60_000).unwrap()),
+                ..opened
+            };
+            assert_eq!(
+                one(|l| listened(l, EPOCH, &Said::Opened(message(64_000, 168_000, restored)))),
+                address(
+                    "listen_opened",
+                    64_000,
+                    168_000,
+                    window(
+                        opening,
+                        json!({ "restored_start_frame": 30_000, "restored_end_frame": 60_000 })
+                    )
+                )
             );
             for (end, name) in [(End::Speech, "speech"), (End::Capped, "capped")] {
                 for (over_playback, over) in [
@@ -1931,6 +1989,19 @@ mod tests {
                 Said::Settled(message(30_000, 60_000, utterance_capture::Settled)),
                 address("utterance_settled", 30_000, 60_000, json!({})),
             ),
+            (
+                Said::Unopened(message(
+                    59_000,
+                    60_000,
+                    utterance_capture::Unopened { deadline: 170_000 },
+                )),
+                address(
+                    "listen_unopened",
+                    59_000,
+                    60_000,
+                    json!({ "deadline_frame": 170_000 }),
+                ),
+            ),
         ] {
             assert_eq!(one(|l| listened(l, EPOCH, &said)), line);
         }
@@ -1971,6 +2042,7 @@ mod tests {
             direction,
             route,
             opening: grant(),
+            restores: None,
         };
         let utterance = utterance_capture::Utterance {
             channel: 0,
@@ -1995,6 +2067,7 @@ mod tests {
             Said::Withdrawn(message(0, 1, utterance_capture::Withdrawn)),
             Said::Settled(message(0, 1, utterance_capture::Settled)),
             Said::Closed(message(0, 1, closed)),
+            Said::Unopened(message(0, 1, utterance_capture::Unopened { deadline: 1 })),
         ] {
             listened(&mut lines, EPOCH, &said);
         }
@@ -2011,15 +2084,22 @@ mod tests {
 
     #[test]
     fn transcribing_started_states_the_service_the_rate_and_the_gate_s_figures() {
-        for (figures, max, floor) in [
-            (transcript_gate::Figures::PORTED, json!(0.2), json!(null)),
+        for (figures, max, floor, notice) in [
+            (
+                transcript_gate::Figures::PORTED,
+                json!(0.2),
+                json!(null),
+                false,
+            ),
             (
                 transcript_gate::Figures {
                     no_speech_max: 0.5,
                     avg_logprob_min: Some(-1.25),
+                    notice_failed_wake: true,
                 },
                 json!(0.5),
                 json!(-1.25),
+                true,
             ),
         ] {
             let t = Transcribing {
@@ -2037,6 +2117,7 @@ mod tests {
                     "rate_hz": 16_000,
                     "no_speech_max": max,
                     "avg_logprob_min": floor,
+                    "notice_failed_wake": notice,
                 })
             );
         }
@@ -2156,6 +2237,10 @@ mod tests {
             cases.push((
                 Verdict::Decline(transcript_gate::Reason::Failed(kind)),
                 json!({ "verdict": "decline", "reason": "failed", "failure": name }),
+            ));
+            cases.push((
+                Verdict::Notice(kind),
+                json!({ "verdict": "notice", "failure": name }),
             ));
         }
         for (provenance, name) in [(Provenance::Wake, "wake"), (Provenance::Listen, "listen")] {

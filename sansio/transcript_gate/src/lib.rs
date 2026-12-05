@@ -4,13 +4,17 @@
 //!   [`Figures::PORTED`] is the legacy host's.
 //! - [`decide`] takes an utterance with its transcript or the transcriber's
 //!   failure and says a [`Decision`]: the utterance's [`Provenance`] and a
-//!   [`Verdict`], dispatch or decline with its [`Reason`].
+//!   [`Verdict`]: dispatch, a notice the device answers itself, or decline
+//!   with its [`Reason`].
 //!
 //! # The rule
 //!
 //! In order:
 //!
-//! 1. a failure is declined [`Reason::Failed`], with its kind;
+//! 1. a failure is [`Verdict::Notice`], with its kind, where
+//!    `notice_failed_wake` is on and the utterance's provenance is
+//!    [`Provenance::Wake`], and is declined [`Reason::Failed`], with its kind,
+//!    otherwise. Every kind counts;
 //! 2. a transcript whose text trims to nothing is declined [`Reason::Empty`],
 //!    whatever its confidence says;
 //! 3. a transcript with a confidence whose `no_speech_prob` is above
@@ -20,11 +24,12 @@
 //! 4. anything else is dispatched. A transcript with no confidence is
 //!    dispatched: its source gave none to judge by.
 //!
-//! The verdict does not depend on the provenance. The decision carries it,
-//! because a decline is answered by provenance (a wake's wait given back, or
-//! a listen window), and so that a provenance is classified in this one
-//! place. Both provenances are of the opening of the window the utterance
-//! was heard in.
+//! The verdict depends on the provenance in rule 1 alone. The decision
+//! carries it, because a decline is answered by provenance (a wake's wait
+//! given back, or a listen window), and so that a provenance is classified in
+//! this one place. Both provenances are of the opening of the window the
+//! utterance was heard in: an utterance heard in a window given back to a
+//! grant is a wake's.
 //!
 //! An utterance's `over_playback`, whether the device's own playback played
 //! over it, passes with the utterance and bears on no verdict.
@@ -55,14 +60,18 @@ pub struct Figures {
     pub no_speech_max: f32,
     /// When given, a transcript whose `avg_logprob` is below it is declined.
     pub avg_logprob_min: Option<f32>,
+    /// Whether a failed transcription of a wake's utterance becomes a turn
+    /// the device answers itself, [`Verdict::Notice`], rather than a decline.
+    pub notice_failed_wake: bool,
 }
 
 impl Figures {
     /// The legacy host's rule: `no_speech_max` 0.2, no floor on
-    /// `avg_logprob`.
+    /// `avg_logprob`, a failed wake declined.
     pub const PORTED: Figures = Figures {
         no_speech_max: 0.2,
         avg_logprob_min: None,
+        notice_failed_wake: false,
     };
 }
 
@@ -136,6 +145,10 @@ pub enum Provenance {
 pub enum Verdict {
     /// It does.
     Dispatch,
+    /// It becomes a turn with no dispatch, which the device closes with a
+    /// notice: a wake's utterance the transcriber failed on, in the way
+    /// named.
+    Notice(FailureKind),
     /// It does not, and why.
     Decline(Reason),
 }
@@ -172,8 +185,6 @@ pub struct Decision {
 // TODO(transcript-gate-own-playback-provenances): a barge with no wake and
 // speech over the device's own playback with no window are utterances no
 // opening produces, so neither is a provenance.
-// TODO(transcript-failure-offline-reply): a failed wake is declined like any
-// other failure; nothing answers it with a clip.
 pub fn decide(
     rule: &Rule,
     utterance: &Message<Utterance>,
@@ -184,6 +195,9 @@ pub fn decide(
         Opening::Listen => Provenance::Listen,
     };
     let verdict = match heard {
+        Err(failure) if rule.figures.notice_failed_wake && provenance == Provenance::Wake => {
+            Verdict::Notice(failure.kind)
+        }
         Err(failure) => Verdict::Decline(Reason::Failed(failure.kind)),
         Ok(transcript) if transcript.text.trim().is_empty() => Verdict::Decline(Reason::Empty),
         Ok(transcript) => match transcript.confidence {

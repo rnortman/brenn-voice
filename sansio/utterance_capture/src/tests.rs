@@ -151,6 +151,10 @@ fn message<B>(span: Span, body: B) -> Message<B> {
 }
 
 fn opened(from: u64, deadline: u64, opening: Opening) -> Said {
+    restored(from, deadline, opening, None)
+}
+
+fn restored(from: u64, deadline: u64, opening: Opening, restores: Option<Span>) -> Said {
     Said::Opened(message(
         span(from, deadline),
         Opened {
@@ -158,6 +162,7 @@ fn opened(from: u64, deadline: u64, opening: Opening) -> Said {
             direction: DIRECTION,
             route: route(),
             opening,
+            restores,
         },
     ))
 }
@@ -240,7 +245,7 @@ fn a_command_in_one_breath_is_one_utterance_holding_the_wake_end() {
             (117, closed(FROM, 118 * CHUNK, Closing::Heard)),
         ]
     );
-    assert_eq!(capture, Capture::new());
+    assert!(capture.window.is_none());
 }
 
 #[test]
@@ -1659,4 +1664,414 @@ fn under_mute_a_held_wake_with_nothing_past_the_tail_closes_at_its_re_dated_dead
             (1254, closed(PFROM, deadline, Closing::NothingHeard)),
         ]
     );
+}
+
+fn decline_on(
+    capture: &mut Capture,
+    stream: StreamKey,
+    utterance: Span,
+    readable_from: u64,
+) -> Vec<Said> {
+    let mut said = Vec::new();
+    capture.declined(
+        Message {
+            stream,
+            span: utterance,
+            body: Decline { readable_from },
+        },
+        &mut |m| said.push(m),
+    );
+    said
+}
+
+fn decline(capture: &mut Capture, utterance: Span, readable_from: u64) -> Vec<Said> {
+    decline_on(capture, HEARD, utterance, readable_from)
+}
+
+fn unopened(end: u64, deadline: u64) -> Said {
+    Said::Unopened(message(span(end - 1_000, end), Unopened { deadline }))
+}
+
+/// The probabilities of a listen window from chunk 50: speech 52 to 56,
+/// then silence past the settling.
+fn listened_probs() -> Vec<f32> {
+    cat(&[run(0.1, 2), run(0.9, 5), run(0.1, 7)])
+}
+
+/// The utterance [`listened_probs`] says.
+fn listened() -> Span {
+    span(c(52) - 100, c(57))
+}
+
+/// A listen window at chunk 50, to chunk 80, that hears [`listened`] and
+/// closes `Heard` having read through chunk 64.
+fn heard_listen(capture: &mut Capture) {
+    listen(capture, c(50));
+    let said = feed(capture, 50, &listened_probs());
+    assert_eq!(
+        said.last(),
+        Some(&(63, closed(c(50), c(64), Closing::Heard)))
+    );
+}
+
+/// The utterance [`heard_wake`] says.
+fn commanded() -> Span {
+    span(WAKE_RUN, c(111))
+}
+
+/// A grant at `W` whose window hears [`commanded`] and closes `Heard`
+/// having read through chunk 118.
+fn heard_wake(capture: &mut Capture) {
+    grant(capture, W);
+    let said = feed(capture, 90, &cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 7)]));
+    assert_eq!(
+        said.last(),
+        Some(&(117, closed(FROM, c(118), Closing::Heard)))
+    );
+}
+
+#[test]
+fn a_declined_listen_utterance_gives_the_window_back_to_its_own_deadline() {
+    let mut capture = Capture::new();
+    heard_listen(&mut capture);
+    assert_eq!(
+        decline(&mut capture, listened(), 0),
+        vec![restored(c(64), c(80), Opening::Listen, Some(listened()))]
+    );
+    let retry = span(c(65) - 100, c(70));
+    let said = feed(
+        &mut capture,
+        64,
+        &cat(&[run(0.1, 1), run(0.9, 5), run(0.1, 7)]),
+    );
+    assert_eq!(
+        said,
+        vec![
+            (66, onset(retry.start(), c(67))),
+            (
+                72,
+                utterance(retry.start(), retry.end(), Opening::Listen, End::Speech)
+            ),
+            (76, settled(retry.start(), retry.end())),
+            (76, closed(c(64), c(77), Closing::Heard)),
+        ]
+    );
+    // A second decline comes back at the same deadline.
+    assert_eq!(
+        decline(&mut capture, retry, 0),
+        vec![restored(c(77), c(80), Opening::Listen, Some(retry))]
+    );
+}
+
+#[test]
+fn a_declined_wake_utterance_gives_the_wait_back_dated_once_from_its_end() {
+    let mut capture = Capture::new();
+    heard_wake(&mut capture);
+    // The command ended at chunk 111: the wait runs to 111 plus thirty.
+    assert_eq!(
+        decline(&mut capture, commanded(), 0),
+        vec![restored(
+            c(118),
+            c(141),
+            grant_opening(W),
+            Some(commanded())
+        )]
+    );
+    // The retry starts at its run, not at the window's `from`, and is no
+    // wake word alone.
+    let retry = span(c(120) - 100, c(125));
+    let said = feed(
+        &mut capture,
+        118,
+        &cat(&[run(0.1, 2), run(0.9, 5), run(0.1, 7)]),
+    );
+    assert_eq!(
+        said,
+        vec![
+            (121, onset(retry.start(), c(122))),
+            (
+                127,
+                utterance(retry.start(), retry.end(), grant_opening(W), End::Speech)
+            ),
+            (131, settled(retry.start(), retry.end())),
+            (131, closed(c(118), c(132), Closing::Heard)),
+        ]
+    );
+    // The retry's decline does not move the deadline.
+    assert_eq!(
+        decline(&mut capture, retry, 0),
+        vec![restored(c(132), c(141), grant_opening(W), Some(retry))]
+    );
+}
+
+#[test]
+fn a_held_wake_then_a_command_dates_the_wait_from_the_command() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let probs = cat(&[
+        run(0.1, 6),
+        run(0.9, 4),
+        run(0.1, 10),
+        run(0.9, 6),
+        run(0.1, 7),
+    ]);
+    let said = feed(&mut capture, 90, &probs);
+    assert_eq!(
+        said.last(),
+        Some(&(122, closed(FROM, c(123), Closing::Heard)))
+    );
+    let heard = span(WAKE_RUN, c(116));
+    assert_eq!(
+        decline(&mut capture, heard, 0),
+        vec![restored(c(123), c(146), grant_opening(W), Some(heard))]
+    );
+}
+
+#[test]
+fn a_decline_of_another_utterance_or_with_nothing_spent_changes_nothing() {
+    let mut idle = Capture::new();
+    assert_eq!(decline(&mut idle, listened(), 0), vec![]);
+    assert_eq!(idle, Capture::new());
+
+    let mut capture = Capture::new();
+    heard_listen(&mut capture);
+    let before = capture.clone();
+    assert_eq!(decline(&mut capture, span(c(52) - 100, c(58)), 0), vec![]);
+    assert_eq!(decline_on(&mut capture, SCORED, listened(), 0), vec![]);
+    assert_eq!(capture, before);
+    // The spender's own decline still gives the wait back.
+    assert_eq!(
+        decline(&mut capture, listened(), 0),
+        vec![restored(c(64), c(80), Opening::Listen, Some(listened()))]
+    );
+}
+
+#[test]
+fn a_decline_past_the_deadline_opens_and_closes_in_one_call() {
+    for readable_from in [c(80), c(85)] {
+        let mut capture = Capture::new();
+        heard_listen(&mut capture);
+        assert_eq!(
+            decline(&mut capture, listened(), readable_from),
+            vec![
+                restored(
+                    readable_from,
+                    readable_from,
+                    Opening::Listen,
+                    Some(listened())
+                ),
+                closed(readable_from, readable_from, Closing::NothingHeard),
+            ]
+        );
+        assert_eq!(capture, Capture::new());
+        assert!(feed(&mut capture, 85, &run(0.9, 4)).is_empty());
+    }
+}
+
+#[test]
+fn a_readable_bound_past_read_moves_from_and_speech_across_it_is_said_from_there() {
+    let mut capture = Capture::new();
+    heard_wake(&mut capture);
+    assert_eq!(
+        decline(&mut capture, commanded(), c(122)),
+        vec![restored(
+            c(122),
+            c(141),
+            grant_opening(W),
+            Some(commanded())
+        )]
+    );
+    // Speech from chunk 120; chunks before `from` are not listened to.
+    let said = feed(&mut capture, 120, &cat(&[run(0.9, 7), run(0.1, 7)]));
+    assert_eq!(
+        said,
+        vec![
+            (123, onset(c(122), c(124))),
+            (
+                129,
+                utterance(c(122), c(127), grant_opening(W), End::Speech)
+            ),
+            (133, settled(c(122), c(127))),
+            (133, closed(c(122), c(134), Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn an_opening_or_a_discontinuity_forgets_the_wait_and_a_granted_command_does_not() {
+    let openings: [fn(&mut Capture); 3] = [
+        |capture| {
+            grant(capture, W);
+        },
+        |capture| {
+            listen(capture, c(70));
+        },
+        |capture| capture.discontinuity(&mut |_| {}),
+    ];
+    for open in openings {
+        let mut capture = Capture::new();
+        heard_listen(&mut capture);
+        open(&mut capture);
+        let before = capture.clone();
+        assert_eq!(decline(&mut capture, listened(), 0), vec![]);
+        assert_eq!(capture, before);
+    }
+
+    let mut capture = Capture::new();
+    heard_listen(&mut capture);
+    let mut said = Vec::new();
+    capture
+        .granted(&rule(), request(W, Meaning::Command), on(), &mut |m| {
+            said.push(m)
+        })
+        .unwrap();
+    assert_eq!(said, vec![]);
+    assert_eq!(
+        decline(&mut capture, listened(), 0),
+        vec![restored(c(64), c(80), Opening::Listen, Some(listened()))]
+    );
+}
+
+#[test]
+fn a_window_superseded_or_broken_keeps_nothing_for_its_utterance() {
+    // An utterance said, not settled, when the window gives its place up.
+    let unsettled = cat(&[run(0.1, 2), run(0.9, 5), run(0.1, 3)]);
+
+    let mut capture = Capture::new();
+    listen(&mut capture, c(50));
+    feed(&mut capture, 50, &unsettled);
+    grant(&mut capture, W);
+    let said = feed(&mut capture, 90, &run(0.1, 40));
+    assert_eq!(
+        said.last(),
+        Some(&(129, closed(FROM, DEADLINE, Closing::NothingHeard)))
+    );
+    assert_eq!(decline(&mut capture, listened(), 0), vec![]);
+
+    let mut capture = Capture::new();
+    listen(&mut capture, c(50));
+    feed(&mut capture, 50, &unsettled);
+    capture.discontinuity(&mut |_| {});
+    assert_eq!(decline(&mut capture, listened(), 0), vec![]);
+    assert_eq!(capture, Capture::new());
+}
+
+#[test]
+fn speech_begun_before_the_decline_is_heard_whole_and_after_the_deadline_is_not() {
+    let mut capture = Capture::new();
+    heard_wake(&mut capture);
+    decline(&mut capture, commanded(), 0);
+    // Speech from chunk 119, which the person began while the turn decided.
+    let retry = span(c(119) - 100, c(124));
+    let said = feed(
+        &mut capture,
+        118,
+        &cat(&[run(0.1, 1), run(0.9, 5), run(0.1, 3)]),
+    );
+    assert_eq!(
+        said,
+        vec![
+            (120, onset(retry.start(), c(121))),
+            (
+                126,
+                utterance(retry.start(), retry.end(), grant_opening(W), End::Speech)
+            ),
+        ]
+    );
+
+    let mut capture = Capture::new();
+    heard_listen(&mut capture);
+    decline(&mut capture, listened(), 0);
+    let said = feed(&mut capture, 64, &cat(&[run(0.1, 16), run(0.9, 4)]));
+    assert_eq!(
+        said,
+        vec![(79, closed(c(64), c(80), Closing::NothingHeard))]
+    );
+}
+
+impl Rig {
+    fn decline(&mut self, utterance: Span) -> Vec<Said> {
+        decline(&mut self.capture, utterance, 0)
+    }
+}
+
+#[test]
+fn a_listen_window_given_back_over_a_play_closes_at_its_first_probability() {
+    for mode in [Mode::Wake, Mode::Mute] {
+        let mut rig = Rig::new(mode).play(c(66), c(70));
+        rig.listen(c(50));
+        rig.feed(50, &listened_probs());
+        assert_eq!(rig.decline(listened()).len(), 1, "{mode:?}");
+        assert_eq!(
+            rig.feed(64, &run(0.9, 4)),
+            vec![
+                (65, onset(c(64), c(66))),
+                (66, closed(c(64), c(67), Closing::Playback)),
+            ],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_grant_s_wait_given_back_over_a_play_reads_under_wake_and_zeros_under_mute() {
+    for (mode, expected) in [
+        (Mode::Wake, vec![(119, onset(c(118), c(120)))]),
+        (Mode::Mute, vec![]),
+    ] {
+        let mut rig = Rig::new(mode).play(c(118), c(140));
+        rig.grant(W);
+        rig.feed(90, &cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 7)]));
+        assert_eq!(rig.decline(commanded()).len(), 1, "{mode:?}");
+        assert_eq!(rig.feed(118, &run(0.9, 3)), expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_listen_request_a_wake_s_wait_outlasts_opens_nothing() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.1, 5));
+    let before = capture.clone();
+    // Deadlines of chunk 129 and 130 against the grant's 130.
+    for end in [c(99), c(100)] {
+        assert_eq!(listen(&mut capture, end), vec![unopened(end, DEADLINE)]);
+        assert_eq!(capture, before);
+    }
+    assert_eq!(
+        listen(&mut capture, c(101)),
+        vec![
+            closed(FROM, c(95), Closing::Superseded),
+            opened(c(101), c(131), Opening::Listen),
+        ]
+    );
+}
+
+#[test]
+fn a_listen_request_over_a_wake_s_wait_given_back_follows_the_same_rule() {
+    let mut capture = Capture::new();
+    heard_wake(&mut capture);
+    decline(&mut capture, commanded(), 0);
+    let before = capture.clone();
+    assert_eq!(listen(&mut capture, c(111)), vec![unopened(c(111), c(141))]);
+    assert_eq!(capture, before);
+    assert_eq!(
+        listen(&mut capture, c(112)),
+        vec![
+            closed(c(118), c(118), Closing::Superseded),
+            opened(c(112), c(142), Opening::Listen),
+        ]
+    );
+}
+
+#[test]
+fn a_clone_with_a_wait_spent_continues_to_the_same_messages() {
+    let mut capture = Capture::new();
+    heard_wake(&mut capture);
+    let mut twin = capture.clone();
+    let declined = decline(&mut capture, commanded(), 0);
+    assert_eq!(declined, decline(&mut twin, commanded(), 0));
+    assert!(declined.len() <= 3);
+    let rest = cat(&[run(0.1, 2), run(0.9, 5), run(0.1, 7)]);
+    assert_eq!(feed(&mut capture, 118, &rest), feed(&mut twin, 118, &rest));
 }

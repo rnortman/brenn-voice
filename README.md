@@ -120,7 +120,12 @@ Fifty-eight libraries and six processes:
   is open: a window a listen request opened closes when the device plays
   over it (`playback`), under `mute` speech over the device's sound and its
   tail is read as silence, and every utterance says whether the device
-  played over it. The rule is data; its state is plain data
+  played over it. The turn's decline of an utterance gives back the wait
+  it spent, from where its window stopped reading: a wake's wait for a
+  command, dated once from the end of its first command, or a listen
+  window, to the deadline it had. A turn's request to listen again opens
+  nothing over a wake's window that waits at least as long, and says so.
+  The rule is data; its state is plain data
   and it allocates nothing. The rule states how long an utterance's audio must
   stay readable, from its start to its settling, as `Rule::hold_frames`: 1 128
   892 frames, 70.6 s at 16 kHz, for the ported figures and the speech
@@ -152,7 +157,9 @@ Fifty-eight libraries and six processes:
 - `//sansio/transcript_gate`, a sans-I/O library: whether a transcribed
   utterance becomes a turn. A failure, text that trims to nothing and a
   confidence past the rule's bounds are declined, with the reason; anything
-  else is dispatched. The decision carries what opened the utterance's
+  else is dispatched. Where the rule's `notice_failed_wake` is on, a
+  failure of a wake's utterance is a notice instead: a turn the device
+  answers itself, with nothing dispatched. The decision carries what opened the utterance's
   window, a wake or a listen request, and the utterance's address. It holds
   no state and allocates nothing. Nothing in a process calls it yet.
 - `//sansio/wake_arbiter`, a sans-I/O library: which source answers a wake.
@@ -262,7 +269,10 @@ Fifty-eight libraries and six processes:
   last audible, how the turn ended and, when the reply asked and played
   whole, a request to listen again. A turn's token is a tag of the run and a
   count. A dispatch while a turn is open supersedes it, and interrupts it
-  and asks for its speech to be cut when its reply is in progress. It
+  and asks for its speech to be cut when its reply is in progress. The
+  gate's notice for a failed wake is a turn of its own that supersedes the
+  same way, dispatches nothing, and asks for the `untranscribed` notice to
+  be said. It
   takes an interruption of a turn whose reply is in progress, estimates
   from the reference what of each play was heard when the turn ends, and
   hands the estimate to the next dispatch, or says it alone after a decline
@@ -478,7 +488,7 @@ Fifty-eight libraries and six processes:
   Given `[listening]` too, only with `[deciding]`, each granted address opens a window of
   `//sansio/utterance_capture` on the granted beam, read by the speech
   scorer from the beams' ring: `listening_started` follows
-  `wake_deciding_started` on stdout, and the nine kinds of
+  `wake_deciding_started` on stdout, and the ten kinds of
   `LISTEN_EVENTS` go to the lines file; an utterance ends in its line.
   Without them a grant ends in its line. A live run and
   `//process/aec_beams_replay` over its recording with the same sections write
@@ -733,7 +743,10 @@ Fifty-eight libraries and six processes:
   the same. Its
   requests (transcribe, subscribe, publish, say) leave as messages and name
   no transport; a transcript's request lends the utterance's frames for the
-  call. Its retention is checked when it is built against the endpointing
+  call. The gate's decision goes to the ledger and then, for a decline,
+  to capture, which gives back the wait the utterance spent from the
+  earliest frame the ring can still give. Its retention is checked when
+  it is built against the endpointing
   rule's `hold_frames`, and an utterance whose frames cannot be read whole
   is said unread. It names nothing under `io/`, reads no clock, and
   allocates. `//process/flex_assistant` runs it.
@@ -741,9 +754,12 @@ Fifty-eight libraries and six processes:
   and its record. `Settings::read` reads a live turn's sections: nine no
   other package has, `[gate]`, `[turn]`, `[own_playback]`, one `[[route]]`,
   `[bus]`, `[speech]`, `[volume]`, `[turn_record]` and `[alerts]`, with the front end's
-  and the wake scoring's, each of them required, into `Settings`; `build`
-  makes the pipeline from them, one word and one route, each refusal
-  naming its key, and `pipeline_started` writes them as one line.
+  and the wake scoring's, each of them required, into `Settings`;
+  `Notices::load` reads a failed wake's clip, where one is stated, into
+  frames for the playback stream; `build` makes the pipeline from them,
+  one word and one route, the gate's `notice_failed_wake` set from whether
+  `[speech]` states a failed wake's notice, each refusal naming its key,
+  and `pipeline_started` writes them as one line.
   `Record` writes a header and then every message `//process/turn_pipeline`
   says as its event line, in the order said, through the line functions of
   the front end's, the scoring's, the wake, brain and turn line libraries.
@@ -764,7 +780,8 @@ Fifty-eight libraries and six processes:
   starts the workers: one thread that transcribes and one that synthesises,
   each in the order asked, the bus's reader and its calls, every answer and
   bus event into the inbox and every clip or failed synthesis down a channel
-  of its own for a reply player. A cut the pipeline asks for goes to the
+  of its own for a reply player; a failed wake's clip goes down it at the
+  gain asked, with nothing asked of the service, and plays as its file. A cut the pipeline asks for goes to the
   reply player at once down a third channel, and its marker down the
   synthesiser's queue behind the turn's last request. A notice with no
   text, a text of nothing but white space, or a request of a cut turn still
@@ -843,7 +860,7 @@ The rules of the statement, the same for every section:
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) | `//process/turn_front_end` |
 | `[[route]]`, one | `name` `utterances` `replies` `[wake]` `[contract]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
-| `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` | `//process/turn_front_end` |
+| `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` `[notice_untranscribed]` `[notice_untranscribed_clip]` (at most one of the last two) | `//process/turn_front_end` |
 | `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
 | `[turn_record]` | `detail` (`"decisions"` or `"everything"`) `budget_bytes` `file_bytes` | `//process/turn_front_end` |
 | `[alerts]` | `repeat_after_ms` | `//process/turn_front_end` |
@@ -965,6 +982,19 @@ Exit statuses:
 A bus that is merely detached is not an end: the attachment reconnects, and
 a turn meanwhile is answered with the `speech.notice_unsent` text if one is
 given.
+
+An utterance the transcript gate declines gives the listening back: the
+wake's wait for a command, dated from the end of its first command, or the
+listen window, to the deadline it had, so a cough after the wake word does
+not use the wake up. A wake whose transcription failed is declined the same
+way unless `[speech]` states what to say for it: `notice_untranscribed`, a
+text said through the speech service, or `notice_untranscribed_clip`, a
+16-bit PCM WAV file at the playback rate with one channel or the
+playback's channels, read at start, where a file that cannot be read or
+is not frames for the stream refuses the start naming its path. Either
+makes the failed wake a turn that says it and dispatches nothing. Where
+one service transcribes and synthesises, a text is lost with it; the clip
+is said whatever the services do.
 
 Once the bus is attached, the assistant raises its troubles as operator
 alerts on the attachment, as `//sansio/alert_policy` decides, each body

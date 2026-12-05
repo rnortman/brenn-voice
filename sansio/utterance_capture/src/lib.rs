@@ -10,16 +10,17 @@
 //! - [`Capture`] is the state: no window, or one window with its
 //!   [`Endpointer`]. A window is opened by [`Capture::granted`], for a wake
 //!   request an arbiter granted, or by [`Capture::listen`], for a turn's
-//!   request to listen again. [`Capture::probability`] takes one speech
-//!   probability of the stream and channel the window names, and
+//!   request to listen again, or by [`Capture::declined`], which gives back
+//!   the wait a declined utterance spent. [`Capture::probability`] takes one
+//!   speech probability of the stream and channel the window names, and
 //!   [`Capture::discontinuity`] closes the window. [`Capture::playback`]
 //!   takes one block of the source's own playback statement, kept where the
 //!   rule has an own-playback rule, whether or not a window is open.
 //! - What it says is a [`Said`]: that a window opened, that speech began,
 //!   that a wake word stood alone ([`Said::Held`]), an utterance as the
 //!   address of its audio, that an utterance already said is withdrawn
-//!   because speech resumed, that it is settled, and that a window closed and
-//!   why.
+//!   because speech resumed, that it is settled, that a window closed and
+//!   why, and that a listen request opened none ([`Said::Unopened`]).
 //!
 //! # A window
 //!
@@ -37,11 +38,12 @@
 //!    the wake's end is the wake word alone: [`Said::Held`], stamped with the
 //!    run from its start raised to `from`, with the deadline re-dated to the
 //!    run's end plus `command_wait_frames`, and no utterance. Any other run ending says [`Said::Utterance`];
-//! 3. an utterance of a granted address starts at the window's first run's
-//!    start if that is at or before `wake_end`, and at `from` otherwise, so it
-//!    holds the wake's end whether or not the speech scorer heard the wake
-//!    word; one of a listen request starts at its run's start, raised to
-//!    `from`. It ends where the run ended;
+//! 3. an utterance in a grant's first window starts at the window's first
+//!    run's start if that is at or before `wake_end`, and at `from`
+//!    otherwise, so it holds the wake's end whether or not the speech scorer
+//!    heard the wake word; one of a listen request, or in a window given
+//!    back, starts at its run's start, raised to `from`. It ends where the
+//!    run ended;
 //! 4. speech resuming after an utterance was said says [`Said::Withdrawn`],
 //!    and a longer utterance with the same start follows;
 //! 5. the run becoming final after an utterance was said says
@@ -56,7 +58,34 @@
 //! dropped unsaid, an utterance said and not settled is settled as it
 //! stands, and the window closes [`Closing::Superseded`] before the new one
 //! opens. A discontinuity does the same and closes it
-//! [`Closing::Discontinuity`].
+//! [`Closing::Discontinuity`]. A listen request over a window a grant opened
+//! supersedes it only where the request's deadline is after the window's;
+//! otherwise the wake's wait stands and the request says
+//! [`Said::Unopened`].
+//!
+//! # A decline
+//!
+//! A window closing [`Closing::Heard`] keeps the wait it spent, in place of
+//! any kept before: its stream, channel, direction, route and opening, the
+//! utterance's span, the end of the last probability it read, and the
+//! deadline the wait comes back with. That is the window's own deadline for
+//! a window a listen request opened or that was itself given back, and the
+//! utterance's end plus `command_wait_frames` for a grant's first window:
+//! a wake's wait is dated once, by its first command. No other closing
+//! keeps one. Any window opening, and a discontinuity, forget it; a granted
+//! command, which opens nothing, leaves it.
+//!
+//! [`Capture::declined`] of that utterance gives the wait back: a window
+//! opens from where the spent one stopped reading, or the earliest frame
+//! the caller can still read if later, to the deadline kept, and says
+//! [`Said::Opened`] naming the utterance in `restores`. What was said while
+//! the turn decided is heard whole. A window given back differs from a
+//! first one only where it starts: its utterance starts at its run's start
+//! raised to `from`, whatever opened it, and no run in it is the wake word
+//! alone, since every run ends at or past the declined utterance's end, a
+//! `wake_tail_frames` past the wake's end. Its opening is the grant's or the
+//! listen request's, as before. Where the wait has run out, it opens and
+//! closes [`Closing::NothingHeard`] in one call.
 //!
 //! # The source's own playback
 //!
@@ -101,6 +130,15 @@
 //! rate. A window does not outlive a discontinuity. A probability, a
 //! threshold and a route are on no clock.
 //!
+//! Every window of one state is on streams of that clock in one epoch, so a
+//! listen request's deadline and an open window's are compared as frames of
+//! one clock; glue holds that. A [`Decline`]'s stream and span are the
+//! utterance's as capture said it, and its `readable_from` is a frame of that
+//! stream's clock in the epoch the utterance was said in: glue hands a
+//! decline only while the stream's clock is in that epoch. The stage compares
+//! the span for equality and `readable_from` with frames of the same stream.
+//! A discontinuity forgets the wait spent, so none outlives one.
+//!
 //! The playback statement handed to one state is of a stream on the clock of
 //! every stream it opens a window on, in one epoch: glue's to hold with its
 //! table of clocks. Its blocks are in order, none missing, and are kept
@@ -119,8 +157,14 @@
 //!   frames in its span, the device's sound in them.
 //! - An utterance may be withdrawn until it is settled, which is
 //!   `continuation_frames` after its speech ended; nothing ends that wait
-//!   early, and a window is given back after a decline only by a listen
-//!   request with a fresh wait.
+//!   early.
+//! - A wake's wait that is spent does not keep a listen request out: the
+//!   stage is told of a decline and not of a dispatch, so it cannot tell a
+//!   wait whose verdict is still coming from one whose utterance became a
+//!   turn. A listen request opens its window and the spent wait is
+//!   forgotten.
+//! - A listen window a grant superseded is not opened again when the wake's
+//!   wait runs out with nothing said, though its own deadline may be later.
 //! - A wake word granted while a window is open leaves an utterance already
 //!   said standing, and the new window may hear some of the same frames
 //!   again: two utterances can overlap.
@@ -458,7 +502,8 @@ pub struct Listen<'r> {
 pub enum Opening {
     /// A granted address: the granted request's envelope and where its word
     /// ended, indices of the clock of the stream listened on, so a reader can
-    /// trim the word.
+    /// trim the word. In a window given back after a decline, `wake_end` is
+    /// before the utterance's span: there is no word to trim.
     Grant {
         /// The stream the request's claim was scored on.
         stream: StreamKey,
@@ -484,6 +529,28 @@ pub struct Opened {
     pub route: Route,
     /// What opened the window.
     pub opening: Opening,
+    /// The declined utterance whose wait this window gives back, stamped
+    /// with its span on the stream listened on; `None` for every other
+    /// opening.
+    pub restores: Option<Span>,
+}
+
+/// A listen request that opened no window: a window a grant opened stands
+/// and waits at least as long. Stamped with the request's stream and span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unopened {
+    /// The standing window's deadline, a frame of the clock of the stream
+    /// listened on.
+    pub deadline: u64,
+}
+
+/// The turn's decline of an utterance: the body of a `Message` stamped with
+/// the utterance's stream and span, as capture said it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decline {
+    /// The earliest frame of that stream the caller can still give
+    /// probabilities from.
+    pub readable_from: u64,
 }
 
 /// Speech began. Stamped with the speech so far, from its start raised to
@@ -576,6 +643,8 @@ pub enum Said {
     Settled(Message<Settled>),
     /// Span: from `from` to the end of the last probability read.
     Closed(Message<Closed>),
+    /// Span: the listen request's, on its stream.
+    Unopened(Message<Unopened>),
 }
 
 /// Why an operation on [`Capture`] refused. A refusal changes nothing.
@@ -637,6 +706,8 @@ struct Window {
     first_run: Option<u64>,
     /// The utterance said and not yet settled.
     unsettled: Option<Span>,
+    /// The declined utterance whose wait this window gives back.
+    restores: Option<Span>,
     endpointer: Endpointer,
 }
 
@@ -656,7 +727,33 @@ impl Window {
             read: from,
             first_run: None,
             unsettled: None,
+            restores: None,
             endpointer: Endpointer::new(),
+        }
+    }
+
+    /// What the window keeps for a decline of `utterance`, settled as it
+    /// closes `Heard`: the deadline it comes back with is its own for a
+    /// window a listen request opened or that was given back, and the
+    /// utterance's end plus `command_wait_frames` for a grant's first.
+    fn spent(&self, rule: &Rule, utterance: Span) -> Spent {
+        let deadline = match (self.opening, self.restores) {
+            (Opening::Grant { .. }, None) => utterance
+                .end()
+                .saturating_add(rule.figures().command_wait_frames),
+            _ => self.deadline,
+        };
+        Spent {
+            on: Heard {
+                stream: self.stream,
+                channel: self.channel,
+                direction: self.direction,
+            },
+            route: self.route,
+            opening: self.opening,
+            utterance,
+            read: self.read,
+            deadline,
         }
     }
 
@@ -688,34 +785,50 @@ impl Window {
 
     /// The span of an utterance whose run is `run`.
     fn utterance(&self, run: Span) -> Span {
-        let start = match self.opening {
-            Opening::Grant { wake_end, .. } => match self.first_run {
+        let start = match (self.opening, self.restores) {
+            (Opening::Grant { wake_end, .. }, None) => match self.first_run {
                 Some(first) if first <= wake_end => first,
                 _ => self.from,
             },
-            Opening::Listen => run.start(),
+            _ => run.start(),
         };
         self.raised(start, run.end())
     }
 }
 
+/// The wait a window spent on an utterance it heard, kept for that
+/// utterance's decline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spent {
+    on: Heard,
+    route: Route,
+    opening: Opening,
+    /// The utterance's span.
+    utterance: Span,
+    /// The end of the last probability the window read.
+    read: u64,
+    /// The deadline the wait comes back with.
+    deadline: u64,
+}
+
 /// Utterance capture's state: no window, or one window with its
-/// [`Endpointer`], and the playback statement kept. A value its caller owns,
-/// plain data, allocating nothing; a clone continues exactly as the original
-/// would. See the crate's **Clocks**.
-// TODO(utterance-capture-turn-inputs): no operation takes a decline of an
-// utterance from the turn, or a wake's wait that keeps a listen window open.
+/// [`Endpointer`]; the wait the last window spent on an utterance it heard;
+/// and the playback statement kept. A value its caller owns, plain data,
+/// allocating nothing; a clone continues exactly as the original would. See
+/// the crate's **Clocks**.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capture {
     window: Option<Window>,
+    spent: Option<Spent>,
     sounding: Sounding<RUNS>,
 }
 
 impl Capture {
-    /// No window open and no playback stated.
+    /// No window open, no wait spent and no playback stated.
     pub const fn new() -> Self {
         Self {
             window: None,
+            spent: None,
             sounding: Sounding::new(),
         }
     }
@@ -782,9 +895,12 @@ impl Capture {
     }
 
     /// A turn's request to listen again: a window on the envelope's stream
-    /// from the end of its span for `listen_wait_frames`, saturating,
-    /// superseding a window open. Refuses, changing nothing, a route
-    /// [`Route`] does not take.
+    /// from the end of its span for `listen_wait_frames`, saturating. Over a
+    /// window a grant opened, first or given back, it opens only where its
+    /// deadline is after that window's; otherwise the grant's window stands,
+    /// nothing changes, and it says [`Said::Unopened`] with the standing
+    /// deadline. A window it opens supersedes the one open. Refuses, changing
+    /// nothing, a route [`Route`] does not take.
     pub fn listen(
         &mut self,
         rule: &Rule,
@@ -793,28 +909,74 @@ impl Capture {
     ) -> Result<(), CaptureError> {
         let route = Route::new(request.body.route).map_err(CaptureError::Route)?;
         let from = request.span.end();
+        let deadline = from.saturating_add(rule.figures().listen_wait_frames);
+        if let Some(standing) = &self.window
+            && matches!(standing.opening, Opening::Grant { .. })
+            && deadline <= standing.deadline
+        {
+            said.emit(Said::Unopened(Message {
+                stream: request.stream,
+                span: request.span,
+                body: Unopened {
+                    deadline: standing.deadline,
+                },
+            }));
+            return Ok(());
+        }
         let on = Heard {
             stream: request.stream,
             channel: request.body.channel,
             direction: request.body.direction,
         };
         self.open(
-            Window::new(
-                on,
-                route,
-                Opening::Listen,
-                from,
-                from.saturating_add(rule.figures().listen_wait_frames),
-            ),
+            Window::new(on, route, Opening::Listen, from, deadline),
             said,
         );
         Ok(())
+    }
+
+    /// The turn's decline of an utterance this state said, stamped with its
+    /// stream and span. Where that is the utterance whose window last closed
+    /// [`Closing::Heard`], and nothing has opened or broken since, the wait
+    /// that window spent is given back: a window opens with its stream,
+    /// channel, direction, route and opening, from the end of the last
+    /// probability it read raised to `readable_from`, to the deadline kept,
+    /// and says [`Said::Opened`] with `restores`. A grant's first window
+    /// keeps the utterance's end plus `command_wait_frames`; any other keeps
+    /// its own deadline. Where that `from` is at or past the deadline, it
+    /// says the window opened and closed [`Closing::NothingHeard`] over the
+    /// empty span at `from`, and none is open. Any other decline says
+    /// nothing and changes nothing.
+    pub fn declined(&mut self, decline: Message<Decline>, said: &mut impl MessageSink<Said>) {
+        let Some(spent) = self
+            .spent
+            .filter(|s| s.on.stream == decline.stream && s.utterance == decline.span)
+        else {
+            return;
+        };
+        self.spent = None;
+        let from = spent.read.max(decline.body.readable_from);
+        let mut window = Window::new(
+            spent.on,
+            spent.route,
+            spent.opening,
+            from,
+            spent.deadline.max(from),
+        );
+        window.restores = Some(spent.utterance);
+        self.open(window, said);
+        if from >= spent.deadline
+            && let Some(window) = self.window.take()
+        {
+            window.close(Closing::NothingHeard, said);
+        }
     }
 
     fn open(&mut self, window: Window, said: &mut impl MessageSink<Said>) {
         if let Some(old) = self.window.take() {
             old.close(Closing::Superseded, said);
         }
+        self.spent = None;
         let span = window.span(window.from, window.deadline);
         said.emit(Said::Opened(window.message(
             span,
@@ -823,6 +985,7 @@ impl Capture {
                 direction: window.direction,
                 route: window.route,
                 opening: window.opening,
+                restores: window.restores,
             },
         )));
         self.window = Some(window);
@@ -946,8 +1109,13 @@ impl Capture {
             Some(Endpoint::Final) => window.unsettled.is_some(),
         };
         if heard {
+            let utterance = window
+                .unsettled
+                .expect("a window is heard only with an utterance unsettled");
+            let spent = window.spent(rule, utterance);
             window.close(Closing::Heard, said);
             self.window = None;
+            self.spent = Some(spent);
             return Ok(());
         }
 
@@ -966,12 +1134,13 @@ impl Capture {
     /// window: a run in progress is dropped unsaid, an utterance said and not
     /// settled is settled, and the window closes
     /// [`Closing::Discontinuity`]. With no window open it says nothing. What
-    /// it says belongs to the side before. The playback statement is
-    /// forgotten, and the next block anchors it.
+    /// it says belongs to the side before. The playback statement and a wait
+    /// spent are forgotten, and the next block anchors the statement.
     pub fn discontinuity(&mut self, said: &mut impl MessageSink<Said>) {
         if let Some(window) = self.window.take() {
             window.close(Closing::Discontinuity, said);
         }
+        self.spent = None;
         self.sounding.lost();
     }
 }

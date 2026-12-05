@@ -315,6 +315,8 @@ fn configured() -> PipelineStarted<'static> {
         notice_unsent: Some("I could not reach the brain."),
         notice_unanswered: None,
         notice_unfinished: None,
+        notice_untranscribed: None,
+        notice_untranscribed_clip: Some("/srv/could-not-hear.wav"),
         turn_record_detail: Detail::Decisions,
         turn_record_budget_bytes: 1 << 20,
         turn_record_file_bytes: 1 << 16,
@@ -369,6 +371,8 @@ fn the_pipeline_s_start_states_every_figure() {
         "volume_auto_min_db": -6.0, "volume_auto_max_db": 6.0,
         "notice_unsent": "I could not reach the brain.",
         "notice_unanswered": null, "notice_unfinished": null,
+        "notice_untranscribed": null,
+        "notice_untranscribed_clip": "/srv/could-not-hear.wav",
         "turn_record_detail": "decisions",
         "turn_record_budget_bytes": 1_048_576,
         "turn_record_file_bytes": 65_536,
@@ -1082,6 +1086,7 @@ fn a_say_states_its_text_or_notice() {
         })
     );
     for (notice, name) in [
+        (Notice::Untranscribed, "untranscribed"),
         (Notice::Unsent, "unsent"),
         (Notice::Unanswered, "unanswered"),
         (Notice::Unfinished, "unfinished"),
@@ -1380,6 +1385,7 @@ fn an_answer_states_how_the_brains_part_ended() {
             json!({"answer": "final", "listen": false}),
         ),
         (Answer::Capped, json!({"answer": "capped"})),
+        (Answer::Untranscribed, json!({"answer": "untranscribed"})),
         (Answer::Unsent, json!({"answer": "unsent"})),
         (Answer::Interrupted, json!({"answer": "interrupted"})),
         (

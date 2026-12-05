@@ -10,7 +10,8 @@
 //! that pipeline says as a record of its own. [`Live`] runs the pipeline
 //! behind a live capture as the relay's consumer, keeping the rules below,
 //! and [`serve`] starts the workers that answer its requests on threads of
-//! their own, so the pipeline's thread waits for no service. [`Replies`]
+//! their own, so the pipeline's thread waits for no service, over the
+//! notices [`Notices::load`] makes for the playback stream. [`Replies`]
 //! plays what the synthesiser made through a playback stream's queue, on
 //! the capture's thread, takes each cut the pipeline asks for, and tells
 //! each turn what became of it. [`Live`] and [`Replies`] each send the
@@ -59,6 +60,7 @@
 
 mod build;
 mod live;
+mod notices;
 mod record;
 mod replay;
 mod replies;
@@ -67,10 +69,12 @@ mod settings;
 
 pub use build::{Run, build, pipeline_started};
 pub use live::Live;
+pub use notices::{LoadedNotices, LoadedUntranscribed, NoticeClip};
 pub use record::Record;
 pub use replay::replay;
 pub use replies::{Died, Replies};
 pub use serve::{Asks, Served, Services, Spoken, Workers, serve};
 pub use settings::{
     AlertArgs, BusArgs, Notices, RecordArgs, RouteArgs, Settings, SpeechArgs, TurnArgs,
+    Untranscribed,
 };

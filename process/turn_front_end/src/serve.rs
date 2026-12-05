@@ -20,22 +20,21 @@ use transcript::{Audio, Transcriber};
 use turn_ledger::{Notice, Voice, What};
 use turn_lines::Input;
 
-use crate::Notices;
+use crate::notices::{LoadedNotices, LoadedUntranscribed, NoticeClip};
 
 /// What the workers are built over: the two services' clients, the bus
-/// attachment and its calls' budgets, the notices' texts, and the playback
-/// stream every reply is made into clips for, each at the gain asked with it.
+/// attachment and its calls' budgets, and the notices loaded by
+/// [`crate::Notices::load`] for the playback stream every reply is made
+/// into clips for, each at the gain asked with it.
 ///
 /// **Clocks.** The budgets are durations on the host's monotonic clock;
-/// `stream`'s rate is the playback device's nominal rate, on no clock this
-/// side numbers.
+/// the stream's rate is as [`LoadedNotices`] states it.
 pub struct Services {
     pub transcriber: Box<dyn Transcriber + Send>,
     pub synthesiser: Box<dyn Synthesiser + Send>,
     pub attachment: Arc<Attachment>,
     pub budgets: Budgets,
-    pub notices: Notices,
-    pub stream: Shape,
+    pub notices: LoadedNotices,
 }
 
 /// What [`serve`] gives its caller.
@@ -44,8 +43,9 @@ pub struct Served {
     pub asks: Asks,
     /// Every answer and bus event, owned, for [`crate::Live`] to hand.
     pub inbox: Receiver<Input>,
-    /// Clips ready to play, syntheses that failed and the markers of cuts,
-    /// in the order asked, for the reply player.
+    /// Clips ready to play, made by the service or loaded from a file,
+    /// syntheses that failed and the markers of cuts, in the order asked,
+    /// for the reply player.
     pub spoken: Receiver<Spoken>,
     /// The turns whose speech is cut, in the order cut, for the reply
     /// player.
@@ -160,8 +160,9 @@ struct Say {
 }
 
 /// What became of one thing a turn asked to be said that reached the
-/// synthesiser: a clip, or why there is none; or the marker of a cut, behind
-/// every one the cut turn asked. In the order asked.
+/// synthesiser: a clip the service made or one loaded from a file, or why
+/// there is none; or the marker of a cut, behind every one the cut turn
+/// asked. In the order asked.
 ///
 /// **Clocks.** A clip's frames are on no clock until a device plays them.
 /// `took` is the difference of two readings of the clock the synthesiser's
@@ -180,6 +181,18 @@ pub enum Spoken {
         made: Shape,
         frames: u64,
         took: Duration,
+    },
+    /// A file's frames, loaded at start; the service was asked nothing.
+    Clip {
+        turn: TurnRef,
+        /// Which thing `turn` asked, counted from 1.
+        said: u32,
+        /// The file's path as stated, and its channel count.
+        path: String,
+        file_channels: u16,
+        interruptible: bool,
+        /// The frames for the stream, at the gain asked with it.
+        clip: Clip,
     },
     Failed {
         turn: TurnRef,
@@ -221,9 +234,11 @@ impl Workers {
 ///   its `Input::Transcript` into the inbox, so answers come in the order
 ///   asked.
 /// - The synthesiser's thread takes each `Say` in the order sent. A notice
-///   is its configured text; with none, or a text that trims to nothing, it
-///   sends `Input::Voice` with [`Voice::Lost`] into the inbox and asks the
-///   service nothing. Otherwise it asks the service and sends a clip at the
+///   is its configured text or clip; with neither, or a text that trims to
+///   nothing, it sends `Input::Voice` with [`Voice::Lost`] into the inbox
+///   and asks the service nothing. A clip is made at the gain asked with the
+///   `Say` and sent down the spoken channel as [`Spoken::Clip`], the service
+///   asked nothing. Otherwise it asks the service and sends a clip at the
 ///   gain asked with the `Say`, or the failure, down the spoken channel. A
 ///   `Say` with its turn's cut marker already queued behind it is told
 ///   [`Voice::Lost`] into the inbox and the service is asked nothing. A
@@ -246,7 +261,6 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
         attachment,
         budgets,
         notices,
-        stream,
     } = services;
     let (inbox_tx, inbox) = mpsc::channel();
     let (spoken_tx, spoken) = mpsc::channel();
@@ -264,7 +278,6 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
     let synth = Synthesising {
         synthesiser,
         notices,
-        stream,
         clock,
         spoken: spoken_tx,
         inbox: inbox_tx.clone(),
@@ -334,8 +347,7 @@ fn transcribing(
 /// The synthesiser's thread and what it holds.
 struct Synthesising<C> {
     synthesiser: Box<dyn Synthesiser + Send>,
-    notices: Notices,
-    stream: Shape,
+    notices: LoadedNotices,
     clock: C,
     spoken: Sender<Spoken>,
     inbox: Sender<Input>,
@@ -387,6 +399,15 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
         } = say;
         let text = match what {
             What::Text(text) => Some(text),
+            What::Notice(Notice::Untranscribed) => match &self.notices.untranscribed {
+                None => None,
+                Some(LoadedUntranscribed::Text(text)) => Some(text.clone()),
+                Some(LoadedUntranscribed::Clip(clip)) => {
+                    let spoken = self.clip(turn, said, clip, interruptible, gain);
+                    let _ = self.spoken.send(spoken);
+                    return;
+                }
+            },
             What::Notice(Notice::Unsent) => self.notices.unsent.clone(),
             What::Notice(Notice::Unanswered) => self.notices.unanswered.clone(),
             What::Notice(Notice::Unfinished) => self.notices.unfinished.clone(),
@@ -416,7 +437,12 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
                     channels: speech.channels(),
                 };
                 let frames = speech.frames();
-                match Clip::for_stream(Arc::from(speech.into_samples()), made, self.stream, gain) {
+                match Clip::for_stream(
+                    Arc::from(speech.into_samples()),
+                    made,
+                    self.notices.stream,
+                    gain,
+                ) {
                     Ok(clip) => Spoken::Ready {
                         turn,
                         said,
@@ -437,5 +463,28 @@ impl<C: FnMut() -> Duration> Synthesising<C> {
             }
         };
         let _ = self.spoken.send(spoken);
+    }
+
+    /// A loaded clip made at `gain` for the stream, as [`Spoken::Clip`].
+    fn clip(
+        &self,
+        turn: TurnRef,
+        said: u32,
+        loaded: &NoticeClip,
+        interruptible: bool,
+        gain: Gain,
+    ) -> Spoken {
+        let stream = self.notices.stream;
+        let clip = Clip::for_stream(Arc::clone(&loaded.samples), stream, stream, gain).expect(
+            "a loaded clip's frames are whole, not empty and for the stream it is held with",
+        );
+        Spoken::Clip {
+            turn,
+            said,
+            path: loaded.path.clone(),
+            file_channels: loaded.file_channels,
+            interruptible,
+            clip,
+        }
     }
 }

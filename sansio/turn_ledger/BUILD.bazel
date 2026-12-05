@@ -35,6 +35,7 @@ rust_test(
     name = "turn_ledger_test",
     size = "small",
     crate = ":turn_ledger",
+    deps = ["//sansio/transcript"],
 )
 
 rustfmt_test(

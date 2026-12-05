@@ -52,8 +52,24 @@ fn rule(no_speech_max: f32, avg_logprob_min: Option<f32>) -> Rule {
     Rule::new(Figures {
         no_speech_max,
         avg_logprob_min,
+        notice_failed_wake: false,
     })
     .unwrap()
+}
+
+fn noticing() -> Rule {
+    Rule::new(Figures {
+        notice_failed_wake: true,
+        ..Figures::PORTED
+    })
+    .unwrap()
+}
+
+fn failure(kind: FailureKind) -> Failure {
+    Failure {
+        kind,
+        detail: "x".into(),
+    }
 }
 
 fn verdict(rule: &Rule, utterance: &Message<Utterance>, transcript: &Transcript) -> Verdict {
@@ -250,6 +266,67 @@ fn stt_failure_still_mints_null_transcript() {
 }
 
 #[test]
+fn a_failed_wake_is_a_notice_naming_its_kind_when_noticing() {
+    // With the figure on, every kind of failure on a grant's utterance is a
+    // notice that names it, and the provenance is still the wake's.
+    for kind in ALL_KINDS {
+        let decision = decide(&noticing(), &wake(), Err(&failure(kind))).body;
+        assert_eq!(
+            decision,
+            Decision {
+                provenance: Provenance::Wake,
+                verdict: Verdict::Notice(kind),
+            }
+        );
+    }
+}
+
+#[test]
+fn a_failed_listen_utterance_is_declined_even_when_noticing() {
+    // A listen window's utterance is not a wake's: its failure is declined
+    // whatever the figure.
+    for kind in ALL_KINDS {
+        let decision = decide(&noticing(), &listen(), Err(&failure(kind))).body;
+        assert_eq!(
+            decision,
+            Decision {
+                provenance: Provenance::Listen,
+                verdict: Verdict::Decline(Reason::Failed(kind)),
+            }
+        );
+    }
+}
+
+#[test]
+fn noticing_bears_on_failures_alone() {
+    // The figure bears on failures alone: an empty and a low-confidence wake
+    // transcript are declined.
+    assert_eq!(
+        verdict(&noticing(), &wake(), &said("  ", None)),
+        Verdict::Decline(Reason::Empty)
+    );
+    assert_eq!(
+        verdict(&noticing(), &wake(), &said("phantom", conf(0.37, -0.99))),
+        low(0.37, -0.99)
+    );
+    assert_eq!(
+        verdict(&noticing(), &wake(), &said("hi", conf(0.01, -0.2))),
+        Verdict::Dispatch
+    );
+}
+
+#[test]
+fn a_failed_wake_is_declined_when_not_noticing() {
+    let ported = Rule::new(Figures::PORTED).unwrap();
+    for kind in ALL_KINDS {
+        assert_eq!(
+            decide(&ported, &wake(), Err(&failure(kind))).body.verdict,
+            Verdict::Decline(Reason::Failed(kind))
+        );
+    }
+}
+
+#[test]
 fn a_transcript_with_no_confidence_dispatches() {
     // Even under bounds that decline every confidence.
     let strict = rule(0.0, Some(0.0));
@@ -277,6 +354,7 @@ fn the_rule_refuses_figures_out_of_range() {
         let figures = Figures {
             no_speech_max: max,
             avg_logprob_min: None,
+            notice_failed_wake: false,
         };
         assert!(
             matches!(Rule::new(figures), Err(InvalidRule::NoSpeechMax(_))),
@@ -287,6 +365,7 @@ fn the_rule_refuses_figures_out_of_range() {
         let figures = Figures {
             no_speech_max: 0.2,
             avg_logprob_min: Some(min),
+            notice_failed_wake: false,
         };
         assert!(
             matches!(Rule::new(figures), Err(InvalidRule::AvgLogprobMin(_))),

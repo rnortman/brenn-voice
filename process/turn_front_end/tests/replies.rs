@@ -45,11 +45,7 @@ fn speech() -> SpeechArgs {
         url: "http://127.0.0.1:8000".to_owned(),
         model: "kokoro".to_owned(),
         voice: "af_heart".to_owned(),
-        notices: Notices {
-            unsent: None,
-            unanswered: None,
-            unfinished: None,
-        },
+        notices: Notices::default(),
     }
 }
 
@@ -210,6 +206,71 @@ fn a_clip_is_synthesised_started_and_ended_and_its_turn_told_started_then_played
         ]
     );
     assert_eq!(rig.troubles(), []);
+}
+
+/// A file's clip of `frames` frames for the stream, each sample `mark`, of
+/// the thing `token` asked `said`th.
+fn loaded(token: &str, said: u32, frames: usize, mark: i16) -> Spoken {
+    let samples: Vec<i16> = vec![mark; frames * OUT_CHANNELS];
+    Spoken::Clip {
+        turn: turn(token),
+        said,
+        path: "/srv/could-not-hear.wav".to_owned(),
+        file_channels: 1,
+        interruptible: true,
+        clip: Clip::for_stream(Arc::from(samples), STREAM, STREAM, Gain::UNITY).unwrap(),
+    }
+}
+
+#[test]
+fn a_file_s_clip_plays_as_the_file_with_no_synthesis_line_and_its_turn_is_told() {
+    let mut rig = rig(FakeOut::default());
+    rig.spoken.send(loaded("t-n", 1, 100, 7)).unwrap();
+    rig.step(0, 4).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_started", "playback_ended"]);
+    assert_eq!(lines[0]["source"], "file");
+    assert_eq!(lines[0]["path"], "/srv/could-not-hear.wav");
+    assert_eq!(lines[0]["file_channels"], 1);
+    assert_eq!(lines[1]["reason"], "played");
+    assert_eq!(
+        rig.fates(),
+        [
+            (
+                "t-n".to_owned(),
+                Voice::Started {
+                    said: 1,
+                    length: Duration::from_micros(6_250)
+                }
+            ),
+            ("t-n".to_owned(), Voice::Played)
+        ]
+    );
+    assert_eq!(rig.troubles(), []);
+}
+
+#[test]
+fn a_file_s_clip_is_cut_with_its_turn_and_dropped_after_the_cut() {
+    let mut out = FakeOut::default();
+    out.writes.extend([OutWrite::Take(10); 2]);
+    let mut rig = rig(out);
+    rig.spoken.send(loaded("t-n", 1, 500, 7)).unwrap();
+    rig.step(0, 1).unwrap();
+    let _ = rig.lines();
+    let _ = rig.fates();
+    rig.cuts.send(turn("t-n")).unwrap();
+    rig.step(320, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_ended"]);
+    assert_eq!(lines[0]["reason"], "cut");
+    assert_eq!(rig.fates(), [("t-n".to_owned(), Voice::Cut)]);
+
+    rig.spoken.send(loaded("t-n", 2, 50, 7)).unwrap();
+    rig.step(640, 1).unwrap();
+    let lines = rig.lines();
+    assert_eq!(events(&lines), ["playback_dropped"]);
+    assert_eq!(lines[0]["path"], "/srv/could-not-hear.wav");
+    assert_eq!(rig.fates(), [("t-n".to_owned(), Voice::Lost)]);
 }
 
 #[test]

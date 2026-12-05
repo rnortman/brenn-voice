@@ -1940,3 +1940,183 @@ fn heard_milliseconds_are_read_at_the_reference_rate() {
         )
     );
 }
+
+fn notice() -> Decision {
+    Decision {
+        provenance: Provenance::Wake,
+        verdict: Verdict::Notice(transcript::FailureKind::Unreachable),
+    }
+}
+
+fn untranscribed(turn: &str, said: u32) -> Said {
+    say(turn, said, What::Notice(Notice::Untranscribed))
+}
+
+impl Bench {
+    /// The gate's notice of an utterance heard at `start`, at `now`.
+    fn notice(&mut self, start: u64, now: Duration) {
+        self.ledger
+            .decided(&heard(start), notice(), None, None, now, &mut |s| {
+                self.out.push(s)
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_notice_begins_a_turn_that_dispatches_nothing_and_says_the_notice() {
+    let mut bench = Bench::new();
+    bench.notice(0, secs(0));
+    assert_eq!(
+        bench.said(),
+        vec![
+            Said::Started {
+                turn: token("r7-1"),
+                route: ROUTE.into(),
+                utterance: heard(0),
+                provenance: Provenance::Wake,
+            },
+            answered("r7-1", Answer::Untranscribed),
+            untranscribed("r7-1", 1),
+        ]
+    );
+    assert_eq!(bench.ledger.open(), Some(&token("r7-1")));
+    // It plays whole and the reference goes quiet: it ends, and asks to
+    // listen to nothing.
+    bench.played("r7-1", secs(1));
+    bench.reference(block(0, 500, true));
+    bench.reference(block(500, 4_000, false));
+    let said = bench.said();
+    assert_eq!(said.first(), Some(&reply_over("r7-1")));
+    assert_eq!(said.last(), Some(&ended("r7-1", 1, 1)));
+    assert!(!said.iter().any(|s| matches!(s, Said::Listen { .. })));
+    assert_eq!(bench.ledger.open(), None);
+}
+
+#[test]
+fn a_notice_whose_play_is_lost_ends_having_played_nothing() {
+    let mut bench = Bench::new();
+    bench.notice(0, secs(0));
+    bench.said();
+    bench.voice("r7-1", Voice::Lost, secs(1)).unwrap();
+    assert_eq!(bench.said(), vec![reply_over("r7-1"), ended("r7-1", 1, 0)]);
+}
+
+#[test]
+fn a_notice_while_a_turn_awaits_ends_it_superseded_and_its_reply_is_dropped() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.said();
+    bench.notice(40_000, secs(2));
+    let said = bench.said();
+    assert_eq!(
+        said[0],
+        Said::Ended {
+            turn: token("r7-1"),
+            superseded_by: Some(token("r7-2")),
+            asked: 0,
+            played: 0,
+        }
+    );
+    assert!(matches!(&said[1], Said::Started { turn, .. } if *turn == token("r7-2")));
+    assert_eq!(
+        said[2..],
+        [
+            answered("r7-2", Answer::Untranscribed),
+            untranscribed("r7-2", 1)
+        ]
+    );
+    // The brain's reply, to either turn, is for no turn: the notice turn
+    // awaits nothing.
+    for body in [r#"<reply to="r7-1"/>Hi."#, "Hi."] {
+        bench.reply(body, secs(3));
+        assert!(matches!(
+            &bench.said()[..],
+            [Said::Dropped {
+                reason: DropReason::NoTurn,
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn a_notice_while_a_reply_plays_cuts_it_and_says_its_estimate_alone_first() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("<listen/>A long answer.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.reference(block(0, 256, true));
+    bench.said();
+    bench.notice(40_000, secs(2));
+    let said = bench.said();
+    assert_eq!(
+        said[..4],
+        [
+            Said::Cut {
+                turn: token("r7-1")
+            },
+            Said::Interrupted {
+                turn: token("r7-1")
+            },
+            reply_over("r7-1"),
+            Said::Ended {
+                turn: token("r7-1"),
+                superseded_by: Some(token("r7-2")),
+                asked: 1,
+                played: 0,
+            },
+        ]
+    );
+    // The estimate is of the same route, yet there is no body for it to
+    // ride: it is said alone, before the turn starts.
+    assert!(matches!(
+        &said[4],
+        Said::Interruption { route, body }
+            if route == ROUTE && body.interrupted.turn == token("r7-1")
+    ));
+    assert!(matches!(&said[5], Said::Started { turn, .. } if *turn == token("r7-2")));
+    assert_eq!(
+        said[6..],
+        [
+            answered("r7-2", Answer::Untranscribed),
+            untranscribed("r7-2", 1)
+        ]
+    );
+    // The next dispatch carries no estimate: it was said.
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    bench.voice("r7-2", Voice::Lost, secs(2)).unwrap();
+    bench.dispatch(80_000, "again", secs(3));
+    assert_eq!(dispatched(&bench.said()), &body("r7-3", "again", None));
+}
+
+#[test]
+fn an_estimate_waiting_is_said_alone_by_a_notice() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    bench.reply("A long answer.", secs(1));
+    bench.voice("r7-1", started(1), secs(1)).unwrap();
+    bench.reference(block(0, 256, true));
+    bench.interrupted("r7-1");
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    bench.reference(block(256, 4_000, false));
+    assert_eq!(bench.said().last(), Some(&ended("r7-1", 1, 0)));
+    bench.notice(40_000, secs(3));
+    let said = bench.said();
+    assert!(matches!(
+        &said[0],
+        Said::Interruption { body, .. } if body.interrupted.turn == token("r7-1")
+    ));
+    assert!(matches!(&said[1], Said::Started { turn, .. } if *turn == token("r7-2")));
+    assert!(!said.iter().any(|s| matches!(s, Said::Dispatch { .. })));
+}
+
+#[test]
+fn the_next_token_follows_a_notice_turns() {
+    let mut bench = Bench::new();
+    bench.notice(0, secs(0));
+    bench.voice("r7-1", Voice::Lost, secs(1)).unwrap();
+    bench.said();
+    bench.dispatch(40_000, "hello", secs(2));
+    assert_eq!(dispatched(&bench.said()), &body("r7-2", "hello", None));
+}

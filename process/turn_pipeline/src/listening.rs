@@ -8,7 +8,7 @@ use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, MessageSink
 use own_playback::Playing;
 use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
-use utterance_capture::{Capture, CaptureError, Heard, Listen, Rule, Said, Utterance};
+use utterance_capture::{Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Utterance};
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::{Clipped, channel_to_s16};
 
@@ -122,6 +122,14 @@ impl Listening {
             .listen(&self.rule, request, &mut |s| said.push(s))?;
         self.follow(&said);
         Ok(said)
+    }
+
+    /// The turn's decline of an utterance: what capture says.
+    pub(crate) fn declined(&mut self, decline: Message<Decline>) -> Vec<Said> {
+        let mut said = Vec::new();
+        self.capture.declined(decline, &mut |s| said.push(s));
+        self.follow(&said);
+        said
     }
 
     /// A discontinuity: capture is told. What capture says, which belongs to

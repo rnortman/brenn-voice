@@ -7,9 +7,9 @@ use std::time::Duration;
 use event_lines::Lines;
 use serde_json::{Value, json};
 use settings::Statement;
-use transcript::{Confidence, Transcript};
-use transcript_gate::Verdict;
-use turn_front_end::{Run, Settings, build, pipeline_started};
+use transcript::{Confidence, Failure, FailureKind, Transcript};
+use transcript_gate::{Reason, Verdict};
+use turn_front_end::{Run, Settings, Untranscribed, build, pipeline_started};
 use turn_pipeline::Pipeline;
 use turn_script::{BEAMS, CAPTURED, CLOCK, EPOCH, ROUTE, Rec, Taken, models, spec};
 use wake_scoring_front_end::MeaningArg;
@@ -306,6 +306,8 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("volume_auto_max_db", json!(6.0)),
         ("notice_unsent", json!("Not sent.")),
         ("notice_unanswered", Value::Null),
+        ("notice_untranscribed", Value::Null),
+        ("notice_untranscribed_clip", Value::Null),
         ("turn_record_detail", json!("decisions")),
         ("turn_record_budget_bytes", json!(1_048_576)),
         ("turn_record_file_bytes", json!(65_536)),
@@ -315,13 +317,36 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
     }
 }
 
-/// The gate's verdict on the scripted utterance heard as a transcript whose
-/// `no_speech_prob` is 0.3, under a gate of `no_speech_max`.
-fn verdict_at(no_speech_max: f32) -> Verdict {
-    let mut settings = settings(least() as usize);
-    settings.gate.no_speech_max = no_speech_max;
+#[test]
+fn the_started_line_states_a_failed_wake_s_text_or_clip() {
+    for (said, text, clip) in [
+        (
+            Untranscribed::Text("Say that again?".to_owned()),
+            json!("Say that again?"),
+            Value::Null,
+        ),
+        (
+            Untranscribed::Clip("/srv/again.wav".to_owned()),
+            Value::Null,
+            json!("/srv/again.wav"),
+        ),
+    ] {
+        let mut settings = settings(least() as usize);
+        settings.speech.notices.untranscribed = Some(said);
+        let mut lines = Lines::new("test", Vec::new());
+        pipeline_started(&mut lines, &settings, CAPTURED, CLOCK, &RUN, least(), 48);
+        let out = String::from_utf8(lines.into_inner()).unwrap();
+        let line: Value = serde_json::from_str(out.trim_end()).unwrap();
+        assert_eq!(line["notice_untranscribed"], text, "{line}");
+        assert_eq!(line["notice_untranscribed_clip"], clip, "{line}");
+    }
+}
+
+/// The gate's verdict on the scripted utterance heard as `heard`, under the
+/// pipeline `settings` build.
+fn verdict_of(settings: &Settings, heard: Result<Transcript, Failure>) -> Verdict {
     let mut run = turn_script::Run {
-        pipeline: built(&settings).unwrap(),
+        pipeline: built(settings).unwrap(),
         said: Vec::new(),
         wave: VecDeque::new(),
         next: 0,
@@ -333,13 +358,7 @@ fn verdict_at(no_speech_max: f32) -> Verdict {
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     let utterance = run.lent().address;
-    let said = run.taken(Taken::Transcript {
-        utterance,
-        heard: Ok(Transcript {
-            text: "what time is it".to_owned(),
-            confidence: Some(Confidence::new(-0.2, 0.3, 1.0, 1).unwrap()),
-        }),
-    });
+    let said = run.taken(Taken::Transcript { utterance, heard });
     said.iter()
         .find_map(|r| match r {
             Rec::Gate(decision) => Some(decision.body.verdict),
@@ -348,8 +367,51 @@ fn verdict_at(no_speech_max: f32) -> Verdict {
         .expect("the gate decided")
 }
 
+/// The gate's verdict on the scripted utterance heard as a transcript whose
+/// `no_speech_prob` is 0.3, under a gate of `no_speech_max`.
+fn verdict_at(no_speech_max: f32) -> Verdict {
+    let mut settings = settings(least() as usize);
+    settings.gate.no_speech_max = no_speech_max;
+    verdict_of(
+        &settings,
+        Ok(Transcript {
+            text: "what time is it".to_owned(),
+            confidence: Some(Confidence::new(-0.2, 0.3, 1.0, 1).unwrap()),
+        }),
+    )
+}
+
 #[test]
 fn a_gate_figure_other_than_the_ported_one_changes_a_verdict() {
     assert!(matches!(verdict_at(0.2), Verdict::Decline(_)));
     assert_eq!(verdict_at(0.5), Verdict::Dispatch);
+}
+
+#[test]
+fn a_failed_wake_is_a_notice_exactly_where_speech_states_one() {
+    let failed = || {
+        Err(Failure {
+            kind: FailureKind::Unreachable,
+            detail: "connection refused".to_owned(),
+        })
+    };
+    let mut stated = settings(least() as usize);
+    stated.speech.notices.untranscribed = Some(Untranscribed::Text("Again?".to_owned()));
+    assert_eq!(
+        verdict_of(&stated, failed()),
+        Verdict::Notice(FailureKind::Unreachable)
+    );
+    // The figure as the settings hold it is not read: with no notice stated
+    // a failed wake is declined, and with one stated it is a notice.
+    let mut unstated = settings(least() as usize);
+    unstated.gate.notice_failed_wake = true;
+    assert_eq!(
+        verdict_of(&unstated, failed()),
+        Verdict::Decline(Reason::Failed(FailureKind::Unreachable))
+    );
+    stated.gate.notice_failed_wake = false;
+    assert_eq!(
+        verdict_of(&stated, failed()),
+        Verdict::Notice(FailureKind::Unreachable)
+    );
 }

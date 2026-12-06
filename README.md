@@ -1568,10 +1568,7 @@ healthy capture writes `capture_level` on stdout every ten seconds.
 
 Bazel is the build. On linux x86_64, the one platform the build is pinned for,
 a fresh clone needs bazelisk (as `bazel`), git and make, on a base system with
-`bash`, `grep`, `sed`, the coreutils, glibc 2.31 or newer and `libgcc_s`,
-and checkouts of brenn-acoustics and of brenn beside this one, as
-`../brenn-acoustics` and `../brenn`, each at a commit that holds what this
-repository uses:
+`bash`, `grep`, `sed`, the coreutils, glibc 2.31 or newer and `libgcc_s`:
 
 ```sh
 make setup   # once per clone: wires the git hooks

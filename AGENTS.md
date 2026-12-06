@@ -95,12 +95,9 @@ it is a step towards.
 
 ## Boundaries
 
-- Depends on: brenn-acoustics, for algorithms and the stage protocol crate,
-  taken from a checkout beside this one by a local overlay; brenn, for the
-  bus attach crates, taken from a checkout beside this one by a local
-  overlay, with `fltk` fetched by commit for module resolution only;
-  third-party crates through the one crate hub; ONNX Runtime's shared
-  library, taken by checksum from its pinned Maven Central artifact.
+- Depends on: brenn-acoustics, for algorithms and the stage protocol crate;
+  brenn, for the bus attach crates; third-party crates through the one crate
+  hub; ONNX Runtime's shared library.
 - Must not depend on: Clockwork; brenn-pod, which is legacy, read to port from
   and never a dependency; brenn-lab, brenn-pod-experiments, brenn-reachy; any
   private remote. No manifest or lock file names a remote a public reader
@@ -131,19 +128,15 @@ runs `cargo`.
 
 - Host prerequisites on linux x86_64: bazelisk (as `bazel`), git and make, on a
   base system that has `bash`, `grep`, `sed`, the coreutils, glibc 2.31 or
-  newer and `libgcc_s`; and a brenn-acoustics checkout beside this one, as
-  `../brenn-acoustics`, at a commit that holds what this repository uses;
-  and a brenn checkout beside this one, as `../brenn`, likewise.
-  linux x86_64 is the only platform the gate is pinned for.
+  newer and `libgcc_s`. linux x86_64 is the only platform the gate is pinned
+  for.
 - What the gate pins and what it takes from the machine. Pinned in
   `MODULE.bazel` and fetched by checksum: every toolchain, every tool the gate
   runs, every crate, and every native library a build or a test links or
   loads — the sysroot the links resolve against, ONNX Runtime, and for tests
-  the ALSA library and the C++ runtime. brenn's crates come from brenn's own
-  crate hub, pinned by brenn's lock files, and `fltk` is fetched by commit.
-  Taken from the machine: the base system above and the brenn-acoustics and
-  brenn checkouts beside this one, and nothing else; no sound card, no ALSA
-  installation or configuration, no C++ runtime. The pins are for linux
+  the ALSA library and the C++ runtime. Taken from the machine: the base system
+  above, and nothing else; no sound card, no ALSA installation or
+  configuration, no C++ runtime. The pins are for linux
   x86_64, and that is a property of the pins and not of any library's source.
   A library target carries no run-time library of its own beyond what it pins
   for every consumer (ONNX Runtime): a process built on these libraries loads

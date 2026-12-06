@@ -28,29 +28,25 @@ bazel_dep(name = "buildifier_prebuilt", version = "10.1.0", dev_dependency = Tru
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
 
 # --- brenn-acoustics ------------------------------------------------------
-# Taken from a checkout beside this one. A dependant of this module states its
+# Pinned by commit on its public remote. A dependant of this module states its
 # own override.
-# TODO(acoustics-overlay-to-pin-before-release): a fresh clone of this
-# repository alone does not build; the overlay becomes a pin by commit on
-# brenn-acoustics' public remote before the first release.
 bazel_dep(name = "brenn_acoustics")
-local_path_override(
+git_override(
     module_name = "brenn_acoustics",
-    path = "../brenn-acoustics",
+    commit = "ecf6ed939cc9834de7e1b23efaecac24f7678d5b",
+    remote = "https://github.com/rnortman/brenn-acoustics.git",
 )
 
 # --- brenn ----------------------------------------------------------------
-# brenn's bus attach crates, taken from a checkout beside this one. Their
+# brenn's bus attach crates, pinned by commit on its public remote. Their
 # third-party crates come from brenn's own hub, pinned by brenn's lock files.
 # A dependant of this module states its own override, whichever library it
 # uses: bzlmod has no dependency confined to some targets.
-# TODO(brenn-overlay-to-pin-before-release): a fresh clone of this repository
-# alone does not build; the overlay becomes a pin by commit on brenn's public
-# remote before the first release.
 bazel_dep(name = "brenn")
-local_path_override(
+git_override(
     module_name = "brenn",
-    path = "../brenn",
+    commit = "c6cfceb199366ef141c5049c14afd5998e3f50a1",
+    remote = "https://github.com/rnortman/brenn.git",
 )
 
 # brenn's module graph does not resolve without fltk, which is in no registry,

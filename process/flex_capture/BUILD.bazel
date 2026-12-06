@@ -39,8 +39,8 @@ header states. It embeds openWakeWord's five pinned graphs, through
 //sansio/openwakeword_graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
 carries them. It links ONNX Runtime, so it starts only where
-libonnxruntime.so.1 is found through its runfiles and a C++ runtime is
-installed, with or without the wake sections. It carries no run-time library
+libonnxruntime.so.1 is found by a run path into its runfiles and a C++
+runtime is installed, with or without the wake sections. It carries no run-time library
 and loads the libasound and the C++ runtime of the machine it runs on.
 Started with `bazel run //process/flex_capture -- <args>` or from bazel-bin.
 

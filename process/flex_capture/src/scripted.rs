@@ -49,6 +49,10 @@ pub const FRONT_ROLES: [ChannelRole; 3] = [
     ChannelRole::Microphone { index: 1 },
 ];
 
+/// The stall bound of every front end here: no scripted run reaches it, and
+/// a test of a stall sets its own on the [`Front`].
+pub const UNREACHED_STALL: u64 = u64::MAX;
+
 /// The cancelled microphones' and the beams' keys of [`front`].
 pub const CANCELLED_KEY: u32 = 8;
 pub const BEAMS_KEY: u32 = 9;
@@ -157,7 +161,10 @@ fn built_front(
     crate::front::start(
         built,
         brenn_stage::EpochId(EPOCH_ID),
-        queue_blocks,
+        flex_card::RelayArgs {
+            queue_blocks,
+            stall_frames: UNREACHED_STALL,
+        },
         event_lines::Lines::new("flex_capture", lines),
     )
 }
@@ -199,7 +206,7 @@ impl<K> Wrap<K> for Front<K> {
     fn wrapped<D>(self, wrap: impl FnOnce(K) -> D) -> Front<D> {
         Front {
             consumer: wrap(self.consumer),
-            queue_blocks: self.queue_blocks,
+            relay: self.relay,
             announcement: self.announcement,
             on_end: self.on_end,
         }

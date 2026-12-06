@@ -251,6 +251,13 @@ fn a_stop_of_the_process_s_own_states_its_reason() {
         body(&written(|l| assistant_stopping(l, Stopping::BusEnded))),
         json!({"event": "assistant_stopping", "reason": "bus_ended"})
     );
+    assert_eq!(
+        body(&written(|l| assistant_stopping(
+            l,
+            Stopping::ThreadPanicked
+        ))),
+        json!({"event": "assistant_stopping", "reason": "thread_panicked"})
+    );
 }
 
 fn configured() -> PipelineStarted<'static> {

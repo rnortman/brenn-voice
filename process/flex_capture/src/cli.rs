@@ -16,7 +16,7 @@ use std::path::Path;
 
 use aec_beams_front_end::FrontArgs;
 use flag_words::all_or_none;
-use flex_card::CardArgs;
+use flex_card::{CardArgs, RelayArgs};
 use settings::Statement;
 use wake_scoring_front_end::WakeConfig;
 
@@ -30,17 +30,18 @@ pub fn usage() -> String {
     )
 }
 
-/// The front end the statement configures, the queue it runs behind, and
+/// The front end the statement configures, the relay it runs behind, and
 /// the wake scoring behind it when asked for.
 ///
-/// **Clocks.** Every frame count of `args` and `wake` is of the capture
-/// clock; `queue_blocks` is a count of blocks.
+/// **Clocks.** Every frame count of `args`, `wake` and `relay.stall_frames`
+/// is of the capture clock; `relay.queue_blocks` is a count of blocks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrontFlags {
     pub args: FrontArgs,
-    /// The queue between the capture and the front end, in blocks; at least
-    /// `block_relay::MIN_QUEUE_BLOCKS`.
-    pub queue_blocks: usize,
+    /// The relay between the capture and the front end: its queue, and the
+    /// frames of offered blocks after which a front end for which no block
+    /// was taken is given up.
+    pub relay: RelayArgs,
     /// The wake scoring over the front end's rings, the deciding of its
     /// claims when `[deciding]` is stated, and the listening behind it when
     /// `[listening]` is; `None` scores nothing.
@@ -196,13 +197,9 @@ fn read(mut statement: Statement) -> Result<(CardArgs, Option<FrontFlags>), Stri
             ));
         }
         let args = aec_beams_front_end::read(&mut statement)?;
-        let queue_blocks = flex_card::read_queue(&mut statement)?;
+        let relay = flex_card::read_relay(&mut statement)?;
         let wake = wake_scoring_front_end::read(&mut statement)?;
-        Some(FrontFlags {
-            args,
-            queue_blocks,
-            wake,
-        })
+        Some(FrontFlags { args, relay, wake })
     };
     statement.finish()?;
     Ok((card, front))
@@ -597,7 +594,10 @@ pub(crate) mod tests {
                         lines_out: "front.jsonl".to_owned(),
                     },
                 },
-                queue_blocks: 100,
+                relay: RelayArgs {
+                    queue_blocks: 100,
+                    stall_frames: 160_000,
+                },
                 wake: None,
             }
         );
@@ -640,7 +640,10 @@ pub(crate) mod tests {
                 "{header}"
             );
         }
-        let relay_alone = format!("{}\n[relay]\nqueue_blocks = 64\n", card_only());
+        let relay_alone = format!(
+            "{}\n[relay]\nqueue_blocks = 64\nstall_frames = 160000\n",
+            card_only()
+        );
         assert_eq!(
             parse_text(&relay_alone).unwrap_err(),
             "[front_end] is required with [relay]"
@@ -648,15 +651,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_queue_s_refusal_is_flex_card_s() {
-        let text = restated(&front_only(), "[relay]", "queue_blocks", "1");
-        let mut statement = Statement::parse(&text).unwrap();
+    fn the_relay_s_refusals_are_flex_card_s() {
+        for (key, value) in [("queue_blocks", "1"), ("stall_frames", "0")] {
+            let text = restated(&front_only(), "[relay]", key, value);
+            let mut statement = Statement::parse(&text).unwrap();
+            assert_eq!(
+                parse_text(&text).unwrap_err(),
+                flex_card::read_relay(&mut statement).unwrap_err(),
+                "{key}"
+            );
+        }
         assert_eq!(
-            parse_text(&text).unwrap_err(),
-            flex_card::read_queue(&mut statement).unwrap_err()
+            parse_text(&without(&front_only(), "[relay]", "stall_frames")).unwrap_err(),
+            "relay.stall_frames is required"
         );
         let least = restated(&front_only(), "[relay]", "queue_blocks", "2");
-        assert_eq!(parse_text(&least).unwrap().front.unwrap().queue_blocks, 2);
+        let least = restated(&least, "[relay]", "stall_frames", "1");
+        assert_eq!(
+            parse_text(&least).unwrap().front.unwrap().relay,
+            RelayArgs {
+                queue_blocks: 2,
+                stall_frames: 1,
+            }
+        );
     }
 
     #[test]

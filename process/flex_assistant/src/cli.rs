@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use flex_card::CardArgs;
+use flex_card::{CardArgs, RelayArgs};
 use settings::Statement;
 use turn_front_end::Settings;
 
@@ -24,14 +24,16 @@ pub fn usage() -> String {
 ///
 /// **Clocks.** As each section states its own: the card's rate is the
 /// capture clock's nominal rate, and every frame count of `settings` is of
-/// that clock; the waits are durations on the host's monotonic clock; the
-/// queue's length is a count of blocks.
+/// that clock, as is `relay.stall_frames`; the waits are durations on the
+/// host's monotonic clock; the queue's length is a count of blocks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     /// The card, its stream and its recording.
     pub card: CardArgs,
-    /// The relay's queue between the capture and the pipeline, in blocks.
-    pub queue_blocks: usize,
+    /// The relay between the capture and the pipeline: its queue, and the
+    /// frames of offered blocks after which a pipeline for which no block was
+    /// taken is given up.
+    pub relay: RelayArgs,
     /// The pipeline's configuration and the services around it.
     pub settings: Settings,
 }
@@ -54,12 +56,12 @@ fn read(mut statement: Statement) -> Result<Args, String> {
     if card.playback_mixer.is_none() {
         return Err("card.playback_mixer is required".to_owned());
     }
-    let queue_blocks = flex_card::read_queue(&mut statement)?;
+    let relay = flex_card::read_relay(&mut statement)?;
     let settings = Settings::read(&mut statement)?;
     statement.finish()?;
     Ok(Args {
         card,
-        queue_blocks,
+        relay,
         settings,
     })
 }
@@ -98,7 +100,13 @@ pub(crate) mod tests {
         assert_eq!(args.card.record.stream_key, 7);
         assert_eq!(args.card.op_all, None);
         assert_eq!(args.card.playback_mixer, Some(vec![50, 50]));
-        assert_eq!(args.queue_blocks, 64);
+        assert_eq!(
+            args.relay,
+            RelayArgs {
+                queue_blocks: 64,
+                stall_frames: 160_000,
+            }
+        );
         let s = &args.settings;
         assert_eq!(s.front.retain_frames, 1_200_000);
         assert_eq!(s.wake.words[0].name, "hey_jarvis");
@@ -187,7 +195,7 @@ pub(crate) mod tests {
                 "clock_id",
             ],
         ),
-        ("[relay]", "relay", &["queue_blocks"]),
+        ("[relay]", "relay", &["queue_blocks", "stall_frames"]),
         (
             "[front_end]",
             "front_end",
@@ -320,6 +328,7 @@ pub(crate) mod tests {
             ("[card]", "rate_hz", "\"fast\""),
             ("[card]", "playback_mixer", "\"loud\""),
             ("[relay]", "queue_blocks", "1"),
+            ("[relay]", "stall_frames", "0"),
             ("[front_end]", "canceller_drift", "\"x\""),
             ("[[word]]", "threshold", "2"),
             ("[[word]]", "meaning", "\"nothing\""),

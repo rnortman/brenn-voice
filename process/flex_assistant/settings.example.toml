@@ -56,6 +56,11 @@ clock_id = 3
 # least 2: with one place, a front end that fell behind once would take no
 # block again.
 queue_blocks = 64
+# Frames of the capture's clock that may pass with no block taken for the
+# pipeline before it is given up: ten seconds at 16 kHz. To be well above the
+# pipeline's longest call, since the catching up after a call is counted with
+# it. A pipeline given up ends the run with exit status 1.
+stall_frames = 160000
 
 [front_end]
 # The cancelled microphones' stream key and the beams', configuration like

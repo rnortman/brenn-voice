@@ -12,7 +12,9 @@ use block_relay::{Consumer, Handed};
 use capture_lines::CaptureLines;
 use capture_recorder::{RecordDir, STOP_BOUND, SeriesDir};
 use event_lines::Lines;
-use flex_card::{Announce, Beside, FAILED, Front, Halt, OnEnd, Record, open_record, opened, run};
+use flex_card::{
+    Announce, Beside, FAILED, Front, Halt, OnEnd, Record, RelayArgs, open_record, opened, run,
+};
 use frame_log::CutShortWhy;
 use frame_log::capture_stream::{Limits, MIN_FILE_BYTES, Recording};
 use recorded_series::parsed;
@@ -500,11 +502,15 @@ impl Announce for Started {
     }
 }
 
-/// `consumer` behind a queue of 100 blocks, under `on_end`.
+/// `consumer` behind a queue of 100 blocks, given up at a stall no test of
+/// it reaches, under `on_end`.
 fn behind<K>(consumer: K, on_end: OnEnd) -> Front<K, Started> {
     Front {
         consumer,
-        queue_blocks: 100,
+        relay: RelayArgs {
+            queue_blocks: 100,
+            stall_frames: u64::MAX,
+        },
         announcement: Started,
         on_end,
     }
@@ -639,6 +645,110 @@ fn the_same_front_end_under_go_on_leaves_the_capture_running() {
     assert_eq!(of(&lines, "front_end_failed")[0]["at_frame"], 120);
     assert_eq!(lines.last().unwrap()["event"], "capture_stopped");
     assert_eq!(lines.last().unwrap()["frames"], 600);
+}
+
+/// A consumer that says on `entered` when it is first handed something, then
+/// waits in that call until `release` is dropped.
+struct Blocks {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Consumer for Blocks {
+    type Error = String;
+
+    fn handed(&mut self, _: Handed<'_>) -> Result<(), String> {
+        let _ = self.entered.send(());
+        let _ = self.release.recv();
+        Ok(())
+    }
+
+    fn spent(&mut self, _: u64, _: u64) {}
+
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A capture of 30 blocks of 20 frames whose consumer, under `on_end`, is
+/// held in its first block for the whole run, behind a queue of 2 blocks and
+/// given up at 3 blocks not taken: blocks 1 and 2 are queued and blocks 3 to
+/// 5 not taken, so the sixth block reaches the bound. Returns the exit
+/// status, the lines and how long the run took.
+fn blocked_front_under(on_end: OnEnd) -> (u8, Vec<Value>, std::time::Duration) {
+    let stop = AtomicBool::new(false);
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let mut script = blocks(1);
+    script.push(act(move || {
+        entered
+            .recv()
+            .expect("the consumer is handed the first block");
+    }));
+    script.extend(blocks(29));
+    let mut stream = scripted(&stop, script);
+    let record = in_memory(stream.recording());
+    let front = Front {
+        consumer: Blocks {
+            entered: entered_tx,
+            release: release_rx,
+        },
+        relay: RelayArgs {
+            queue_blocks: 2,
+            stall_frames: 60,
+        },
+        announcement: Started,
+        on_end,
+    };
+    let before = std::time::Instant::now();
+    let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+    let took = before.elapsed();
+    drop(release);
+    (status, lines, took)
+}
+
+const STALL_DETAIL: &str = "the front end did not keep up: no block was taken for it for 60 \
+                            frames of the capture; its thread is left to itself";
+
+#[test]
+fn a_held_front_end_under_stop_is_given_up_and_stops_the_capture() {
+    let (status, lines, took) = blocked_front_under(OnEnd::Stop);
+    assert_eq!(status, FAILED);
+    assert_eq!(
+        events(&lines),
+        [
+            "capture_started",
+            "front_end_started",
+            "front_end_failed",
+            "front_end_stopped",
+            "capture_stopped"
+        ]
+    );
+    assert_eq!(lines[2]["at_frame"], 120);
+    assert_eq!(lines[2]["detail"], STALL_DETAIL);
+    assert_eq!(lines[3]["end"], "stalled");
+    assert_eq!(lines[3]["blocks_offered"], 6);
+    assert_eq!(lines[3]["blocks_not_taken"], 3);
+    assert_eq!(lines[3]["frames_not_taken"], 60);
+    assert_eq!(lines[4]["frames"], 120);
+    // The finish did not wait for the thread, which was held throughout.
+    assert!(took < STOP_BOUND, "{took:?}");
+}
+
+#[test]
+fn a_held_front_end_under_go_on_is_given_up_and_the_capture_goes_on() {
+    let (status, lines, took) = blocked_front_under(OnEnd::GoOn);
+    assert_eq!(status, FAILED);
+    let failed = of(&lines, "front_end_failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["at_frame"], 120);
+    assert_eq!(failed[0]["detail"], STALL_DETAIL);
+    let stopped = of(&lines, "front_end_stopped");
+    assert_eq!(stopped[0]["end"], "stalled");
+    assert_eq!(stopped[0]["blocks_offered"], 30);
+    assert_eq!(lines.last().unwrap()["event"], "capture_stopped");
+    assert_eq!(lines.last().unwrap()["frames"], 600);
+    assert!(took < STOP_BOUND, "{took:?}");
 }
 
 /// A consumer whose finish fails.

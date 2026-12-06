@@ -1,6 +1,6 @@
 //! The glue every process that owns a reSpeaker Flex shares: the card's and
 //! its recording's sections of a settings statement, and the section of the
-//! relay's queue between the capture and what runs behind it; the
+//! relay between the capture and what runs behind it; the
 //! recording's header; and
 //! the capture loop, [`run`], with what a process runs beside it on the
 //! capture's thread ([`Beside`]) and behind it on the relay's ([`Front`]);
@@ -11,7 +11,8 @@
 //! **Clocks.** The card's rate is the capture clock's nominal rate; the
 //! captured stream's key and its clock's identity are configuration, stable
 //! across starts and never minted here. The queue's length is a count of
-//! blocks, on no clock. [`session`] mints one epoch of the capture's clock
+//! blocks, on no clock; the relay's stall bound is a length in frames of the
+//! capture's clock. [`session`] mints one epoch of the capture's clock
 //! per call, directly before the PCM is opened, and reads the boot identity
 //! and every clock through `//io/alsa_pcm`. Every position the loop states or
 //! hands on is a frame index of the capture's clock in the epoch its caller
@@ -23,7 +24,7 @@ mod run;
 mod session;
 mod settings;
 
-pub use self::settings::{CardArgs, RecordArgs, read_card, read_queue};
+pub use self::settings::{CardArgs, RecordArgs, RelayArgs, read_card, read_relay};
 pub use recording::recording;
 pub use run::{
     Announce, Beside, FAILED, Front, Halt, LEVEL_INTERVAL_SECONDS, OnEnd, Record, STOPPED, Stream,

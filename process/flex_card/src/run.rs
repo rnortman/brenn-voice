@@ -16,6 +16,8 @@ use event_lines::Lines;
 use frame_log::capture_stream::{Limits, Recording};
 use wire_frames::wide::StreamEndReason;
 
+use crate::RelayArgs;
+
 /// What [`run`] uses of a capture stream: [`Capture`]'s own methods.
 pub trait Stream<'s> {
     fn spec(&self) -> StreamSpec<'s>;
@@ -101,16 +103,17 @@ pub enum OnEnd {
 }
 
 /// What runs behind the capture: the relay's consumer, the relay's queue
-/// length in blocks, its opening lines, and what its end does to the
-/// capture.
+/// length and the bound at which the consumer is given up, its opening
+/// lines, and what its end does to the capture.
 ///
 /// **Clocks.** The consumer is handed the capture's blocks, gaps and losses,
 /// every one on the capture's clock in the epoch the capture's caller
 /// minted; it is told that epoch by whoever built it, not here. The queue's
-/// length is a count of blocks, on no clock.
+/// length is a count of blocks, on no clock; `relay.stall_frames` is a length
+/// in frames of the capture's clock, counted from the blocks offered.
 pub struct Front<K, A> {
     pub consumer: K,
-    pub queue_blocks: usize,
+    pub relay: RelayArgs,
     pub announcement: A,
     pub on_end: OnEnd,
 }
@@ -168,13 +171,17 @@ pub fn open_record<S: SeriesDir, W: Write>(
 /// started after `capture_started` and announced by its opening lines. Each
 /// block is offered to the relay before the recorder, and recorded as not
 /// taken by the front end when the relay did not take it; each gap is
-/// offered after the recorder. Neither offer waits for the front end. The
-/// first turn after the front end has ended writes `front_end_failed`; under
-/// [`OnEnd::GoOn`] the capture goes on, and under [`OnEnd::Stop`] that turn
-/// is its last. After the capture is stopped the relay is finished within
+/// offered after the recorder. Neither offer waits for the front end. A
+/// front end for which the relay has taken no block for `relay.stall_frames`
+/// of offered blocks, because it is blocked or does not keep up with the
+/// capture, is given up and its thread left to itself, which ends it as a
+/// failure would.
+/// The first turn after the front end has ended writes `front_end_failed`;
+/// under [`OnEnd::GoOn`] the capture goes on, and under [`OnEnd::Stop`] that
+/// turn is its last. After the capture is stopped the relay is finished within
 /// the record's stop bound and `front_end_stopped` written, before the
 /// capture's own end, with `front_end_failed` first for a failure no turn
-/// found.
+/// found; a front end given up is finished at once and ends `stalled`.
 ///
 /// A halt, of what runs beside or of the front end under [`OnEnd::Stop`],
 /// ends the stream "stopped after" what halted. Returns the exit status:
@@ -361,12 +368,13 @@ impl FrontRun {
     ) -> FrontRun {
         front
             .announcement
-            .started(front.queue_blocks, lines.lines());
+            .started(front.relay.queue_blocks, lines.lines());
         let state = match Relay::start(
             spec.rate_hz(),
             spec.format(),
             spec.roles(),
-            front.queue_blocks,
+            front.relay.queue_blocks,
+            front.relay.stall_frames,
             front.consumer,
         ) {
             Ok(relay) => FrontState::Running {
@@ -403,7 +411,7 @@ impl FrontRun {
     }
 
     /// `front_end_failed` at the capture's position `at_frame`, the first
-    /// time the relay is found ended.
+    /// time the relay is found ended, failed or with its consumer given up.
     fn check<W: Write>(&mut self, at_frame: u64, lines: &mut CaptureLines<W>) {
         let FrontState::Running {
             relay,
@@ -412,12 +420,15 @@ impl FrontRun {
         else {
             return;
         };
+        let stall_frames = relay.stall_frames();
         if let Some(end) = relay.ended() {
             let detail = match end {
-                End::Failed(detail) => detail.as_str(),
-                End::Stopped | End::Stalled => {
-                    unreachable!("a relay ends stopped or stalled only when finished")
-                }
+                End::Failed(detail) => detail.clone(),
+                End::Stalled => format!(
+                    "the front end did not keep up: no block was taken for it for \
+                     {stall_frames} frames of the capture; its thread is left to itself"
+                ),
+                End::Stopped => unreachable!("a relay ends stopped only when finished"),
             };
             front_end_lines::failed(lines.lines(), at_frame, &detail);
             *failure_said = true;

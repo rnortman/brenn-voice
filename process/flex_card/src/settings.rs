@@ -1,5 +1,5 @@
 //! The card's and its recording's sections, `[card]` and `[recording]`, read
-//! into [`CardArgs`], and the relay's, `[relay]`, read into a queue length.
+//! into [`CardArgs`], and the relay's, `[relay]`, read into [`RelayArgs`].
 //!
 //! Every key is required but `card.op_all` and `card.playback_mixer`; a key
 //! the section does not have is refused by the statement, naming its path.
@@ -7,8 +7,9 @@
 //! **Clocks.** `card.rate_hz` is the capture clock's nominal rate, the one the
 //! card is asked for. `recording.stream_key` and `recording.clock_id` are
 //! configuration, stable across starts: the same statement gives the same key
-//! and the same clock identity at every start. `relay.queue_blocks`, a count
-//! of blocks, and the rest are on no clock.
+//! and the same clock identity at every start. `relay.stall_frames` is a
+//! length in frames of the capture's clock. `relay.queue_blocks`, a count of
+//! blocks, and the rest are on no clock.
 
 use std::num::NonZeroU32;
 
@@ -129,9 +130,22 @@ pub fn read_card(statement: &mut Statement) -> Result<CardArgs, String> {
     Ok(args)
 }
 
-/// `[relay]`'s `queue_blocks`: the relay's queue length in blocks, at least
-/// [`MIN_QUEUE_BLOCKS`].
-pub fn read_queue(statement: &mut Statement) -> Result<usize, String> {
+/// The relay's queue and the bound at which its consumer is given up.
+///
+/// **Clocks.** `stall_frames` is a length in frames of the capture's clock,
+/// in whatever epoch the capture is in; `queue_blocks` is a count of blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayArgs {
+    /// The relay's queue length in blocks, at least [`MIN_QUEUE_BLOCKS`].
+    pub queue_blocks: usize,
+    /// Frames of offered blocks that may pass with no block taken for the
+    /// consumer before it is given up; above zero.
+    pub stall_frames: u64,
+}
+
+/// `[relay]`, read. `Err` names the key at fault, `queue_blocks` then
+/// `stall_frames`.
+pub fn read_relay(statement: &mut Statement) -> Result<RelayArgs, String> {
     statement.section("relay", |relay| {
         // TODO(errhandling-front-end-queue-length-unbounded-allocated-after-capture-start):
         // no upper bound; a queue too large to allocate fails only once the
@@ -143,7 +157,11 @@ pub fn read_queue(statement: &mut Statement) -> Result<usize, String> {
                 relay.name("queue_blocks")
             ));
         }
-        Ok(queue_blocks)
+        let stall_frames = relay.count_above_zero("stall_frames")?;
+        Ok(RelayArgs {
+            queue_blocks,
+            stall_frames,
+        })
     })
 }
 
@@ -313,8 +331,17 @@ clock_id = 3
     }
 
     fn queue(value: &str) -> Result<usize, String> {
-        let mut statement = Statement::parse(&format!("[relay]\nqueue_blocks = {value}\n"))?;
-        read_queue(&mut statement)
+        relay_of(&format!(
+            "[relay]\nqueue_blocks = {value}\nstall_frames = 1\n"
+        ))
+        .map(|relay| relay.queue_blocks)
+    }
+
+    fn stall(value: &str) -> Result<u64, String> {
+        relay_of(&format!(
+            "[relay]\nqueue_blocks = 2\nstall_frames = {value}\n"
+        ))
+        .map(|relay| relay.stall_frames)
     }
 
     #[test]
@@ -652,11 +679,30 @@ clock_id = 3
         let (card, recording) = FULL.split_at(FULL.find("[recording]").unwrap());
         assert_eq!(read(card).unwrap_err(), "[recording] is required");
         assert_eq!(read(recording).unwrap_err(), "[card] is required");
-        assert_eq!(queue_of("").unwrap_err(), "[relay] is required");
+        assert_eq!(relay_of("").unwrap_err(), "[relay] is required");
+        assert_eq!(
+            relay_of("[relay]\nstall_frames = 1\n").unwrap_err(),
+            "relay.queue_blocks is required"
+        );
+        assert_eq!(
+            relay_of("[relay]\nqueue_blocks = 2\n").unwrap_err(),
+            "relay.stall_frames is required"
+        );
     }
 
-    fn queue_of(text: &str) -> Result<usize, String> {
-        read_queue(&mut Statement::parse(text)?)
+    fn relay_of(text: &str) -> Result<RelayArgs, String> {
+        read_relay(&mut Statement::parse(text)?)
+    }
+
+    #[test]
+    fn both_relay_keys_are_read() {
+        assert_eq!(
+            relay_of("[relay]\nstall_frames = 160000\nqueue_blocks = 64\n"),
+            Ok(RelayArgs {
+                queue_blocks: 64,
+                stall_frames: 160_000,
+            })
+        );
     }
 
     #[test]
@@ -670,7 +716,7 @@ clock_id = 3
             "recording.budget is not a key this understands"
         );
         assert_eq!(
-            queue_of("[relay]\nqueue_blocks = 8\nblocks = 8\n").unwrap_err(),
+            relay_of("[relay]\nqueue_blocks = 8\nstall_frames = 1\nblocks = 8\n").unwrap_err(),
             "relay.blocks is not a key this understands"
         );
     }
@@ -689,5 +735,20 @@ clock_id = 3
             assert_eq!(queue(value).unwrap_err(), refusal, "{value}");
         }
         assert_eq!(queue("2"), Ok(2));
+    }
+
+    #[test]
+    fn a_stall_bound_it_cannot_read_or_of_zero_is_refused() {
+        for (value, refusal) in [
+            ("0", "relay.stall_frames 0 is not above zero"),
+            (
+                "-1",
+                "relay.stall_frames -1 is not a whole number that fits u64",
+            ),
+            ("\"8\"", "relay.stall_frames \"8\" is not a whole number"),
+        ] {
+            assert_eq!(stall(value).unwrap_err(), refusal, "{value}");
+        }
+        assert_eq!(stall("1"), Ok(1));
     }
 }

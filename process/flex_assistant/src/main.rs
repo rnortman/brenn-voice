@@ -79,14 +79,31 @@
 //! `turn_checkpoint_written`, `turn_checkpoint_pruned`,
 //! `turn_checkpoint_failed`, `assistant_stopping`, `alert_handed_off` and `alert_not_handed_off`. Prose on stderr: a command line or a statement
 //! not understood,
-//! a failed attach, a state the chip would not give, a routing not put back.
+//! a failed attach, a stop while attaching, a state the chip would not
+//! give, a routing not put back, and a panic's message.
+//!
+//! **Panics.** `main` installs `//io/panic_flag`'s hook before anything
+//! else, so a panic on any thread raises a flag after its message is
+//! written. The capture's thread reads it at each turn, before the bus's
+//! end: once it is raised, `assistant_stopping` with reason
+//! `thread_panicked`, and the capture stops as for any halt. A run in which
+//! a thread panicked never exits 0. A panic of the pipeline's thread ends
+//! the run by `front_end_failed` as well, and the run reports it by
+//! whichever of the two lines it finds first.
 //!
 //! Exit status 0 after a stop signal (SIGINT, SIGTERM, SIGHUP) with the
-//! pipeline's finish clean and the routing put back. 1 after
+//! pipeline's finish clean, the routing put back and no thread panicked,
+//! and after a stop signal during the wait for the bus's first attachment,
+//! when nothing has been opened. 1 after
 //! `capture_failed` or `playback_failed`, after the pipeline's thread
 //! ended (a pipeline error, a worker's thread found ended, a turn record
-//! that cannot be written: `front_end_failed`), after the bus attachment
+//! that cannot be written: `front_end_failed`), after no block was taken
+//! for the pipeline for `relay.stall_frames` frames of the capture, because
+//! it was blocked or did not keep up, and it was given up, its thread left
+//! to itself (`front_end_failed`, then `front_end_stopped`
+//! with the end `stalled`), after the bus attachment
 //! ended for good (`assistant_stopping`, reason `bus_ended`), after a
+//! thread panicked (`assistant_stopping`, reason `thread_panicked`), after a
 //! finish that failed, when the routing was not put back, when the graphs
 //! would not load, and when the bus would not attach in time; each of these
 //! once the session has begun stops the capture and ends its recording. 2
@@ -96,15 +113,18 @@
 //! (the pipeline's retained frames at four bytes a sample, and 16 MiB), or
 //! a `turn_record.checkpoint_every_frames` whose frames are more than
 //! `recording.budget_bytes` holds at the card's bytes a frame, before
-//! anything is opened.
+//! anything is opened. 101 after a panic of the main thread, or of the
+//! alerts' thread, found where it is joined at the end, after the capture
+//! has stopped.
 //!
 //! The binary embeds openWakeWord's five pinned graphs through
 //! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
 //! `//sansio/openwakeword`'s `README.md`), and scores each `[[word]]` with
 //! the front and the pinned head its `name` names; a name that is no pinned
 //! head is a usage error naming `word[<i>].name` and the pinned heads. It links ONNX
-//! Runtime, so it starts only where `libonnxruntime.so.1` is found through
-//! its runfiles and a C++ runtime is installed.
+//! Runtime, so it starts only where `libonnxruntime.so.1` is found by a run
+//! path into its runfiles and a C++ runtime is installed. The README's
+//! "Running it unattended" states what to copy for it to start elsewhere.
 //!
 //! **Clocks.** The process is glue for one capture stream on one clock in
 //! one epoch per start, `recording.clock_id` at `card.rate_hz`; the pipeline it runs holds
@@ -137,7 +157,7 @@ use alsa_pcm::{PROC, PlaybackSpec, clock_pair};
 use audio_input::ClockPair;
 use audio_output::FramesOut;
 use brenn_stage::{ClockId, ClockSpec, EpochId, StreamKey};
-use bus_attachment::Attachment;
+use bus_attachment::{AttachFailure, Attachment};
 use capture_lines::CaptureLines;
 use event_lines::{Lines, note};
 use flex_card::{Announce, Beside, CardArgs, Front, Halt, OnEnd, Running, Session};
@@ -189,20 +209,35 @@ const AFTER_BUS_ENDED: &str = "the bus ended";
 /// What a stream end says after the playback stream died.
 const AFTER_PLAYBACK_FAILED: &str = "playback failed";
 
+/// What a stream end says after a thread panicked.
+const AFTER_PANIC: &str = "a thread panicked";
+
 fn main() -> ExitCode {
+    let panicked = panic_flag::install();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ExitCode::from(main_with(
         &args,
         std::io::stdout(),
         Path::new(PROC),
         openwakeword_graphs::models,
+        panicked,
+        stop_signal::install,
     ))
 }
 
 /// The whole process: `args` without the program name, event lines on `out`,
-/// the host's boot identity read under `proc_root`, and the words' heads
-/// loaded by `load`. Returns the exit status.
-fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHeads) -> u8 {
+/// the host's boot identity read under `proc_root`, the words' heads loaded
+/// by `load`, `panicked` raised once a thread of the process panics, and
+/// `stop` the stop flag, called once the statement is checked and before the
+/// bus is attached. Returns the exit status.
+fn main_with<W: Write>(
+    args: &[OsString],
+    out: W,
+    proc_root: &Path,
+    load: LoadHeads,
+    panicked: &AtomicBool,
+    stop: fn() -> &'static AtomicBool,
+) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => return usage_error(&why),
@@ -222,10 +257,17 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
     if let Err(why) = check(&args, checked) {
         return usage_error(&why);
     }
-    let stop = stop_signal::install();
+    let stop = stop();
     let attachment = match attach(&args.settings, stop) {
         Ok(attachment) => Arc::new(attachment),
-        Err(why) => {
+        Err(Unattached::Stopped) => {
+            note(
+                PROGRAM,
+                format_args!("stopped while attaching to {}", args.settings.bus.url),
+            );
+            return flex_card::STOPPED;
+        }
+        Err(Unattached::Failed(why)) => {
             note(PROGRAM, format_args!("{why}"));
             return flex_card::FAILED;
         }
@@ -255,6 +297,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
         waiting,
         attachment: &attachment,
         alerting,
+        panicked,
     };
     served(&mut lines, after, |lines| {
         flex_card::session(&session, lines, |opening| {
@@ -295,6 +338,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
                 checkpoints,
                 troubles,
                 waiting,
+                panicked,
             )
         })
     })
@@ -339,19 +383,24 @@ fn alerting(attachment: &Arc<Attachment>, args: &Args) -> (Alerting, Receiver<Ou
 
 /// What the process does after the capture: the troubles of its ending
 /// sent through `alerting`, what is still `waiting` written, and
-/// `attachment` closed.
+/// `attachment` closed. `panicked` is raised once a thread has panicked.
 struct After<'a> {
     waiting: Waiting<'a>,
     attachment: &'a Attachment,
     alerting: Alerting,
+    panicked: &'a AtomicBool,
 }
 
-/// `capture` run on `lines`; then `CaptureFailed` sent where `lines` wrote
-/// a `capture_failed`, and `Stopped` where the exit status is not zero; the
+/// `capture` run on `lines`, its status 0 made [`flex_card::FAILED`] where
+/// a thread has panicked by the time it returns; then `CaptureFailed` sent
+/// where `lines` wrote a `capture_failed`, and `Stopped` where the exit
+/// status is not zero; the
 /// alerts' thread finished, raising what is queued; every outcome and every
-/// deletion still waiting written; then the attachment closed. Returns
-/// `capture`'s exit status. The pipeline's finish runs after the capture's
-/// `Beside` has stopped, so a deletion made by a roll during the finish is
+/// deletion still waiting written; then the attachment closed, and the flag
+/// read once more. Returns `capture`'s exit status, 0 made
+/// [`flex_card::FAILED`] where a thread panicked by the end of the close; a
+/// panic after the first read is not alerted. The pipeline's finish runs
+/// after the capture's `Beside` has stopped, so a deletion made by a roll during the finish is
 /// found by this last read alone. An alert handed off is written to the bus
 /// before the close: the attachment takes its commands in order.
 fn served<W: Write>(
@@ -364,7 +413,9 @@ fn served<W: Write>(
         waiting,
         attachment,
         alerting: Alerting { alerter, troubles },
+        panicked,
     } = after;
+    let status = panicked_from_zero(status, panicked);
     if let Some(failed) = lines.failure() {
         let _ = troubles.send(Trouble::CaptureFailed {
             reason: failed.reason.name().to_owned(),
@@ -378,7 +429,17 @@ fn served<W: Write>(
     alerter.finish();
     waiting.write(lines.lines());
     attachment.close();
-    status
+    panicked_from_zero(status, panicked)
+}
+
+/// `status`, made [`flex_card::FAILED`] where it is 0 and `panicked` is
+/// raised.
+fn panicked_from_zero(status: u8, panicked: &AtomicBool) -> u8 {
+    if status == flex_card::STOPPED && panicked.load(Ordering::SeqCst) {
+        flex_card::FAILED
+    } else {
+        status
+    }
 }
 
 /// `why` and the usage on stderr; the exit status [`USAGE_ERROR`].
@@ -487,14 +548,28 @@ fn check(args: &Args, models: Models) -> Result<(), String> {
     )
 }
 
+/// Why the bus was not attached.
+#[derive(Debug, PartialEq, Eq)]
+enum Unattached {
+    /// The stop was raised during the wait.
+    Stopped,
+    /// Anything else: one line of prose.
+    Failed(String),
+}
+
 /// The bus attached as `settings` describe, its files read first, waiting at
-/// most `bus.first_attach_ms` and giving up when `stop` is raised. `Err`
-/// is one line of prose.
-fn attach(settings: &Settings, stop: &AtomicBool) -> Result<Attachment, String> {
+/// most `bus.first_attach_ms` and giving up when `stop` is raised.
+fn attach(settings: &Settings, stop: &AtomicBool) -> Result<Attachment, Unattached> {
     let bus = &settings.bus;
-    let params = bus.params().map_err(|e| format!("the bus: {e}"))?;
-    Attachment::attach(params, &mut || stop.load(Ordering::Relaxed))
-        .map_err(|failure| format!("attaching to {}: {failure}", bus.url))
+    let params = bus
+        .params()
+        .map_err(|e| Unattached::Failed(format!("the bus: {e}")))?;
+    Attachment::attach(params, &mut || stop.load(Ordering::Relaxed)).map_err(
+        |failure| match failure {
+            AttachFailure::Interrupted => Unattached::Stopped,
+            other => Unattached::Failed(format!("attaching to {}: {other}", bus.url)),
+        },
+    )
 }
 
 /// One file of the turn record deleted to keep its budget: its name and
@@ -594,8 +669,9 @@ type Wired<'p, O, F, N> = Running<Assisting<'p, O>, Live<F, N>, Announcement>;
 /// [`Announcement`] and [`OnEnd::Stop`]. Beside it: [`Assisting`], playing
 /// replies through `out`, the device `device` names, and writing the
 /// alerts' outcomes and the record's deletions it reads from `waiting`. The
-/// pipeline's and the replies' troubles go to `troubles`. `Err` is the
-/// refusal's text.
+/// pipeline's and the replies' troubles go to `troubles`; [`Assisting`]
+/// halts the capture once `panicked` is raised. `Err` is the refusal's
+/// text.
 ///
 /// **Clocks.** `now` is read through `//io/alsa_pcm`: this host's
 /// `CLOCK_MONOTONIC`, from one reading taken here, which the record's header
@@ -615,6 +691,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
     checkpoints: Checkpoints,
     troubles: Sender<Trouble>,
     waiting: Waiting<'p>,
+    panicked: &'p AtomicBool,
 ) -> Result<Wired<'p, O, F, impl FnMut() -> Duration + Send + 'static + use<O, F>>, String> {
     let settings = &args.settings;
     let card = &args.card;
@@ -698,10 +775,11 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
             replies,
             waiting,
             workers: served.workers,
+            panicked,
         }),
         front: Some(Front {
             consumer: live,
-            queue_blocks: args.queue_blocks,
+            relay: args.relay,
             announcement,
             on_end: OnEnd::Stop,
         }),
@@ -798,16 +876,24 @@ struct Assisting<'p, O: FramesOut> {
     /// Held so that the bus's reader lives as long as the capture's loop and
     /// is stopped and joined when this is dropped.
     workers: Workers,
+    /// Raised once a thread of the process has panicked.
+    panicked: &'p AtomicBool,
 }
 
 impl<O: FramesOut> Beside for Assisting<'_, O> {
-    /// The bus's end first: once the attachment is over for good,
+    /// A panic first: once a thread has panicked, `assistant_stopping` and a
+    /// halt. Then the bus's end: once the attachment is over for good,
     /// `assistant_stopping` and a halt. Then the outcomes and the deletions,
     /// then one step of the replies, whose stream dying is a halt.
     fn step<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
-        if self.workers.bus_ended() {
-            turn_lines::assistant_stopping(lines, Stopping::BusEnded);
-            return Err(halt(AFTER_BUS_ENDED));
+        if let Some(why) = stopping(self.panicked.load(Ordering::SeqCst), || {
+            self.workers.bus_ended()
+        }) {
+            turn_lines::assistant_stopping(lines, why);
+            return Err(halt(match why {
+                Stopping::ThreadPanicked => AFTER_PANIC,
+                Stopping::BusEnded => AFTER_BUS_ENDED,
+            }));
         }
         self.waiting.write(lines);
         self.replies
@@ -822,6 +908,19 @@ impl<O: FramesOut> Beside for Assisting<'_, O> {
         self.replies
             .stop(at_frame, lines)
             .map_err(|_| halt(AFTER_PLAYBACK_FAILED))
+    }
+}
+
+/// Why the assistant stops at a step, if it does: a thread panicked, where
+/// `panicked`; else the bus's attachment is over for good, where `bus_ended`
+/// answers so, which is not asked after a panic.
+fn stopping(panicked: bool, bus_ended: impl FnOnce() -> bool) -> Option<Stopping> {
+    if panicked {
+        Some(Stopping::ThreadPanicked)
+    } else if bus_ended() {
+        Some(Stopping::BusEnded)
+    } else {
+        None
     }
 }
 

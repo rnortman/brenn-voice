@@ -1029,6 +1029,8 @@ struct FailedLine<'a> {
 pub enum Stopping {
     /// The bus attachment is over for good.
     BusEnded,
+    /// A thread of the process panicked.
+    ThreadPanicked,
 }
 
 /// `assistant_stopping`: the process stops its capture for `reason`. On no

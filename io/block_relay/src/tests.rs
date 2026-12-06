@@ -16,6 +16,8 @@ const FRAMES: usize = 4;
 /// Long enough for any wait in these tests on a loaded machine; a test that
 /// reaches it has failed.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// A stall bound no test reaches but the ones that mean to.
+const NEVER: u64 = u64::MAX;
 
 /// What a consumer saw, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +172,19 @@ fn offer(relay: &mut Relay, n: u64) -> Offered {
 }
 
 fn start(consumer: Recording, queue: usize) -> Relay {
-    Relay::start(RATE, SampleFormat::S16Le, &ROLES, queue, consumer).unwrap()
+    start_stalling(consumer, queue, NEVER)
+}
+
+fn start_stalling(consumer: Recording, queue: usize, stall_frames: u64) -> Relay {
+    Relay::start(
+        RATE,
+        SampleFormat::S16Le,
+        &ROLES,
+        queue,
+        stall_frames,
+        consumer,
+    )
+    .unwrap()
 }
 
 /// What the consumer must see for `offers`: each block taken as itself and
@@ -358,7 +372,7 @@ fn a_relay_at_the_least_queue_catches_up() {
 fn start_refuses_a_queue_shorter_than_the_least() {
     for queue in 0..MIN_QUEUE_BLOCKS {
         let (consumer, h) = recording(None);
-        let refused = Relay::start(RATE, SampleFormat::S16Le, &ROLES, queue, consumer)
+        let refused = Relay::start(RATE, SampleFormat::S16Le, &ROLES, queue, NEVER, consumer)
             .err()
             .expect("the queue is refused");
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
@@ -489,7 +503,7 @@ fn a_panicking_consumer_is_reported_as_failed() {
             Ok(())
         }
     }
-    let mut relay = Relay::start(RATE, SampleFormat::S16Le, &ROLES, 4, Panics).unwrap();
+    let mut relay = Relay::start(RATE, SampleFormat::S16Le, &ROLES, 4, NEVER, Panics).unwrap();
     assert_eq!(offer(&mut relay, 0), Offered::Taken);
     let finished = relay.finish(PATIENCE);
     assert_eq!(finished.end, End::Failed(LOST.to_owned()));
@@ -519,6 +533,7 @@ fn a_consumer_whose_finish_fails_ends_the_relay_failed_with_its_text() {
         SampleFormat::S16Le,
         &ROLES,
         4,
+        NEVER,
         FailsAtFinish(consumer),
     )
     .unwrap();
@@ -539,9 +554,222 @@ fn a_consumer_whose_finish_fails_ends_the_relay_failed_with_its_text() {
 }
 
 #[test]
+fn a_consumer_held_in_one_call_for_the_stall_bound_is_given_up() {
+    const STALL_BLOCKS: u64 = 3;
+    let (consumer, h) = recording(None);
+    let mut relay = start_stalling(consumer, MIN_QUEUE_BLOCKS, STALL_BLOCKS * FRAMES as u64);
+    assert_eq!(relay.stall_frames(), STALL_BLOCKS * FRAMES as u64);
+    // Block 0 is with the consumer, held at the gate for good; the queue
+    // fills behind it.
+    assert_eq!(offer(&mut relay, 0), Offered::Taken);
+    h.wait_entered();
+    let queue = MIN_QUEUE_BLOCKS as u64;
+    for n in 1..=queue {
+        assert_eq!(offer(&mut relay, n), Offered::Taken);
+    }
+    // A gap counts for nothing.
+    relay.gap(&overrun(first(queue + 1), Some(FRAMES as u64)));
+    let not_taken_from = queue + 2;
+    for n in not_taken_from..not_taken_from + STALL_BLOCKS - 1 {
+        assert_eq!(offer(&mut relay, n), Offered::NotTaken);
+        assert_eq!(relay.ended(), None);
+    }
+    // The block that reaches the bound is not taken and gives the consumer
+    // up; what was pending is dropped.
+    let reaching = not_taken_from + STALL_BLOCKS - 1;
+    assert_eq!(offer(&mut relay, reaching), Offered::NotTaken);
+    assert_eq!(relay.ended(), Some(&End::Stalled));
+    assert!(relay.pending.is_empty());
+    assert_eq!(offer(&mut relay, reaching + 1), Offered::Ended);
+    relay.gap(&overrun(first(reaching + 2), None));
+    assert!(relay.pending.is_empty());
+
+    let before = Instant::now();
+    let finished = relay.finish(PATIENCE);
+    assert!(before.elapsed() < PATIENCE / 2, "{:?}", before.elapsed());
+    assert_eq!(
+        finished,
+        Finished {
+            end: End::Stalled,
+            blocks_offered: queue + 1 + STALL_BLOCKS + 1,
+            blocks_not_taken: STALL_BLOCKS,
+            frames_not_taken: STALL_BLOCKS * FRAMES as u64,
+        }
+    );
+    // Held to the end: the consumer saw nothing whole.
+    assert_eq!(h.got(), Vec::new());
+}
+
+#[test]
+fn a_consumer_that_takes_items_more_slowly_than_blocks_are_offered_is_given_up() {
+    const STALL_BLOCKS: u64 = 7;
+    let (consumer, mut h) = recording(None);
+    let mut relay = start_stalling(consumer, MIN_QUEUE_BLOCKS, STALL_BLOCKS * FRAMES as u64);
+    let queue = MIN_QUEUE_BLOCKS as u64;
+    // Block 0 is with the consumer, the queue fills behind it, and the next
+    // block is the first not taken.
+    assert_eq!(offer(&mut relay, 0), Offered::Taken);
+    h.wait_entered();
+    for n in 1..=queue {
+        assert_eq!(offer(&mut relay, n), Offered::Taken);
+    }
+    assert_eq!(offer(&mut relay, queue + 1), Offered::NotTaken);
+    let mut not_taken = 1;
+    let mut n = queue + 2;
+    // Before each pair of offers the consumer returns from one call and
+    // takes the next item, freeing one place. The first offer of the pair
+    // puts the oldest pending loss in it and finds the queue full again, so
+    // neither block is taken: the consumer takes one item for every two
+    // blocks offered.
+    let mut accepted_before_reaching;
+    'given_up: loop {
+        h.permits.as_ref().unwrap().send(()).unwrap();
+        h.wait_entered();
+        for _ in 0..2 {
+            assert_eq!(relay.ended(), None);
+            accepted_before_reaching = not_taken - relay.pending.len() as u64;
+            assert_eq!(offer(&mut relay, n), Offered::NotTaken);
+            not_taken += 1;
+            n += 1;
+            if not_taken == STALL_BLOCKS {
+                break 'given_up;
+            }
+        }
+    }
+    // A pending loss went into each of the three places freed, and none of
+    // them set the count back.
+    assert_eq!(accepted_before_reaching, 3);
+    // The block that reached the bound was not taken and gave the consumer
+    // up; what was pending is dropped.
+    assert_eq!(relay.ended(), Some(&End::Stalled));
+    assert!(relay.pending.is_empty());
+    assert_eq!(offer(&mut relay, n), Offered::Ended);
+
+    let finished = relay.finish(PATIENCE);
+    assert_eq!(
+        finished,
+        Finished {
+            end: End::Stalled,
+            blocks_offered: queue + 1 + STALL_BLOCKS + 1,
+            blocks_not_taken: STALL_BLOCKS,
+            frames_not_taken: STALL_BLOCKS * FRAMES as u64,
+        }
+    );
+    // Left to itself, the consumer hands on what the queue held when it was
+    // given up: the blocks taken before the stretch and the three losses
+    // queued in it.
+    h.open();
+    let mut held: Vec<_> = (0..=queue)
+        .map(|n| (n, Some(Offered::Taken), None))
+        .collect();
+    held.extend((queue + 1..queue + 4).map(|n| (n, Some(Offered::NotTaken), None)));
+    let want = expected(&held);
+    h.wait_got(want.len());
+    assert_eq!(h.got(), want);
+}
+
+#[test]
+fn a_consumer_that_falls_behind_and_catches_up_inside_the_bound_is_not_given_up() {
+    const QUEUE: usize = 2;
+    const STALL_BLOCKS: u64 = 6;
+    const HELD_BLOCKS: u64 = 2;
+    const GAPS: u64 = 2;
+    let (consumer, mut h) = recording(None);
+    let mut relay = start_stalling(consumer, QUEUE, STALL_BLOCKS * FRAMES as u64);
+    let mut offers = Vec::new();
+    offers.push((0, Some(offer(&mut relay, 0)), None));
+    h.wait_entered();
+    let queue = QUEUE as u64;
+    for n in 1..=queue {
+        offers.push((n, Some(offer(&mut relay, n)), None));
+    }
+    // Blocks not taken while the consumer is held, and gaps behind them,
+    // which count for nothing: a pending list longer than the queue.
+    let mut n = queue + 1;
+    for _ in 0..HELD_BLOCKS {
+        offers.push((n, Some(offer(&mut relay, n)), None));
+        n += 1;
+    }
+    for _ in 0..GAPS {
+        let gap = overrun(first(n), Some(FRAMES as u64));
+        relay.gap(&gap);
+        offers.push((n, None, Some(gap)));
+        n += 1;
+    }
+    assert_eq!(relay.pending.len() as u64, HELD_BLOCKS + GAPS);
+    let stretch_from = offers.len();
+    // Before each offer the consumer takes two items, freeing both places:
+    // the list shrinks by one a turn, and every turn's block is not taken
+    // until it is empty.
+    while !relay.pending.is_empty() {
+        for _ in 0..queue {
+            h.permits.as_ref().unwrap().send(()).unwrap();
+            h.wait_entered();
+        }
+        let offered = offer(&mut relay, n);
+        assert_eq!(relay.ended(), None);
+        offers.push((n, Some(offered), None));
+        n += 1;
+        assert!(offers.len() < 100, "the list did not shrink");
+    }
+    // The list emptied and a block was taken again. The blocks not taken
+    // while the consumer was held and while it caught up, two and three, are
+    // one short of the bound.
+    assert_eq!(offers.last().unwrap().1, Some(Offered::Taken));
+    let stretch = offers[..offers.len() - 1]
+        .iter()
+        .filter(|(_, o, _)| *o == Some(Offered::NotTaken))
+        .count() as u64;
+    assert_eq!(stretch, STALL_BLOCKS - 1, "{:?}", &offers[stretch_from..]);
+    // The taken block set the count back: a further run of blocks not taken,
+    // one short of the bound, does not give the consumer up.
+    for _ in 0..STALL_BLOCKS - 1 {
+        assert_eq!(offer(&mut relay, n), Offered::NotTaken);
+        assert_eq!(relay.ended(), None);
+        offers.push((n, Some(Offered::NotTaken), None));
+        n += 1;
+    }
+    h.open();
+    let finished = relay.finish(PATIENCE);
+    assert_eq!(finished.end, End::Stopped);
+    assert_eq!(finished.blocks_not_taken, 2 * (STALL_BLOCKS - 1));
+    let mut want = expected(&offers);
+    want.push(Got::Finish);
+    assert_eq!(h.got(), want);
+}
+
+#[test]
+fn start_refuses_a_stall_bound_of_zero() {
+    let (consumer, h) = recording(None);
+    let refused = Relay::start(
+        RATE,
+        SampleFormat::S16Le,
+        &ROLES,
+        MIN_QUEUE_BLOCKS,
+        0,
+        consumer,
+    )
+    .err()
+    .expect("the bound is refused");
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        refused.to_string(),
+        "a stall bound of 0 frames is not above 0"
+    );
+    assert_eq!(h.got(), Vec::new());
+}
+
+#[test]
 fn start_refuses_a_spec_with_no_roles() {
     let (consumer, _h) = recording(None);
-    let refused = Relay::start(RATE, SampleFormat::S16Le, &[], MIN_QUEUE_BLOCKS, consumer);
+    let refused = Relay::start(
+        RATE,
+        SampleFormat::S16Le,
+        &[],
+        MIN_QUEUE_BLOCKS,
+        NEVER,
+        consumer,
+    );
     assert_eq!(
         refused.err().map(|e| e.kind()),
         Some(io::ErrorKind::InvalidInput)

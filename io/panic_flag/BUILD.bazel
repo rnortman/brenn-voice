@@ -1,0 +1,29 @@
+"""The panic flag: a panic on any thread sets a flag a process's loop
+reads, after the hook installed before it has run.
+
+An I/O library: it installs the process's panic hook.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "panic_flag",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "panic_flag_test",
+    size = "small",
+    crate = ":panic_flag",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":panic_flag",
+        ":panic_flag_test",
+    ],
+)

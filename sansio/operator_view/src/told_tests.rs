@@ -784,6 +784,12 @@ fn every_told_event_says_its_sentence() {
             "stop",
             "stopping: bus_ended",
         ),
+        (
+            "assistant_stopping",
+            json!({"reason": "thread_panicked"}),
+            "stop",
+            "stopping: thread_panicked",
+        ),
     ];
     let mut view = at_16k();
     for (event, fields, family, text) in cases {

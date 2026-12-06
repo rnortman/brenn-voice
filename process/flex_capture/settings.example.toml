@@ -55,6 +55,12 @@ clock_id = 3
 # least 2: with one place, a front end that fell behind once would take no
 # block again.
 queue_blocks = 100
+# Frames of the capture's clock that may pass with no block taken for the
+# front end before it is given up and its thread left to itself: ten seconds
+# at 16 kHz. To be well above the front end's longest call, since the
+# catching up after a call is counted with it. The capture and its record go
+# on, and the exit status is 1.
+stall_frames = 160000
 
 [front_end]
 # The cancelled microphones' stream key and the beams', configuration like

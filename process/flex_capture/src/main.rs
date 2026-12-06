@@ -35,7 +35,12 @@
 //! of `relay.queue_blocks` blocks, at least 2, that the capture offers each block
 //! to and never waits on; a block the queue does not take is handed to the
 //! front end as a loss of its frames and recorded with a front-end loss
-//! beside its audio. `front_end_started`, `front_end_failed` and
+//! beside its audio. A front end for which no block is taken for
+//! `relay.stall_frames` frames of offered blocks, above 0, because it is
+//! blocked or does not keep up with the capture, is given up and its thread
+//! left to itself: `front_end_failed`, the capture and its record
+//! going on, `front_end_stopped` with the end `stalled`, and exit status 1.
+//! `front_end_started`, `front_end_failed` and
 //! `front_end_stopped` go to stdout; the front end's per-frame lines
 //! (`front_end_depth`, `front_end_discontinuity`, `front_end_time`, and with
 //! `messages` about 250 `front_end_observation` lines a second at 16 kHz
@@ -107,8 +112,8 @@
 //! `[[word]]`, the pinned head its `name` names, only with the wake sections,
 //! before the directory is checked; a name that is no pinned head is a usage
 //! error naming `word[<i>].name` and the pinned heads. It links ONNX Runtime either way, so it starts only
-//! where `libonnxruntime.so.1` is found through its runfiles and a C++
-//! runtime is installed.
+//! where `libonnxruntime.so.1` is found by a run path into its runfiles and
+//! a C++ runtime is installed.
 //!
 //! With `--play`, the file, which must be UTF-8 in its name, 16-bit integer
 //! PCM at `card.rate_hz`, and of one or two channels, is played through the
@@ -209,8 +214,10 @@
 //! them, after `playback_failed`, after
 //! `routing_refused` (nothing is captured) or when the routing was not put
 //! back, or when the graphs would not load (told on stderr, before any line),
-//! 2 for a command line or a statement it does not understand, a front end
-//! or a wake configuration it refuses among them. A routing that was not
+//! and at the stop after a front end that failed or was given up, no block
+//! taken for it for `relay.stall_frames`; 2 for a command line or a statement it
+//! does not understand, a front end or a wake configuration it refuses
+//! among them; 101 after a panic of the main thread. A routing that was not
 //! put back is also told on stderr, so that an operator whose reader of stdout
 //! has gone still sees it. SIGINT, SIGTERM and SIGHUP stop the capture, and
 //! the routing is put back; a SIGHUP ignored at start, as under `nohup`, is
@@ -360,20 +367,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
         playback: schedule.is_some().then(|| play::spec(rate_hz)),
         unrestored,
     };
-    let queue_blocks = args.front.as_ref().map(|front| front.queue_blocks);
+    let relay = args.front.as_ref().map(|front| front.relay);
     flex_card::session(&session, &mut lines, |opening| {
-        let front =
-            built
-                .zip(front_lines)
-                .zip(queue_blocks)
-                .map(|((built, file), queue_blocks)| {
-                    front::start(
-                        built,
-                        opening.epoch,
-                        queue_blocks,
-                        Lines::new(PROGRAM, file),
-                    )
-                });
+        let front = built
+            .zip(front_lines)
+            .zip(relay)
+            .map(|((built, file), relay)| {
+                front::start(built, opening.epoch, relay, Lines::new(PROGRAM, file))
+            });
         let beside = schedule.zip(opening.playback).map(|(schedule, playback)| {
             let opened = playback.opened().clone();
             Plays::new(schedule, playback, opened)

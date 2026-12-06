@@ -23,8 +23,8 @@ wake scoring's //process/wake_scoring_front_end's, and the turn's nine
 //process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's five
 pinned graphs, through //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
 README.md): the built binary carries them. It links ONNX Runtime, so it
-starts only where libonnxruntime.so.1 is found through its runfiles and a
-C++ runtime is installed. It carries no run-time library and loads the
+starts only where libonnxruntime.so.1 is found by a run path into its
+runfiles and a C++ runtime is installed. It carries no run-time library and loads the
 libasound and the C++ runtime of the machine it runs on, and the machine's
 trust store unless bus.ca_file is stated. Started with
 `bazel run //process/flex_assistant -- --settings <FILE>` or from bazel-bin.
@@ -66,6 +66,7 @@ rust_binary(
         "//io/http_synthesiser",
         "//io/http_transcriber",
         "//io/line_series",
+        "//io/panic_flag",
         "//io/playback_lines",
         "//io/settings_file",
         "//io/state_series",

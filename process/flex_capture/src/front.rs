@@ -17,7 +17,7 @@ use event_lines::Lines;
 use openwakeword::OwwModels;
 use wake_scoring_front_end::{WakeConfig, WakeError, WakeFrontEnd};
 
-use flex_card::{Announce, CardArgs, OnEnd};
+use flex_card::{Announce, CardArgs, OnEnd, RelayArgs};
 
 /// A front end built from the statement and not yet started: the front
 /// end alone, or with the wake scoring behind it.
@@ -130,12 +130,14 @@ impl Announce for Announcement {
 pub type Front<K> = flex_card::Front<K, Announcement>;
 
 /// `built` started in the epoch `epoch` of the capture's clock, its per-frame
-/// lines on `lines`, behind a queue of `queue_blocks` blocks, under
-/// [`OnEnd::GoOn`].
+/// lines on `lines`, behind the relay `relay` states, under [`OnEnd::GoOn`].
+///
+/// **Clocks.** `relay.stall_frames` is a length in frames of the capture's
+/// clock, in `epoch`.
 pub fn start<F: Write>(
     built: Built,
     epoch: EpochId,
-    queue_blocks: usize,
+    relay: RelayArgs,
     lines: Lines<F>,
 ) -> Front<Behind<F>> {
     let (consumer, announcement) = match built {
@@ -154,7 +156,7 @@ pub fn start<F: Write>(
     };
     Front {
         consumer,
-        queue_blocks,
+        relay,
         announcement,
         on_end: OnEnd::GoOn,
     }

@@ -1,6 +1,6 @@
 """flex_card: the glue every process that owns a reSpeaker Flex shares. The
 card's and its recording's sections of a settings statement, read into the
-card's arguments, and the relay's queue section; the recording's header; the capture loop, which records every block, writes
+card's arguments, and the relay's section, its queue and its stall bound; the recording's header; the capture loop, which records every block, writes
 the capture's lines, and runs a process's step beside it and its consumer
 behind it on a block relay; and the session, which opens the record's
 directory and the card, sets the card's playback mixer, opens its playback

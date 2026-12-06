@@ -143,6 +143,16 @@ fn the_capture_s_failures_put_it_in_trouble_and_a_clean_stop_does_not() {
             front_end_lines::failed(l, 4_800, &"the turn record cannot be written")
         }))
         .is(Item::Capture, State::Trouble);
+    Watched::default()
+        .hand(written(|l| {
+            front_end_lines::failed(
+                l,
+                4_800,
+                &"the front end did not keep up: no block was taken for it for 160000 \
+                  frames of the capture; its thread is left to itself",
+            )
+        }))
+        .is(Item::Capture, State::Trouble);
     for end in [FrontEnd::Failed, FrontEnd::Stalled] {
         Watched::default()
             .hand(front_end_stopped(end, Some("it failed")))
@@ -479,11 +489,11 @@ fn the_stop_is_in_trouble_unless_the_capture_stopped_as_asked() {
     Watched::default()
         .hand(capture_stopped())
         .is(Item::Stop, State::Ok);
-    Watched::default()
-        .hand(written(|l| {
-            turn_lines::assistant_stopping(l, Stopping::BusEnded)
-        }))
-        .is(Item::Stop, State::Trouble);
+    for reason in [Stopping::BusEnded, Stopping::ThreadPanicked] {
+        Watched::default()
+            .hand(written(|l| turn_lines::assistant_stopping(l, reason)))
+            .is(Item::Stop, State::Trouble);
+    }
     Watched::default()
         .hand(stream_died())
         .is(Item::Stop, State::Trouble);

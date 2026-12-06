@@ -4,7 +4,7 @@
 mod tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use alsa_pcm::Capture;
     use audio_input::{ChannelLevel, StreamSpec};
@@ -440,7 +440,10 @@ mod tests {
         let lines_out = dir.path().join("front.jsonl");
         // `null` delivers without pacing: a queue longer than the run holds
         // every block, so none is not taken.
-        let queue_blocks = 2000;
+        let relay = flex_card::RelayArgs {
+            queue_blocks: 2000,
+            stall_frames: crate::scripted::UNREACHED_STALL,
+        };
         let front_args = FrontArgs {
             pipeline: PipelineArgs {
                 cancelled_stream_key: CANCELLED_KEY,
@@ -485,7 +488,7 @@ mod tests {
         let front = crate::front::start(
             built,
             brenn_stage::EpochId(EPOCH_ID),
-            queue_blocks,
+            relay,
             Lines::new("flex_capture", file),
         )
         .wrapped(|inner| Paced {
@@ -933,6 +936,64 @@ mod tests {
         assert_eq!(stopped["blocks_not_taken"], 0);
         assert_eq!(lines[3]["frames"], 200);
         assert_recorded_whole(&path, 10);
+    }
+
+    #[test]
+    fn a_held_front_end_is_given_up_and_the_capture_and_its_record_go_on() {
+        let stop = AtomicBool::new(false);
+        let mut stream = front_scripted(&stop, blocks(30));
+        let dir = tempfile::tempdir().unwrap();
+        let (record, path) = dir_record(dir.path(), stream.recording());
+        let out = SharedBuf::default();
+        let (release, held) = mpsc::channel();
+        // Held in its first block for the whole run, behind two places: the
+        // third block not taken reaches the bound.
+        let mut front =
+            crate::scripted::front(2, Detail::Summary, out.clone()).wrapped(|inner| HeldAt {
+                inner,
+                blocks: 0,
+                release: held,
+                fails: false,
+            });
+        front.relay.stall_frames = 60;
+        let before = Instant::now();
+        let (status, lines) = run_fronted(&mut stream, &stop, record, front);
+        let took = before.elapsed();
+        drop(release);
+        assert_eq!(status, FAILED);
+        // The relay's finish did not wait for the held thread.
+        assert!(took < capture_recorder::STOP_BOUND, "{took:?}");
+        assert_eq!(
+            events(&lines),
+            [
+                "capture_started",
+                "front_end_started",
+                "front_end_failed",
+                "front_end_stopped",
+                "capture_stopped"
+            ]
+        );
+        let failed = &lines[2];
+        assert_eq!(
+            failed["detail"],
+            "the front end did not keep up: no block was taken for it for 60 frames of the \
+             capture; its thread is left to itself"
+        );
+        let at = failed["at_frame"].as_u64().unwrap();
+        assert!((80..=120).contains(&at), "{at}");
+        let stopped = &lines[3];
+        assert_eq!(stopped["end"], "stalled");
+        assert_eq!(stopped["blocks_offered"], 30);
+        assert_eq!(stopped["blocks_not_taken"], 3);
+        assert_eq!(stopped["frames_not_taken"], 60);
+        assert_eq!(lines[4]["frames"], 600);
+
+        let summary = frame_log_file::summarize(&path).unwrap();
+        assert_eq!(summary.frames_recorded, 600);
+        assert_eq!(summary.blocks, Some(30));
+        let end = summary.end.unwrap();
+        assert_eq!(end.reason, StreamEndReason::Stopped);
+        assert_eq!(end.detail, "told to stop");
     }
 
     #[test]

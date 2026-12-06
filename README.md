@@ -390,6 +390,8 @@ Sixty libraries and eight processes:
 - `//io/pcm_lines`, an I/O library: the grant of a stream of either
   direction, as `capture_started` and `playback_started` both carry it.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
+- `//io/panic_flag`, an I/O library: a panic on any thread sets a flag,
+  after the panic hook installed before it has run.
 - `//io/frame_log_file`, an I/O library: frame logs as files, written,
   rolled from one file to the next, and read back and summarised by path; a
   recording selected from a directory (its only run, or the run named) or
@@ -550,15 +552,21 @@ Sixty libraries and eight processes:
   block over which the reference's level is said, and the mean square
   above which a block of it is active), and `[front_end_lines]`, `detail`
   (`"summary"` or `"messages"`) and `out`; the third, `[relay]`,
-  `queue_blocks` (at least 2), is `//process/flex_card`'s. A block the front end did not take is recorded
+  `queue_blocks` (at least 2) and `stall_frames` (above 0), is `//process/flex_card`'s. A block the front end did not take is recorded
   with a front-end loss beside its audio. `front_end_started`,
   `front_end_failed` and `front_end_stopped` go to stdout with the capture's
   lines; `front_end_depth`, `front_end_discontinuity`, `front_end_time` and,
   with `messages`, a `front_end_observation` per microphone per block and a
   `front_end_reference` per block of the reference's go to the file
-  `front_end_lines.out` names, appended to. A front end that fails
-  or stalls leaves the capture and its record running and makes the exit
-  status 1. Given `[wake]` and one `[[word]]` or more too, together and only with
+  `front_end_lines.out` names, appended to. A front end for which no
+  block is taken for `relay.stall_frames` frames of offered blocks, because
+  it is blocked or does not keep up with the capture, is given up, its
+  thread left to itself: `front_end_failed` says so with the figure, and
+  `front_end_stopped` ends `stalled`. The figure is to be well above the
+  front end's longest call, since the catching up after a call is counted
+  with it; the example's 160000 is ten seconds at 16 kHz.
+  A front end that fails, stalls at the stop or is given up leaves the
+  capture and its record running and makes the exit status 1. Given `[wake]` and one `[[word]]` or more too, together and only with
   the front end's sections, it scores every beam and microphone `wake.mic` for
   each word, by the pinned head the word's `name` names (any other name exits
   2, naming `word[<i>].name`), through `//process/wake_scoring_front_end`, on the front end's
@@ -1013,7 +1021,7 @@ The rules of the statement, the same for every section:
 |---|---|---|
 | `[card]` | `name` `rate_hz` `format` (`"s16_le"` or `"s32_le"`) `roles` (one per channel) `playback_mixer` (array of integers) `[op_all]` (twelve integers) | `//process/flex_card` |
 | `[recording]` | `dir` `budget_bytes` `file_bytes` `pod_id` `build_commit` `stream_key` `clock_id` | `//process/flex_card` |
-| `[relay]` | `queue_blocks` | `//process/flex_card` |
+| `[relay]` | `queue_blocks` `stall_frames` | `//process/flex_card` |
 | `[front_end]` | `cancelled_stream_key` `beams_stream_key` `canceller_partitions` `canceller_drift` `array_mics` `array_spacing_frames` `beam_angles_deg` (array) `retain_frames` `reference_block_frames` `reference_floor` | `//process/aec_beams_front_end` |
 | `[wake]` | `gain_db` `mic` | `//process/wake_scoring_front_end` |
 | `[[word]]`, one or more | `name` (`"alexa"`, `"hey_jarvis"` or `"hey_mycroft"`) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
@@ -1219,15 +1227,23 @@ What it writes, and where:
   directory that already holds a turn record or checkpoints of this or a
   later run is refused before the capture starts.
 - stderr, prose: a command line or a statement not understood, a bus that would not attach,
-  a state the chip would not give, a routing not put back.
+  a stop while attaching, a state the chip would not give, a routing not
+  put back, and a panic's message.
 
-Exit statuses:
+Exit statuses, and what a supervisor that restarts the assistant does with
+each:
 
-| Status | When |
-|---|---|
-| 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean and the routing put back |
-| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for |
-| 2 | a command line or a statement not understood, or a configuration the pipeline or a client refuses, before anything is opened |
+| Status | When | Restart? |
+|---|---|---|
+| 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean, the routing put back and no thread panicked; or a stop signal while the bus's first attachment was awaited, nothing having been opened | as the supervisor was asked |
+| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); no block was taken for the pipeline for `relay.stall_frames` frames of the capture, because it was blocked or did not keep up, and it was given up (`front_end_failed`, `front_end_stopped` with `stalled`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); a thread panicked (`assistant_stopping`, reason `thread_panicked`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for | yes |
+| 2 | a command line or a statement not understood, or a configuration the pipeline or a client refuses, before anything is opened | no: the statement must change |
+| 101 | the main thread panicked, or the alerts' thread did and was found where it is joined at the end, after the capture had stopped | yes; a defect to report |
+| killed by the signal | `SIGINT`, `SIGTERM` or `SIGHUP` before the handlers are installed, while the statement is read and the models loaded; nothing was open | as for 0 |
+
+A panic of the pipeline's own thread is reported by `front_end_failed` or
+by `assistant_stopping` with `thread_panicked`, whichever the capture's
+thread finds first; both exit 1.
 
 A bus that is merely detached is not an end: the attachment reconnects, and
 a turn meanwhile is answered with the `speech.notice_unsent` text if one is
@@ -1269,8 +1285,9 @@ the alert plane, holds nothing down. The server gives each connection five
 alerts and one more every 300 s and drops the rest without a word, so
 `alert_handed_off` says `"delivery": "unconfirmed"`; the example states
 `repeat_after_ms = 900000`. A playback device, a mixer or a routing that
-refuses at the session's start is alerted as `stopping: exit status 1`,
-its reason on its own line on stdout (tracked as
+refuses at the session's start, a pipeline given up for want of a block
+taken for it and a thread that panicked are alerted as `stopping: exit status 1`, each
+reason on its own line on stdout (tracked as
 `card-session-returns-a-bare-status`). Nothing is raised before the bus is
 attached, so a bus that never attaches is alerted to nobody, and an alert
 raised after the bus has ended for good is received by nobody: its line
@@ -1337,6 +1354,142 @@ from a run's start. A checkpoint is of the build that wrote it: a build
 whose layout of a stage's state has changed refuses it, exit 2 naming the
 stage, and a run recorded before that change is replayed from its start
 while its first files last.
+
+### Running it unattended
+
+The assistant is meant to be left running under a supervisor that starts
+it, restarts it when it exits, and stops it with a signal. Whatever stops
+it doing its job ends it, with a status that says why; this part states
+what the supervisor and the account it runs under need of it. No unit file
+is kept here: the facts below are what one is written from.
+
+**What to install.** The executable finds the pinned ONNX Runtime,
+`libonnxruntime.so.1`, by run paths relative to itself. The build writes
+two: `bazel-bin`'s own `_solib_k8` directory, two levels above the
+executable, and `flex_assistant.runfiles/_main/_solib_k8/<directory>/`
+beside it. A copy uses the second. In `bazel-bin` those entries are links
+into Bazel's cache, so the binary runs from `bazel-bin` of a checkout on
+the machine, or from a copy of the executable and its `.runfiles`
+directory made with links followed (`cp -L` and `cp -rL`). The process
+reads no environment variable, but the run paths are the dynamic loader's
+and its ordinary rules stand: a directory in `LD_LIBRARY_PATH` is searched
+before them, and the machine's own library directories after them. So a
+unit sets no `LD_LIBRARY_PATH` that holds another ONNX Runtime, and a copy
+made without its `.runfiles` directory does not necessarily fail to start:
+on a machine with a `libonnxruntime.so.1` of its own it loads that one, of
+whatever version, where the binary is built against the pinned version
+alone. That the copy finds its own was checked against one build; it rests
+on Bazel's layout of the runfiles and is checked again when the toolchain
+or the rules move. The machine supplies libasound, a C++ runtime, glibc,
+and its trust store unless `bus.ca_file` is stated. The models are inside
+the executable.
+
+**What its account needs.** The card's ALSA device nodes; the Flex's usbfs
+node, `/dev/bus/usb/<bus>/<address>`, read-write, whose address changes at
+each plug; `recording.dir`, writable and searchable; the settings file;
+the token file, readable by the account with no group or world bit set
+(the check is of the file's mode alone, not its owner);
+`/proc/sys/kernel/random/boot_id`. No root and no capability. Outbound
+connections to the bus, the transcription service and the speech service.
+A relative path in the statement is taken against the working directory,
+so a unit states absolute paths or the directory.
+
+**`card.name`** is matched against the card's name and long name at each
+start, never against an index; a long name that holds the USB port ties
+the statement to that port.
+
+**The start** follows the order at the top of `flex_assistant`'s module
+documentation. A statement refused is exit 2 before anything is opened,
+and a restart will not cure it. The bus is attached before the card is
+looked for, waiting at most `bus.first_attach_ms`, so a machine that starts
+the assistant before its network is up sees exit 1, which a restart cures.
+A stop signal during that wait ends it at once and exits 0. Two instances
+cannot share `recording.dir`: the second exits 1 after it has attached to
+the bus.
+
+**Every exit** is in the table of exit statuses above, whose last column is
+what a supervisor does with it.
+
+**A restart** is the next run in the same directory, numbered above every
+run there. A run killed before its finish leaves recording, record and
+checkpoint files with no end, which count against their budgets and are
+pruned as any other; a checkpoint's temporary file, deleted at the next
+start; the card's playback mixer, written again at the next start; and the
+chip's routing, which the next run reads as what was there before it, so
+that its own clean exit puts back the killed run's routing and not the
+board's stored one. A power cycle of the board returns that.
+
+**Alerts across restarts.** The alerts' hold-down is of one run, and
+nothing in the binary limits alerts across runs. A failure that stands, a
+card unplugged, is alerted (`stopping: …`) by every run that reaches the
+bus, and such a run lasts little longer than its attach, so the
+supervisor's delay between restarts is that alert's interval for as long
+as the failure stands. A fixed delay of a few seconds with no limit on
+starts repeats it every few seconds without end; systemd's
+`RestartSec=5` is such a setting, and its default start limit, five starts
+in ten seconds, is never reached at that delay. The unit bounds it: a
+longer delay, a delay that grows where the supervisor has one, or a limit
+on starts, at the price of a slower return once the failure is cured, or
+of none without a person where the start limit is reached. Each run is a
+new connection, so the bus server's allowance of alerts for one connection
+does not bound it; the server's host-wide limiter may drop some of a burst,
+which is the server's and is not relied on here.
+
+**The stop has no overall bound.** A stop signal is read between turns of
+the capture, within about 100 ms (`//io/alsa_pcm`'s `WAIT_TIMEOUT`). Then,
+in order: the reply being played is cut and the capture stopped, both calls
+into ALSA that this repository puts no timer round; the pipeline's finish,
+at most 5 s; the recording's end, at most 5 s more (each
+`capture_recorder::STOP_BOUND`); the bus's threads joined; the routing put
+back. Only after all of that are the alerts still queued raised and the bus
+attachment closed, and those two steps have no bound where the bus server
+has stopped reading its socket, since brenn's client puts no deadline on a
+write.
+
+- *How long.* Well under a second where everything answers; about ten
+  seconds where the pipeline and the recorder's writer have both stalled.
+  Putting the routing back is two USB control transfers where the chip
+  answers, and about five seconds more where it does not, five transfers
+  each timing out at 1 s (`//io/xvf3800_usb`'s `CONTROL_TIMEOUT`); longer
+  only for a chip that answers "wait" to every read, each read being asked
+  up to 101 times (`xvf3800_ctrl::USB_RETRY`), a ceiling of minutes that
+  has not been seen.
+- *The stop timeout.* Set it to 30 s or more. That is above every case
+  above but the last, and systemd's default of 90 s is above it too; it is
+  not a bound the code holds.
+- *What a kill loses,* by the last line written. Before `capture_stopped`:
+  the recording, the turn record and the checkpoints are left without
+  their ends, and the next start deals with them as **A restart** says.
+  After `capture_stopped` and before the routing's line: the chip keeps the
+  routing the run set, with the consequence **A restart** states. After the
+  routing's line: nothing but an alert not handed off.
+- *During the start.* A stop signal before the handlers are installed
+  kills the process by the signal. One during the wait for the bus ends the
+  wait at once and exits 0. One later in the start is acted on at the first
+  turn of the capture, after the card is open, and exits 0 where the rest
+  is clean.
+- A second stop signal does nothing the first did not.
+
+**stdout and stderr.** stdout is the event lines and must go somewhere that
+keeps reading: a file, the supervisor's log, or `turn_watch`, which never
+holds the assistant up. A reader that closes makes the assistant write no
+further line and go on, as **Watching it** says; a reader that stops
+reading without closing holds the capture's thread at its next line, and
+nothing in the process ends that. stderr is prose, and a panic's message.
+Which thread panicked and where is on stderr alone: Rust's panic message
+names the thread, where it has a name, and the source line, while
+`assistant_stopping` says only `thread_panicked` and the alert only
+`stopping: exit status 1`. A unit that is to tell one panic from another
+afterwards keeps stderr.
+
+**What it cannot tell a supervisor.** It gives no readiness or liveness
+notification. `turn_pipeline_started` on stdout is the first sign that the
+pipeline is up, and `capture_level`, every ten seconds, the sign that it
+captures. A pipeline that blocks, or does not keep up with the capture for
+that long, is given up after `relay.stall_frames` with no block taken for
+it, which is to be well above the pipeline's longest call, since the
+catching up after a call is counted with it: the example's ten seconds at
+16 kHz are.
 
 ### Watching it
 

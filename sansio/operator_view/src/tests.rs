@@ -389,6 +389,10 @@ fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
             Item::Stop,
         ),
         (
+            ev("assistant_stopping", json!({"reason": "thread_panicked"})),
+            Item::Stop,
+        ),
+        (
             ev(
                 "routing_restore_failed",
                 json!({"before": [], "detail": "d"}),

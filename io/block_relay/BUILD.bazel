@@ -1,6 +1,7 @@
 """The block relay: a capture's blocks and gaps handed to a consumer on a
 thread of its own, never waiting for it, with each block it did not take
-handed over as a loss of that block's frames.
+handed over as a loss of that block's frames, and a consumer for which no
+block is taken for a stated length of offered frames given up.
 
 An I/O library: it starts a thread and reads the monotonic clock. Not
 front-end code: it allocates per block taken.

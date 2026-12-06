@@ -65,12 +65,35 @@ fn dialled(listener: &TcpListener) -> bool {
     }
 }
 
-/// The process run over `args`: its exit status and what it wrote on its
-/// lines.
-fn run_with(args: &[OsString]) -> (u8, Vec<u8>) {
+fn never_stopped() -> &'static AtomicBool {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    &NEVER
+}
+
+fn stopped() -> &'static AtomicBool {
+    static RAISED: AtomicBool = AtomicBool::new(true);
+    &RAISED
+}
+
+/// The process run over `args` with the stop flag `stop`: its exit status
+/// and what it wrote on its lines.
+fn run_stopping(args: &[OsString], stop: fn() -> &'static AtomicBool) -> (u8, Vec<u8>) {
     let mut out = Vec::new();
-    let status = main_with(args, &mut out, Path::new(PROC), openwakeword_graphs::models);
+    let status = main_with(
+        args,
+        &mut out,
+        Path::new(PROC),
+        openwakeword_graphs::models,
+        &AtomicBool::new(false),
+        stop,
+    );
     (status, out)
+}
+
+/// The process run over `args`, never stopped: its exit status and what it
+/// wrote on its lines.
+fn run_with(args: &[OsString]) -> (u8, Vec<u8>) {
+    run_stopping(args, never_stopped)
 }
 
 /// The scorers' models for `args`' words, from the pinned graphs.
@@ -193,14 +216,21 @@ fn graphs_that_will_not_load_exit_1_before_the_bus_is_dialled() {
     let (listener, url) = unanswered_bus();
     let line = dirs.line(&url);
     let mut out = Vec::new();
-    let status = main_with(&line.line, &mut out, Path::new(PROC), |_| {
-        OwwModels::from_bytes(&openwakeword::OwwGraphs {
-            melspectrogram: b"not a graph",
-            embedding: openwakeword_graphs::EMBEDDING,
-            wake_heads: &[openwakeword_graphs::EMBEDDING],
-        })
-        .map_err(GraphsError::Load)
-    });
+    let status = main_with(
+        &line.line,
+        &mut out,
+        Path::new(PROC),
+        |_| {
+            OwwModels::from_bytes(&openwakeword::OwwGraphs {
+                melspectrogram: b"not a graph",
+                embedding: openwakeword_graphs::EMBEDDING,
+                wake_heads: &[openwakeword_graphs::EMBEDDING],
+            })
+            .map_err(GraphsError::Load)
+        },
+        &AtomicBool::new(false),
+        never_stopped,
+    );
     assert_eq!(status, flex_card::FAILED);
     assert!(out.is_empty());
     assert!(dirs.untouched());
@@ -345,6 +375,39 @@ fn a_bus_nothing_answers_exits_1_after_the_first_attach_wait_and_no_card_is_look
     // card was not looked for.
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     assert!(dirs.untouched());
+}
+
+#[test]
+fn a_stop_during_the_attach_wait_is_a_stop_and_not_a_failure() {
+    let dirs = Dirs::new();
+    let (_listener, url) = unanswered_bus();
+    let statement = restated(&dirs.statement(&url), "[bus]", "first_attach_ms", "60000");
+    let args = cli::parse(&written(&statement).line).unwrap();
+    let started = Instant::now();
+    let unattached = attach(&args.settings, &AtomicBool::new(true)).err();
+    assert_eq!(unattached, Some(Unattached::Stopped));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_stop_during_the_attach_wait_exits_0_with_nothing_opened() {
+    let dirs = Dirs::new();
+    let (_listener, url) = unanswered_bus();
+    let statement = restated(&dirs.statement(&url), "[bus]", "first_attach_ms", "60000");
+    let started = Instant::now();
+    let (status, out) = run_stopping(&written(&statement).line, stopped);
+    assert_eq!(status, flex_card::STOPPED);
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert!(dirs.untouched());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

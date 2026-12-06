@@ -42,8 +42,11 @@ pub use recorder::{
 };
 pub use series::{RecordDir, Series, SeriesDir, SeriesError, SeriesEvent, open_series};
 
-/// From the moment the caller stops its stream, how long the hand-over of the
-/// last items and the writer's drain, sync and close may take together.
+/// The bound a capture's process gives each of the waits that end its stream,
+/// each counted from the moment that call starts: the recorder's finish, the
+/// hand-over of the last items and the writer's drain, sync and close
+/// together, and a relay's finish, where one runs behind the capture. Two
+/// such waits after a stop may take twice this.
 pub const STOP_BOUND: Duration = Duration::from_secs(5);
 
 /// Seconds of capture the free-space floor holds back, at the granted

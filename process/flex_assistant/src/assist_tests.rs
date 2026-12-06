@@ -118,6 +118,9 @@ enum Ending {
     /// [`COMMANDS`], and the stream says it [`GAP`] frames before the
     /// phrase; the test raises the stop once the turn has ended.
     Commanded,
+    /// The test raises the run's panic flag once the turn has ended, as a
+    /// panic's hook would.
+    Panicked,
 }
 
 /// The command word of a run that ends [`Ending::Commanded`], the channel
@@ -341,6 +344,8 @@ struct Watch {
     mark: &'static str,
     record: Shared,
     stop: &'static AtomicBool,
+    /// The run's panic flag, raised as a panic's hook would.
+    panicked: &'static AtomicBool,
     ending: Ending,
     deadline: Instant,
     replied: bool,
@@ -412,6 +417,7 @@ impl Watch {
                     self.bus.drop_connections();
                 }
                 Ending::Announce => self.ended = self.announce(&record),
+                Ending::Panicked => self.panicked.store(true, Ordering::SeqCst),
                 Ending::RecordFailsAfter(_) | Ending::StopOnceHeard => {}
             }
         }
@@ -497,6 +503,7 @@ fn run_over(
     let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
 
     let stop = stop_flag();
+    let panicked = stop_flag();
     let pace = Pace::open();
     let wave = phrase_and_command(ending == Ending::Commanded);
     let periods = wave.len() / ROLES.len() / PERIOD as usize;
@@ -507,6 +514,7 @@ fn run_over(
         mark,
         record: copy.clone(),
         stop,
+        panicked,
         ending,
         deadline: Instant::now() + DEADLINE,
         replied: false,
@@ -548,7 +556,8 @@ fn run_over(
             | Ending::BusRejects
             | Ending::StopOnceHeard
             | Ending::Announce
-            | Ending::Commanded => None,
+            | Ending::Commanded
+            | Ending::Panicked => None,
         },
     };
     let out = SharedOut::default();
@@ -583,6 +592,7 @@ fn run_over(
         checkpointer,
         troubles,
         waiting,
+        panicked,
     )
     .unwrap();
     let mut beside = beside.expect("the wiring runs beside the capture");
@@ -592,7 +602,7 @@ fn run_over(
             inner: front.consumer,
             pace: pace.clone(),
         },
-        queue_blocks: front.queue_blocks,
+        relay: front.relay,
         announcement: front.announcement,
         on_end: front.on_end,
     };
@@ -603,6 +613,7 @@ fn run_over(
         waiting,
         attachment: &attachment,
         alerting: alerts,
+        panicked,
     };
     let status = served(&mut lines, after, |lines| {
         let status = flex_card::run(
@@ -1072,6 +1083,49 @@ fn a_bus_that_ends_for_good_stops_the_capture_and_is_in_the_record() {
 }
 
 #[test]
+fn a_thread_that_panicked_stops_the_capture_exits_1_and_its_record_replays() {
+    let ran = whole_run(Ending::Panicked, Record::Kept);
+    assert_eq!(ran.status, flex_card::FAILED, "{:#?}", ran.out);
+    let stopping = of(&ran.out, "assistant_stopping");
+    assert_eq!(stopping.len(), 1, "{:#?}", ran.out);
+    assert_eq!(stopping[0]["reason"], "thread_panicked", "{}", stopping[0]);
+    in_order(
+        &ran.out,
+        &[
+            ("the stop", &event("assistant_stopping")),
+            ("the capture's end", &event("capture_stopped")),
+        ],
+    );
+    let stopped = of(&ran.out, "front_end_stopped");
+    assert_eq!(stopped.len(), 1, "{:#?}", ran.out);
+    assert_eq!(stopped[0]["end"], "stopped", "{}", stopped[0]);
+    let refused = of(&ran.out, "alert_not_handed_off");
+    assert_eq!(refused.len(), 1, "{:#?}", ran.out);
+    assert_eq!(
+        refused[0]["title"], "stopping: exit status 1",
+        "{}",
+        refused[0]
+    );
+    let (view, block) = viewed(&ran);
+    assert_eq!(view.state(Item::Stop), State::Trouble, "{block}");
+
+    assert_replays(&ran);
+}
+
+#[test]
+fn a_panic_is_found_before_the_bus_s_end() {
+    let asked = std::cell::Cell::new(false);
+    let ended = || {
+        asked.set(true);
+        true
+    };
+    assert_eq!(stopping(true, ended), Some(Stopping::ThreadPanicked));
+    assert!(!asked.get(), "the bus's end was asked after a panic");
+    assert_eq!(stopping(false, || true), Some(Stopping::BusEnded));
+    assert_eq!(stopping(false, || false), None);
+}
+
+#[test]
 fn a_turn_record_that_cannot_be_written_stops_the_capture_with_front_end_failed() {
     let ran = whole_run(Ending::RecordFailsAfter(3), Record::Kept);
     assert_eq!(ran.status, flex_card::FAILED, "{:#?}", ran.out);
@@ -1166,6 +1220,7 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
         },
         attachment: &attachment,
         alerting,
+        panicked: &AtomicBool::new(false),
     };
     let status = served(&mut lines, after, |lines| {
         let mut series = open_record(dir.path(), 1, RECORD_ID, &args.settings, deleting).unwrap();
@@ -1309,6 +1364,16 @@ fn served_alone(
     args: &Args,
     capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> u8,
 ) -> (u8, Vec<Value>) {
+    served_flagged(attachment, args, &AtomicBool::new(false), capture)
+}
+
+/// [`served_alone`] with `panicked` as the flag a panic raises.
+fn served_flagged(
+    attachment: &Arc<Attachment>,
+    args: &Args,
+    panicked: &AtomicBool,
+    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> u8,
+) -> (u8, Vec<Value>) {
     let (_deleting, pruned) = mpsc::channel();
     let (alerting, outcomes) = alerting(attachment, args);
     let (_checkpointing, checkpoints) = mpsc::channel();
@@ -1321,6 +1386,7 @@ fn served_alone(
         },
         attachment,
         alerting,
+        panicked,
     };
     let status = served(&mut lines, after, capture);
     (status, parsed(&lines.into_inner()))
@@ -1391,6 +1457,29 @@ fn a_capture_failed_is_alerted_with_its_reason_and_the_status_is_not() {
 }
 
 #[test]
+fn a_clean_stop_after_a_thread_panicked_exits_1_and_is_alerted() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_flagged(&attachment, &args, &AtomicBool::new(true), |_| {
+        flex_card::STOPPED
+    });
+    assert_eq!(status, flex_card::FAILED);
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(
+        handed[0]["title"], "stopping: exit status 1",
+        "{}",
+        handed[0]
+    );
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(
+            bus::Severity::Critical,
+            "stopping: exit status 1".to_owned()
+        )]
+    );
+}
+
+#[test]
 fn a_clean_stop_raises_nothing() {
     let (bus, attachment, args, _token) = granted_bus();
     let (status, out) = served_alone(&attachment, &args, |_| flex_card::STOPPED);
@@ -1440,6 +1529,7 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
         },
         host_boot_id: "01234567-89ab-cdef-0123-456789abcdef".to_owned(),
     };
+    let panicked = AtomicBool::new(false);
     let refused = assist(
         &args,
         &Facts {
@@ -1460,6 +1550,7 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
             outcomes: &outcomes,
             checkpoints: &checkpoints,
         },
+        &panicked,
     );
     let Err(why) = refused else {
         panic!("a clip that cannot be read starts the assistant");

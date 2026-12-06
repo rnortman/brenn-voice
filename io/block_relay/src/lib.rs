@@ -10,6 +10,11 @@
 //! thread `block-relay-consumer`, which also reads the monotonic clock either
 //! side of each block it hands over.
 //!
+//! A consumer for which the relay takes no block for `stall_frames` of offered
+//! blocks, because it is blocked or does not keep up with the capture, is
+//! given up while the capture goes on: the relay ends [`End::Stalled`], answers
+//! every later block [`Offered::Ended`] and leaves the thread to itself.
+//!
 //! An I/O library: it starts a thread and reads the monotonic clock. It
 //! allocates per block taken, the copy of the block's bytes.
 //!
@@ -25,6 +30,33 @@
 //! one is taken again. With one place the list would never shrink, so the
 //! queue has at least [`MIN_QUEUE_BLOCKS`].
 //!
+//! The stall count is set back to zero only when a block is taken; an event
+//! the queue accepts leaves it as it is. While the relay has not ended, no
+//! `stall_frames` of offered blocks therefore pass without one of them taken,
+//! whether the consumer is held in a call, takes items more slowly than
+//! blocks are offered, or keeps pace on loss notices and never lets the
+//! pending list empty.
+//!
+//! The stretch counted runs from the first block not taken to the next block
+//! taken, so it holds the call that held the consumer and the catching up
+//! after it: a consumer whose call and catching up together reach
+//! `stall_frames` is given up. One that is slower than the capture on blocks
+//! and quick on loss notices fills the queue, loses a stretch, catches up and
+//! has blocks taken again; it is not given up as long as each stretch is
+//! under the bound.
+//!
+//! The stretch can begin, and reach the bound, while the consumer is still
+//! being handed blocks the queue took before it. A consumer that works
+//! through a full queue more slowly than blocks are offered frees a place
+//! now and then, each freed place goes to a pending loss notice, and no block
+//! is taken: it is given up while it is handed blocks older than the stretch,
+//! none of whose capture would have reached it.
+//!
+//! The pending list holds at most one entry for each block of
+//! `stall_frames`, and the capture's gaps among them: a block is taken only
+//! when the list is empty, so every block not taken in the list was not taken
+//! since the last block taken.
+//!
 //! # Clocks
 //!
 //! Every index and span here is of the capture stream's clock, in the epoch
@@ -35,6 +67,12 @@
 //! that order, a block not taken replaced by a loss of known length over its
 //! frames. Times it reads are microseconds of this host's monotonic clock and
 //! measure only how long the consumer took.
+//!
+//! `stall_frames` is a length in frames of the capture stream's clock, counted
+//! from the lengths of the blocks not taken since a block was last taken. A
+//! gap adds nothing to it. The bound is in capture frames,
+//! not host time, because what a stalled consumer costs is capture frames it
+//! does not hear; the relay reads no clock to keep it.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -127,7 +165,9 @@ pub enum End {
     Stopped,
     /// The consumer's `handed` or `finish` failed, with its text.
     Failed(String),
-    /// [`Relay::finish`]'s bound passed before the thread ended.
+    /// The relay took no block for its `stall_frames` of offered
+    /// blocks, or [`Relay::finish`]'s bound passed before the thread ended. In
+    /// both the thread is left to itself.
     Stalled,
 }
 
@@ -177,8 +217,13 @@ pub struct Relay {
     done: Receiver<End>,
     /// Events not yet queued, in order.
     pending: VecDeque<Pending>,
-    /// Set once the thread is known to have ended.
+    /// Set once the thread is known to have ended, or has been given up.
     end: Option<End>,
+    /// Frames of the capture's clock of blocks not taken, since a block was
+    /// last taken, at which the consumer is given up.
+    stall_frames: u64,
+    /// Frames of blocks not taken since a block was last taken.
+    frames_since_taken: u64,
     blocks_offered: u64,
     blocks_not_taken: u64,
     frames_not_taken: u64,
@@ -186,12 +231,15 @@ pub struct Relay {
 
 impl Relay {
     /// Start the thread `block-relay-consumer`, running `consumer` behind a
-    /// queue of `queue_blocks` places, each a block or an event.
+    /// queue of `queue_blocks` places, each a block or an event, and giving it
+    /// up once no block has been taken for it for `stall_frames` of offered
+    /// blocks.
     ///
     /// `rate_hz`, `format` and `roles` are the stream's spec: the rate is the
     /// capture clock's nominal rate, taken to rebuild each block on the
-    /// consumer's side. A spec [`StreamSpec::new`] refuses, and a
-    /// `queue_blocks` below [`MIN_QUEUE_BLOCKS`], are refused as
+    /// consumer's side. `stall_frames` is a length in frames of the capture's
+    /// clock. A spec [`StreamSpec::new`] refuses, a `queue_blocks` below
+    /// [`MIN_QUEUE_BLOCKS`] and a `stall_frames` of zero are refused as
     /// [`io::ErrorKind::InvalidInput`] before the thread is started; an
     /// operating system that will not start the thread, with its own error.
     pub fn start<C: Consumer>(
@@ -199,6 +247,7 @@ impl Relay {
         format: SampleFormat,
         roles: &[ChannelRole],
         queue_blocks: usize,
+        stall_frames: u64,
         consumer: C,
     ) -> io::Result<Relay> {
         StreamSpec::new(rate_hz, format, roles)
@@ -207,6 +256,12 @@ impl Relay {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("a queue of {queue_blocks} blocks is not at least {MIN_QUEUE_BLOCKS}"),
+            ));
+        }
+        if stall_frames == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a stall bound of 0 frames is not above 0",
             ));
         }
         let roles: Box<[ChannelRole]> = roles.into();
@@ -224,6 +279,8 @@ impl Relay {
             done,
             pending: VecDeque::new(),
             end: None,
+            stall_frames,
+            frames_since_taken: 0,
             blocks_offered: 0,
             blocks_not_taken: 0,
             frames_not_taken: 0,
@@ -236,6 +293,12 @@ impl Relay {
     /// will be handed [`Handed::NotTaken`] of exactly the block's frames, at
     /// its own indices of the capture's clock, after every event before it.
     /// Never waits.
+    ///
+    /// A block not taken adds its length to the frames not taken since a
+    /// block was last taken; the one that brings them to
+    /// `stall_frames` is answered [`Offered::NotTaken`] and gives the consumer
+    /// up: the relay ends [`End::Stalled`], drops what is pending and answers
+    /// every later block [`Offered::Ended`].
     ///
     /// # Panics
     ///
@@ -267,7 +330,10 @@ impl Relay {
                 bytes: block.bytes().to_vec(),
             };
             match self.tx.try_send(item) {
-                Ok(()) => return Offered::Taken,
+                Ok(()) => {
+                    self.frames_since_taken = 0;
+                    return Offered::Taken;
+                }
                 Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => {
                     self.thread_gone();
@@ -280,7 +346,17 @@ impl Relay {
         self.blocks_not_taken += 1;
         self.frames_not_taken += span.len();
         self.pending.push_back(Pending::NotTaken(span));
+        self.frames_since_taken = self.frames_since_taken.saturating_add(span.len());
+        if self.frames_since_taken >= self.stall_frames {
+            self.set_end(End::Stalled);
+        }
         Offered::NotTaken
+    }
+
+    /// The `stall_frames` the relay was started with, frames of the
+    /// capture's clock.
+    pub fn stall_frames(&self) -> u64 {
+        self.stall_frames
     }
 
     /// Offer a gap the capture reported, behind every pending event. Never
@@ -293,7 +369,8 @@ impl Relay {
         self.queue_pending();
     }
 
-    /// How the thread ended, once it has; `None` while it runs. Never waits.
+    /// How the thread ended, or [`End::Stalled`] once the consumer has been
+    /// given up; `None` while it runs. Never waits.
     pub fn ended(&mut self) -> Option<&End> {
         if self.end.is_none() {
             match self.done.try_recv() {
@@ -309,7 +386,8 @@ impl Relay {
     /// thread to stop and wait for it to end; all within `bound` from now,
     /// which is time of this host's monotonic clock. Call it once nothing
     /// more will be offered. [`End::Stalled`] when the bound passes first;
-    /// the thread is then left to itself.
+    /// the thread is then left to itself. A relay already ended, its consumer
+    /// given up included, returns at once with that end.
     pub fn finish(mut self, bound: Duration) -> Finished {
         let deadline = Instant::now() + bound;
         let end = self.hand_over_and_wait(deadline);

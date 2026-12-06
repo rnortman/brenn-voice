@@ -25,6 +25,11 @@
 //! [`select`] finds one run's files, from the first still present, and
 //! [`lines`] reads them back, line by line, in order.
 //!
+//! [`newest`] and [`find`] name the run a directory holds, and [`Follow`]
+//! reads a series that is still being written: a reader beside the one
+//! writer, which takes no lock and never waits. Waiting between polls is its
+//! caller's.
+//!
 //! Files of another kind, and every file whose name is not a series name (a
 //! recording's `.flog` files among them), are neither counted nor deleted,
 //! so a line series can share a directory with a recording. There is no lock
@@ -35,15 +40,20 @@
 //!
 //! **Clocks:** a line series is on no clock. `run` orders runs in one
 //! directory and is no time; what the lines say of clocks is theirs.
+//! [`Follow::poll`] reads no clock.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 
 pub use frame_log::capture_stream::NameError;
 use frame_log::capture_stream::{Extension, KindName};
 
+#[cfg(test)]
+mod follow_tests;
 #[cfg(test)]
 mod tests;
 
@@ -306,6 +316,18 @@ fn at(path: &Path, doing: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{doing} {}: {e}", path.display()))
 }
 
+/// `line`, read from `path` and ending in its newline, without the newline;
+/// a line that is not UTF-8 is an error naming the path.
+fn whole_line(mut line: Vec<u8>, path: &Path) -> io::Result<String> {
+    line.pop();
+    String::from_utf8(line).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} holds a line that is not UTF-8", path.display()),
+        )
+    })
+}
+
 fn create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -498,13 +520,9 @@ impl Iterator for SeriesLines {
                     self.reading = None;
                 }
                 Ok(_) if line.last() == Some(&b'\n') => {
-                    line.pop();
-                    return match String::from_utf8(line) {
+                    return match whole_line(line, &path) {
                         Ok(line) => Some(Ok(line)),
-                        Err(_) => self.fail(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("{} holds a line that is not UTF-8", path.display()),
-                        )),
+                        Err(e) => self.fail(e),
                     };
                 }
                 Ok(_) if self.next_file == self.files.len() => {
@@ -521,6 +539,262 @@ impl Iterator for SeriesLines {
                     ));
                 }
             }
+        }
+    }
+}
+
+/// The run of `kind` in `dir` with the highest number, as that number and
+/// its record id; `None` where `dir` holds no file of `kind`. Two record ids
+/// under that run are an error naming a file of each.
+pub fn newest(dir: &Path, kind: &str) -> io::Result<Option<(u32, String)>> {
+    let listed = list(dir, kind)?;
+    let Some(run) = listed.iter().map(|l| l.name.run()).max() else {
+        return Ok(None);
+    };
+    Ok(record_of(&listed, run)?.map(|record_id| (run, record_id)))
+}
+
+/// The record id of run `run`'s files of `kind` in `dir`; `None` where `dir`
+/// holds no file of that run. Two record ids under the run are an error
+/// naming a file of each.
+pub fn find(dir: &Path, kind: &str, run: u32) -> io::Result<Option<String>> {
+    record_of(&list(dir, kind)?, run)
+}
+
+fn record_of(listed: &[Listed], run: u32) -> io::Result<Option<String>> {
+    let of_run =
+        run_files(listed, run).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(of_run.first().map(|l| l.name.record_id().to_owned()))
+}
+
+/// The files of run `run` among `listed`, in `seq` order, or the error that
+/// two record ids share the run.
+fn run_files(listed: &[Listed], run: u32) -> Result<Vec<&Listed>, FollowError> {
+    let mut of_run: Vec<&Listed> = listed.iter().filter(|l| l.name.run() == run).collect();
+    if let Some((first, rest)) = of_run.split_first()
+        && let Some(other) = rest
+            .iter()
+            .find(|l| l.name.record_id() != first.name.record_id())
+    {
+        return Err(FollowError::TwoRecords {
+            run,
+            first: first.path.clone(),
+            second: other.path.clone(),
+        });
+    }
+    of_run.sort_by_key(|l| l.name.seq());
+    Ok(of_run)
+}
+
+/// Why a [`Follow`] cannot go on. A later poll may fail again.
+#[derive(Debug, thiserror::Error)]
+pub enum FollowError {
+    /// Listing the directory, or opening or reading a file, failed, or a
+    /// line is not UTF-8; the message names the path.
+    #[error("{0}")]
+    Io(io::Error),
+    #[error(
+        "{} and {} are files of run {run} under two record ids; a directory holds one \
+         writer's runs",
+        first.display(),
+        second.display()
+    )]
+    TwoRecords {
+        run: u32,
+        first: PathBuf,
+        second: PathBuf,
+    },
+}
+
+/// What one [`Follow::poll`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Polled {
+    /// The next whole line, without its newline.
+    Line(String),
+    /// No whole line is there now; also while the directory holds no file
+    /// to follow yet.
+    Nothing,
+    /// The files after `after_seq` and before `first_seq`, the lowest
+    /// present above it, are gone. Reading goes on at `first_seq`.
+    Skipped { after_seq: u32, first_seq: u32 },
+    /// File `seq` ends in a line with no newline and a later file exists: a
+    /// writer that died mid-line. The tail is left out and reading goes on.
+    Torn { seq: u32 },
+    /// Only under [`Follow::newest`]: the run being followed had no more
+    /// lines and run `run` has a file. Reading goes on at that run's first
+    /// file present.
+    NextRun { run: u32, record_id: String },
+}
+
+/// A reader of one series that is still being written, beside its one
+/// writer. It takes no lock, starts no thread and never waits.
+///
+/// A follow starts at the first file present of its run. A last line with
+/// no newline is not yielded until its newline lands. At the end of a file
+/// it lists the directory; where a later file is there, it reads the
+/// current file to its end once more before moving, so that a line landed
+/// between the read and the listing is not lost. A file it holds open and
+/// the writer deletes is read to its end; a file found gone between the
+/// listing and its opening is taken as deleted.
+#[derive(Debug)]
+pub struct Follow {
+    dir: PathBuf,
+    kind: String,
+    /// Whether a higher run is followed once it has a file.
+    to_newest: bool,
+    /// The run asked for, under [`Follow::run`].
+    run: Option<u32>,
+    reading: Option<Reading>,
+    /// What a move found, told before the next line.
+    pending: VecDeque<Polled>,
+}
+
+#[derive(Debug)]
+struct Reading {
+    name: Name,
+    path: PathBuf,
+    reader: BufReader<File>,
+    /// What was read past the last newline.
+    partial: Vec<u8>,
+}
+
+impl Follow {
+    /// Follow the highest run of `kind` in `dir` at the first poll that
+    /// finds a file of `kind`, and each higher run once it has a file.
+    pub fn newest(dir: &Path, kind: &str) -> Follow {
+        Follow::new(dir, kind, true, None)
+    }
+
+    /// Follow run `run` of `kind` in `dir`, and no other. A run with no file
+    /// yet is no error: [`Follow::poll`] gives [`Polled::Nothing`] until it
+    /// has one.
+    pub fn run(dir: &Path, kind: &str, run: u32) -> Follow {
+        Follow::new(dir, kind, false, Some(run))
+    }
+
+    fn new(dir: &Path, kind: &str, to_newest: bool, run: Option<u32>) -> Follow {
+        Follow {
+            dir: dir.to_owned(),
+            kind: kind.to_owned(),
+            to_newest,
+            run,
+            reading: None,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// The file being read, or `None` before a poll has found one.
+    pub fn file(&self) -> Option<&Path> {
+        self.reading.as_ref().map(|r| r.path.as_path())
+    }
+
+    /// The next thing there is to tell, without waiting for one.
+    pub fn poll(&mut self) -> Result<Polled, FollowError> {
+        loop {
+            if let Some(told) = self.pending.pop_front() {
+                return Ok(told);
+            }
+            if let Some(line) = self.read_line()? {
+                return Ok(Polled::Line(line));
+            }
+            let listed = list(&self.dir, &self.kind).map_err(FollowError::Io)?;
+            let Some((name, path)) = self.next_file(&listed)? else {
+                return Ok(Polled::Nothing);
+            };
+            if let Some(line) = self.read_line()? {
+                return Ok(Polled::Line(line));
+            }
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(FollowError::Io(at(&path, "opening", e))),
+            };
+            self.move_to(name, path, file);
+        }
+    }
+
+    /// The next whole line of the file being read, if one is there.
+    fn read_line(&mut self) -> Result<Option<String>, FollowError> {
+        let Some(r) = self.reading.as_mut() else {
+            return Ok(None);
+        };
+        match r.reader.read_until(b'\n', &mut r.partial) {
+            Err(e) => Err(FollowError::Io(at(&r.path, "reading", e))),
+            Ok(_) if r.partial.last() == Some(&b'\n') => {
+                whole_line(mem::take(&mut r.partial), &r.path)
+                    .map(Some)
+                    .map_err(FollowError::Io)
+            }
+            Ok(_) => Ok(None),
+        }
+    }
+
+    /// The file to read after the current one, or the first to read, as
+    /// `listed` shows them.
+    fn next_file(&self, listed: &[Listed]) -> Result<Option<(Name, PathBuf)>, FollowError> {
+        let found = |l: &&Listed| (l.name.clone(), l.path.clone());
+        let Some(reading) = &self.reading else {
+            let Some(run) = self
+                .run
+                .or_else(|| listed.iter().map(|l| l.name.run()).max())
+            else {
+                return Ok(None);
+            };
+            return Ok(run_files(listed, run)?.first().map(found));
+        };
+        let run = reading.name.run();
+        let of_run = run_files(listed, run)?;
+        if let Some(other) = of_run
+            .first()
+            .filter(|l| l.name.record_id() != reading.name.record_id())
+        {
+            return Err(FollowError::TwoRecords {
+                run,
+                first: reading.path.clone(),
+                second: other.path.clone(),
+            });
+        }
+        if let Some(later) = of_run.iter().find(|l| l.name.seq() > reading.name.seq()) {
+            return Ok(Some(found(later)));
+        }
+        if !self.to_newest {
+            return Ok(None);
+        }
+        let Some(higher) = listed
+            .iter()
+            .map(|l| l.name.run())
+            .filter(|&r| r > run)
+            .max()
+        else {
+            return Ok(None);
+        };
+        Ok(run_files(listed, higher)?.first().map(found))
+    }
+
+    /// Read `file`, named `name`, from here on, holding what the move tells.
+    fn move_to(&mut self, name: Name, path: PathBuf, file: File) {
+        let (run, seq, record_id) = (name.run(), name.seq(), name.record_id().to_owned());
+        let next = Reading {
+            name,
+            path,
+            reader: BufReader::new(file),
+            partial: Vec::new(),
+        };
+        let Some(previous) = self.reading.replace(next) else {
+            return;
+        };
+        if !previous.partial.is_empty() {
+            self.pending.push_back(Polled::Torn {
+                seq: previous.name.seq(),
+            });
+        }
+        if previous.name.run() != run {
+            self.pending.push_back(Polled::NextRun { run, record_id });
+        } else if previous.name.seq() + 1 != seq {
+            self.pending.push_back(Polled::Skipped {
+                after_seq: previous.name.seq(),
+                first_seq: seq,
+            });
         }
     }
 }

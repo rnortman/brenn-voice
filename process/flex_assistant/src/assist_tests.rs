@@ -37,6 +37,7 @@ use audio_output::{Drained, PlaybackFault};
 use bus::Body;
 use loopback_bus::{Delivery, Read, Script, Server as BusServer};
 use loopback_http::{Behavior, Server as HttpServer};
+use operator_view::{Item, Shown, State, View};
 use recorded_series::{Shared, from_checkpoint, of, parsed, without_checkpoints};
 use scripted_card::{
     EPOCH_ID, FakeOut, Pace, Paced, RECORD_ID, Turn, act, counted_dir_record, scripted_at,
@@ -675,6 +676,35 @@ fn voice(voice: &'static str) -> impl Fn(&Value) -> bool {
     }
 }
 
+/// `ran`'s stdout lines and then its turn record's, handed to an operator's
+/// view, shown: the view read every line as an event line it could read,
+/// never started the health over, and holds the run's record id. The view,
+/// and its health block.
+fn viewed(ran: &Ran) -> (View, String) {
+    let mut view = View::new();
+    let mut shown = String::new();
+    for line in ran.out.iter().chain(&ran.record) {
+        view.line(&line.to_string(), Shown::Yes, &mut shown);
+    }
+    assert_eq!(view.state(Item::View), State::Ok, "{shown}");
+    assert!(!shown.contains("starts over"), "{shown}");
+    let mut block = String::new();
+    view.health(&mut block);
+    assert!(
+        row(&block, "run").contains(&format!("record {RECORD_ID} ")),
+        "{block}"
+    );
+    (view, block)
+}
+
+/// The line of the health block `block` of item `name`.
+fn row<'a>(block: &'a str, name: &str) -> &'a str {
+    block
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(name))
+        .unwrap_or_else(|| panic!("no {name} in {block}"))
+}
+
 /// `ran`'s recording replayed with its turn record through a pipeline built
 /// from the same arguments under the record's tag: the replay reached the
 /// recording's end, whole, and its record is the run's line for line
@@ -797,6 +827,19 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
         assert!(of(&ran.out, event).is_empty(), "{event}: {:#?}", ran.out);
     }
 
+    let (view, block) = viewed(&ran);
+    assert!(
+        row(&block, "turns").contains("started 1 · answered final 1 · open -"),
+        "{block}"
+    );
+    assert_eq!(view.state(Item::Bus), State::Ok, "{block}");
+    assert!(row(&block, "bus").contains(" attached since "), "{block}");
+    assert!(
+        row(&block, "playback").contains("started 1 · ended played 1 "),
+        "{block}"
+    );
+    assert_eq!(view.state(Item::Stop), State::Ok, "{block}");
+
     assert_replays(&ran);
 }
 
@@ -917,6 +960,7 @@ fn a_command_word_s_grant_is_published_once_on_its_channel_and_the_address_after
         "the command starts no turn"
     );
     assert!(first(record, "brenn_command_publish_failed").is_none());
+    viewed(&ran);
 
     assert_replays(&ran);
 }
@@ -995,6 +1039,7 @@ fn an_announcement_with_no_turn_open_is_synthesised_and_played_and_its_record_re
         "{:#?}",
         ran.out
     );
+    viewed(&ran);
 
     assert_replays(&ran);
 }
@@ -1021,6 +1066,9 @@ fn a_bus_that_ends_for_good_stops_the_capture_and_is_in_the_record() {
         "{:#?}",
         ran.record
     );
+    let (view, block) = viewed(&ran);
+    assert_eq!(view.state(Item::Bus), State::Trouble, "{block}");
+    assert_eq!(view.state(Item::Stop), State::Trouble, "{block}");
 }
 
 #[test]
@@ -1040,6 +1088,7 @@ fn a_turn_record_that_cannot_be_written_stops_the_capture_with_front_end_failed(
         ran.out
     );
     assert_eq!(ran.record.len(), 3, "{:#?}", ran.record);
+    viewed(&ran);
 }
 
 #[test]

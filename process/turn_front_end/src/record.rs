@@ -24,7 +24,7 @@ use wake_scoring_pipeline::Clipped;
 /// | `Cut` | `cut_asked` | written |
 /// | `Speech` | `speech_probability` | left out |
 /// | `SpeechClipped` | `speech_clipped` | written |
-/// | `Capture` | the seven listening lines | written |
+/// | `Capture` | the eight listening lines | written |
 /// | `Gate` | `transcript_gate` | written |
 /// | `Link` | the `brenn_*` lines | written |
 /// | `Turn` | `turn_nudge` … `turn_reply_dropped` | written |

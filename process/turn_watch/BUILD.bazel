@@ -1,0 +1,86 @@
+"""turn_watch shows a person what flex_assistant is doing, or did, from its
+event lines: its stdout, read from standard input, and its turn record,
+followed in the directory --record-dir names. Each line is told as a
+sentence or shown plain, and the run's health is kept from them and shown
+as a block.
+
+A process: it wires //io/line_tap's reader of standard input, which never
+holds the input's writer up, and //io/line_series' follower of the record
+to //sansio/operator_view, and owns the command line. It opens no device,
+asks no service and links neither ONNX Runtime nor libasound. Started with
+`bazel run //process/turn_watch -- <args>` or from bazel-bin.
+
+writers_test holds //sansio/operator_view to the real writers of the lines
+it reads.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test", "rustfmt_test")
+load("//third_party/alsa:defs.bzl", "alsa_rust_test")
+
+rust_binary(
+    name = "turn_watch",
+    srcs = [
+        "src/cli.rs",
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/line_series",
+        "//io/line_tap",
+        "//io/stop_signal",
+        "//io/turn_lines",
+        "//sansio/flag_words",
+        "//sansio/operator_view",
+    ],
+)
+
+rust_test(
+    name = "turn_watch_test",
+    size = "small",
+    crate = ":turn_watch",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+# Every line that puts a health item in trouble or takes one out, written by
+# its own library and read by the view. //io/capture_lines and
+# //io/playback_lines link libasound, so it runs on the pinned ALSA library;
+# it opens no PCM.
+alsa_rust_test(
+    name = "writers_test",
+    size = "small",
+    srcs = ["tests/writers.rs"],
+    edition = "2024",
+    deps = [
+        "//io/alert_bus",
+        "//io/alsa_pcm",
+        "//io/brain_lines",
+        "//io/capture_lines",
+        "//io/event_lines",
+        "//io/front_end_lines",
+        "//io/playback_lines",
+        "//io/route_lines",
+        "//io/turn_lines",
+        "//sansio/alert_policy",
+        "//sansio/audio_input",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/bus",
+        "//sansio/operator_view",
+        "//sansio/transcript",
+        "//sansio/xvf3800_ctrl",
+        "//sansio/xvf_routing",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":turn_watch",
+        ":turn_watch_test",
+        ":writers_test",
+    ],
+)

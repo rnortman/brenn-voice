@@ -1,0 +1,34 @@
+"""Line tap: lines read from a pipe, or any reader, on a thread of their own
+that never waits on its holder, so the pipe's writer is never held up; and
+the same lines read on the caller's thread, every one, from an input with no
+writer to hold up.
+
+An I/O library: it reads its input and starts a thread.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "line_tap",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "line_tap_test",
+    size = "small",
+    crate = ":line_tap",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":line_tap",
+        ":line_tap_test",
+    ],
+)

@@ -107,6 +107,7 @@ alsa_rust_test(
         "//io/frame_log_file",
         "//sansio/brain_codec",
         "//sansio/bus",
+        "//sansio/operator_view",
         "//sansio/own_playback",
         "//tools/loopback_bus",
         "//tools/loopback_http",

@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Fifty-eight libraries and seven processes:
+Sixty libraries and eight processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -320,6 +320,20 @@ Fifty-eight libraries and seven processes:
   lasted; every ending on a failure is critical, and a bare exit status is
   alerted only when nothing before it said why. It takes the time as an
   argument and allocates.
+- `//sansio/operator_view`, a sans-I/O library: event lines, from a
+  process's stdout and its turn record alike, turned into lines a person
+  reads, each with its time in UTC and its family, and the run's health kept
+  from them: fifteen items, each unseen, ok or in trouble with its figures,
+  as a value and as text, with a line written whenever a state changes. The
+  lines that come at the rate of the audio, and the steps between two that
+  matter, are read into the health and not shown. Each line the card, the
+  capture, the wake words, listening, the turns, the brain link, the bus,
+  speech, playback, announcements, the record, alerts and the stop write is
+  told as a sentence, a span of frames as seconds once the rate is known
+  and a transcript or a reply whole; a line of any other name is shown
+  plain, its fields in the order of their keys. A line it cannot read is
+  shown and flagged, never hidden, and a new record id starts the health
+  over. It reads no clock and names no line library, and allocates.
 - `//io/alsa_pcm`, an I/O library: opens ALSA PCM devices, names the sound
   cards present, reads the kernel's clocks, captures a stream as input blocks
   and gaps, and plays frames through a playback stream that never holds its
@@ -399,7 +413,19 @@ Fifty-eight libraries and seven processes:
   line by line, a torn last line left out. A run whose oldest files are gone
   is selected from its first file present, which the selection states; a
   file missing between two present is refused. One writer per directory and
-  kind is the caller's to keep.
+  kind is the caller's to keep. A series still being written is followed
+  beside its writer, without a lock or a wait: the newest run or a named
+  one, line by line as each lands, across rolls and into a later run, files
+  deleted ahead of the reader and a file torn by a writer that died each
+  said and passed over; and the newest run, or a named run's record id,
+  found in a directory.
+- `//io/line_tap`, an I/O library: lines read from a pipe, or any reader, on
+  a thread of their own that never waits on its holder, so the pipe's writer
+  is never held up; what a full hold or a line over its bound drops is
+  counted and said before the next line handed, and the end of the input is
+  never dropped; and the same lines, under the same rules, read on the
+  caller's thread with nothing dropped for room (`LineReader`), for an
+  input such as a regular file that has no writer to hold up.
 - `//io/state_series`, an I/O library: saved states written as whole files
   of one kind, `<run>-<record_id>-<seq>.<kind>.state`, beside a recording.
   Each file is written under a temporary name and renamed into place, so a
@@ -712,6 +738,18 @@ Fifty-eight libraries and seven processes:
   `--record-out` that exists; a statement the checkpoint's state does not
   take is exit 2. It embeds the five pinned openWakeWord graphs
   and links ONNX Runtime.
+- `//process/turn_watch`, a process: shows a person what
+  `flex_assistant` is doing, or did, from its event lines, through
+  `//sansio/operator_view`: its stdout, read from standard input through
+  `//io/line_tap`, through the tap from a pipe and whole from a regular
+  file, and its turn record, followed through `//io/line_series`
+  in the directory `--record-dir` names, the newest run's and each later
+  one's, or one `--run`'s. `--stdin`, `--past` and `--then` are required:
+  whether standard input is read, whether the lines already there are shown
+  or only read into the health, and whether it follows or exits after them
+  and the health block. It opens no device, asks no service and links
+  neither ONNX Runtime nor libasound. Running the assistant below says how
+  it is used.
 - `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
   by hand, against a real server. `--attach-only` reports the attachment's
   facts; `--say` runs the brain link for one route, sends a wake and an
@@ -1299,6 +1337,79 @@ from a run's start. A checkpoint is of the build that wrote it: a build
 whose layout of a stage's state has changed refuses it, exit 2 naming the
 stage, and a run recorded before that change is replayed from its start
 while its first files last.
+
+### Watching it
+
+`//process/turn_watch` shows what a run is doing, from its stdout and its
+turn record, as lines a person reads, and keeps the run's health. The
+whole view of a run from its start is
+
+```
+flex_assistant --settings <FILE> | turn_watch --stdin yes --past show --then follow --record-dir <DIR>
+```
+
+with `<DIR>` the statement's `recording.dir`, and the health of a run in
+`<DIR>`, as far as its record states it, is
+
+```
+turn_watch --stdin no --past skip --then exit --record-dir <DIR>
+```
+
+`--stdin yes` reads event lines from standard input: the assistant's stdout,
+or any file of event lines, a `turn_replay --record-out` file among them.
+A file that is standard input itself (`turn_watch … < <file>`) is read
+whole, to the end it has when the reading gets there, and is not followed.
+Lines that reach the watch through a pipe, a file's among them (`cat`,
+`tail`), are held 4 096 at a time, and what a burst leaves no room for is
+dropped and said. A read of a file still being written may end in a part
+of its last line, shown as `view not an event line: …` with the `view`
+item in trouble; reading the file again reads that line whole.
+`--past show` shows the lines already there at the start; `skip` reads
+them into the health and shows none. `--then follow` goes on showing every
+line as it comes; `--then exit` exits after the past and the health block.
+`--record-dir` follows the newest run's record and each later run's; with
+`--run <N>`, that run's only, which must have a file at the start. Under
+`--then follow` the watch may start before the assistant: it says
+`view no record yet; waiting for one` and follows the run that opens.
+
+Each line shows its time, in UTC, from the line itself, and a family:
+`card`, `capture`, `wake`, `listen`, `turn`, `brain`, `bus`, `speech`,
+`play`, `announce`, `record`, `alert`, `stop`, or `view` for the watch's
+own notes. A line with a rule is told as a sentence; a line of any other
+name is shown plain, its fields in the order of their keys. A line the
+view cannot read is shown and flagged. The health is fifteen items, `run`,
+`capture`, `bus`, `channels`, `wakes`, `transcription`, `turns`, `brain`,
+`synthesis`, `playback`, `announcements`, `record`, `alerts`, `stop` and
+`view`, each `unseen`, `ok` or `TROUBLE` with its figures. A `health:`
+line follows every line that changes an item's state, and the whole block
+is shown after the past and at the end. A new record id, a restart into
+the same directory, starts the health over, once.
+
+A watch on a pipe ends when the pipe does: one Ctrl-C reaches both
+processes, and the assistant's last lines come after it, so the first stop
+signal is said on stderr and waited past, and the end of standard input,
+said as `view input ended`, ends the watch. A second stop signal ends it at
+once, for a writer that has stalled. Without `--stdin`, the first stop
+signal ends it.
+
+Three cautions. A pipe ties the assistant's stdout to the watcher: a
+watcher that is slow or paused loses lines, said as `view <n> lines not
+shown`, and never holds the assistant up, but a watcher gone closes the
+pipe, and the assistant then writes no further stdout line for the rest of
+its run. A run meant to outlive its watcher writes its stdout to a file.
+Such a run is watched live with `tail -F <file> | turn_watch --stdin yes …`,
+which starts at the file's last ten lines: the health is of the lines read
+from there, without what `capture_started` and any earlier line said. The
+whole of the run so far is read with `turn_watch --stdin yes --past
+<show|skip> --then exit < <file>`. `tail -n +1 -F` sends the whole file
+down the pipe at once, and the watch drops and says what it cannot hold.
+A watch of the
+record alone shows no line of the card, the capture, speech, playback or
+alerts, which are on stdout only: those items stay `unseen`, and `capture`
+and `record` show beside `unseen` the count of the one record line each
+has. And the view cannot tell a process that died from one that is quiet:
+the health block's heading gives the time of the last line read, and a
+healthy capture writes `capture_level` on stdout every ten seconds.
 
 ## Building
 

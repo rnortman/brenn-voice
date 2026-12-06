@@ -1,5 +1,6 @@
 """Line series: event lines written as a series of files under a byte budget,
-deleting the oldest first, and read back in order.
+deleting the oldest first, read back in order, and followed while they are
+written.
 
 An I/O library: it lists directories, creates, appends to, reads and deletes
 files. It holds no lock and starts no thread.
@@ -10,6 +11,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
 rust_library(
     name = "line_series",
     srcs = [
+        "src/follow_tests.rs",
         "src/lib.rs",
         "src/tests.rs",
     ],

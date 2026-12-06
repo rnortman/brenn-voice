@@ -1,0 +1,41 @@
+"""The operator's view: event lines turned into lines a person reads, and a
+summary of the run's health kept from them.
+
+A sans-I/O library: text in, text out. It reads no clock and no file, and
+names no line library: it reads what they write by event name and field
+name. It is not in the constrained tier: it allocates.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "operator_view",
+    srcs = [
+        "src/health.rs",
+        "src/lib.rs",
+        "src/read.rs",
+        "src/rules.rs",
+        "src/tests.rs",
+        "src/text.rs",
+        "src/told.rs",
+        "src/told_tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_voice_crates//:serde_json"],
+)
+
+rust_test(
+    name = "operator_view_test",
+    size = "small",
+    crate = ":operator_view",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":operator_view",
+        ":operator_view_test",
+    ],
+)

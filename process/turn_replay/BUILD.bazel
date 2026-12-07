@@ -3,16 +3,21 @@ beside it, through a fresh turn pipeline: the replay's own turn record to the
 file --record-out names, and the replay's own lines (what it replays, where
 it stops being the live run's, how it ended) on stdout.
 
-Its settings are a statement, read through //io/settings_file from the file
---settings names: every section of a live turn pipeline, read by
-//process/turn_front_end, and no other. settings.example.toml beside it is a
-whole one. The pipeline is built over the recorded stream, with the pod and
-the longest block the recording states and the record's tag. It asks no
-service and opens no device.
+Its settings are a statement: the file --settings names, read through
+//io/settings_file, or, where none is given, the copy of its statement the
+run saved beside its recording, read through //io/run_settings. Either may
+be a live statement as it stands, flex_assistant's settings.example.toml
+among them: each --set <KEY>=<VALUE> is laid over it, [card], [recording]
+and [relay] are set aside unread, every section of a live turn pipeline is
+read by //process/turn_front_end, and any other is refused. The pipeline is
+built over the recorded stream, with the pod and the longest block the
+recording states and the record's tag. It asks no service and opens no
+device.
 
 A process: it wires //io/frame_log_file's selection and walk of a recording
 and //io/line_series' selection of its turn record, with //io/state_series'
-listing and reading of its checkpoints, to //process/turn_front_end's choice
+listing and reading of its checkpoints and //io/run_settings' finding of
+the run's statement, to //process/turn_front_end's choice
 of a start and its replay, and owns the command line. It embeds
 openWakeWord's front, its two graphs, through //io/wake_head_files and
 //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
@@ -42,6 +47,7 @@ rust_binary(
         "//io/event_lines",
         "//io/frame_log_file",
         "//io/line_series",
+        "//io/run_settings",
         "//io/settings_file",
         "//io/state_series",
         "//io/turn_lines",
@@ -61,10 +67,7 @@ rust_binary(
 alsa_rust_test(
     name = "turn_replay_test",
     size = "small",
-    compile_data = [
-        "settings.example.toml",
-        "//process/flex_assistant:settings.example.toml",
-    ],
+    compile_data = ["//process/flex_assistant:settings.example.toml"],
     crate = ":turn_replay",
     rule = onnxruntime_rust_test,
     deps = [

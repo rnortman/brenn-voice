@@ -14,8 +14,10 @@ raised as operator alerts on the attachment through //io/alert_bus, as
 
 A process: it wires //process/flex_card, //process/turn_front_end,
 //io/bus_attachment, //io/alert_bus, //io/http_transcriber, //io/http_synthesiser,
-//io/line_series and //io/state_series, which keeps the pipeline's
-checkpoints beside the record, together and owns its configuration: --settings names a
+//io/line_series, //io/state_series, which keeps the pipeline's
+checkpoints beside the record, and //io/run_settings, which keeps the text
+of the run's statement beside the recording, together and owns its
+configuration: --settings names a
 statement read through //io/settings_file, every section of which is a
 library's: the card's, the recording's and the relay's
 //process/flex_card's, the front end's //process/aec_beams_front_end's, the
@@ -41,8 +43,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rustfmt_test")
 load("//third_party/alsa:defs.bzl", "alsa_rust_test")
 load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
 
-# turn_replay's test holds its example to this one, without [card],
-# [recording] and [relay].
+# turn_replay's tests read this example whole as a replay's statement.
 exports_files(
     ["settings.example.toml"],
     visibility = ["//process/turn_replay:__pkg__"],
@@ -70,6 +71,7 @@ rust_binary(
         "//io/line_series",
         "//io/panic_flag",
         "//io/playback_lines",
+        "//io/run_settings",
         "//io/settings_file",
         "//io/state_series",
         "//io/stop_signal",

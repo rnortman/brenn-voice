@@ -7,9 +7,13 @@
 //! not start with `--`; `--flag=value` is not a spelling this takes, and no
 //! flag here stands without a value.
 //!
+//! [`scan_with`] also takes flags that may be given any number of times, whose
+//! values the caller takes in the order given with [`Slots::many`].
+//!
 //! The refusals are four, in the words every process using this states them:
 //! a word that is not a known flag "is not a flag this understands", a flag
-//! twice "is given more than once", a flag with no value after it "needs a
+//! twice "is given more than once" where it was not scanned for as one that
+//! may be, a flag with no value after it "needs a
 //! value", and, from [`required`] over a slot, a flag the caller needs and
 //! was not given "is required". [`all_or_none`] refuses a group given in
 //! part: "is required with" the first flag given. What the values mean is
@@ -23,13 +27,21 @@
 use std::ffi::OsString;
 use std::str::FromStr;
 
-/// One slot per flag a [`scan`] was given, each the value found or none.
+/// One slot per flag a [`scan`] or [`scan_with`] was given: for a flag given
+/// at most once the value found or none, for a flag that may be given more
+/// than once every value found.
 ///
-/// The caller takes each flag's value out with [`Slots::take`] or
-/// [`Slots::one`], at most once.
+/// The caller takes each flag's values out with [`Slots::take`],
+/// [`Slots::one`] or [`Slots::many`], at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slots<'f> {
-    slots: Vec<(&'f str, Option<OsString>)>,
+    slots: Vec<(&'f str, Slot)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Slot {
+    Once(Option<OsString>),
+    Many(Vec<OsString>),
 }
 
 impl Slots<'_> {
@@ -37,8 +49,9 @@ impl Slots<'_> {
     ///
     /// # Panics
     ///
-    /// If a flag of `flags` was not scanned for, or its value was already
-    /// taken: the caller asked for a flag its own scan did not name.
+    /// If a flag of `flags` was not scanned for as one given at most once, or
+    /// its value was already taken: the caller asked for a flag its own scan
+    /// did not name so.
     pub fn take<const N: usize>(&mut self, flags: &[&str; N]) -> [Option<OsString>; N] {
         flags.map(|flag| self.one(flag))
     }
@@ -49,6 +62,29 @@ impl Slots<'_> {
     ///
     /// As [`Slots::take`].
     pub fn one(&mut self, flag: &str) -> Option<OsString> {
+        match self.slot(flag) {
+            Slot::Once(value) => value,
+            Slot::Many(_) => {
+                panic!("{flag} was scanned for as one that may be given more than once")
+            }
+        }
+    }
+
+    /// Every value of `flag`, in the order given, empty where it was not
+    /// given, taken out of its slot.
+    ///
+    /// # Panics
+    ///
+    /// If `flag` was not scanned for as one that may be given more than once,
+    /// or its values were already taken.
+    pub fn many(&mut self, flag: &str) -> Vec<OsString> {
+        match self.slot(flag) {
+            Slot::Many(values) => values,
+            Slot::Once(_) => panic!("{flag} was scanned for as one given at most once"),
+        }
+    }
+
+    fn slot(&mut self, flag: &str) -> Slot {
         let at = self
             .slots
             .iter()
@@ -67,10 +103,34 @@ impl Slots<'_> {
 ///
 /// If `flags` names a flag twice.
 pub fn scan<'f>(words: &[OsString], flags: &[&'f str]) -> Result<Slots<'f>, String> {
-    for (i, flag) in flags.iter().enumerate() {
-        assert!(!flags[..i].contains(flag), "{flag} is scanned for twice");
+    scan_with(words, flags, &[])
+}
+
+/// `words`, scanned as [`scan`] scans them for `once`, and for `many`, each
+/// flag of which may be given any number of times, its values kept in the
+/// order given.
+///
+/// # Panics
+///
+/// If a flag is named twice in `once` and `many` together.
+pub fn scan_with<'f>(
+    words: &[OsString],
+    once: &[&'f str],
+    many: &[&'f str],
+) -> Result<Slots<'f>, String> {
+    let mut slots: Vec<(&'f str, Slot)> = Vec::with_capacity(once.len() + many.len());
+    for flag in once {
+        slots.push((flag, Slot::Once(None)));
     }
-    let mut slots: Vec<(&'f str, Option<OsString>)> = flags.iter().map(|f| (*f, None)).collect();
+    for flag in many {
+        slots.push((flag, Slot::Many(Vec::new())));
+    }
+    for (i, (flag, _)) in slots.iter().enumerate() {
+        assert!(
+            !slots[..i].iter().any(|(f, _)| f == flag),
+            "{flag} is scanned for twice"
+        );
+    }
     let mut words = words.iter();
     while let Some(word) = words.next() {
         let flag = word
@@ -80,14 +140,18 @@ pub fn scan<'f>(words: &[OsString], flags: &[&'f str]) -> Result<Slots<'f>, Stri
             .iter_mut()
             .find(|(f, _)| *f == flag)
             .ok_or_else(|| format!("{flag:?} is not a flag this understands"))?;
-        if slot.is_some() {
+        if matches!(slot, Slot::Once(Some(_))) {
             return Err(format!("{flag} is given more than once"));
         }
         let value = words
             .next()
             .filter(|v| !v.to_string_lossy().starts_with("--"))
-            .ok_or_else(|| format!("{flag} needs a value"))?;
-        *slot = Some(value.clone());
+            .ok_or_else(|| format!("{flag} needs a value"))?
+            .clone();
+        match slot {
+            Slot::Once(slot) => *slot = Some(value),
+            Slot::Many(values) => values.push(value),
+        }
     }
     Ok(Slots { slots })
 }
@@ -275,5 +339,74 @@ mod tests {
     #[should_panic(expected = "--card is scanned for twice")]
     fn a_flag_is_scanned_for_once() {
         let _ = scan(&[], &["--card", "--rate", "--card"]);
+    }
+
+    #[test]
+    fn a_flag_of_many_is_given_any_number_of_times_its_values_in_order() {
+        for (line, want) in [
+            ("--card Flex", vec![]),
+            ("--set a=1 --card Flex", vec!["a=1"]),
+            (
+                "--set a=1 --card Flex --set b=2 --set a=3",
+                vec!["a=1", "b=2", "a=3"],
+            ),
+        ] {
+            let mut slots = scan_with(&words(line), &["--card"], &["--set"]).unwrap();
+            assert_eq!(slots.one("--card"), given("Flex"), "{line}");
+            let want: Vec<OsString> = want.into_iter().map(OsString::from).collect();
+            assert_eq!(slots.many("--set"), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn beside_a_flag_of_many_a_flag_of_once_twice_is_still_refused() {
+        assert_eq!(
+            scan_with(
+                &words("--set a=1 --card Flex --set b=2 --card X"),
+                &["--card"],
+                &["--set"],
+            )
+            .unwrap_err(),
+            "--card is given more than once"
+        );
+        assert_eq!(
+            scan_with(&words("--set a=1 --set"), &["--card"], &["--set"]).unwrap_err(),
+            "--set needs a value"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "--card was scanned for as one given at most once")]
+    fn many_for_a_flag_of_once_panics() {
+        let mut slots = scan_with(&[], &["--card"], &["--set"]).unwrap();
+        slots.many("--card");
+    }
+
+    #[test]
+    #[should_panic(expected = "--set was scanned for as one that may be given more than once")]
+    fn one_for_a_flag_of_many_panics() {
+        let mut slots = scan_with(&[], &["--card"], &["--set"]).unwrap();
+        slots.one("--set");
+    }
+
+    #[test]
+    #[should_panic(expected = "--set was scanned for as one that may be given more than once")]
+    fn take_for_a_flag_of_many_panics() {
+        let mut slots = scan_with(&[], &["--card"], &["--set"]).unwrap();
+        slots.take(&["--card", "--set"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "--set was not scanned for or was taken already")]
+    fn the_values_of_a_flag_of_many_are_taken_once() {
+        let mut slots = scan_with(&[], &[], &["--set"]).unwrap();
+        slots.many("--set");
+        slots.many("--set");
+    }
+
+    #[test]
+    #[should_panic(expected = "--set is scanned for twice")]
+    fn a_flag_named_in_both_lists_panics() {
+        let _ = scan_with(&[], &["--set"], &["--set"]);
     }
 }

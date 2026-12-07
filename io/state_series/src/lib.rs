@@ -20,7 +20,9 @@
 //! have its own files deleted first.
 //!
 //! [`list`] finds one run's files with their lengths, and [`read`] reads one
-//! back.
+//! back. [`write_whole`] and [`remove_temporaries`] are the same whole-file
+//! write and its cleaning up, without a budget, for any [`KindName`]: a kind
+//! kept beside a recording under another extension writes through them.
 //!
 //! Files of another kind, and every file whose name is not a series name of
 //! the kind or its temporary name, are neither counted nor deleted, so a
@@ -84,7 +86,8 @@ impl fmt::Debug for StateSeries {
 impl StateSeries {
     /// Run `run` of the series `kind` in `dir`, whose files of the kind
     /// together hold at most `budget_bytes`. Deletes every temporary file of
-    /// the kind an earlier write left, and nothing else. Refused as
+    /// the kind an earlier write left ([`remove_temporaries`]), and nothing
+    /// else. Refused as
     /// [`io::ErrorKind::InvalidInput`], before anything is deleted: a kind
     /// that is not a label, a budget of zero, and a run that is not above
     /// every run of the kind in `dir`, the refusal naming the highest run's
@@ -130,26 +133,7 @@ impl StateSeries {
                 ),
             ));
         }
-        for entry in fs::read_dir(dir).map_err(|e| at(dir, "listing", e))? {
-            let entry = entry.map_err(|e| at(dir, "listing", e))?;
-            let Some(name) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_suffix(TEMPORARY))
-                .and_then(Name::parse)
-            else {
-                continue;
-            };
-            if name.kind() != kind {
-                continue;
-            }
-            let path = entry.path();
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(at(&path, "deleting", e)),
-            }
-        }
+        remove_temporaries::<State>(dir, kind)?;
         Ok(StateSeries {
             dir: dir.to_owned(),
             kind: kind.to_owned(),
@@ -197,32 +181,9 @@ impl StateSeries {
                 ),
             ));
         }
-        let path = self.dir.join(name.to_string());
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} already exists", path.display()),
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(at(&path, "reading", e)),
-        }
+        refuse_present(&self.dir, name)?;
         self.prune(len)?;
-        let temporary = self.dir.join(format!("{name}{TEMPORARY}"));
-        let written = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .and_then(|mut file| file.write_all(bytes))
-            .map_err(|e| at(&temporary, "writing", e));
-        if let Err(e) = written {
-            // The write's error is the one returned; a temporary file left
-            // here is deleted by the next open.
-            let _ = fs::remove_file(&temporary);
-            return Err(e);
-        }
-        fs::rename(&temporary, &path).map_err(|e| at(&path, "renaming into", e))
+        write_renamed(&self.dir, name, bytes)
     }
 
     /// Delete the oldest files of the kind while they and `incoming` bytes
@@ -245,6 +206,84 @@ impl StateSeries {
         }
         Ok(())
     }
+}
+
+/// Write `bytes` as the file `name` in `dir`, whole: under `name` with
+/// `.tmp` added, which is no name of any [`KindName`], and then renamed to
+/// `name`. A file under `name` therefore holds every byte it was handed.
+///
+/// Refused as [`io::ErrorKind::AlreadyExists`], before anything is written:
+/// a `name` whose file exists. A failure after that leaves at most the
+/// temporary file, never a part-written file under `name`; the temporary
+/// file is deleted by [`remove_temporaries`] of `name`'s kind and extension,
+/// and while it is there a write of the same `name` is refused.
+///
+/// This is how [`StateSeries::write`] writes, without its budget; a kind
+/// kept beside a recording under a name of another extension writes its
+/// files through it.
+pub fn write_whole<X: Extension>(dir: &Path, name: &KindName<X>, bytes: &[u8]) -> io::Result<()> {
+    refuse_present(dir, name)?;
+    write_renamed(dir, name, bytes)
+}
+
+/// Delete every temporary file of the kind `kind` under the extension `X`
+/// that a [`write_whole`] cut short left in `dir`: each file whose name is
+/// such a [`KindName`] with `.tmp` added. Nothing else is deleted, and a
+/// file found already gone is taken as deleted.
+pub fn remove_temporaries<X: Extension>(dir: &Path, kind: &str) -> io::Result<()> {
+    for entry in fs::read_dir(dir).map_err(|e| at(dir, "listing", e))? {
+        let entry = entry.map_err(|e| at(dir, "listing", e))?;
+        let temporary = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_suffix(TEMPORARY))
+            .and_then(KindName::<X>::parse)
+            .is_some_and(|name| name.kind() == kind);
+        if !temporary {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(at(&path, "deleting", e)),
+        }
+    }
+    Ok(())
+}
+
+/// `Err`, [`io::ErrorKind::AlreadyExists`], where `dir` holds a file named
+/// `name`.
+fn refuse_present<X: Extension>(dir: &Path, name: &KindName<X>) -> io::Result<()> {
+    let path = dir.join(name.to_string());
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(at(&path, "reading", e)),
+    }
+}
+
+/// `bytes` written under `name`'s temporary name in `dir` and renamed to
+/// `name`.
+fn write_renamed<X: Extension>(dir: &Path, name: &KindName<X>, bytes: &[u8]) -> io::Result<()> {
+    let path = dir.join(name.to_string());
+    let temporary = dir.join(format!("{name}{TEMPORARY}"));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| at(&temporary, "writing", e));
+    if let Err(e) = written {
+        // The write's error is the one returned; a temporary file left here
+        // is deleted by the next `remove_temporaries` of its kind.
+        let _ = fs::remove_file(&temporary);
+        return Err(e);
+    }
+    fs::rename(&temporary, &path).map_err(|e| at(&path, "renaming into", e))
 }
 
 fn at(path: &Path, doing: &str, e: io::Error) -> io::Error {

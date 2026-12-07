@@ -286,6 +286,73 @@ fn reproducible(lines: &[Value]) -> Vec<Value> {
     lines.iter().map(without_ts).collect()
 }
 
+/// `text` as a live statement: `flex_assistant`'s example's `[card]`,
+/// `[recording]` and `[relay]` before it.
+fn live(text: &str) -> String {
+    let example = crate::cli::tests::EXAMPLE;
+    let from = example.find("[card]\n").unwrap();
+    let to = example.find("[front_end]\n").unwrap();
+    format!("{}\n{text}", &example[from..to])
+}
+
+/// `text` saved as run `run`'s settings beside the recording in `dir`.
+fn save_copy(dir: &Path, run: u32, text: &str) {
+    run_settings::save(dir, run, recorded_series::ID, text).unwrap();
+}
+
+/// The process run on the words `line`, no `--settings` before them.
+fn run_line(line: &[OsString]) -> Exit {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = main_with(line, &mut out, &mut err);
+    Exit {
+        code,
+        out: parsed(&out),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+/// The process run with no `--settings` over the directory `dir`, its
+/// record to `record_out`, with `extra` flags.
+fn replay_saved(dir: &Path, record_out: &Path, extra: &[&str]) -> Exit {
+    let mut line = vec![
+        word("--recording"),
+        dir.as_os_str().to_owned(),
+        word("--record-out"),
+        record_out.as_os_str().to_owned(),
+    ];
+    line.extend(extra.iter().map(|w| word(w)));
+    run_line(&line)
+}
+
+/// The lines of the record at `path`.
+fn replayed_record(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_live_run_s_record_and_its_replay_under_its_saved_settings_are_the_same_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrote = live_run(dir.path());
+    save_copy(dir.path(), 1, &live(&statement()));
+    let out_dir = tempfile::tempdir().unwrap();
+    let record_out = out_dir.path().join("replayed.jsonl");
+
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(exit.err, "");
+    let replayed = replayed_record(&record_out);
+    assert_eq!(reproducible(&replayed), reproducible(&wrote));
+    assert_eq!(
+        of(&exit.out, "turn_replay_started")[0]["detail"],
+        "decisions"
+    );
+}
+
 #[test]
 fn a_live_run_s_record_and_its_replay_s_are_the_same_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -293,14 +360,10 @@ fn a_live_run_s_record_and_its_replay_s_are_the_same_lines() {
     let out_dir = tempfile::tempdir().unwrap();
     let record_out = out_dir.path().join("replayed.jsonl");
 
-    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    let exit = replay_in(&live(&statement()), dir.path(), &record_out, &[]);
     assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
     assert_eq!(exit.err, "");
-    let replayed: Vec<Value> = std::fs::read_to_string(&record_out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let replayed = replayed_record(&record_out);
     assert_eq!(reproducible(&replayed), reproducible(&wrote));
 
     // The pod came from the recording: the statement names none, and the pod
@@ -875,4 +938,282 @@ fn a_record_line_that_cannot_be_read_ends_the_replay_refused() {
     let ended = of(&exit.out, "replay_ended");
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0]["end"], "refused");
+}
+
+#[test]
+fn a_set_changes_one_key_of_the_saved_settings_or_of_the_file_given() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    save_copy(dir.path(), 1, &live(&statement()));
+    let set = ["--set", "turn_record.detail=\"everything\""];
+    let record_out = dir.path().join("saved.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &set);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        of(&exit.out, "turn_replay_started")[0]["detail"],
+        "everything"
+    );
+    let header = &replayed_record(&record_out)[0];
+    assert_eq!(header["detail"], "everything", "{header}");
+
+    let record_out = dir.path().join("given.jsonl");
+    let set: Vec<OsString> = set.iter().map(|w| word(w)).collect();
+    let exit = replay_in(
+        &live(&statement()),
+        dir.path(),
+        &record_out,
+        &set.iter().collect::<Vec<_>>(),
+    );
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        of(&exit.out, "turn_replay_started")[0]["detail"],
+        "everything"
+    );
+}
+
+#[test]
+fn a_key_missing_from_the_saved_settings_is_refused_naming_the_copy_and_given_by_a_set() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let text = statement_text::without(&live(&statement()), "[turn]", "listen_wait_frames");
+    save_copy(dir.path(), 1, &text);
+    let copy = dir.path().join(
+        run_settings::Name::first(run_settings::KIND, 1, recorded_series::ID)
+            .unwrap()
+            .to_string(),
+    );
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(
+        exit.err.starts_with(&format!(
+            "{PROGRAM}: {}: turn.listen_wait_frames is required\n",
+            copy.display()
+        )),
+        "{}",
+        exit.err
+    );
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+
+    let exit = replay_saved(
+        dir.path(),
+        &record_out,
+        &["--set", "turn.listen_wait_frames=128000"],
+    );
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+}
+
+#[test]
+fn a_set_refused_is_exit_2_with_the_usage_line_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    save_copy(dir.path(), 1, &live(&statement()));
+    let record_out = dir.path().join("out.jsonl");
+    for (set, said) in [
+        (
+            "card.name=\"x\"",
+            "--set card.name: [card] is not read by a replay",
+        ),
+        ("turn.room", "--set \"turn.room\" is not <KEY>=<VALUE>"),
+        ("turn.room=bench", "--set turn.room: "),
+        ("turn.stray=1", "turn.stray is not a key this understands"),
+    ] {
+        let exit = replay_saved(dir.path(), &record_out, &["--set", set]);
+        assert_eq!(exit.code, EXIT_USAGE, "{set}: {}", exit.err);
+        assert!(exit.err.contains(said), "{set}: {}", exit.err);
+        assert!(exit.shows_usage(), "{set}: {}", exit.err);
+        assert!(exit.out.is_empty(), "{set}");
+        assert!(!record_out.exists(), "{set}");
+    }
+}
+
+#[test]
+fn no_settings_and_no_saved_copy_is_exit_2_naming_the_run_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    let name = run_settings::Name::first(run_settings::KIND, 1, recorded_series::ID).unwrap();
+    assert!(
+        exit.err.starts_with(&format!(
+            "{PROGRAM}: run 1 of {} has no saved settings ({name} is not there): give \
+             --settings <FILE>\n",
+            dir.path().display()
+        )),
+        "{}",
+        exit.err
+    );
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_saved_copy_that_is_not_utf8_is_exit_1_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let copy = copy_path(dir.path());
+    std::fs::write(&copy, b"[turn]\nroom = \"\xff\"\n").unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert_eq!(
+        exit.err,
+        format!("{PROGRAM}: {} is not UTF-8\n", copy.display())
+    );
+    assert!(!record_out.exists());
+}
+
+/// The path of run 1's saved copy in `dir`.
+fn copy_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(
+        run_settings::Name::first(run_settings::KIND, 1, recorded_series::ID)
+            .unwrap()
+            .to_string(),
+    )
+}
+
+#[test]
+fn a_saved_copy_that_is_not_toml_is_exit_2_behind_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let copy = copy_path(dir.path());
+    std::fs::write(&copy, "[turn\n").unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(
+        exit.err
+            .starts_with(&format!("{PROGRAM}: {}: ", copy.display())),
+        "{}",
+        exit.err
+    );
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_saved_copy_that_cannot_be_read_is_exit_1_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let copy = copy_path(dir.path());
+    std::fs::create_dir(&copy).unwrap();
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert!(
+        exit.err
+            .starts_with(&format!("{PROGRAM}: {}: ", copy.display())),
+        "{}",
+        exit.err
+    );
+    assert!(!exit.shows_usage(), "{}", exit.err);
+    assert!(exit.out.is_empty());
+    assert!(!record_out.exists());
+}
+
+/// A recording with no turn record, as a `flex_capture` run leaves, is
+/// refused for its turn record and not for its missing copy.
+#[test]
+fn no_settings_and_no_turn_record_is_exit_1_for_the_turn_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = capture();
+    c.blocks(2);
+    write_files(dir.path(), &c.end());
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+    assert_eq!(
+        exit.err,
+        format!(
+            "{PROGRAM}: the turn record: no file of run 1 of {} of kind turn is in the \
+             directory\n",
+            recorded_series::ID
+        )
+    );
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn a_replay_from_a_checkpoint_takes_the_run_s_saved_copy_and_holds_a_set_to_its_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wrote, [_, second]) = checkpointed_run(dir.path());
+    save_copy(dir.path(), 1, &live(&statement()));
+    delete_first_files(dir.path());
+    let from = second.to_string();
+
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_saved(dir.path(), &record_out, &["--from-frame", &from]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        reproducible(&written_record(&record_out)),
+        from_checkpoint(&wrote, CHECKPOINT_EVENT, 1)
+    );
+    assert_eq!(
+        of(&exit.out, "turn_replay_started")[0]["checkpoint"]["seq"],
+        1
+    );
+
+    let record_out = dir.path().join("refused.jsonl");
+    let retain = format!("front_end.retain_frames={}", least() + 1);
+    let exit = replay_saved(
+        dir.path(),
+        &record_out,
+        &["--from-frame", &from, "--set", &retain],
+    );
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(
+        exit.err
+            .contains("the saved state does not suit the statement: "),
+        "{}",
+        exit.err
+    );
+    assert!(exit.shows_usage(), "{}", exit.err);
+    assert!(!record_out.exists());
+}
+
+#[test]
+fn each_run_is_replayed_under_its_own_saved_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    // Run 2: run 1's recording and turn record under run 2's names.
+    let run_2 = frame_log::capture_stream::SeriesName {
+        run: 2,
+        record_id: recorded_series::ID.to_owned(),
+        seq: 0,
+    };
+    std::fs::copy(
+        dir.path().join(recorded_series::name(0)),
+        dir.path().join(run_2.to_string()),
+    )
+    .unwrap();
+    let record_1 = Name::first(RECORD_KIND, 1, recorded_series::ID).unwrap();
+    let record_2 = Name::first(RECORD_KIND, 2, recorded_series::ID).unwrap();
+    std::fs::copy(
+        dir.path().join(record_1.to_string()),
+        dir.path().join(record_2.to_string()),
+    )
+    .unwrap();
+    save_copy(dir.path(), 1, &live(&statement()));
+    let everything = restated(
+        &live(&statement()),
+        "[turn_record]",
+        "detail",
+        "\"everything\"",
+    );
+    save_copy(dir.path(), 2, &everything);
+    for (run, detail) in [("1", "decisions"), ("2", "everything")] {
+        let record_out = dir.path().join(format!("out-{run}.jsonl"));
+        let exit = replay_saved(dir.path(), &record_out, &["--run", run]);
+        assert_eq!(exit.code, EXIT_OK, "{run}: {}", exit.err);
+        assert_eq!(
+            of(&exit.out, "turn_replay_started")[0]["detail"],
+            detail,
+            "{run}"
+        );
+    }
 }

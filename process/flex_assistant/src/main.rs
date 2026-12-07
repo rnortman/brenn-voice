@@ -36,7 +36,15 @@
 //! `<run>-<record_id>-<seq>.turn.state` under
 //! `turn_record.checkpoint_budget_bytes`, deleting any temporary file an
 //! earlier run left, and its writer started with a buffer of a checkpoint's
-//! room; the workers are started; and the record's header is written. Every
+//! room; the text of the file `--settings` named, as it was read, is saved
+//! beside them as the run's settings, `<run>-<record_id>-0000000000.settings.toml`,
+//! through `//io/run_settings`, which deletes every earlier run's copy whose
+//! run has no recording file left in the directory; the workers are
+//! started; and the record's header is written. Neither the copy nor a
+//! copy's deletion has a line: the copy's name follows from
+//! `capture_started`'s `record_id` and `file`, and a copy goes at the first
+//! start after the `capture_pruned` lines have named every recording file
+//! of its run. A run that cannot save its copy does not start. Every
 //! `turn_record.checkpoint_every_frames` of the capture's clock the
 //! pipeline's whole state is saved there, its `turn_checkpoint` line in the
 //! record, so that a replay can start at it. The process holds its retained
@@ -324,6 +332,7 @@ fn main_with<W: Write>(
                 &args.settings,
                 checkpointing,
             )?;
+            save_settings(opening.dir, opening.run, opening.record_id, &args.statement)?;
             let facts = Facts {
                 epoch: opening.epoch,
                 timebase: opening.timebase,
@@ -612,6 +621,15 @@ fn open_checkpoints(
         events,
         first,
     })
+}
+
+/// `text`, the statement the run was given, saved in `dir` as run `run`'s
+/// copy for the recording `record_id`, through `//io/run_settings`, which
+/// deletes every other copy whose run has no recording file left in `dir`.
+/// `Err` names what was refused, a copy of this run already there and a run
+/// with no recording file in `dir` among them.
+fn save_settings(dir: &Path, run: u32, record_id: &str, text: &str) -> Result<(), String> {
+    run_settings::save(dir, run, record_id, text).map_err(|e| format!("the settings: {e}"))
 }
 
 /// Every outcome waiting in `outcomes`, as `alert_handed_off` or

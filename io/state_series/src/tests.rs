@@ -214,3 +214,54 @@ fn list_gives_one_run_s_files_in_seq_order() {
     let e = list(dir.path(), "turn", 2, "abc").unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
 }
+
+/// An extension other than a state series' own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Notes;
+
+impl Extension for Notes {
+    const EXTENSION: &'static str = ".notes";
+}
+
+#[test]
+fn a_whole_write_of_another_extension_is_whole_and_refuses_a_name_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = KindName::<Notes>::first("run_notes", 3, RECORD).unwrap();
+    write_whole(dir.path(), &name, b"first").unwrap();
+    assert_eq!(
+        names_in(dir.path()),
+        [format!("0000000003-{RECORD}-0000000000.run_notes.notes")]
+    );
+    let path = dir.path().join(name.to_string());
+    let e = write_whole(dir.path(), &name, b"second").unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(e.to_string(), format!("{} already exists", path.display()));
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+}
+
+#[test]
+fn temporaries_of_one_kind_and_extension_are_deleted_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = |kind: &str, run: u32| KindName::<Notes>::first(kind, run, RECORD).unwrap();
+    let left = format!("{}.tmp", notes("run_notes", 1));
+    let others = [
+        notes("run_notes", 2).to_string(),
+        format!("{}.tmp", notes("other", 1)),
+        format!("{}.tmp", name("run_notes", 1, 0)),
+        "notes.tmp".to_owned(),
+    ];
+    fs::write(dir.path().join(&left), [0; 5]).unwrap();
+    for other in &others {
+        fs::write(dir.path().join(other), [0; 5]).unwrap();
+    }
+    remove_temporaries::<Notes>(dir.path(), "run_notes").unwrap();
+    let mut expected = others.to_vec();
+    expected.sort();
+    assert_eq!(names_in(dir.path()), expected);
+    // A temporary file present refuses a write of its name until deleted.
+    fs::write(dir.path().join(&left), [0; 5]).unwrap();
+    let e = write_whole(dir.path(), &notes("run_notes", 1), b"x").unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+    remove_temporaries::<Notes>(dir.path(), "run_notes").unwrap();
+    write_whole(dir.path(), &notes("run_notes", 1), b"x").unwrap();
+}

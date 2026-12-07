@@ -1,0 +1,41 @@
+"""Run settings: the text of the statement a run was given, saved once beside
+its recording as `<run>-<record_id>-0000000000.settings.toml`, found again by
+the recording's run and `record_id`, and deleted once no recording file of
+its run is left.
+
+An I/O library: it lists directories, creates, renames, reads and deletes
+files. It holds no lock and starts no thread. It is on no clock.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "run_settings",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/frame_log_file",
+        "//io/state_series",
+        "//sansio/frame_log",
+    ],
+)
+
+rust_test(
+    name = "run_settings_test",
+    size = "small",
+    crate = ":run_settings",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":run_settings",
+        ":run_settings_test",
+    ],
+)

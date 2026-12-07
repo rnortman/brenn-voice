@@ -121,6 +121,9 @@ fn read(
     let wake = wake_scoring_front_end::read(&mut statement)?;
     let listening = wake.as_ref().is_some_and(|w| w.listening.is_some());
     let transcribe = wake_scoring_front_end::read_transcribing(&mut statement, listening)?;
+    // TODO(aec-beams-replay-run-settings): a live statement's [card],
+    // [recording] and [relay] are refused here, and --settings is required:
+    // flex_capture's statement is made a replay's by hand.
     statement.finish()?;
     Ok((front, wake, transcribe))
 }

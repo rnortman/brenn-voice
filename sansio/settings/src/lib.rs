@@ -6,8 +6,13 @@
 //! refused naming its path (`front_end.retain_frames`, `word[0].threshold`).
 //! When the reader returns, the first key it did not take is refused. When a
 //! process has read every section it runs, [`Statement::finish`] refuses the
-//! first section nobody took. No key or section is ever passed over silently,
-//! and nothing has a default.
+//! first section nobody took. A section is passed over only where the process
+//! names it to [`Statement::set_aside`]; no key of a section that is read is
+//! passed over, and nothing has a default.
+//!
+//! Before any section is taken, [`Statement::set`] gives one key a value, as
+//! a command line overrides a key of the file; what the key means is judged
+//! by its section's reader as a key of the file is.
 //!
 //! Every refusal is one line of text, in the same words for every reader:
 //! `{path} is required`, `{path} {value} is not {what}` with the value as TOML
@@ -129,6 +134,83 @@ impl Statement {
                 Section::new(format!("{name}[{index}]"), table).read(&mut read)
             })
             .collect()
+    }
+
+    /// The top-level key `name` taken and read by nobody, whatever it holds;
+    /// nothing where the statement does not state it. [`Statement::finish`]
+    /// does not refuse it.
+    ///
+    /// # Panics
+    ///
+    /// If `name` was taken before, and on any later taking of it.
+    pub fn set_aside(&mut self, name: &str) {
+        self.take(name);
+    }
+
+    /// The key `path` given `value`, replacing or adding it, before any
+    /// section is taken.
+    ///
+    /// `path` is `section.key` or `section[index].key`; `section` and `key`
+    /// are each ASCII letters, digits, `_` and `-`, and `index` is decimal
+    /// digits. `value` is one TOML value as a statement writes it (`0.6`,
+    /// `"mute"`, `[0, 45]`); a bare word is not made a string. Where
+    /// `section` is not stated, a table holding the one key is added. `Err`:
+    /// a path that is not one of the two forms, a value that is not exactly
+    /// one TOML value (the parser's message behind the path), a `section`
+    /// that is not a table, or a `section[index]` that is not stated.
+    ///
+    /// # Panics
+    ///
+    /// If any section was taken: a key is set in a statement nobody has
+    /// started to read.
+    pub fn set(&mut self, path: &str, value: &str) -> Result<(), String> {
+        assert!(
+            self.taken.is_empty(),
+            "{path} is set after [{}] was read",
+            self.taken[0]
+        );
+        let (section, index, key) = key_path(path).ok_or_else(|| not_a_key_path(path))?;
+        let value = value
+            .parse::<Value>()
+            .map_err(|refusal| format!("{path}: {}", refusal.message().trim_end()))?;
+        let table = match index {
+            None => {
+                let entry = self
+                    .table
+                    .entry(section)
+                    .or_insert_with(|| Value::Table(Table::new()));
+                match entry {
+                    Value::Table(table) => table,
+                    other => return Err(format!("[{section}] is {}, not a table", kind(other))),
+                }
+            }
+            Some(index) => {
+                let Some(entry) = self.table.get_mut(section) else {
+                    return Err(format!("[[{section}]] is not stated"));
+                };
+                let Value::Array(items) = entry else {
+                    return Err(format!(
+                        "[[{section}]] is {}, not an array of tables",
+                        kind(entry)
+                    ));
+                };
+                if !items.iter().all(Value::is_table) {
+                    return Err(format!("[[{section}]] is an array, not an array of tables"));
+                }
+                let held = items.len();
+                match items.get_mut(index) {
+                    Some(Value::Table(table)) => table,
+                    Some(_) => unreachable!("every item was found a table above"),
+                    None => {
+                        return Err(format!(
+                            "{section}[{index}] is not stated: [[{section}]] holds {held}"
+                        ));
+                    }
+                }
+            }
+        };
+        table.insert(key.to_string(), value);
+        Ok(())
     }
 
     /// `Err` names the first top-level key nobody took:
@@ -361,6 +443,43 @@ fn figure<T: Figure>(path: &str, value: &Value) -> Result<T, String> {
     .ok_or_else(|| refusal(path, value, "a finite number"))
 }
 
+/// The section of the key `path`, as [`Statement::set`] reads `path`: the
+/// `section` of `section.key` or `section[index].key`. `Err` is `set`'s
+/// refusal of a path of neither form.
+pub fn section_of(path: &str) -> Result<&str, String> {
+    key_path(path)
+        .map(|(section, _, _)| section)
+        .ok_or_else(|| not_a_key_path(path))
+}
+
+fn not_a_key_path(path: &str) -> String {
+    format!("{path} is not section.key or section[index].key")
+}
+
+/// `section.key` or `section[index].key` split into its parts, `None` where
+/// `path` is neither.
+fn key_path(path: &str) -> Option<(&str, Option<usize>, &str)> {
+    let (head, key) = path.split_once('.')?;
+    let (section, index) = match head.split_once('[') {
+        None => (head, None),
+        Some((section, rest)) => {
+            let digits = rest.strip_suffix(']')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (section, Some(digits.parse().ok()?))
+        }
+    };
+    (bare_name(section) && bare_name(key)).then_some((section, index, key))
+}
+
+fn bare_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// What a value is, without what it holds: a section of the wrong shape is
 /// refused by its kind, so nothing written inside it is repeated.
 fn kind(value: &Value) -> &'static str {
@@ -434,11 +553,11 @@ fn written(value: &Value) -> String {
 }
 
 fn written_key(key: &str) -> String {
-    let bare = !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if bare { key.to_string() } else { quoted(key) }
+    if bare_name(key) {
+        key.to_string()
+    } else {
+        quoted(key)
+    }
 }
 
 /// A string as a refusal writes it: a TOML basic string on one line, quoted

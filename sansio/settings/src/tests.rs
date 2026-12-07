@@ -1,4 +1,4 @@
-use super::{Section, Statement, quoted};
+use super::{Section, Statement, quoted, section_of};
 
 fn statement(text: &str) -> Statement {
     Statement::parse(text).expect("the test's statement is TOML")
@@ -425,4 +425,190 @@ fn quoted_writes_a_string_as_the_refusals_do() {
         one(&format!("[s]\nk = {}\n", quoted(text)), |s| s.flag("k")),
         Err(format!("s.k {} is not true or false", quoted(text)))
     );
+}
+
+#[test]
+fn a_section_set_aside_is_not_refused_whatever_it_holds() {
+    let mut statement =
+        statement("bare = 3\n[card]\nunknown = 1\n[[route]]\nx = 2\n[s]\nk = 1\n[left]\nj = 2\n");
+    statement.set_aside("card");
+    statement.set_aside("route");
+    statement.set_aside("bare");
+    statement.set_aside("absent");
+    assert!(!statement.holds("card"));
+    let k: u32 = statement.section("s", |s| s.count("k")).unwrap();
+    assert_eq!(k, 1);
+    assert_eq!(
+        statement.finish().unwrap_err(),
+        "[left] is not a section this process reads"
+    );
+}
+
+#[test]
+#[should_panic(expected = "[card] is read twice")]
+fn a_section_set_aside_and_then_read_panics() {
+    let mut statement = statement("[card]\nk = 1\n");
+    statement.set_aside("card");
+    let _ = statement.optional_section("card", |_| Ok(()));
+}
+
+#[test]
+#[should_panic(expected = "[card] is read twice")]
+fn a_section_read_and_then_set_aside_panics() {
+    let mut statement = statement("[card]\nk = 1\n");
+    let _ = statement.optional_section("card", |card| card.count::<u32>("k"));
+    statement.set_aside("card");
+}
+
+#[test]
+fn set_replaces_and_adds_a_key_of_a_table() {
+    let mut statement = statement("[s]\na = 1\n");
+    statement.set("s.a", "2").unwrap();
+    statement.set("s.b", "\"x\"").unwrap();
+    let read = statement.section("s", |s| Ok((s.count::<u32>("a")?, s.text("b")?)));
+    assert_eq!(read, Ok((2, "x".to_string())));
+    statement.finish().unwrap();
+}
+
+#[test]
+fn set_reads_back_as_each_kind() {
+    let mut statement = statement("[s]\n");
+    statement.set("s.text", "\"mute\"").unwrap();
+    statement.set("s.count", "48000").unwrap();
+    statement.set("s.finite", "0.6").unwrap();
+    statement.set("s.flag", "true").unwrap();
+    statement.set("s.array", "[0, 45, 90]").unwrap();
+    let read = statement
+        .section("s", |s| {
+            Ok((
+                s.text("text")?,
+                s.count::<u32>("count")?,
+                s.finite::<f64>("finite")?,
+                s.flag("flag")?,
+                s.integers::<i64>("array")?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        read,
+        ("mute".to_string(), 48000, 0.6, true, vec![0, 45, 90])
+    );
+}
+
+#[test]
+fn set_of_a_section_not_stated_makes_it() {
+    let mut statement = statement("");
+    statement.set("s.k", "1").unwrap();
+    let k: u32 = statement.section("s", |s| s.count("k")).unwrap();
+    assert_eq!(k, 1);
+}
+
+#[test]
+fn set_replaces_and_adds_a_key_of_an_array_of_tables() {
+    let mut statement = statement("[[word]]\nthreshold = 0.5\n[[word]]\nthreshold = 0.5\n");
+    statement.set("word[1].threshold", "0.6").unwrap();
+    statement.set("word[0].name", "\"brenn\"").unwrap();
+    let words = statement
+        .sections("word", |word| {
+            Ok((
+                word.finite::<f64>("threshold")?,
+                word.optional_text("name")?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(words, vec![(0.5, Some("brenn".to_string())), (0.6, None)]);
+}
+
+#[test]
+fn set_of_an_index_not_stated_is_refused() {
+    let mut s = statement("[[word]]\nk = 1\n[[word]]\nk = 2\n");
+    assert_eq!(
+        s.set("word[2].k", "3").unwrap_err(),
+        "word[2] is not stated: [[word]] holds 2"
+    );
+    assert_eq!(
+        s.set("route[0].k", "3").unwrap_err(),
+        "[[route]] is not stated"
+    );
+}
+
+#[test]
+fn set_into_a_section_of_the_wrong_shape_is_refused() {
+    let mut s = statement("bare = 3\nmixed = [1, 2]\n[t]\nk = 1\n[[w]]\nk = 1\n");
+    assert_eq!(
+        s.set("bare.k", "1").unwrap_err(),
+        "[bare] is a whole number, not a table"
+    );
+    assert_eq!(
+        s.set("w.k", "1").unwrap_err(),
+        "[w] is an array of tables, not a table"
+    );
+    assert_eq!(
+        s.set("t[0].k", "1").unwrap_err(),
+        "[[t]] is a table, not an array of tables"
+    );
+    assert_eq!(
+        s.set("mixed[0].k", "1").unwrap_err(),
+        "[[mixed]] is an array, not an array of tables"
+    );
+}
+
+#[test]
+fn set_of_a_path_that_is_not_one_is_refused() {
+    for path in [
+        "a", "a.b.c", "a[x].b", ".b", "a.", "a[].b", "a[0]x.b", "a b.c", "a.\"b\"",
+    ] {
+        let refusal = statement("").set(path, "1").unwrap_err();
+        assert_eq!(
+            refusal,
+            format!("{path} is not section.key or section[index].key")
+        );
+        assert_eq!(section_of(path), Err(refusal));
+    }
+}
+
+#[test]
+fn the_section_of_a_path_is_the_one_set_writes_into() {
+    for (path, section) in [
+        ("card.name", "card"),
+        ("word[0].threshold", "word"),
+        ("turn_record.detail", "turn_record"),
+        ("a-b.c", "a-b"),
+    ] {
+        assert_eq!(section_of(path), Ok(section), "{path}");
+    }
+}
+
+#[test]
+fn set_of_a_value_that_is_not_one_toml_value_is_refused() {
+    for value in ["mute", "", "1 2", "1\nother = 2", "\"open", "= 1"] {
+        let refusal = statement("[s]\n").set("s.k", value).unwrap_err();
+        assert!(refusal.starts_with("s.k: "), "{value:?}: {refusal}");
+        assert!(!refusal.contains('\n'), "{value:?}: {refusal}");
+    }
+}
+
+#[test]
+fn set_twice_leaves_the_last() {
+    let mut statement = statement("[s]\nk = 1\n");
+    statement.set("s.k", "2").unwrap();
+    statement.set("s.k", "3").unwrap();
+    let k: u32 = statement.section("s", |s| s.count("k")).unwrap();
+    assert_eq!(k, 3);
+}
+
+#[test]
+fn a_key_set_that_no_reader_takes_is_refused_by_the_reader() {
+    let mut statement = statement("[s]\nk = 1\n");
+    statement.set("s.typo", "1").unwrap();
+    let refusal = statement.section("s", |s| s.count::<u32>("k")).unwrap_err();
+    assert_eq!(refusal, "s.typo is not a key this understands");
+}
+
+#[test]
+#[should_panic(expected = "s.k is set after [s] was read")]
+fn set_after_a_section_is_taken_panics() {
+    let mut statement = statement("[s]\nk = 1\n");
+    let _ = statement.section("s", |s| s.count::<u32>("k"));
+    let _ = statement.set("s.k", "2");
 }

@@ -26,7 +26,9 @@ playback_mixer = [50, 50]
 
 [recording]
 # The directory every captured channel is recorded in, and the turn record
-# beside it.
+# beside it. Each run keeps a copy of this file there too, as it was read,
+# `<run>-<record_id>-0000000000.settings.toml`, for as long as a recording
+# file of the run is left.
 dir = "recordings"
 # The recording's budget in bytes: the oldest files are deleted past it. A
 # turn is replayed from a checkpoint whose frame the recording still holds,

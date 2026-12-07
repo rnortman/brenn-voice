@@ -426,6 +426,60 @@ fn a_stop_during_the_attach_wait_exits_0_with_nothing_opened() {
     );
 }
 
+/// The run's settings saved as the open closure saves them, into a
+/// directory holding the run's first recording file.
+#[test]
+fn the_run_s_settings_are_saved_beside_its_recording_as_the_file_s_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = format!("0000000004-{}-0000000000.flog", scripted_card::RECORD_ID);
+    std::fs::write(dir.path().join(&recording), b"frames").unwrap();
+    let text = format!("# kept as written\n\n{}", example());
+    let args = cli::parse(&written(&text).line).unwrap();
+    save_settings(dir.path(), 4, scripted_card::RECORD_ID, &args.statement).unwrap();
+    let name = format!(
+        "0000000004-{}-0000000000.settings.toml",
+        scripted_card::RECORD_ID
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(&name)).unwrap(),
+        text
+    );
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [recording, name]);
+}
+
+#[test]
+fn settings_that_cannot_be_saved_are_refused_naming_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("file");
+    std::fs::write(&not_a_dir, b"").unwrap();
+    let why = save_settings(&not_a_dir, 4, scripted_card::RECORD_ID, "a = 1\n").unwrap_err();
+    assert!(why.starts_with("the settings: "), "{why}");
+    let why = save_settings(dir.path(), 4, "not an id", "a = 1\n").unwrap_err();
+    assert!(why.starts_with("the settings: "), "{why}");
+}
+
+/// A save made before the recording's first file is in the directory is
+/// refused, so the copy is never saved and then deleted as describing no
+/// recording.
+#[test]
+fn settings_saved_before_the_recording_s_first_file_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let why = save_settings(dir.path(), 4, scripted_card::RECORD_ID, "a = 1\n").unwrap_err();
+    assert!(
+        why.starts_with(&format!(
+            "the settings: {}: no recording file of run 4",
+            dir.path().display()
+        )),
+        "{why}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn a_token_file_others_can_read_exits_1_before_the_bus_is_dialled() {
     let dirs = Dirs::new();

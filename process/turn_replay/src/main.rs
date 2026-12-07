@@ -3,12 +3,12 @@
 //! pipeline says as a turn record of its own.
 //!
 //! ```text
-//! turn_replay --settings <FILE> --recording <DIR> --record-out <FILE> [--run <N>]
-//!             [--from-frame <INDEX>]
+//! turn_replay --recording <DIR> --record-out <FILE> [--settings <FILE>] [--set <KEY>=<VALUE>]...
+//!             [--run <N>] [--from-frame <INDEX>]
 //! ```
 //!
-//! Every word is a flag or a flag's value, each flag at most once, in any
-//! order. `--recording` names the directory that holds the recording and,
+//! Every word is a flag or a flag's value, each flag but `--set` at most
+//! once, in any order. `--recording` names the directory that holds the recording and,
 //! beside it, its turn record and its checkpoints, never a file: the record
 //! and the checkpoints are found by the recording's run and `record_id`.
 //! `--run` chooses the run of a directory holding several. `--from-frame`
@@ -43,14 +43,28 @@
 //! `replay_started` state as `from_frame`. It stops holding at a
 //! `writer_backlog` loss, which `replay_limit` states.
 //!
-//! **The statement.** The file `--settings` names holds every section of a
-//! live turn pipeline, each required, read by `turn_front_end`: `[front_end]`,
-//! `[wake]`, `[[word]]`, `[deciding]`, `[listening]`, `[transcription]`,
-//! `[gate]`, `[turn]`, `[own_playback]`, `[[route]]`, `[bus]`, `[speech]`,
-//! `[volume]`, `[turn_record]` and `[alerts]`. Any other section is refused,
-//! `[card]`, `[recording]` and `[relay]` among them: a live run's statement
-//! is a replay's with those three deleted. `settings.example.toml` beside the
-//! process is a whole one. What the replay uses of it is what
+//! **The statement.** With `--settings`, the file it names. Without, the
+//! selected run's own: the text of the file the run was given, which
+//! `flex_assistant` saves beside its recording as
+//! `<run>-<record_id>-0000000000.settings.toml`, found through
+//! `//io/run_settings` by the run and `record_id` the recording's selection
+//! gives. Either is a live statement as it stands, `flex_assistant`'s
+//! `settings.example.toml` among them. Each `--set <KEY>=<VALUE>`, split at
+//! its first `=`, gives one key a value, in the order given, so the last of
+//! two for one key stands: the key is `section.key` or
+//! `section[index].key`, the value one TOML value as the file would write
+//! it, a string in its quotes (`--set 'own_playback.mode="wake"'`); a key
+//! whose section is not stated makes it. `[card]`, `[recording]` and
+//! `[relay]` are then set aside, unread whatever they hold, and a `--set` of
+//! a key of theirs is refused. Every section of a live turn pipeline is
+//! required, read by `turn_front_end`: `[front_end]`, `[wake]`, `[[word]]`,
+//! `[deciding]`, `[listening]`, `[transcription]`, `[gate]`, `[turn]`,
+//! `[own_playback]`, `[[route]]`, `[bus]`, `[speech]`, `[volume]`,
+//! `[turn_record]` and `[alerts]`. Any other section is refused by name,
+//! and a key a reader does not understand, a `--set`'s among them. A copy
+//! saved by an earlier build that lacks a key this build requires is given
+//! it with `--set`; one holding a key this build no longer understands is
+//! replayed with `--settings`. What the replay uses of it is what
 //! `turn_front_end::build` reads and `turn_record.detail`, the detail of the
 //! record it writes. Read, checked as a live run checks it, and used by
 //! nothing, since a replay asks no service and opens no device:
@@ -60,14 +74,21 @@
 //! `file_bytes`. No file the statement names is opened but the words'
 //! heads: not the bus's token, not a certificate, not a notice's clip.
 //!
-//! **In order.** The command line and the statement are read. The models are
-//! loaded: openWakeWord's front and, for each `[[word]]` in order, the head
-//! in the file its `model` names, read and checked, and Silero's graph. The
-//! recording does not state which heads the run scored with: a replay
-//! scores with the heads its statement names. The recording is
-//! selected in the directory and walked. Its turn record is selected: the
-//! files of kind `turn` of the recording's run and `record_id`, from the
-//! first present, none missing between two present. Where the replay may
+//! **In order.** The command line is read, and the statement `--settings`
+//! names, where it is given, so a statement given and not understood is
+//! refused before the directory is looked at. The recording is selected in
+//! the directory. Its turn record is selected: the files of kind `turn` of
+//! the recording's run and `record_id`, from the first present, none missing
+//! between two present; a run with no turn record is refused for it whether
+//! or not `--settings` was given. Where no `--settings` was given, the
+//! selected run's saved copy is loaded and read. The models are loaded: openWakeWord's
+//! front and, for each `[[word]]` in order, the head in the file its
+//! `model` names, read and checked, and Silero's graph. The recording does
+//! not state which heads the run scored with: a replay scores with the heads
+//! its statement names, the run's own copy too, whatever is at those paths
+//! now, relative to the replay's working directory, and says nothing if a
+//! head differs from the run's; a head elsewhere is given with `--set
+//! 'word[0].model="…"'`. The recording is walked. Where the replay may
 //! start elsewhere than the run's start, the recording's first surviving
 //! index is read, the run's checkpoint files are listed and the record's
 //! checkpoints read, the start is chosen, and a chosen checkpoint's file is
@@ -95,10 +116,10 @@
 //! **A statement other than the run's** gives a different record, from where
 //! the two pipelines part, as `turn_front_end::replay` states; such a replay
 //! ends refused at the first recorded end of a play whose announcement its
-//! pipeline is not saying. From the run's start, the record's header states
-//! nothing of the run's configuration, so the replay cannot tell whether a
-//! statement is the run's, and does not try. From a checkpoint, the
-//! statement is held to the checkpoint's state as `turn_pipeline`'s
+//! pipeline is not saying. A replay given no `--settings` and no `--set`
+//! runs under the run's own statement; one given a statement is not checked
+//! against the run's. From a checkpoint, the statement, a `--set` of a key
+//! the saved state fixes among it, is held to the checkpoint's state as `turn_pipeline`'s
 //! **Saved state** section states: a statement that state does not take is
 //! refused before `--record-out` is created, exit 2; a statement it takes
 //! is judged over state the run's figures made, so a stage may refuse such
@@ -107,13 +128,17 @@
 //! **Exit status.** 0 when the replay reached the recording's end, the last
 //! file's tail is `ended`, `unterminated` or `torn`, and every line of both
 //! writers was written. 2, with the usage line, for a command line or a
-//! statement this does not understand, a pipeline the statement configures
-//! that the recorded stream refuses, and one that does not take the chosen
-//! checkpoint's state; 2, with the reason and no usage line,
+//! statement this does not understand (a `--set` refused, and a run's saved
+//! copy this build does not take, behind the copy's path, among them), no
+//! `--settings` for a run with no saved copy, as every run recorded before
+//! runs saved one is (naming the run and the copy's name), a pipeline the
+//! statement configures that the recorded stream refuses, and one that does
+//! not take the chosen checkpoint's state; 2, with the reason and no usage line,
 //! for a selection of the recording not understood (several runs and no
 //! `--run`, no such run), as `aec_beams_replay` answers it. 1, with the
 //! reason on stderr, for a word's head that cannot be read or is refused
 //! (naming `word[<i>].model` and the path), graphs that will not load, a
+//! run's saved copy that cannot be read or is not UTF-8 (naming its path), a
 //! directory that cannot
 //! be listed, a file that will not open, a turn record that cannot be
 //! selected (none of the run and recording, as for a `flex_capture`
@@ -151,8 +176,9 @@ use std::process::ExitCode;
 use aec_beams_front_end::replay::ReplayEnd;
 use event_lines::Lines;
 use frame_log_file::RecordingWalk;
+use settings::Statement;
 use silero_vad::SileroModel;
-use turn_front_end::Run;
+use turn_front_end::{Run, Settings};
 use turn_lines::Checkpoint;
 use turn_pipeline::Models;
 use wake_scoring_front_end::{WordArgs, model_key, model_paths};
@@ -185,6 +211,36 @@ fn models(words: &[WordArgs]) -> Result<Models, String> {
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
             .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
     })
+}
+
+/// Why the run's saved settings were not read.
+enum Unsaved {
+    /// The run has no copy, or this build does not take the copy or a
+    /// `--set` over it: a usage error.
+    Usage(String),
+    /// The copy could not be read or is not UTF-8.
+    Failed(String),
+}
+
+/// Run `run`'s saved settings in `dir`, of the recording `record_id`, read
+/// with `sets` over them as `cli::read` reads a statement. A refusal of the
+/// copy is behind the copy's path.
+fn saved(dir: &Path, run: u32, record_id: &str, sets: &[cli::Set]) -> Result<Settings, Unsaved> {
+    let loaded = run_settings::load(dir, run, record_id)
+        .map_err(|e| Unsaved::Failed(e.to_string()))?
+        .ok_or_else(|| {
+            let name = run_settings::Name::first(run_settings::KIND, run, record_id)
+                .expect("load refuses a record_id no name is formed of");
+            Unsaved::Usage(format!(
+                "run {run} of {} has no saved settings ({name} is not there): give \
+                 --settings <FILE>",
+                dir.display()
+            ))
+        })?;
+    let shown = loaded.path.display();
+    Statement::parse(&loaded.text)
+        .and_then(|statement| cli::read(statement, sets))
+        .map_err(|why| Unsaved::Usage(format!("{shown}: {why}")))
 }
 
 /// Where the replay of the recording `selected`, walked by `walk`, and its
@@ -234,26 +290,12 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let models = match models(&args.settings.wake.words) {
-        Ok(models) => models,
-        Err(why) => {
-            let _ = writeln!(err, "{PROGRAM}: {why}");
-            return EXIT_FAILED;
-        }
-    };
     let dir = args.recording.as_path();
     let selected = match frame_log_file::select(&[dir.to_path_buf()], args.run) {
         Ok(selected) => selected,
         Err(e) => {
             let _ = writeln!(err, "{PROGRAM}: {e}");
             return if e.is_io() { EXIT_FAILED } else { EXIT_USAGE };
-        }
-    };
-    let walk = match frame_log_file::walk_recording(&selected) {
-        Ok(walk) => walk,
-        Err(e) => {
-            let _ = writeln!(err, "{PROGRAM}: {e}");
-            return EXIT_FAILED;
         }
     };
     // A directory's selection is always of series names; a path that stopped
@@ -267,10 +309,40 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         );
         return EXIT_FAILED;
     };
+    // Selected before the saved copy is looked for: a run with no turn
+    // record cannot be replayed whatever its settings.
     let record = match line_series::select(dir, turn_lines::RECORD_KIND, run, record_id) {
         Ok(record) => record,
         Err(e) => {
             let _ = writeln!(err, "{PROGRAM}: the turn record: {e}");
+            return EXIT_FAILED;
+        }
+    };
+    let settings = match args.statement {
+        cli::Chosen::Given(settings) => *settings,
+        cli::Chosen::Saved(sets) => match saved(dir, run, record_id, &sets) {
+            Ok(settings) => settings,
+            Err(Unsaved::Usage(why)) => {
+                let _ = writeln!(err, "{PROGRAM}: {why}\n{}", cli::usage());
+                return EXIT_USAGE;
+            }
+            Err(Unsaved::Failed(why)) => {
+                let _ = writeln!(err, "{PROGRAM}: {why}");
+                return EXIT_FAILED;
+            }
+        },
+    };
+    let models = match models(&settings.wake.words) {
+        Ok(models) => models,
+        Err(why) => {
+            let _ = writeln!(err, "{PROGRAM}: {why}");
+            return EXIT_FAILED;
+        }
+    };
+    let walk = match frame_log_file::walk_recording(&selected) {
+        Ok(walk) => walk,
+        Err(e) => {
+            let _ = writeln!(err, "{PROGRAM}: {e}");
             return EXIT_FAILED;
         }
     };
@@ -283,7 +355,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         }
     };
 
-    let settings = &args.settings;
+    let settings = &settings;
     let record_out = args.record_out.as_path();
     // Set where the pipeline's build refuses the statement over the recorded
     // stream: the one refusal of `start` that is a usage error.

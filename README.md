@@ -263,7 +263,10 @@ The libraries and the processes:
   into one slot per flag, with the refusals of a word that is not a flag it
   knows, a flag given twice, a flag with no value and a flag required and
   not given, in the same words for every process that uses it; a group
-  given in part refused, and a value read as a decimal.
+  given in part refused, and a value read as a decimal. A flag the caller
+  names as one that may be given more than once is taken any number of
+  times, its values kept in the order given, and is not refused as given
+  twice.
   `//process/flex_capture` scans its own flags and `--settings` through it,
   and `//process/flex_assistant` its `--settings`.
 - `//sansio/settings`, a sans-I/O library: a statement of a run's settings,
@@ -273,8 +276,13 @@ The libraries and the processes:
   `"none"` or a number, true or false, an array of these); a key absent or
   of another kind is refused naming its path, `front_end.retain_frames` or
   `word[0].threshold`, with its value as TOML writes it. A key its reader did
-  not take, and a section no reader took, are refused. Nothing has a
-  default.
+  not take, and a section no reader took, are refused, but for a section the
+  process names to be set aside, which is taken and read by nobody whatever
+  it holds. Before any section is read, one key, `section.key` or
+  `section[index].key`, is given a value written as one TOML value, as a
+  command line overrides a key of the file; the key is then judged by its
+  section's reader as a key of the file is; the section of such a key path
+  is given on its own, in the same reading. Nothing has a default.
 - `//sansio/wire_frames`, a sans-I/O library: the frames a recording holds
   and their encoding, the device–host connection frames and the wide frame
   that carries a capture.
@@ -520,7 +528,10 @@ The libraries and the processes:
   deletes the temporary files a cut-short write left. One run's
   files are listed with their lengths and read back. It touches no file of
   another kind, and one writer per directory and kind is the caller's to
-  keep.
+  keep. The whole-file write and the deletion of what a cut-short write
+  left are public on their own, without a budget, for a kind kept beside a
+  recording under another extension; `//io/run_settings` writes through
+  them.
 - `//io/block_relay`, an I/O library: hands a capture's blocks and gaps to a
   consumer on a thread of its own and never waits for it. A block the bounded
   queue cannot take, or that would overtake an event still waiting, is not
@@ -545,7 +556,21 @@ The libraries and the processes:
   read-only payload, write it); its debug form shows only its length.
 - `//io/settings_file`, an I/O library: a settings statement read from a
   file whole, as UTF-8, and parsed by `//sansio/settings`; every refusal
-  names the path.
+  names the path. The text it was parsed from is handed back beside it on
+  request, from the same read.
+- `//io/run_settings`, an I/O library: the text of the statement a run was
+  given, saved once beside its recording as
+  `<run>-<record_id>-0000000000.settings.toml` and found again by the
+  recording's run and `record_id`. The text is written by
+  `//io/state_series`' whole-file write, under a temporary name and renamed
+  into place, so a file under that name is whole; a copy
+  already there is refused, and so is a run with no recording file in the
+  directory, before anything is written. A copy lives as long as some file of its
+  recording: each save deletes every other copy whose run and `record_id`
+  have no recording file left in the directory, and the temporary files a
+  cut-short save left. It parses nothing, is under no byte budget, touches
+  no file of another name, and one writer per directory is the caller's to
+  keep.
 - `//io/wake_head_files`, an I/O library: openWakeWord wake heads read from
   files, each whole and once, with each file's SHA-256, and the front of
   the two graphs from `//sansio/openwakeword_graphs` with those heads built
@@ -821,18 +846,26 @@ The libraries and the processes:
   installed.
 - `//process/turn_replay`, a process: replays a recording
   `flex_assistant` made, with its turn record, through a fresh turn
-  pipeline, given `--settings <FILE>`, `--recording <DIR>`,
-  `--record-out <FILE>`, `[--run <N>]` and `[--from-frame <INDEX>]`. The
-  directory holds the recording and, beside it, the turn record and the
-  checkpoints of the same run and `record_id`. It starts at the run's start
-  or at a checkpoint, with the pipeline restored from its state, as the
-  paragraph on replaying a run below says; `--from-frame` asks for the
-  latest usable checkpoint at or before a frame of the recording's clock. Every section of a live turn pipeline is required, read by
-  `//process/turn_front_end`; a section it does not read, `[card]`,
-  `[recording]` and `[relay]` among them, is refused, exit 2.
-  `process/turn_replay/settings.example.toml` is a whole statement, and says
-  what a replay uses of it and what it reads and uses for nothing: it asks
-  no service and opens no device. The pipeline is built over the recorded
+  pipeline, given `--recording <DIR>`, `--record-out <FILE>`,
+  `[--settings <FILE>]`, `[--set <KEY>=<VALUE>]...`, `[--run <N>]` and
+  `[--from-frame <INDEX>]`. The directory holds the recording and, beside
+  it, the turn record, the checkpoints and the run's saved settings of the
+  same run and `record_id`. It starts at the run's start or at a
+  checkpoint, with the pipeline restored from its state, as the paragraph
+  on replaying a run below says; `--from-frame` asks for the latest usable
+  checkpoint at or before a frame of the recording's clock. Its statement
+  is the file `--settings` names or, without it, the run's own copy, found
+  through `//io/run_settings`; either is a live statement as it stands.
+  Each `--set` gives one key, `section.key` or `section[index].key`, one
+  TOML value, in order. `[card]`, `[recording]` and `[relay]` are set aside
+  unread, and a `--set` of a key of theirs is refused; every section of a
+  live turn pipeline is required, read by `//process/turn_front_end`, and
+  any other is refused, exit 2. No `--settings` for a run with no saved
+  copy is exit 2, naming the run and `--settings`; a copy that cannot be
+  read is exit 1. `process/flex_assistant/settings.example.toml` reads
+  whole, and `turn_replay`'s crate documentation says what a replay uses
+  of a statement and what it reads and uses for nothing: it asks no
+  service and opens no device. The pipeline is built over the recorded
   stream, with the pod the recording's hello names, the period its header
   grants as the longest block, and the record's tag. The replay's turn
   record goes to the file `--record-out` names, created new, and is the
@@ -1399,7 +1432,16 @@ What it writes, and where:
   the place its `turn_checkpoint` line in the record states, under
   `turn_record.checkpoint_budget_bytes`, the oldest deleted first. A
   directory that already holds a turn record or checkpoints of this or a
-  later run is refused before the capture starts.
+  later run is refused before the capture starts. And the run's settings,
+  `<run>-<record_id>-0000000000.settings.toml`, the text of the file
+  `--settings` named as it was read, comments and layout included, saved
+  once the recording's series is open, through `//io/run_settings`; a run
+  that cannot save it does not start. A copy is under no budget: at each
+  start, every earlier run's copy whose run has no recording file left in
+  the directory is deleted. Neither the copy nor its deletion has a line:
+  its name follows from `capture_started`'s `record_id` and `file`, and a
+  copy goes at the first start after the `capture_pruned` lines have named
+  every recording file of its run.
 - stderr, prose: a command line or a statement not understood, a bus that would not attach,
   a stop while attaching, a state the chip would not give, a routing not
   put back, and a panic's message.
@@ -1469,13 +1511,29 @@ says so. The assistant and `flex_capture` cannot hold the card together: the
 second to start fails to open the card or the record directory.
 
 A recorded run is replayed with
-`bazel run //process/turn_replay -- --settings <FILE> --recording <DIR> --record-out <FILE>`,
+`bazel run //process/turn_replay -- --recording <DIR> --record-out <FILE>`,
 `<DIR>` being `recording.dir` and `--run <N>` naming the run where it holds
-several. The statement is the run's with `[card]`, `[recording]` and
-`[relay]` deleted; under it the replay's record, at `--record-out`, is the
-run's turn record line for line, and under a changed one it is what the
-changed pipeline would have said, from where the two part. A replay scores
-with the heads its statement's words name. The recording does not state
+several. Given no `--settings`, it runs under the statement the run saved
+beside its recording; a run recorded before runs saved one is refused,
+exit 2, and is given `--settings <FILE>`. `--settings <FILE>` names
+another statement, a live one as it stands: its `[card]`, `[recording]`
+and `[relay]` are set aside unread. A key being tuned is given over
+either with `--set <KEY>=<VALUE>`, any number of times, the value one TOML
+value as the file would write it, a string in its quotes and a key with
+an index in single quotes for the shell:
+`--set turn_record.detail='"everything"'`,
+`--set 'word[0].threshold=0.6'`. A key a newer build requires that an
+older run's copy lacks is given the same way; a copy holding a key the
+build no longer understands is replayed with `--settings`. Under the
+run's statement the replay's record, at `--record-out`, is the run's turn
+record line for line, and under a changed one it is what the changed
+pipeline would have said, from where the two part. A replay scores with
+the heads its statement's words name, at paths relative to the directory
+it is started in; a replay started elsewhere than the run is given a
+head's path with `--set 'word[0].model="/path/to/head.onnx"'`. The run's
+saved statement names each head's path and not its bytes: a replay under
+it scores with whatever is at those paths now, and says nothing if a
+head differs from the run's. The recording does not state
 which heads the run scored with: the run's `turn_pipeline_started` line,
 on the process's output and not in the recording, states each word's
 `model`, the path as stated, and `model_sha256`, the SHA-256 of the file as

@@ -3,7 +3,9 @@
 //! `[card]` and `[recording]`, with `card.playback_mixer`, which this process
 //! requires, and the relay's `[relay]` are `flex_card`'s; every section of a
 //! live turn pipeline is read by `turn_front_end`'s [`Settings::read`]. Any
-//! other section is refused. No subcommand and no mode flag.
+//! other section is refused. No subcommand and no mode flag. The file's
+//! text, as read, is kept beside what was read from it, for the run to save
+//! beside its recording.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -36,6 +38,9 @@ pub struct Args {
     pub relay: RelayArgs,
     /// The pipeline's configuration and the services around it.
     pub settings: Settings,
+    /// The text of the file `--settings` named, the bytes the statement was
+    /// parsed from, comments and layout included.
+    pub statement: String,
 }
 
 /// The statement the arguments name, read, the arguments already stripped
@@ -46,12 +51,13 @@ pub struct Args {
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut slots = flag_words::scan(args, &[SETTINGS_FLAG])?;
     let path = flag_words::required(slots.one(SETTINGS_FLAG), SETTINGS_FLAG)?;
-    read(settings_file::load(Path::new(&path))?)
+    let (statement, text) = settings_file::load_with_text(Path::new(&path))?;
+    read(statement, text)
 }
 
 /// Every section of `statement` this process runs, read, and then any other
-/// refused.
-fn read(mut statement: Statement) -> Result<Args, String> {
+/// refused; `text` is what it was parsed from.
+fn read(mut statement: Statement, text: String) -> Result<Args, String> {
     let card = flex_card::read_card(&mut statement)?;
     if card.playback_mixer.is_none() {
         return Err("card.playback_mixer is required".to_owned());
@@ -63,6 +69,7 @@ fn read(mut statement: Statement) -> Result<Args, String> {
         card,
         relay,
         settings,
+        statement: text,
     })
 }
 
@@ -138,6 +145,12 @@ pub(crate) mod tests {
         assert_eq!(s.room_mic, 0);
         assert_eq!(s.record.limits.file_bytes(), 4_194_304);
         assert_eq!(s.alerts.repeat_after, std::time::Duration::from_secs(900));
+    }
+
+    #[test]
+    fn the_statement_s_text_is_kept_as_the_file_holds_it() {
+        let text = format!("# a comment the parser drops\n\n{}", statement());
+        assert_eq!(read_text(&text).unwrap().statement, text);
     }
 
     #[test]

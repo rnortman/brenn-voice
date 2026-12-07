@@ -665,6 +665,7 @@ repeat_after_ms = 900000
                 transcribing: TranscribeArgs {
                     url: "http://127.0.0.1:8000".to_owned(),
                     model: "Systran/faster-whisper-small".to_owned(),
+                    hints: Default::default(),
                 },
                 gate: transcript_gate::Figures {
                     no_speech_max: 0.5,

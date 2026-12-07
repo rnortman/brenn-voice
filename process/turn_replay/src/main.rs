@@ -68,7 +68,8 @@
 //! `turn_front_end::build` reads and `turn_record.detail`, the detail of the
 //! record it writes. Read, checked as a live run checks it, and used by
 //! nothing, since a replay asks no service and opens no device:
-//! `[transcription]`'s and `[speech]`'s URLs, models and voice; the notices'
+//! `[transcription]`'s and `[speech]`'s URLs, models and voice, and
+//! `[transcription]`'s hints, which the started line states; the notices'
 //! texts, of which only whether a failed wake's notice is stated reaches the
 //! pipeline; `[bus]`; `[alerts]`; `turn_record.budget_bytes` and
 //! `file_bytes`. No file the statement names is opened but the words'

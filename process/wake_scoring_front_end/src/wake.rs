@@ -11,6 +11,7 @@ use audio_input::StreamSpec;
 use block_relay::{Consumer, Handed};
 use brenn_stage::{Addressed, ClockSpec, EpochId, FrameSource, Message, StreamKey, Timing};
 use event_lines::Lines;
+use openai_transcription::Hints;
 use openwakeword::{ChunkScore, OWW_SAMPLE_RATE_HZ, REFRACTORY_SAMPLES};
 use openwakeword_embeddings::EMBEDDING_TIMING;
 use silero_vad::{GRAPH, SILERO_SAMPLE_RATE, SILERO_TIMING, SileroError, SileroModel};
@@ -45,14 +46,16 @@ pub struct Transcribing {
     pub transcriber: Box<dyn Transcriber + Send>,
 }
 
-/// What `transcribing_started` states: the service, the model, the rate the
-/// transcriber is handed frames at and the transcript gate's figures.
+/// What `transcribing_started` states: the service, the model, the hints, the
+/// rate the transcriber is handed frames at and the transcript gate's
+/// figures.
 ///
 /// **Clocks.** `rate_hz` is the nominal rate of the captured stream's clock.
 #[derive(Clone, Debug)]
 struct TranscribingStarted {
     url: String,
     model: String,
+    hints: Hints,
     rate_hz: u32,
     gate: transcript_gate::Figures,
 }
@@ -209,6 +212,7 @@ pub fn build(
             TranscribingStarted {
                 url: args.url,
                 model: args.model,
+                hints: args.hints,
                 rate_hz,
                 gate: rule.figures(),
             },
@@ -695,6 +699,9 @@ impl Announcement {
                 &wake_lines::Transcribing {
                     url: &transcribing.url,
                     model: &transcribing.model,
+                    language: transcribing.hints.language.as_deref(),
+                    prompt: transcribing.hints.prompt.as_deref(),
+                    hotwords: transcribing.hints.hotwords.as_deref(),
                     rate_hz: transcribing.rate_hz,
                     gate: transcribing.gate,
                 },

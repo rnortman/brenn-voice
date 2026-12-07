@@ -468,8 +468,9 @@ The libraries and the processes:
   and an arbiter said: their configuration (`wake_deciding_started`), each
   request (`wake_request`), each claim not acted on with its reason
   (`wake_dropped`), each grant (`wake_grant`) and each refusal
-  (`wake_refusal`); and what the transcribing said: its configuration
-  (`transcribing_started`), a settled utterance the ring no longer held
+  (`wake_refusal`); and what the transcribing said: its configuration,
+  the hints `language`, `prompt` and `hotwords` among it, each `null` when
+  not stated (`transcribing_started`), a settled utterance the ring no longer held
   (`utterance_unread`), each transcript with its confidence (`transcript`)
   or failure with its kind (`transcript_failed`), and the transcript gate's
   decision (`transcript_gate`). Every line about frames carries stream,
@@ -824,8 +825,9 @@ The libraries and the processes:
   with `[deciding]`, it listens after
   each granted address as `flex_capture` does, `listening_started` follows
   `wake_deciding_started`, and the listening's lines go among the rest. With
-  `[transcription]` too, `url` (an `http` URL) and `model`, only with
-  `[listening]`, each
+  `[transcription]` too, `url` (an `http` URL) and `model`, and optionally
+  the hints `language`, `prompt` and `hotwords`, which go with every
+  request, only with `[listening]`, each
   settled utterance is read back from the beams' ring and sent to the
   speech-to-text service they name through `//io/http_transcriber`, and
   ends in a transcript and the transcript gate's verdict:
@@ -1007,8 +1009,10 @@ The libraries and the processes:
   of 16 embeddings, 1 280 more for each embedding more) plus the frames of
   the longest block handed; a retention that takes no block is refused when it
   is built, and a block too long for the retention when it is handed.
-  `[transcription]`, `url` and `model`, only with `[listening]`, has its
-  reader here; given a `//sansio/transcript` transcriber its caller built,
+  `[transcription]`, `url` and `model` and the optional hints `language`,
+  `prompt` and `hotwords`, only with `[listening]`, has its reader here; a
+  hint of nothing but white space, or a `prompt` or `hotwords` of more than
+  1024 bytes, is refused naming its key; given a `//sansio/transcript` transcriber its caller built,
   the consumer transcribes each settled utterance's beam, at the listening's
   gain, once, passes the transcript or the failure through
   `//sansio/transcript_gate`, and writes both, a settled utterance still
@@ -1187,7 +1191,7 @@ The rules of the statement, the same for every section:
 | `[[word]]`, one or more | `name` `model` (a head's file) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
 | `[deciding]` | `saying_frames` `source` | `//process/wake_scoring_front_end` |
 | `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` | `//process/wake_scoring_front_end` |
-| `[transcription]` | `url` `model` | `//process/wake_scoring_front_end` |
+| `[transcription]` | `url` `model` `[language]` `[prompt]` `[hotwords]` (each sent with every request) | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
 | `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` | `//process/turn_front_end` |
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) `speech` (`"off"` or `"cut"`) `speech_threshold` `speech_sustain_frames` | `//process/turn_front_end` |
@@ -1412,7 +1416,8 @@ What it writes, and where:
 
 - stdout, one JSON line each: the capture's lines and the routing's, as
   `flex_capture` writes them; `turn_pipeline_started`, every figure the
-  pipeline was built from and the relay's queue length;
+  pipeline was built from, the transcription's hints among them, and the
+  relay's queue length;
   `front_end_failed` and `front_end_stopped`; the
   playback's lines, `speech_synthesised`, `speech_not_synthesised`,
   `playback_started`, `playback_ended` and the rest; `turn_record_pruned`

@@ -162,8 +162,14 @@ pub(crate) mod tests {
         );
         let text = added(&text, "[[route]]", "wake = \"ephemeral:pod.wake\"");
         let text = added(&text, "[bus]", "ca_file = \"/scratch/ca.pem\"");
+        let text = added(&text, "[transcription]", "language = \"en\"");
+        let text = added(&text, "[transcription]", "prompt = \"Hey Jarvis,\"");
+        let text = added(&text, "[transcription]", "hotwords = \"Jarvis\"");
         let args = read_text(&text).unwrap();
         let s = &args.settings;
+        assert_eq!(s.transcribing.hints.language.as_deref(), Some("en"));
+        assert_eq!(s.transcribing.hints.prompt.as_deref(), Some("Hey Jarvis,"));
+        assert_eq!(s.transcribing.hints.hotwords.as_deref(), Some("Jarvis"));
         assert_eq!(
             s.speech.notices.unsent.as_deref(),
             Some("I could not reach brenn.")

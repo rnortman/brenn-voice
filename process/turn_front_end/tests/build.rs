@@ -416,6 +416,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
     let least = least();
     let mut settings = settings(least as usize);
     settings.room_mic = 1;
+    settings.transcribing.hints.prompt = Some("Hey Jarvis,".to_owned());
     let pipeline = built(&settings).unwrap();
     let mut lines = Lines::new("test", Vec::new());
     let jarvis_sha256 = "a".repeat(64);
@@ -457,6 +458,9 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ),
         ("listen_command_wait_frames", json!(128_000)),
         ("transcribe_url", json!("http://127.0.0.1:9/")),
+        ("transcribe_language", Value::Null),
+        ("transcribe_prompt", json!("Hey Jarvis,")),
+        ("transcribe_hotwords", Value::Null),
         ("gate_no_speech_max", json!(0.2)),
         ("gate_avg_logprob_min", Value::Null),
         ("room", json!("kitchen")),

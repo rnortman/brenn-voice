@@ -1022,7 +1022,9 @@ pub fn level<W: Write>(lines: &mut Lines<W>, utterance: &Address, level: &Level)
 /// `routes`, in the order stated, each table's keys under their own names
 /// ([`StartedWord`], [`StartedRoute`]); `[deciding]`'s keys as
 /// `wake_saying_frames` and `wake_source`; `[listening]`'s as `listen_` and
-/// the key; `[transcription]`'s as `transcribe_url` and `transcribe_model`;
+/// the key; `[transcription]`'s as `transcribe_` and the key, its hints
+/// `transcribe_language`, `transcribe_prompt` and `transcribe_hotwords` each
+/// `null` when not stated;
 /// `own_playback.mode` as `own_playback`, and `[own_playback]`'s other keys
 /// under its section's name and their own. `own_playback_tail_frames` is a
 /// fixed figure of the mode.
@@ -1065,6 +1067,9 @@ pub struct PipelineStarted<'a> {
     pub listen_command_wait_frames: u64,
     pub transcribe_url: &'a str,
     pub transcribe_model: &'a str,
+    pub transcribe_language: Option<&'a str>,
+    pub transcribe_prompt: Option<&'a str>,
+    pub transcribe_hotwords: Option<&'a str>,
     pub gate_no_speech_max: f32,
     pub gate_avg_logprob_min: Option<f32>,
     pub room: &'a str,

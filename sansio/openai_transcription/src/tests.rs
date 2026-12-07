@@ -382,22 +382,28 @@ fn the_form_refuses_an_empty_model_an_empty_hint_and_a_long_one() {
             language: Some(String::new()),
             ..Hints::default()
         }),
-        FormError::EmptyHint("language")
+        FormError::Hint(HintError::Empty("language"))
     );
     assert_eq!(
         empty(Hints {
             prompt: Some(String::new()),
             ..Hints::default()
         }),
-        FormError::EmptyHint("prompt")
+        FormError::Hint(HintError::Empty("prompt"))
     );
     assert_eq!(
         empty(Hints {
             hotwords: Some(String::new()),
             ..Hints::default()
         }),
-        FormError::EmptyHint("hotwords")
+        FormError::Hint(HintError::Empty("hotwords"))
     );
+    for name in ["language", "prompt", "hotwords"] {
+        assert_eq!(
+            empty(only(name, " \t\r\n")),
+            FormError::Hint(HintError::Empty(name))
+        );
+    }
     let at_cap = "a".repeat(MAX_HINT_BYTES);
     let over = "a".repeat(MAX_HINT_BYTES + 1);
     for name in ["prompt", "hotwords"] {
@@ -409,10 +415,96 @@ fn the_form_refuses_an_empty_model_an_empty_hint_and_a_long_one() {
         assert!(Form::new("m", hints(&at_cap)).is_ok(), "{name}");
         assert_eq!(
             Form::new("m", hints(&over)),
-            Err(FormError::HintTooLong {
+            Err(FormError::Hint(HintError::TooLong {
+                name,
+                len: MAX_HINT_BYTES + 1
+            }))
+        );
+    }
+}
+
+/// Hints with only the field `name` given, as `value`.
+fn only(name: &str, value: &str) -> Hints {
+    let given = |field: &str| (field == name).then(|| value.to_owned());
+    Hints {
+        language: given("language"),
+        prompt: given("prompt"),
+        hotwords: given("hotwords"),
+    }
+}
+
+#[test]
+fn the_hints_check_refuses_white_space_and_a_long_prompt_or_hotwords() {
+    assert_eq!(Hints::default().check(), Ok(()));
+    for name in ["language", "prompt", "hotwords"] {
+        for value in ["", " ", " \t\r\n"] {
+            assert_eq!(
+                only(name, value).check(),
+                Err(HintError::Empty(name)),
+                "{name} {value:?}"
+            );
+        }
+        assert_eq!(only(name, " Hey Jarvis, ").check(), Ok(()), "{name}");
+    }
+    let at_cap = "a".repeat(MAX_HINT_BYTES);
+    let over = "a".repeat(MAX_HINT_BYTES + 1);
+    for name in ["prompt", "hotwords"] {
+        assert_eq!(only(name, &at_cap).check(), Ok(()), "{name}");
+        assert_eq!(
+            only(name, &over).check(),
+            Err(HintError::TooLong {
                 name,
                 len: MAX_HINT_BYTES + 1
             })
         );
     }
+    assert_eq!(only("language", &over).check(), Ok(()));
+    let white_and_long = " ".repeat(MAX_HINT_BYTES + 1);
+    assert_eq!(
+        only("prompt", &white_and_long).check(),
+        Err(HintError::Empty("prompt"))
+    );
+    let both = Hints {
+        language: Some(" ".into()),
+        prompt: Some(over.clone()),
+        hotwords: None,
+    };
+    assert_eq!(both.check(), Err(HintError::Empty("language")));
+}
+
+#[test]
+fn a_hint_refusal_reads_as_the_hint_error() {
+    for error in [
+        HintError::Empty("prompt"),
+        HintError::TooLong {
+            name: "hotwords",
+            len: 1025,
+        },
+    ] {
+        assert_eq!(
+            FormError::from(error.clone()).to_string(),
+            error.to_string()
+        );
+    }
+    assert_eq!(
+        HintError::Empty("prompt").to_string(),
+        "the prompt hint is given and holds nothing but white space"
+    );
+    assert_eq!(
+        HintError::TooLong {
+            name: "hotwords",
+            len: 1025
+        }
+        .to_string(),
+        "the hotwords hint is 1025 bytes, more than 1024"
+    );
+}
+
+#[test]
+fn a_hint_is_sent_as_given() {
+    let request = form(only("prompt", " Hey Jarvis,\n")).request(audio(), BOUNDARY);
+    assert!(contains(
+        &request.body,
+        "name=\"prompt\"\r\n\r\n Hey Jarvis,\n\r\n"
+    ));
 }

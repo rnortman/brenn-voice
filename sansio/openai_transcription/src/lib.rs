@@ -49,15 +49,74 @@ pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 /// The largest `prompt` or `hotwords` hint, in bytes.
 pub const MAX_HINT_BYTES: usize = 1024;
 
-/// The optional text fields of a request, each sent only when given.
+/// The optional text fields of a request, each sent only when given and as
+/// given, with every request of one transcriber.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hints {
     /// The language spoken, as the service names it.
     pub language: Option<String>,
-    /// Text the decoder reads as what preceded the audio.
+    /// Text the decoder reads as what preceded the audio. It goes with every
+    /// request, whatever the utterance holds, and a decoder may echo it as
+    /// the transcript of a clip with little speech in it.
     pub prompt: Option<String>,
-    /// Words the decoder is biased towards.
+    /// Words the decoder is biased towards. The part is not OpenAI's:
+    /// speaches takes it and, for a Whisper model, hands it to
+    /// faster-whisper. A service or a model that does not know the part
+    /// ignores it or refuses the request, as that service decides.
     pub hotwords: Option<String>,
+}
+
+/// Why [`Hints::check`] refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HintError {
+    /// The hint named is given and holds nothing but white space.
+    Empty(&'static str),
+    /// The hint named is `len` bytes, more than [`MAX_HINT_BYTES`].
+    TooLong { name: &'static str, len: usize },
+}
+
+impl fmt::Display for HintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HintError::Empty(name) => {
+                write!(
+                    f,
+                    "the {name} hint is given and holds nothing but white space"
+                )
+            }
+            HintError::TooLong { name, len } => write!(
+                f,
+                "the {name} hint is {len} bytes, more than {MAX_HINT_BYTES}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HintError {}
+
+impl Hints {
+    /// Refuses, in the order `language`, `prompt`, `hotwords`, a hint given
+    /// that trims to nothing, and a `prompt` or `hotwords` of more than
+    /// [`MAX_HINT_BYTES`]. Emptiness is checked before length.
+    pub fn check(&self) -> Result<(), HintError> {
+        for (name, value, bounded) in [
+            ("language", &self.language, false),
+            ("prompt", &self.prompt, true),
+            ("hotwords", &self.hotwords, true),
+        ] {
+            let Some(value) = value else { continue };
+            if value.trim().is_empty() {
+                return Err(HintError::Empty(name));
+            }
+            if bounded && value.len() > MAX_HINT_BYTES {
+                return Err(HintError::TooLong {
+                    name,
+                    len: value.len(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Why [`Form::new`] refused.
@@ -65,21 +124,21 @@ pub struct Hints {
 pub enum FormError {
     /// The model is the empty string.
     EmptyModel,
-    /// The hint named is given and empty.
-    EmptyHint(&'static str),
-    /// The hint named is `len` bytes, more than [`MAX_HINT_BYTES`].
-    HintTooLong { name: &'static str, len: usize },
+    /// [`Hints::check`] refused the hints.
+    Hint(HintError),
+}
+
+impl From<HintError> for FormError {
+    fn from(error: HintError) -> FormError {
+        FormError::Hint(error)
+    }
 }
 
 impl fmt::Display for FormError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FormError::EmptyModel => write!(f, "the model is empty"),
-            FormError::EmptyHint(name) => write!(f, "the {name} hint is given and empty"),
-            FormError::HintTooLong { name, len } => write!(
-                f,
-                "the {name} hint is {len} bytes, more than {MAX_HINT_BYTES}"
-            ),
+            FormError::Hint(error) => error.fmt(f),
         }
     }
 }
@@ -104,28 +163,12 @@ pub struct Request {
 
 impl Form {
     /// The form for `model`, as the service names it, with `hints`. Refuses
-    /// an empty model, an empty hint, and a `prompt` or `hotwords` of more
-    /// than [`MAX_HINT_BYTES`].
+    /// an empty model, and hints [`Hints::check`] refuses.
     pub fn new(model: &str, hints: Hints) -> Result<Form, FormError> {
         if model.is_empty() {
             return Err(FormError::EmptyModel);
         }
-        for (name, value, bounded) in [
-            ("language", &hints.language, false),
-            ("prompt", &hints.prompt, true),
-            ("hotwords", &hints.hotwords, true),
-        ] {
-            let Some(value) = value else { continue };
-            if value.is_empty() {
-                return Err(FormError::EmptyHint(name));
-            }
-            if bounded && value.len() > MAX_HINT_BYTES {
-                return Err(FormError::HintTooLong {
-                    name,
-                    len: value.len(),
-                });
-            }
-        }
+        hints.check()?;
         Ok(Form {
             model: model.to_owned(),
             hints,

@@ -20,7 +20,8 @@
 //! utterance capture says what was heard in it. With `[transcription]` too
 //! each settled utterance's beam is read back from the beams' ring, sent to
 //! the speech-to-text service at `transcription.url` for model
-//! `transcription.model` through `http_transcriber`, with no hints and its
+//! `transcription.model` through `http_transcriber`, with the hints
+//! `transcription.language`, `prompt` and `hotwords` where stated and its
 //! ported budgets (2 s to connect, 15 s in all), and the transcript or the
 //! failure is passed through the transcript gate. A URL the transcriber
 //! refuses (one that does not parse, has a query or a fragment, or is not
@@ -177,7 +178,6 @@ use std::process::ExitCode;
 use aec_beams_front_end::replay::{ReplayEnd, replay, replay_with};
 use event_lines::Lines;
 use http_transcriber::{Budgets, HttpTranscriber, Params};
-use openai_transcription::Hints;
 use wake_scoring_front_end::{Transcribing, WordArgs, model_key, model_paths};
 use wake_scoring_pipeline::Models;
 
@@ -223,7 +223,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         Some(transcribe) => match HttpTranscriber::new(Params {
             url: transcribe.url.clone(),
             model: transcribe.model.clone(),
-            hints: Hints::default(),
+            hints: transcribe.hints.clone(),
             budgets: Budgets::PORTED,
         }) {
             Ok(transcriber) => Some(Transcribing {

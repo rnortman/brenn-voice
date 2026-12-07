@@ -87,7 +87,6 @@ rust_binary(
         "//sansio/audio_output",
         "//sansio/flag_words",
         "//sansio/frame_log",
-        "//sansio/openai_transcription",
         "//sansio/settings",
         "//sansio/silero_vad",
         "//sansio/synthesis",

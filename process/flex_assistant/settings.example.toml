@@ -161,6 +161,18 @@ command_wait_frames = 48000
 # information, and the model as the service names it.
 url = "http://127.0.0.1:9"
 model = "whisper"
+# Optional hints, each sent with every request, wake turns and listen and
+# barge utterances alike; none may be empty or white space alone.
+# The language spoken, as the service names it.
+# language = "en"
+# Text the model reads as what preceded the audio, at most 1024 bytes. A
+# model may echo it on a clip with little speech; a shorter prompt is the
+# remedy.
+# prompt = "Hey Jarvis,"
+# Words the model is biased towards, at most 1024 bytes. Not an OpenAI
+# field: speaches hands it to a Whisper model, and a service or model that
+# does not know it ignores it or refuses every request.
+# hotwords = "Jarvis"
 
 [gate]
 # The no_speech_prob above which a transcript is declined.

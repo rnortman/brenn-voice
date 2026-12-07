@@ -11,12 +11,15 @@
 //! likewise read as a string this package does not use. Each is read and
 //! checked whichever sections are stated beside it. `[wake]` holds the
 //! scoring's gain and microphone, `[deciding]` the saying's length and the
-//! source, `[listening]` its three figures.
+//! source, `[listening]` its three figures, `[transcription]` the service's
+//! `url` and `model` and the hints `language`, `prompt` and `hotwords`, which
+//! go with every request.
 //!
-//! Every key of a stated section is required but a word's `route`, which is
-//! required beside `meaning = "address"` and refused beside
-//! `meaning = "command"`, and its `channel`, required beside `"command"` and
-//! refused beside `"address"`; a key the section does not have is refused by
+//! Every key of a stated section is required but the three hints, which are
+//! optional; a word's `route`, which is required beside
+//! `meaning = "address"` and refused beside `meaning = "command"`; and its
+//! `channel`, required beside `"command"` and refused beside `"address"`.
+//! A key the section does not have is refused by
 //! the statement, naming its path. The sections are stated in a chain:
 //! `[wake]` and one `[[word]]` or more together, `[deciding]` only with them,
 //! `[listening]` only with `[deciding]`, `[transcription]` only with
@@ -24,13 +27,14 @@
 //!
 //! **Clocks.** `deciding.saying_frames`, `listening.wake_tail_frames` and
 //! `listening.command_wait_frames` are frames of the captured stream's
-//! clock; a gain, a threshold, a level floor, a microphone, a source, a URL
-//! and a name are on no clock.
+//! clock; a gain, a threshold, a level floor, a microphone, a source, a
+//! hint, a URL and a name are on no clock.
 
 use std::path::Path;
 
 use ::settings::{Section, Statement, quoted};
 use aec_beams_front_end::holds_user_information;
+use openai_transcription::{HintError, Hints, MAX_HINT_BYTES};
 use utterance_capture::Figures;
 
 /// How the wake scoring is configured: what `[wake]` and the words' tables
@@ -218,14 +222,19 @@ impl ListenArgs {
     }
 }
 
-/// How the transcribing is configured: what `[transcription]` could state.
-/// The transcriber its caller builds from it refuses what it cannot take.
+/// How the transcribing is configured: what `[transcription]` could state,
+/// its `url`, `model`, `language`, `prompt` and `hotwords`. The transcriber
+/// its caller builds from it refuses what it cannot take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscribeArgs {
     /// The service's base URL, as given.
     pub url: String,
     /// The model, as the service names it.
     pub model: String,
+    /// `language`, `prompt` and `hotwords`, each as given or `None` where
+    /// not stated, passed by [`Hints::check`]. They go with every request,
+    /// whatever kind of utterance it carries.
+    pub hints: Hints,
 }
 
 /// `[wake]`, every `[[word]]`, `[deciding]` and `[listening]`, read: `None`
@@ -284,11 +293,14 @@ pub fn read(statement: &mut Statement) -> Result<Option<WakeConfig>, String> {
     }))
 }
 
-/// `[transcription]`, read: `None` when it is not stated. `listening` is
-/// whether `[listening]` was. `Err` names `[transcription]` stated without
-/// `[listening]`, or the key at fault: a URL whose authority holds user
-/// information is refused. The transcriber its caller builds refuses what it
-/// cannot take.
+/// `[transcription]`, read: `None` when it is not stated. `url` and `model`
+/// are required strings; `language`, `prompt` and `hotwords` are optional
+/// strings, none with a default. `listening` is whether `[listening]` was.
+/// `Err` names `[transcription]` stated without `[listening]`, or the key at
+/// fault: a URL whose authority holds user information is refused, and so is
+/// a hint [`Hints::check`] refuses, one of nothing but white space or a
+/// `prompt` or `hotwords` of more than [`MAX_HINT_BYTES`]. The transcriber
+/// its caller builds refuses what it cannot take.
 pub fn read_transcribing(
     statement: &mut Statement,
     listening: bool,
@@ -304,10 +316,25 @@ pub fn read_transcribing(
                 transcription.name("url")
             ));
         }
-        Ok(TranscribeArgs {
-            url,
-            model: transcription.text("model")?,
-        })
+        let model = transcription.text("model")?;
+        let hints = Hints {
+            language: transcription.optional_text("language")?,
+            prompt: transcription.optional_text("prompt")?,
+            hotwords: transcription.optional_text("hotwords")?,
+        };
+        if let Err(error) = hints.check() {
+            return Err(match error {
+                HintError::Empty(name) => format!(
+                    "{} has nothing but white space to say",
+                    transcription.name(name)
+                ),
+                HintError::TooLong { name, len } => format!(
+                    "{} is {len} bytes, more than {MAX_HINT_BYTES}",
+                    transcription.name(name)
+                ),
+            });
+        }
+        Ok(TranscribeArgs { url, model, hints })
     })
 }
 
@@ -508,6 +535,7 @@ model = "Systran/faster-whisper-small"
             Some(TranscribeArgs {
                 url: "http://127.0.0.1:8000".to_owned(),
                 model: "Systran/faster-whisper-small".to_owned(),
+                hints: Hints::default(),
             })
         );
         let whole = read;
@@ -946,6 +974,69 @@ model = "Systran/faster-whisper-small"
         ))
         .unwrap();
         assert_eq!(at_in_path.unwrap().url, "http://127.0.0.1:9/a@b");
+    }
+
+    /// What `[transcription]` reads as in [`WAKE`] with `lines` added to it.
+    fn transcription_with(lines: &[&str]) -> Result<TranscribeArgs, String> {
+        let text = lines.iter().fold(WAKE.to_owned(), |text, line| {
+            added(&text, "[transcription]", line)
+        });
+        Ok(wake(&text)?.1.unwrap())
+    }
+
+    #[test]
+    fn the_hints_are_read_where_stated() {
+        assert_eq!(transcription_with(&[]).unwrap().hints, Hints::default());
+        let all = transcription_with(&[
+            "language = \"en\"",
+            "prompt = \"Hey Jarvis,\"",
+            "hotwords = \"Jarvis\"",
+        ])
+        .unwrap();
+        assert_eq!(
+            all.hints,
+            Hints {
+                language: Some("en".to_owned()),
+                prompt: Some("Hey Jarvis,".to_owned()),
+                hotwords: Some("Jarvis".to_owned()),
+            }
+        );
+        let prompt = transcription_with(&["prompt = \" Hey Jarvis,\\n\""]).unwrap();
+        assert_eq!(
+            prompt.hints,
+            Hints {
+                prompt: Some(" Hey Jarvis,\n".to_owned()),
+                ..Hints::default()
+            }
+        );
+        let at_cap = format!("prompt = \"{}\"", "a".repeat(MAX_HINT_BYTES));
+        assert!(transcription_with(&[&at_cap]).is_ok());
+        let long_language = format!("language = \"{}\"", "a".repeat(MAX_HINT_BYTES + 1));
+        assert!(transcription_with(&[&long_language]).is_ok());
+    }
+
+    #[test]
+    fn a_hint_is_refused_naming_its_key() {
+        let over = "a".repeat(MAX_HINT_BYTES + 1);
+        for key in ["language", "prompt", "hotwords"] {
+            for value in ["\"\"", "\" \\t \""] {
+                assert_eq!(
+                    transcription_with(&[&format!("{key} = {value}")]).unwrap_err(),
+                    format!("transcription.{key} has nothing but white space to say"),
+                    "{key} {value}"
+                );
+            }
+            assert_eq!(
+                transcription_with(&[&format!("{key} = 1")]).unwrap_err(),
+                format!("transcription.{key} 1 is not a string")
+            );
+        }
+        for key in ["prompt", "hotwords"] {
+            assert_eq!(
+                transcription_with(&[&format!("{key} = \"{over}\"")]).unwrap_err(),
+                format!("transcription.{key} is 1025 bytes, more than 1024")
+            );
+        }
     }
 
     #[test]

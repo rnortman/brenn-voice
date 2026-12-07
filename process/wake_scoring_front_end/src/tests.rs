@@ -12,6 +12,7 @@ use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
 use event_lines::Lines;
 use front_end_lines::Detail;
+use openai_transcription::Hints;
 use openwakeword::{REFRACTORY_SAMPLES, heard_frames};
 use openwakeword_embeddings::EMBEDDING_TIMING;
 use oww_test_data::{models, models_failing_at_the_first_score};
@@ -1610,6 +1611,7 @@ fn transcribing(answer: Result<Transcript, Failure>, calls: &Calls) -> Transcrib
         args: TranscribeArgs {
             url: "http://127.0.0.1:9".to_owned(),
             model: "scripted".to_owned(),
+            hints: Hints::default(),
         },
         transcriber: Box::new(Scripted {
             calls: calls.clone(),
@@ -1998,41 +2000,66 @@ fn the_transcribing_lines_do_not_depend_on_the_block_length() {
 
 #[test]
 fn with_the_transcribing_the_opening_lines_end_with_transcribing_started() {
-    let consumer = build_transcribing(
-        &front(160_000),
-        Some(&deciding(None)),
-        Some(&listening(16_000)),
-        Some(transcribing(heard_well(), &Calls::default())),
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
-    .start(EPOCH, Lines::new("test", Shared::default()));
-    let out = Shared::default();
-    consumer.started(&mut Lines::new("test", out.clone()));
-    let opening = out.lines();
-    assert_eq!(
-        events(&opening),
-        [
-            "front_end_started",
-            "wake_scoring_started",
-            "wake_deciding_started",
-            "listening_started",
-            "transcribing_started"
-        ]
-    );
-    let mut started = opening[4].clone();
-    started.as_object_mut().unwrap().remove("ts_ms");
-    assert_eq!(
-        started,
-        serde_json::json!({
-            "event": "transcribing_started",
-            "url": "http://127.0.0.1:9",
-            "model": "scripted",
-            "rate_hz": 16_000,
-            "no_speech_max": 0.2,
-            "avg_logprob_min": null,
-            "notice_failed_wake": false,
-        })
-    );
+    let stated = Hints {
+        language: Some("en".to_owned()),
+        prompt: Some("Hey Jarvis,".to_owned()),
+        hotwords: Some("Jarvis".to_owned()),
+    };
+    for (hints, language, prompt, hotwords) in [
+        (
+            Hints::default(),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+        (
+            stated,
+            serde_json::json!("en"),
+            serde_json::json!("Hey Jarvis,"),
+            serde_json::json!("Jarvis"),
+        ),
+    ] {
+        let mut given = transcribing(heard_well(), &Calls::default());
+        given.args.hints = hints;
+        let consumer = build_transcribing(
+            &front(160_000),
+            Some(&deciding(None)),
+            Some(&listening(16_000)),
+            Some(given),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .start(EPOCH, Lines::new("test", Shared::default()));
+        let out = Shared::default();
+        consumer.started(&mut Lines::new("test", out.clone()));
+        let opening = out.lines();
+        assert_eq!(
+            events(&opening),
+            [
+                "front_end_started",
+                "wake_scoring_started",
+                "wake_deciding_started",
+                "listening_started",
+                "transcribing_started"
+            ]
+        );
+        let mut started = opening[4].clone();
+        started.as_object_mut().unwrap().remove("ts_ms");
+        assert_eq!(
+            started,
+            serde_json::json!({
+                "event": "transcribing_started",
+                "url": "http://127.0.0.1:9",
+                "model": "scripted",
+                "language": language,
+                "prompt": prompt,
+                "hotwords": hotwords,
+                "rate_hz": 16_000,
+                "no_speech_max": 0.2,
+                "avg_logprob_min": null,
+                "notice_failed_wake": false,
+            })
+        );
+    }
 }
 
 #[test]

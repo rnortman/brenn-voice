@@ -320,6 +320,9 @@ fn configured() -> PipelineStarted<'static> {
         listen_command_wait_frames: 48_000,
         transcribe_url: "http://speech.test:8000/v1",
         transcribe_model: "whisper",
+        transcribe_language: Some("en"),
+        transcribe_prompt: Some("Hey Jarvis,"),
+        transcribe_hotwords: None,
         gate_no_speech_max: 0.25,
         gate_avg_logprob_min: Some(-1.5),
         room: "kitchen",
@@ -421,6 +424,8 @@ fn the_pipeline_s_start_states_every_figure() {
         "listen_command_wait_frames": 48_000,
         "transcribe_url": "http://speech.test:8000/v1",
         "transcribe_model": "whisper",
+        "transcribe_language": "en", "transcribe_prompt": "Hey Jarvis,",
+        "transcribe_hotwords": null,
     });
     let turn = json!({
         "gate_no_speech_max": 0.25, "gate_avg_logprob_min": -1.5,

@@ -1370,6 +1370,34 @@ fn a_transcriber_that_fails_on_a_bus_that_grants_no_alert_is_not_handed_off() {
     assert_eq!(alerts_read(&ran.bus, 0), []);
 }
 
+#[test]
+fn the_stated_prompt_goes_with_every_request_of_the_transcriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_token_dir, token) = token_file();
+    let service = HttpServer::start(Behavior::Ok(TRANSCRIPT));
+    let text = whole(
+        dir.path().to_str().unwrap(),
+        "ws://127.0.0.1:9/attach",
+        token.to_str().unwrap(),
+    );
+    let text = restated(&text, "[transcription]", "url", &quoted(service.url()));
+    let text = added(&text, "[transcription]", "prompt = \"Hey Jarvis,\"");
+    let mut clients = Clients::new(&parsed_args(&text)).unwrap();
+    let frames = [0_i16; 1_600];
+    clients
+        .transcriber
+        .transcribe(transcript::Audio::new(&frames, RATE).unwrap())
+        .unwrap();
+    let requests = service.requests();
+    assert_eq!(requests.len(), 1);
+    let request = String::from_utf8_lossy(&requests[0]);
+    assert!(
+        request.contains("name=\"prompt\"\r\n\r\nHey Jarvis,\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains("name=\"hotwords\""), "{request}");
+}
+
 /// The directories a statement names, held for as long as it is used.
 type Held = (tempfile::TempDir, tempfile::TempDir);
 

@@ -21,7 +21,7 @@ use loopback_http::{Behavior, Server};
 use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
 use serde_json::Value;
 use settings::quoted;
-use statement_text::{cut, restated};
+use statement_text::{added, cut, restated};
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
 use wire_frames::wide::LossCause;
 
@@ -432,6 +432,35 @@ fn a_replay_with_transcription_transcribes_the_command_and_dispatches_it() {
     let request = &requests[0];
     assert!(request.starts_with(b"POST /v1/audio/transcriptions "));
     assert!(request.windows(4).any(|w| w == b"RIFF"));
+}
+
+#[test]
+fn a_replay_with_a_prompt_sends_it_and_states_it() {
+    let service = Server::start(Behavior::Ok(COMMAND_REPLY));
+    let dir = written(&phrase_then_command());
+    let text = restated(
+        &statement(&[], 160_000),
+        "[transcription]",
+        "url",
+        &quoted(service.url()),
+    );
+    let text = added(&text, "[transcription]", "prompt = \"Hey Jarvis,\"");
+    let r = replay_given(&text, &[&dir.path()]);
+    let requests = service.requests();
+    assert_eq!(r.code, 0, "{}", r.err);
+
+    let started = r.out_of("transcribing_started")[0];
+    assert_eq!(started["prompt"], "Hey Jarvis,");
+    assert_eq!(started["language"], Value::Null);
+    assert_eq!(started["hotwords"], Value::Null);
+
+    assert_eq!(requests.len(), 1, "one request for the one utterance");
+    let request = String::from_utf8_lossy(&requests[0]);
+    assert!(
+        request.contains("name=\"prompt\"\r\n\r\nHey Jarvis,\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains("name=\"language\""), "{request}");
 }
 
 #[test]

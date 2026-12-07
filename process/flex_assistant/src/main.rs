@@ -177,7 +177,6 @@ use frame_log::Timebase;
 use http_synthesiser::{HttpSynthesiser, Params as SynthParams};
 use http_transcriber::{Budgets as HttpBudgets, HttpTranscriber, Params as TranscribeParams};
 use line_series::{LineSeries, Name};
-use openai_transcription::Hints;
 use playback_lines::Device;
 use silero_vad::SileroModel;
 use state_series::StateSeries;
@@ -493,7 +492,7 @@ impl Clients {
         let transcriber = HttpTranscriber::new(TranscribeParams {
             url: settings.transcribing.url.clone(),
             model: settings.transcribing.model.clone(),
-            hints: Hints::default(),
+            hints: settings.transcribing.hints.clone(),
             budgets: HttpBudgets::PORTED,
         })
         .map_err(|e| format!("the transcriber: {e}"))?;

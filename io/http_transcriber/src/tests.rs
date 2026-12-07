@@ -71,6 +71,34 @@ fn success_yields_one_final_event() {
 }
 
 #[test]
+fn the_prompt_and_the_hotwords_go_with_the_request() {
+    let (url, server) = serve(Behavior::Ok(r#"{"text":"hey jarvis"}"#));
+    let params = Params {
+        hints: Hints {
+            language: None,
+            prompt: Some("Hey Jarvis,".into()),
+            hotwords: Some("Jarvis".into()),
+        },
+        ..params(url)
+    };
+    HttpTranscriber::new(params)
+        .expect("built")
+        .transcribe(audio())
+        .expect("a transcript");
+    let req = only_request(server);
+    let text = String::from_utf8_lossy(&req);
+    assert!(
+        text.contains("name=\"prompt\"\r\n\r\nHey Jarvis,\r\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("name=\"hotwords\"\r\n\r\nJarvis\r\n"),
+        "{text}"
+    );
+    assert!(!text.contains(r#"name="language""#), "{text}");
+}
+
+#[test]
 fn the_content_type_names_the_body_boundary() {
     let (url, server) = serve(Behavior::Ok(r#"{"text":"ok"}"#));
     transcriber(url).transcribe(audio()).expect("a transcript");

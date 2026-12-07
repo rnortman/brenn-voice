@@ -1073,11 +1073,15 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
 ///
 /// `rate_hz` is the rate of the frames each transcriber call is handed, the
 /// nominal rate of the stream listened on's clock. The gate's figures are on
-/// no clock.
+/// no clock. `language`, `prompt` and `hotwords` are the hints that go with
+/// every request, each `None` where not stated.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transcribing<'a> {
     pub url: &'a str,
     pub model: &'a str,
+    pub language: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub hotwords: Option<&'a str>,
     pub rate_hz: u32,
     pub gate: transcript_gate::Figures,
 }
@@ -1109,6 +1113,9 @@ struct GateFiguresLine {
 struct TranscribingLine<'a> {
     url: &'a str,
     model: &'a str,
+    language: Option<&'a str>,
+    prompt: Option<&'a str>,
+    hotwords: Option<&'a str>,
     rate_hz: u32,
     #[serde(flatten)]
     gate: GateFiguresLine,
@@ -1196,7 +1203,8 @@ struct GateLine {
     avg_logprob: Option<f32>,
 }
 
-/// `transcribing_started`: the service and model transcribed with, the rate
+/// `transcribing_started`: the service and model transcribed with, the hints
+/// `language`, `prompt` and `hotwords`, each `null` when not stated, the rate
 /// of the frames handed to it, and the transcript gate's figures,
 /// `avg_logprob_min` `null` when there is none, and `notice_failed_wake`.
 pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>) {
@@ -1205,6 +1213,9 @@ pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>
         &TranscribingLine {
             url: t.url,
             model: t.model,
+            language: t.language,
+            prompt: t.prompt,
+            hotwords: t.hotwords,
             rate_hz: t.rate_hz,
             gate: GateFiguresLine {
                 no_speech_max: t.gate.no_speech_max,
@@ -2113,12 +2124,13 @@ mod tests {
 
     #[test]
     fn transcribing_started_states_the_service_the_rate_and_the_gate_s_figures() {
-        for (figures, max, floor, notice) in [
+        for (figures, max, floor, notice, hints) in [
             (
                 transcript_gate::Figures::PORTED,
                 json!(0.2),
                 json!(null),
                 false,
+                [None, None, None],
             ),
             (
                 transcript_gate::Figures {
@@ -2129,11 +2141,15 @@ mod tests {
                 json!(0.5),
                 json!(-1.25),
                 true,
+                [Some("en"), Some("Hey Jarvis,"), Some("Jarvis")],
             ),
         ] {
             let t = Transcribing {
                 url: "http://127.0.0.1:8000",
                 model: "some-model",
+                language: hints[0],
+                prompt: hints[1],
+                hotwords: hints[2],
                 rate_hz: 16_000,
                 gate: figures,
             };
@@ -2143,6 +2159,9 @@ mod tests {
                     "event": "transcribing_started",
                     "url": "http://127.0.0.1:8000",
                     "model": "some-model",
+                    "language": hints[0],
+                    "prompt": hints[1],
+                    "hotwords": hints[2],
                     "rate_hz": 16_000,
                     "no_speech_max": max,
                     "avg_logprob_min": floor,
@@ -2300,6 +2319,9 @@ mod tests {
             &Transcribing {
                 url: "http://127.0.0.1:1",
                 model: "m",
+                language: None,
+                prompt: None,
+                hotwords: None,
                 rate_hz: 16_000,
                 gate: transcript_gate::Figures::PORTED,
             },

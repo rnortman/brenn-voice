@@ -51,7 +51,6 @@ rust_binary(
         "//process/wake_scoring_front_end",
         "//process/wake_scoring_pipeline",
         "//sansio/flag_words",
-        "//sansio/openai_transcription",
         "//sansio/settings",
     ],
 )

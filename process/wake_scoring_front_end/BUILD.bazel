@@ -39,6 +39,7 @@ rust_library(
         "//process/aec_beams_pipeline",
         "//process/wake_scoring_pipeline",
         "//sansio/audio_input",
+        "//sansio/openai_transcription",
         "//sansio/openwakeword",
         "//sansio/openwakeword_embeddings",
         "//sansio/settings",

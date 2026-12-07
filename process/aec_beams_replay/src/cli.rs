@@ -321,6 +321,7 @@ pub(crate) mod tests {
             Some(TranscribeArgs {
                 url: "http://127.0.0.1:9".to_owned(),
                 model: "small".to_owned(),
+                hints: Default::default(),
             })
         );
         assert_eq!(args.front.pipeline.retain_frames, 160_000);

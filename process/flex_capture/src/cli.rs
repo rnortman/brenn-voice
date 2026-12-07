@@ -168,8 +168,6 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             })
         }
     };
-    // TODO(aec-beams-replay-run-settings): the statement's text is dropped
-    // here, and the run leaves no copy of it beside its recording.
     let (card, front) = read(settings_file::load(Path::new(&settings))?)?;
     Ok(Args {
         card,

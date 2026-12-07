@@ -186,9 +186,6 @@ pub struct Decision {
 /// The decision on `utterance`, which was `heard` as a transcript or a
 /// failure, under `rule`. The decision's envelope is the utterance's,
 /// unchanged.
-// TODO(transcript-gate-own-playback-provenances): speech over the device's
-// own playback that cut nothing is an utterance no opening produces, so it is
-// no provenance.
 pub fn decide(
     rule: &Rule,
     utterance: &Message<Utterance>,

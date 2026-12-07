@@ -51,8 +51,6 @@ pub enum Mark {
 /// What sustained speech over a reply in progress does: the value of a
 /// `<barge/>` mark, and of a setting that holds for every reply carrying
 /// none. Its meaning is its reader's; the codec only names it.
-// TODO(speech-over-reply-plays-on): a third value, the reply playing on while
-// the speech over it is transcribed and sent, joins here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BargeSpeech {
     /// Only the wake word stops the reply.

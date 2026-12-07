@@ -182,10 +182,6 @@ fn set(word: OsString) -> Result<Set, String> {
 /// turn pipeline read, and then any other refused. `Err` is a `--set` the
 /// statement refuses, behind `--set `, a section missing or not read here,
 /// or a key a section's reader refuses.
-// TODO(quality-replay-statement-assembly-lives-in-turn-replay): the --set
-// word, the refusal of a set into a device section, the device sections set
-// aside and the choice of the file given or the run's copy are not specific
-// to the turn pipeline, and a second replay would copy them.
 pub fn read(mut statement: Statement, sets: &[Set]) -> Result<Settings, String> {
     for (key, value) in sets {
         statement

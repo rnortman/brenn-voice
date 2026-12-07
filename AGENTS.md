@@ -232,9 +232,9 @@ runs `cargo`.
   whose root module is this one.
 - Compilation mode: the tracked `.bazelrc` builds everything in `opt`, the
   crate hub's crates and brenn-acoustics included, for `build`, `test` and
-  `run` alike. Tests run the optimised code, without debug assertions or
-  integer overflow checks, and a no-allocation test therefore holds its
-  property of the optimised build and of no other. A debug build is
+  `run` alike. Debug assertions and integer overflow checks are on in that
+  optimised build, for the binaries as for the tests, and a no-allocation
+  test therefore holds its property of that build and of no other. A debug build is
   `-c dbg` or `-c fastbuild` on the command line, or a
   `build --compilation_mode=...` line in `.bazelrc.user`. A run-time figure
   is taken from the default build, never from a debug one.

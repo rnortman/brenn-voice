@@ -1,0 +1,24 @@
+"""Holds that the repository's default build has debug assertions and integer
+overflow checks on.
+
+Test-only: it reads the flags its own crate was compiled with and observes no
+other crate. That the crate hub's and brenn-acoustics' crates carry the same
+checks rests on `.bazelrc` setting them unfiltered, for every crate in the
+target configuration alike; a setting narrowed to some crates would leave
+this test green.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_test", "rustfmt_test")
+
+rust_test(
+    name = "checked_build_test",
+    size = "small",
+    srcs = ["tests/checked.rs"],
+    edition = "2024",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":checked_build_test"],
+)

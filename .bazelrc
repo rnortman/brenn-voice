@@ -41,12 +41,17 @@ build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 # Every target, its dependencies from the crate hub and brenn-acoustics
 # included, is built optimised: the front end built unoptimised runs several
 # times slower, and no run-time figure taken from such a build means anything.
-# `test` and `run` inherit this, so the gate tests the code the binaries run.
-# Tests therefore run without debug assertions or overflow checks. A debug
-# build is `-c dbg` or `-c fastbuild` on the command line, or a
-# `build --compilation_mode=...` line in .bazelrc.user. A .bazelrc binds only
-# a build whose root module is this one; a dependant chooses its own mode.
+# Debug assertions and integer overflow checks are on in that optimised build,
+# for every crate in the target configuration, the crate hub's and
+# brenn-acoustics' included, and for the binaries as for the tests; proc macros
+# and build scripts are not reached. `test` and `run` inherit all of this, so
+# the gate tests the code the binaries run. A debug build is `-c dbg` or
+# `-c fastbuild` on the command line, or a `build --compilation_mode=...` line
+# in .bazelrc.user. A .bazelrc binds only a build whose root module is this
+# one; a dependant chooses its own mode.
 build --compilation_mode=opt
+build --@rules_rust//rust/settings:extra_rustc_flag=-Cdebug-assertions=on
+build --@rules_rust//rust/settings:extra_rustc_flag=-Coverflow-checks=on
 
 # Per-developer flags, gitignored. Imported last, so a line there overrides a
 # line here for the same command; a `common` line there does not override a

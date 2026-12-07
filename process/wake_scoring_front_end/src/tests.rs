@@ -948,12 +948,14 @@ fn a_deciding_the_policy_refuses_is_its_usage_text() {
     assert_eq!(refused, "the wake policy: word 0 has an empty route");
 }
 
-/// No gain, the ported tail, and a wait of `command_wait_frames`.
+/// No gain, the ported tail and silence, and a wait of
+/// `command_wait_frames`.
 fn listening(command_wait_frames: u64) -> ListenArgs {
     ListenArgs {
         gain_db: 0.0,
         wake_tail_frames: 8_000,
         command_wait_frames,
+        end_silence_frames: 19_968,
     }
 }
 

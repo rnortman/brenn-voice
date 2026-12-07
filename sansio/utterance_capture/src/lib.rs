@@ -19,8 +19,6 @@
 //!   [`Capture::discontinuity`] closes the window. [`Capture::playback`]
 //!   takes one block of the source's own playback statement, kept where the
 //!   rule has an own-playback rule, whether or not a window is open.
-//!   [`Capture::transcribed`] settles the open window's utterance when its
-//!   transcript is in hand.
 //! - What it says is a [`Said`]: that a window opened, that speech began,
 //!   that a wake word stood alone ([`Said::Held`]), an utterance as the
 //!   address of its audio, that an utterance already said is withdrawn
@@ -58,8 +56,6 @@
 //! 5. the run becoming final after an utterance was said says
 //!    [`Said::Settled`] and closes the window [`Closing::Heard`]; an
 //!    utterance ended by the cap is settled and the window closed at once;
-//!    and the utterance's transcript in hand ([`Capture::transcribed`])
-//!    settles it as it stands and closes the window the same way;
 //! 6. with nothing in flight (no speech, no onset run building, no
 //!    continuation awaited) and the probability's span ending at or past the
 //!    deadline, the window closes [`Closing::NothingHeard`]. The deadline
@@ -150,9 +146,6 @@
 //! decline only while the stream's clock is in that epoch. The stage compares
 //! the span for equality and `readable_from` with frames of the same stream.
 //! A discontinuity forgets the wait spent, so none outlives one. A
-//! [`Transcribed`]'s stream and span are likewise the utterance's as capture
-//! said it, compared for equality, and glue hands one only while the
-//! stream's clock is in the epoch the utterance was said in. A
 //! [`Barged`]'s span is the run of speech that cut, and its `readable_from`
 //! a frame, both of the clock of the stream it names in the epoch the run
 //! was scored in; glue hands it only while that holds. An [`Ear`] names a
@@ -175,10 +168,8 @@
 //!   sounded in, or that a grant's window said after one, names the muted
 //!   frames in its span, the device's sound in them.
 //! - An utterance may be withdrawn until it is settled, which is
-//!   `continuation_frames` after its speech ended; the utterance's
-//!   transcript in hand ends that wait early, and nothing else does. Speech
-//!   after a transcript ended it belongs to no window. [`Rule::timing`] and
-//!   [`Rule::hold_frames`] stay upper bounds.
+//!   `release_frames` and then `continuation_frames` after its speech ended;
+//!   nothing ends that wait early.
 //! - A wake's wait that is spent does not keep a listen request out: the
 //!   stage is told of a decline and not of a dispatch, so it cannot tell a
 //!   wait whose verdict is still coming from one whose utterance became a
@@ -666,11 +657,6 @@ pub struct Withdrawn;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settled;
 
-/// The transcript of an utterance is in hand: the body of a `Message`
-/// stamped with the utterance's stream and span, as capture said it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Transcribed;
-
 /// A window closed. Stamped with the span from its `from` to the end of the
 /// last probability it read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,10 +719,6 @@ pub enum CaptureError {
     /// A probability a window would read whose span ends past the playback
     /// statement's end, or with no block handed.
     PlaybackBehind(Behind),
-    /// A transcript of an utterance that is not the open window's utterance
-    /// said and not settled: no window, none unsettled, or another stream or
-    /// span.
-    NotUnsettled,
 }
 
 impl fmt::Display for CaptureError {
@@ -750,10 +732,6 @@ impl fmt::Display for CaptureError {
             ),
             Self::Playback(e) => write!(f, "a playback block refused: {e}"),
             Self::PlaybackBehind(behind) => write!(f, "a speech probability that {behind}"),
-            Self::NotUnsettled => write!(
-                f,
-                "a transcript of an utterance that is not the open window's unsettled one"
-            ),
         }
     }
 }
@@ -1227,33 +1205,6 @@ impl Capture {
             self.window = None;
         }
         Ok(())
-    }
-
-    /// The transcript of an utterance is in hand, stamped with the
-    /// utterance's stream and span as this state said it. Where that is the
-    /// open window's utterance said and not settled, the utterance is
-    /// settled as it stands and the window closes as when its continuation
-    /// runs out: [`Said::Settled`], then [`Said::Closed`] with
-    /// [`Closing::Heard`], the wait it spent kept for a decline. Speech after
-    /// it belongs to no window. Refuses anything else, with no window open,
-    /// none unsettled, or another stream or span, with
-    /// [`CaptureError::NotUnsettled`], changing nothing.
-    pub fn transcribed(
-        &mut self,
-        rule: &Rule,
-        transcribed: Message<Transcribed>,
-        said: &mut impl MessageSink<Said>,
-    ) -> Result<(), CaptureError> {
-        match &self.window {
-            Some(window)
-                if window.stream == transcribed.stream
-                    && window.unsettled == Some(transcribed.span) =>
-            {
-                self.heard(rule, said);
-                Ok(())
-            }
-            _ => Err(CaptureError::NotUnsettled),
-        }
     }
 
     /// Settles the open window's unsettled utterance, closes the window

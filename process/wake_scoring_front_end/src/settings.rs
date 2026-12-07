@@ -11,7 +11,7 @@
 //! likewise read as a string this package does not use. Each is read and
 //! checked whichever sections are stated beside it. `[wake]` holds the
 //! scoring's gain and microphone, `[deciding]` the saying's length and the
-//! source, `[listening]` its three figures, `[transcription]` the service's
+//! source, `[listening]` its four figures, `[transcription]` the service's
 //! `url` and `model` and the hints `language`, `prompt` and `hotwords`, which
 //! go with every request.
 //!
@@ -25,9 +25,9 @@
 //! `[listening]` only with `[deciding]`, `[transcription]` only with
 //! `[listening]`.
 //!
-//! **Clocks.** `deciding.saying_frames`, `listening.wake_tail_frames` and
-//! `listening.command_wait_frames` are frames of the captured stream's
-//! clock; a gain, a threshold, a level floor, a microphone, a source, a
+//! **Clocks.** `deciding.saying_frames`, `listening.wake_tail_frames`,
+//! `listening.command_wait_frames` and `listening.end_silence_frames` are
+//! frames of the captured stream's clock; a gain, a threshold, a level floor, a microphone, a source, a
 //! hint, a URL and a name are on no clock.
 
 use std::path::Path;
@@ -192,8 +192,9 @@ pub struct WakeConfig {
 /// How the listening is configured: what `[listening]` could state. The
 /// rule refuses what it cannot take when the consumer is built.
 ///
-/// **Clocks.** `wake_tail_frames` and `command_wait_frames` are frames of
-/// the captured stream's clock; the gain is on no clock.
+/// **Clocks.** `wake_tail_frames`, `command_wait_frames` and
+/// `end_silence_frames` are frames of the captured stream's clock; the gain
+/// is on no clock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListenArgs {
     /// Finite decibels whose factor, [`ListenArgs::gain`], is finite and
@@ -203,6 +204,9 @@ pub struct ListenArgs {
     pub wake_tail_frames: u64,
     /// Above zero.
     pub command_wait_frames: u64,
+    /// Frames of the captured stream's clock from the end of an utterance's
+    /// speech to its cut; above [`Figures::PORTED`]'s `release_frames`.
+    pub end_silence_frames: u64,
 }
 
 impl ListenArgs {
@@ -211,12 +215,17 @@ impl ListenArgs {
         gain_factor(self.gain_db)
     }
 
-    /// The rule's figures: [`Figures::PORTED`] with the two `[listening]`
-    /// states.
+    /// The rule's figures: [`Figures::PORTED`] with the two waits
+    /// `[listening]` states, and `continuation_frames` of `end_silence_frames`
+    /// less `release_frames`, zero where it is not above it, which the rule
+    /// refuses.
     pub fn figures(&self) -> Figures {
         Figures {
             wake_tail_frames: self.wake_tail_frames,
             command_wait_frames: self.command_wait_frames,
+            continuation_frames: self
+                .end_silence_frames
+                .saturating_sub(Figures::PORTED.release_frames),
             ..Figures::PORTED
         }
     }
@@ -416,13 +425,27 @@ fn read_meaning(word: &mut Section) -> Result<MeaningArg, String> {
 }
 
 /// `[listening]`: `gain_db`, decibels whose factor is finite and above
-/// zero, then `wake_tail_frames` and `command_wait_frames`, each above zero.
+/// zero, then `wake_tail_frames` and `command_wait_frames`, each above zero,
+/// then `end_silence_frames`, above [`Figures::PORTED`]'s `release_frames`.
 fn read_listening(listening: &mut Section) -> Result<ListenArgs, String> {
     let path = listening.name("gain_db");
+    let gain_db = checked_gain_db(listening.finite("gain_db")?, &path)?;
+    let wake_tail_frames = listening.count_above_zero("wake_tail_frames")?;
+    let command_wait_frames = listening.count_above_zero("command_wait_frames")?;
+    let end_silence_frames: u64 = listening.count("end_silence_frames")?;
+    let release_frames = Figures::PORTED.release_frames;
+    if end_silence_frames <= release_frames {
+        return Err(format!(
+            "{} {end_silence_frames} is not above {release_frames}, the frames of quiet that \
+             end a run of speech",
+            listening.name("end_silence_frames")
+        ));
+    }
     Ok(ListenArgs {
-        gain_db: checked_gain_db(listening.finite("gain_db")?, &path)?,
-        wake_tail_frames: listening.count_above_zero("wake_tail_frames")?,
-        command_wait_frames: listening.count_above_zero("command_wait_frames")?,
+        gain_db,
+        wake_tail_frames,
+        command_wait_frames,
+        end_silence_frames,
     })
 }
 
@@ -455,6 +478,7 @@ source = 3
 gain_db = -6
 wake_tail_frames = 8000
 command_wait_frames = 32000
+end_silence_frames = 19968
 
 [transcription]
 url = "http://127.0.0.1:8000"
@@ -527,6 +551,7 @@ model = "Systran/faster-whisper-small"
                     gain_db: -6.0,
                     wake_tail_frames: 8_000,
                     command_wait_frames: 32_000,
+                    end_silence_frames: 19_968,
                 }),
             }
         );
@@ -553,6 +578,11 @@ model = "Systran/faster-whisper-small"
                 ..Figures::PORTED
             }
         );
+        assert_eq!(listening.figures().continuation_frames, 15_872);
+        let least = with("[listening]", "end_silence_frames", "4097").unwrap();
+        let least = least.listening.unwrap();
+        assert_eq!(least.end_silence_frames, 4_097);
+        assert_eq!(least.figures().continuation_frames, 1);
         assert_eq!(with("[wake]", "gain_db", "0").unwrap().scoring.gain(), 1.0);
         let quiet = with("[wake]", "gain_db", "-6.5").unwrap();
         assert_eq!(quiet.scoring.gain_db, -6.5);
@@ -739,6 +769,32 @@ model = "Systran/faster-whisper-small"
                 "listening.command_wait_frames \"8 s\" is not a whole number",
             ),
             (
+                "[listening]",
+                "end_silence_frames",
+                "4096",
+                "listening.end_silence_frames 4096 is not above 4096, the frames of quiet \
+                 that end a run of speech",
+            ),
+            (
+                "[listening]",
+                "end_silence_frames",
+                "0",
+                "listening.end_silence_frames 0 is not above 4096, the frames of quiet that \
+                 end a run of speech",
+            ),
+            (
+                "[listening]",
+                "end_silence_frames",
+                "-1",
+                "listening.end_silence_frames -1 is not a whole number that fits u64",
+            ),
+            (
+                "[listening]",
+                "end_silence_frames",
+                "\"1.2 s\"",
+                "listening.end_silence_frames \"1.2 s\" is not a whole number",
+            ),
+            (
                 "[transcription]",
                 "model",
                 "1",
@@ -916,6 +972,7 @@ model = "Systran/faster-whisper-small"
             ("[listening]", "gain_db"),
             ("[listening]", "wake_tail_frames"),
             ("[listening]", "command_wait_frames"),
+            ("[listening]", "end_silence_frames"),
             ("[transcription]", "url"),
             ("[transcription]", "model"),
         ] {

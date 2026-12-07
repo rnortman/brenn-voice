@@ -23,7 +23,7 @@ use transcript::{Failure, Transcript};
 use transcript_gate::Verdict;
 use transcript_requests::Requests;
 use turn_ledger::{Ledger, What};
-use utterance_capture::{Barged, Decline, Ear, Heard, Listen, Opening, Transcribed, Utterance};
+use utterance_capture::{Barged, Decline, Ear, Heard, Listen, Opening, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, WordPolicy};
@@ -279,7 +279,7 @@ impl Turn {
             .listening
             .granted(request, on)
             .map_err(PipelineError::Capture)?;
-        self.capture_routed(out, said)?;
+        self.capture_said(out, None, said)?;
         Ok(())
     }
 
@@ -375,7 +375,7 @@ impl Turn {
                 .listening
                 .barged(request)
                 .map_err(PipelineError::Capture)?;
-            self.capture_routed(out, said)?;
+            self.capture_said(out, None, said)?;
         }
         Ok(())
     }
@@ -461,21 +461,21 @@ impl Turn {
     /// utterance to transcribe is lent from `ring` there, with the floor as it
     /// stands, before the next of capture's messages is routed, or said
     /// [`Said::Unread`] and its request unmade; a request forgone is asked as
-    /// [`Said::Forgo`]; an utterance ready for the gate is returned, for its
-    /// caller to decide on once the last message is passed on.
+    /// [`Said::Forgo`]; an answer held for an utterance withdrawn is passed
+    /// on dropped. A settling makes a request whose answer is held due,
+    /// silently: it is decided on at the next reading of the host's clock
+    /// ([`Turn::decide_due`]).
     ///
     /// # Panics
     ///
     /// On an utterance with no ring: capture says one only of a probability,
-    /// which is read at a showing of the beams' ring. On two utterances
-    /// ready in one call: a settling says one only of a transcript in hand.
+    /// which is read at a showing of the beams' ring.
     fn capture_said(
         &mut self,
         out: Vec<utterance_capture::Said>,
         ring: Option<&dyn FrameSource<f32>>,
         said: &mut impl Sink,
-    ) -> Result<Option<Addressed<Utterance>>, PipelineError> {
-        let mut ready = None;
+    ) -> Result<(), PipelineError> {
         for s in out {
             let stream = match s {
                 utterance_capture::Said::Opened(m) => m.stream,
@@ -497,61 +497,42 @@ impl Turn {
                     self.requests
                         .said(&m.addressed(epoch), &mut |r| out.push(r))
                         .map_err(PipelineError::Requests)?;
-                    self.requests_said(out, ring, said, &mut ready)?;
+                    self.requests_said(out, ring, said)?;
                     self.addressed(m.stream, m.span)?;
                 }
                 utterance_capture::Said::Withdrawn(m) => {
                     self.requests
                         .withdrawn(&m.addressed(epoch).address, &mut |r| out.push(r))
                         .map_err(PipelineError::Requests)?;
-                    self.requests_said(out, ring, said, &mut ready)?;
+                    self.requests_said(out, ring, said)?;
                 }
                 utterance_capture::Said::Settled(m) => {
                     self.requests
-                        .settled(&m.addressed(epoch).address, &mut |r| out.push(r))
+                        .settled(&m.addressed(epoch).address)
                         .map_err(PipelineError::Requests)?;
-                    self.requests_said(out, ring, said, &mut ready)?;
                 }
                 _ => {}
             }
         }
-        Ok(ready)
-    }
-
-    /// What capture said of a call with no probability and no transcript in
-    /// hand, routed as [`Turn::capture_said`] states with no ring.
-    ///
-    /// # Panics
-    ///
-    /// As [`Turn::capture_said`] states, and on an utterance made ready,
-    /// which only a transcript in hand makes.
-    fn capture_routed(
-        &mut self,
-        out: Vec<utterance_capture::Said>,
-        said: &mut impl Sink,
-    ) -> Result<(), PipelineError> {
-        let ready = self.capture_said(out, None, said)?;
-        unready(ready);
         Ok(())
     }
 
     /// What the transcript requests said of capture's messages: passed on,
     /// then routed. An utterance to transcribe is lent from `ring` as
     /// [`Said::Transcribe`], or its request unmade and said [`Said::Unread`];
-    /// a request forgone is asked as [`Said::Forgo`]; an utterance ready is
-    /// kept in `ready`.
+    /// a request forgone is asked as [`Said::Forgo`]; an answer dropped goes
+    /// nowhere further.
     ///
     /// # Panics
     ///
     /// As [`Turn::capture_said`] states, and on what the requests say only of
-    /// an answer: an utterance in hand, a request passed over or one
-    /// answered stale.
+    /// an answer or a taking: an utterance in hand, a request passed over,
+    /// one answered stale, and one ready.
     fn requests_said(
         &mut self,
         out: Vec<transcript_requests::Said>,
         ring: Option<&dyn FrameSource<f32>>,
         said: &mut impl Sink,
-        ready: &mut Option<Addressed<Utterance>>,
     ) -> Result<(), PipelineError> {
         for r in out {
             said.emit(Said::Requests(r));
@@ -577,14 +558,12 @@ impl Turn {
                 transcript_requests::Said::Forgo(utterance) => {
                     said.emit(Said::Forgo { utterance });
                 }
-                transcript_requests::Said::Ready(utterance) => {
-                    assert!(ready.is_none(), "one utterance is ready in a call");
-                    *ready = Some(utterance);
-                }
+                transcript_requests::Said::Dropped(_) => {}
                 transcript_requests::Said::Unanswered(_)
                 | transcript_requests::Said::Stale(_)
-                | transcript_requests::Said::InHand(_) => {
-                    unreachable!("capture's messages answer no request")
+                | transcript_requests::Said::InHand(_)
+                | transcript_requests::Said::Ready(_) => {
+                    unreachable!("capture's messages answer and take no request")
                 }
             }
         }
@@ -903,66 +882,34 @@ impl Turn {
                 },
             };
             let out = self.listening.declined(decline);
-            self.capture_routed(out, said)?;
+            self.capture_said(out, None, said)?;
         }
         Ok(())
     }
 
-    /// What the transcript requests said of an answer, the transcript or the
-    /// failure `heard` of `utterance`, read at `now`: passed on and routed.
-    /// An utterance in hand goes to capture, once the table says its
-    /// stream's clock is in its epoch, as its transcript in hand under its
-    /// stream and span; what capture says is routed, and the utterance its
-    /// settling makes ready is decided on after the last of it. An utterance
-    /// ready is decided on with `heard` and `now`.
-    pub(crate) fn answered(
+    /// Every request due, taken oldest first and decided on at `now`: its
+    /// [`transcript_requests::Said::Ready`] passed on, then the decision
+    /// [`Turn::transcribed`] makes with the answer it held. Said nothing
+    /// where none is due.
+    ///
+    /// **Clocks:** `now` is the reading of the host's clock handed with the
+    /// call that asks; a request becomes due inside a frame operation or an
+    /// answer's call and waits for one.
+    pub(crate) fn decide_due(
         &mut self,
-        out: Vec<transcript_requests::Said>,
-        heard: Result<&Transcript, &Failure>,
         now: Duration,
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
-        for r in out {
-            match r {
-                transcript_requests::Said::InHand(utterance) => {
-                    said.emit(Said::Requests(r));
-                    let Address {
-                        stream,
-                        epoch,
-                        span,
-                    } = utterance.address;
-                    assert_eq!(
-                        self.epoch_of(stream),
-                        Some(epoch),
-                        "a window does not outlive its epoch, so an unsettled utterance is of \
-                         the current one"
-                    );
-                    let out = self
-                        .listening
-                        .transcribed(Message {
-                            stream,
-                            span,
-                            body: Transcribed,
-                        })
-                        .map_err(PipelineError::Capture)?;
-                    let ready = self
-                        .capture_said(out, None, said)?
-                        .expect("a transcript in hand settles its utterance ready");
-                    self.transcribed(ready, heard, now, said)?;
-                }
-                transcript_requests::Said::Ready(utterance) => {
-                    said.emit(Said::Requests(r));
-                    self.transcribed(utterance, heard, now, said)?;
-                }
-                transcript_requests::Said::Unanswered(_) | transcript_requests::Said::Stale(_) => {
-                    said.emit(Said::Requests(r));
-                }
-                transcript_requests::Said::Ask(_) | transcript_requests::Said::Forgo(_) => {
-                    unreachable!("an answer asks for no transcript and forgoes no request")
-                }
+        loop {
+            let mut out = Vec::new();
+            let Some((utterance, answer)) = self.requests.due(&mut |r| out.push(r)) else {
+                return Ok(());
+            };
+            for r in out {
+                said.emit(Said::Requests(r));
             }
+            self.transcribed(utterance, answer.as_ref(), now, said)?;
         }
-        Ok(())
     }
 
     /// A listen request of `owner`'s, a turn's as the ledger states it for
@@ -1010,19 +957,9 @@ impl Turn {
             .listening
             .listen(request)
             .map_err(PipelineError::Capture)?;
-        self.capture_routed(out, said)?;
+        self.capture_said(out, None, said)?;
         Ok(())
     }
-}
-
-/// Holds that a call of capture's other than a transcript's made no
-/// utterance ready: a settling makes one ready only of a transcript in hand,
-/// which is in hand only inside its answer's call.
-fn unready(ready: Option<Addressed<Utterance>>) {
-    assert!(
-        ready.is_none(),
-        "only a transcript in hand settles an utterance ready"
-    );
 }
 
 /// The policy's messages, in `epoch`, passed on: each request ruled on by
@@ -1210,8 +1147,7 @@ impl<S: Sink> Showing<'_, S> {
                 .listening
                 .probability(probability)
                 .map_err(PipelineError::Capture)?;
-            let ready = turn.capture_said(out, Some(beams), said)?;
-            unready(ready);
+            turn.capture_said(out, Some(beams), said)?;
         }
         scored
             .failed
@@ -1268,7 +1204,7 @@ impl<S: Sink> Showing<'_, S> {
                 // What this says belongs to the side before it, so the floor
                 // moves only once capture's messages are routed.
                 let out = turn.listening.discontinuity();
-                turn.capture_routed(out, &mut **said)?;
+                turn.capture_said(out, None, &mut **said)?;
                 turn.listening.moved_floor(span.end());
                 turn.barge.lost();
                 turn.ledger.reference_lost();

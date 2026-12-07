@@ -821,7 +821,8 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
         ],
     );
     // The transcriber is asked before the utterance settles; the transcript
-    // comes before the settling where it was in hand, after it otherwise.
+    // comes before the settling, held, or after it, and the dispatch after
+    // both.
     in_order(
         record,
         &[

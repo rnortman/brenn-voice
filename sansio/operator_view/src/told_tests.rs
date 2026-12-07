@@ -327,7 +327,13 @@ fn every_told_event_says_its_sentence() {
             "transcript_in_hand",
             utterance_fields(),
             "listen",
-            "transcript in hand: the utterance ends",
+            "transcript in hand: held until the utterance ends",
+        ),
+        (
+            "transcript_dropped",
+            address(0, 1),
+            "listen",
+            "transcript dropped: speech resumed",
         ),
         (
             "turn_input",

@@ -713,6 +713,7 @@ pub(crate) mod tests {
                 gain_db: 6.0,
                 wake_tail_frames: 8_000,
                 command_wait_frames: 128_000,
+                end_silence_frames: 19_968,
             })
         );
         let plain = parse_text(&front_only()).unwrap();
@@ -738,7 +739,8 @@ pub(crate) mod tests {
             "[wake] is given without [front_end]"
         );
         let listening_alone = format!(
-            "{}\n[listening]\ngain_db = 0\nwake_tail_frames = 1\ncommand_wait_frames = 1\n",
+            "{}\n[listening]\ngain_db = 0\nwake_tail_frames = 1\ncommand_wait_frames = 1\n\
+             end_silence_frames = 19968\n",
             card_only()
         );
         assert_eq!(
@@ -766,6 +768,12 @@ pub(crate) mod tests {
         assert_eq!(
             parse_text(&text).unwrap_err(),
             "listening.command_wait_frames 0 is not above zero"
+        );
+        let text = restated(EXAMPLE, "[listening]", "end_silence_frames", "4096");
+        assert_eq!(
+            parse_text(&text).unwrap_err(),
+            "listening.end_silence_frames 4096 is not above 4096, the frames of quiet that \
+             end a run of speech"
         );
         let text = restated(EXAMPLE, "[[word]]", "meaning", &quoted("command"));
         assert_eq!(

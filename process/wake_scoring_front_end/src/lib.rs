@@ -41,8 +41,8 @@
 //! rate. Every line about frames carries stream, epoch and span; a text, a
 //! confidence and a failure are on no clock. `front_end.retain_frames`,
 //! `deciding.saying_frames`, `listening.wake_tail_frames`,
-//! `listening.command_wait_frames` and every length in [`WakeError`] are
-//! frames of that clock.
+//! `listening.command_wait_frames`, `listening.end_silence_frames` and every
+//! length in [`WakeError`] are frames of that clock.
 
 mod listen;
 mod settings;

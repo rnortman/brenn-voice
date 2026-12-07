@@ -81,10 +81,22 @@ fn script() -> Vec<(Option<&'static str>, Step)> {
             }),
         ),
         (
-            None,
+            Some("with a transcript in hand"),
             Box::new(|run: &mut Run| {
                 run.now = s(1);
                 run.transcript("what time is it");
+            }),
+        ),
+        (
+            Some("with a request due"),
+            Box::new(|run: &mut Run| {
+                run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
+            }),
+        ),
+        (
+            None,
+            Box::new(|run: &mut Run| {
+                run.taken(Taken::Time);
             }),
         ),
         (
@@ -194,12 +206,18 @@ fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
     let opened = at(&|r| matches!(r.capture(), Some(utterance_capture::Said::Opened(_))));
     let began = at(&|r| matches!(r.announcements(), Some(announcements::Said::Began { .. })));
     assert!(opened < cuts[1].1.said.len());
-    assert!(began < cuts[5].1.said.len());
-    // The room was heard, so the turn's speech resolved against a level.
+    assert!(began < cuts[7].1.said.len());
+    // The transcript was held, and the utterance settled with it due.
+    let in_hand = at(&|r| matches!(r, Rec::Requests(transcript_requests::Said::InHand(_))));
+    assert!(cuts[2].1.said.len() <= in_hand && in_hand < cuts[3].1.said.len());
+    let ready = at(&|r| matches!(r, Rec::Requests(transcript_requests::Said::Ready(_))));
+    assert!(cuts[4].1.said.len() <= ready);
+    // The room was heard, so the turn's speech resolved against a level,
+    // asked at the decision.
     let level = at(&|r| r.level().is_some_and(|(_, l)| l.ambient.is_some()));
-    assert!(cuts[2].1.said.len() <= level && level < cuts[3].1.said.len());
+    assert!(cuts[4].1.said.len() <= level && level < cuts[5].1.said.len());
     assert!(
-        said[cuts[5].1.said.len()..]
+        said[cuts[7].1.said.len()..]
             .iter()
             .any(|r| matches!(r.announcements(), Some(announcements::Said::Ended { .. })))
     );
@@ -309,7 +327,7 @@ fn a_restore_whose_request_is_off_the_beams_or_of_an_earlier_layout_is_refused()
     let marks: Vec<usize> = bytes
         .windows(4)
         .enumerate()
-        .filter_map(|(at, w)| (w == b"trq1").then_some(at))
+        .filter_map(|(at, w)| (w == b"trq2").then_some(at))
         .collect();
     let [mark] = marks[..] else {
         panic!("one requests mark: {marks:?}");
@@ -333,7 +351,7 @@ fn a_restore_whose_request_is_off_the_beams_or_of_an_earlier_layout_is_refused()
         out
     };
     let fresh = saved_of(&Pipeline::new(base(), spec(), models_for(base().words)).unwrap());
-    for mark in [b"tpl4", b"tpl5"] {
+    for mark in [b"tpl4", b"tpl5", b"tpl6"] {
         let mut earlier = bytes.clone();
         earlier[..4].copy_from_slice(mark);
         let mut offered = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();

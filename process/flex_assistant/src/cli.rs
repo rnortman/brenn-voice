@@ -129,6 +129,7 @@ pub(crate) mod tests {
         assert_eq!(s.wake.words[0].name, "hey_jarvis");
         assert_eq!(s.deciding.saying_frames, 8000);
         assert_eq!(s.listening.command_wait_frames, 48_000);
+        assert_eq!(s.listening.end_silence_frames, 19_968);
         assert_eq!(s.transcribing.model, "whisper");
         assert_eq!(s.turn.room, "bench");
         assert_eq!(s.turn.own_playback, own_playback::Mode::Mute);
@@ -247,7 +248,12 @@ pub(crate) mod tests {
         (
             "[listening]",
             "listening",
-            &["gain_db", "wake_tail_frames", "command_wait_frames"],
+            &[
+                "gain_db",
+                "wake_tail_frames",
+                "command_wait_frames",
+                "end_silence_frames",
+            ],
         ),
         ("[transcription]", "transcription", &["url", "model"]),
         ("[gate]", "gate", &["no_speech_max", "avg_logprob_min"]),

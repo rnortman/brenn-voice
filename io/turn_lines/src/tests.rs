@@ -318,6 +318,7 @@ fn configured() -> PipelineStarted<'static> {
         listen_gain_db: 30.0,
         listen_wake_tail_frames: 4_800,
         listen_command_wait_frames: 48_000,
+        listen_end_silence_frames: 19_968,
         transcribe_url: "http://speech.test:8000/v1",
         transcribe_model: "whisper",
         transcribe_language: Some("en"),
@@ -421,7 +422,7 @@ fn the_pipeline_s_start_states_every_figure() {
         "wake_gain_db": 20.0, "wake_mic": 0,
         "wake_saying_frames": 9_600, "wake_source": 3,
         "listen_gain_db": 30.0, "listen_wake_tail_frames": 4_800,
-        "listen_command_wait_frames": 48_000,
+        "listen_command_wait_frames": 48_000, "listen_end_silence_frames": 19_968,
         "transcribe_url": "http://speech.test:8000/v1",
         "transcribe_model": "whisper",
         "transcribe_language": "en", "transcribe_prompt": "Hey Jarvis,",
@@ -1301,6 +1302,7 @@ fn what_the_transcript_requests_say_states_the_utterance_or_its_address() {
         (Said::Forgo(granted.address), "transcript_forgone"),
         (Said::Unanswered(granted.address), "transcript_unanswered"),
         (Said::Stale(granted.address), "transcript_stale"),
+        (Said::Dropped(granted.address), "transcript_dropped"),
     ] {
         assert_eq!(
             body(&written(|l| requests(l, &said))),

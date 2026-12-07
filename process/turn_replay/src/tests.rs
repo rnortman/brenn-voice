@@ -151,8 +151,10 @@ fn published(run: &turn_script::Run) -> Taken {
 /// A whole turn, with the bus attached before the first block and ended
 /// after the last: wake, a granted address, the utterance, said again after
 /// a pause so that its first request is forgone, the forgone request's
-/// stale answer, the transcript in hand of the longer one, the publish and
-/// its outcome, a reply, the play's start and end, the turn's end.
+/// stale answer, the longer one's transcript in hand and dropped when it is
+/// said again, the longest's transcript in hand and decided on at the
+/// reading after its settling, the publish and its outcome, a reply, the
+/// play's start and end, the turn's end.
 fn whole_turn(run: &mut turn_script::Run) {
     run.now = s(1);
     run.taken(attached());
@@ -166,8 +168,12 @@ fn whole_turn(run: &mut turn_script::Run) {
         utterance: forgone,
         heard: Ok(turn_script::spoken("what time")),
     });
+    run.transcript("what time");
+    run.say(2_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
     run.now = s(2);
     run.transcript("what time is it");
+    run.decided();
     let turn = run.turn();
     run.taken(published(run));
     run.taken(Taken::BusEvent(turn_script::reply(format!(
@@ -379,6 +385,8 @@ fn a_live_run_s_record_and_its_replay_s_are_the_same_lines() {
         "transcript_forgone",
         "transcript_stale",
         "transcript_in_hand",
+        "transcript_dropped",
+        "transcript_ready",
         "turn_started",
         "turn_say",
         "turn_ended",

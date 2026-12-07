@@ -2,8 +2,8 @@
 forgone, and when a transcript is ready to be decided on. It takes what
 capture says of an utterance and the answers to the requests asked, and says
 what follows: an utterance to transcribe, a request no longer wanted, an
-utterance whose transcript is in hand before it settled, and an utterance
-ready for the gate.
+answer held until its utterance settles or dropped when it is withdrawn, and
+an utterance ready for the gate with its answer.
 
 A sans-I/O library and not a brenn_stage stage: it reads no frame and no
 clock. It allocates, and is not in the constrained tier.
@@ -21,6 +21,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/transcript",
         "//sansio/utterance_capture",
         "@brenn_acoustics//brenn_stage",
     ],

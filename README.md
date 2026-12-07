@@ -159,10 +159,10 @@ The libraries and the processes:
   it spent, from where its window stopped reading: a wake's wait for a
   command, dated once from the end of its first command, or a listen
   window, to the deadline it had. A request to listen opens nothing over a
-  wake's window that waits at least as long, and says so. An utterance's
-  transcript in hand, handed back to it, settles the utterance as it stands
-  and closes its window heard without waiting out the continuation; nothing
-  else ends that wait early.
+  wake's window that waits at least as long, and says so. An utterance is
+  settled `release_frames` and then `continuation_frames` after its run of
+  speech ended, the sum a process states as `listening.end_silence_frames`;
+  nothing ends that wait early.
   The rule is data; its state is plain data
   and it allocates nothing. The rule states how long an utterance's audio must
   stay readable, from its start to its settling, as `Rule::hold_frames`: 1 128
@@ -392,10 +392,12 @@ The libraries and the processes:
   withdraws is forgone, a request whoever transcribes need not send. Answers
   come in the order asked: an answer passes over the forgone requests ahead
   of it as unanswered, a forgone request's own answer is stale, an answer
-  before its utterance settled is in hand, for capture to settle it, and an
-  answer to a settled utterance is ready for the gate. It holds no
-  transcript, compares addresses for equality only, reads no frame and no
-  clock, and allocates. `//process/turn_pipeline` runs it.
+  before its utterance settled is held until capture settles the utterance
+  or withdraws it, which drops the answer, and an utterance settled with
+  its answer is due, taken for the gate with that answer by whoever holds a
+  reading of the host's clock. It compares addresses for equality only,
+  reads no frame and no clock, and allocates. `//process/turn_pipeline`
+  runs it.
 - `//sansio/alert_policy`, a sans-I/O library: which of a process's
   troubles is an operator alert, at what severity, with what title and
   body. Each kind of trouble alerts on its first failure and again no sooner
@@ -1058,9 +1060,9 @@ The libraries and the processes:
   call. An utterance is asked for when capture says it, before it settles,
   through `//sansio/transcript_requests`, and its request is forgone when
   capture withdraws it; a transcript that comes while its utterance is
-  unsettled is handed to capture, which settles the utterance and closes
-  its window without waiting out the continuation, and the gate then
-  decides. The gate's decision goes to the ledger and then, for a decline,
+  unsettled is held, and the gate decides on it at the first reading of the
+  host's clock after capture settles the utterance by its own rule; speech
+  resuming first drops it. The gate's decision goes to the ledger and then, for a decline,
   to capture, which gives back the wait the utterance spent from the
   earliest frame the ring can still give. Its retention is checked when
   it is built against the endpointing
@@ -1191,7 +1193,7 @@ The rules of the statement, the same for every section:
 | `[wake]` | `gain_db` `mic` | `//process/wake_scoring_front_end` |
 | `[[word]]`, one or more | `name` `model` (a head's file) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
 | `[deciding]` | `saying_frames` `source` | `//process/wake_scoring_front_end` |
-| `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` | `//process/wake_scoring_front_end` |
+| `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` `end_silence_frames` (frames from the end of speech to the cut, above 4096) | `//process/wake_scoring_front_end` |
 | `[transcription]` | `url` `model` `[language]` `[prompt]` `[hotwords]` (each sent with every request) | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
 | `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` | `//process/turn_front_end` |

@@ -33,7 +33,7 @@ use wake_scoring_pipeline::Clipped;
 /// | `Level` | `turn_level` | written |
 /// | `Volume` | `turn_volume_set`, `turn_volume_refused` | written |
 /// | `Say` | `turn_gain` | written |
-/// | `Requests` | `transcript_ask`, `transcript_forgone`, `transcript_unanswered`, `transcript_stale`, `transcript_in_hand`, `transcript_ready` | written |
+/// | `Requests` | `transcript_ask`, `transcript_forgone`, `transcript_unanswered`, `transcript_stale`, `transcript_in_hand`, `transcript_dropped`, `transcript_ready` | written |
 /// | `Transcribe` | `transcribe_asked` | written |
 /// | `Forgo` | `transcribe_forgo_asked` | written |
 /// | `Subscribe` | `subscribe_asked` | written |

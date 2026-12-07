@@ -407,6 +407,7 @@ pub fn pipeline_started<W: Write>(
             listen_gain_db: listening.gain_db,
             listen_wake_tail_frames: listening.wake_tail_frames,
             listen_command_wait_frames: listening.command_wait_frames,
+            listen_end_silence_frames: listening.end_silence_frames,
             transcribe_url: &transcribing.url,
             transcribe_model: &transcribing.model,
             transcribe_language: transcribing.hints.language.as_deref(),

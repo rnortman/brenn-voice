@@ -264,6 +264,7 @@ fn whole_turn(run: &mut Run) -> u64 {
     run.until(Rec::is_transcribe);
     run.now = s(2);
     run.transcript("what time is it");
+    run.decided();
     let turn = run.turn();
     run.taken(published(run));
     run.taken(Taken::BusEvent(turn_script::reply(format!(
@@ -343,8 +344,17 @@ fn a_forgone_request_its_stale_answer_and_a_transcript_in_hand_replay_as_recorde
         utterance: forgone,
         heard: Ok(turn_script::spoken("what time")),
     });
+    // The longer one's transcript in hand, then the command said again:
+    // the transcript held is dropped and the longest lent.
     run.now = s(3);
+    run.transcript("what time");
+    run.say(2_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    // Its transcript in hand, and decided on at the reading after the
+    // settling.
+    run.now = s(4);
     run.transcript("what time is it");
+    run.decided();
     run.feed(BLOCK);
 
     let files = live.recording();
@@ -361,6 +371,7 @@ fn a_forgone_request_its_stale_answer_and_a_transcript_in_hand_replay_as_recorde
             "transcript_forgone",
             "transcript_stale",
             "transcript_in_hand",
+            "transcript_dropped",
             "transcript_ready",
             "turn_started",
         ] {
@@ -379,10 +390,12 @@ fn a_declined_wake_and_its_retry_replay_as_recorded() {
     run.until(Rec::is_transcribe);
     run.now = s(2);
     run.transcript("  ");
+    run.decided();
     run.say(4_000, oww_test_data::command_s16());
     run.until(Rec::is_transcribe);
     run.now = s(3);
     run.transcript("what time is it");
+    run.decided();
     run.taken(published(run));
     run.now = s(4);
     run.taken(Taken::BusEnded(End::Closed));
@@ -424,6 +437,7 @@ fn an_announcement_behind_a_turn_and_one_cut_by_a_wake_replay_as_recorded() {
     run.announce("<volume hold=\"-12\"/>The timer is done.");
     run.now = s(2);
     run.transcript("what time is it");
+    run.decided();
     let turn = run.turn();
     run.taken(published(run));
     run.taken(Taken::BusEvent(turn_script::reply(format!(
@@ -493,6 +507,7 @@ fn an_announcement_that_listened_and_was_answered_replays_as_recorded() {
     run.until(Rec::is_transcribe);
     run.now += s(1);
     run.transcript("set another one");
+    run.decided();
     run.taken(published(run));
     run.now += s(1);
     run.taken(Taken::BusEnded(End::Closed));
@@ -812,6 +827,7 @@ fn listened_across_a_break(time_first: bool) -> Live {
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     run.transcript("what time is it");
+    run.decided();
     let turn = run.turn();
     run.taken(published(run));
     run.taken(Taken::BusEvent(turn_script::reply(format!(
@@ -1275,6 +1291,7 @@ fn a_recorded_muted_wake_replays_as_recorded_under_mute_and_to_a_grant_under_wak
     run.until(Rec::is_transcribe);
     run.now = s(2);
     run.transcript("what time is it");
+    run.decided();
     let turn = run.turn();
     run.taken(published(run));
     run.taken(Taken::BusEvent(turn_script::reply(format!(
@@ -1633,6 +1650,7 @@ fn two_turns(live: &mut Live, awaiting: bool, headers: &[Started]) -> (Vec<u8>, 
         run.until(Rec::is_transcribe);
         run.now = s(at + 1);
         run.transcript("what time is it");
+        run.decided();
         let turn = run.turn();
         run.taken(published(run));
         if awaiting && n == 0 {

@@ -105,7 +105,8 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
         "transcribe_asked" => format!("transcription asked of {}", span_len(ev, rate)?),
         "transcript_forgone" => "transcription forgone: speech resumed".to_owned(),
         "transcript_stale" => "transcript of a forgone request dropped".to_owned(),
-        "transcript_in_hand" => "transcript in hand: the utterance ends".to_owned(),
+        "transcript_in_hand" => "transcript in hand: held until the utterance ends".to_owned(),
+        "transcript_dropped" => "transcript dropped: speech resumed".to_owned(),
         "turn_input" => return turn_input(ev),
         "transcript_gate" => transcript_gate(ev)?,
         "turn_started" => format!(

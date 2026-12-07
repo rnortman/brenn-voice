@@ -691,8 +691,8 @@ pub fn forgo_asked<W: Write>(lines: &mut Lines<W>, utterance: &Address) {
 ///
 /// - `transcript_ask`, `transcript_in_hand`, `transcript_ready`: the
 ///   utterance's address and body.
-/// - `transcript_forgone`, `transcript_unanswered`, `transcript_stale`: the
-///   request's address.
+/// - `transcript_forgone`, `transcript_unanswered`, `transcript_stale`,
+///   `transcript_dropped`: the request's address.
 ///
 /// **Clocks.** An address is of the capture's clock in the epoch it names.
 pub fn requests<W: Write>(lines: &mut Lines<W>, said: &transcript_requests::Said) {
@@ -703,6 +703,7 @@ pub fn requests<W: Write>(lines: &mut Lines<W>, said: &transcript_requests::Said
         Said::Unanswered(address) => lines.emit("transcript_unanswered", &AddressLine::of(address)),
         Said::Stale(address) => lines.emit("transcript_stale", &AddressLine::of(address)),
         Said::InHand(utterance) => lines.emit("transcript_in_hand", &utterance_fields(utterance)),
+        Said::Dropped(address) => lines.emit("transcript_dropped", &AddressLine::of(address)),
         Said::Ready(utterance) => lines.emit("transcript_ready", &utterance_fields(utterance)),
     }
 }
@@ -1065,6 +1066,7 @@ pub struct PipelineStarted<'a> {
     pub listen_gain_db: f64,
     pub listen_wake_tail_frames: u64,
     pub listen_command_wait_frames: u64,
+    pub listen_end_silence_frames: u64,
     pub transcribe_url: &'a str,
     pub transcribe_model: &'a str,
     pub transcribe_language: Option<&'a str>,

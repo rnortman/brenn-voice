@@ -9,7 +9,7 @@ use crate::Pipeline;
 use crate::said::{Layout, Part, PipelineError, RestoreError};
 
 /// [`Pipeline`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"tpl6");
+const MARK: u32 = u32::from_le_bytes(*b"tpl7");
 
 impl Pipeline {
     /// Appends the pipeline's whole state to `out`, as `brenn_stage::saved`

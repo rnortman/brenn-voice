@@ -535,6 +535,7 @@ source = 3
 gain_db = -6
 wake_tail_frames = 8000
 command_wait_frames = 32000
+end_silence_frames = 19968
 
 [transcription]
 url = "http://127.0.0.1:8000"
@@ -661,6 +662,7 @@ repeat_after_ms = 900000
                     gain_db: -6.0,
                     wake_tail_frames: 8_000,
                     command_wait_frames: 32_000,
+                    end_silence_frames: 19_968,
                 },
                 transcribing: TranscribeArgs {
                     url: "http://127.0.0.1:8000".to_owned(),

@@ -128,7 +128,7 @@ fn read(
 #[cfg(test)]
 pub(crate) mod tests {
     use settings::quoted;
-    use statement_text::{added, cut, restated, written};
+    use statement_text::{added, cut, restated, without, written};
     use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WordArgs};
 
     use super::*;
@@ -311,6 +311,7 @@ pub(crate) mod tests {
                 gain_db: 0.0,
                 wake_tail_frames: 8_000,
                 command_wait_frames: 128_000,
+                end_silence_frames: 19_968,
             })
         );
         assert_eq!(
@@ -375,6 +376,11 @@ pub(crate) mod tests {
         assert_eq!(
             parse_with(&text, &["/rec"]),
             Err("listening.wake_tail_frames 0 is not above zero".to_owned())
+        );
+        let text = without(EXAMPLE, "[listening]", "end_silence_frames");
+        assert_eq!(
+            parse_with(&text, &["/rec"]),
+            Err("listening.end_silence_frames is required".to_owned())
         );
         let text = added(EXAMPLE, "[deciding]", "loud = 1");
         assert_eq!(

@@ -1,6 +1,6 @@
 //! Capturing utterances allocates nothing: after the state and the sink's
 //! storage are made, a grant, a wake word alone, a command, a withdrawal, a
-//! settlement by the command's transcript, its decline giving the wait back, a listen request the wait
+//! settlement by the continuation running out, its decline giving the wait back, a listen request the wait
 //! outlasts, a listen request closed by a play, a window muted by one, a
 //! barge's window over the play, the blocks of a playback statement, a save
 //! of the state and of an ear into reserved room with a restore of each
@@ -15,7 +15,6 @@ use own_playback::{Mode, PORTED_TAIL_FRAMES, Playing};
 use speech_probability::SpeechProbability;
 use utterance_capture::{
     Barged, Capture, Closing, Decline, Ear, Figures, Heard, Listen, Opening, Route, Rule, Said,
-    Transcribed,
 };
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
@@ -133,14 +132,18 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
                 chunk += 1;
             }
         }
-        // The command's transcript settles it; speech after belongs to no
-        // window.
-        let transcribed = Message {
-            stream: STREAM,
-            span: uttered.get().unwrap(),
-            body: Transcribed,
-        };
-        capture.transcribed(&rule, transcribed, &mut sink).unwrap();
+        // Quiet until the continuation runs out and settles the command;
+        // speech after belongs to no window.
+        let quiet =
+            (Figures::PORTED.release_frames + Figures::PORTED.continuation_frames).div_ceil(CHUNK);
+        for _ in 0..quiet {
+            if settled.get().is_some() {
+                break;
+            }
+            step(&mut capture, &mut sink, &mut stated, chunk, 0.1, false);
+            chunk += 1;
+        }
+        assert_eq!(settled.get(), uttered.get());
         for _ in 0..6 {
             step(&mut capture, &mut sink, &mut stated, chunk, 0.9, false);
             chunk += 1;

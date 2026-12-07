@@ -98,13 +98,15 @@ fn front_for(listening: Option<&ListenArgs>) -> FrontArgs {
     args
 }
 
-/// No gain, a tail of 8 000 frames and a wait of 128 000, so a window the
-/// phrase alone opens is still open at the end of [`phrase_wave`].
+/// No gain, a tail of 8 000 frames, a wait of 128 000, so a window the
+/// phrase alone opens is still open at the end of [`phrase_wave`], and the
+/// ported silence.
 fn listen_args() -> ListenArgs {
     ListenArgs {
         gain_db: 0.0,
         wake_tail_frames: 8_000,
         command_wait_frames: 128_000,
+        end_silence_frames: 19_968,
     }
 }
 

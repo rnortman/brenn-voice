@@ -261,6 +261,33 @@ fn the_turn_s_listen_wait_is_the_length_of_a_window_opened_to_listen() {
     assert_eq!(opened.span.len(), 64_000);
 }
 
+/// The frame the run had reached when capture settled the scripted command,
+/// under `turn_script`'s statement with `listening.end_silence_frames` set
+/// to `end_silence_frames`.
+fn settled_at(end_silence_frames: u64) -> u64 {
+    let text = turn_script::statement(AMPLE);
+    let mut statement = Statement::parse(&text).unwrap();
+    statement
+        .set(
+            "listening.end_silence_frames",
+            &end_silence_frames.to_string(),
+        )
+        .unwrap();
+    let stated = Settings::read(&mut statement).unwrap();
+    statement.finish().unwrap();
+    let mut run = turn_script::Run::of(built(&stated).unwrap(), EPOCH, None);
+    run.phrase_and_command();
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
+    run.next
+}
+
+#[test]
+fn the_cut_moves_with_the_stated_end_silence() {
+    // Shorter by a whole number of chunks and of blocks.
+    let shorter = 5_120;
+    assert_eq!(settled_at(19_968) - settled_at(19_968 - shorter), shorter);
+}
+
 #[test]
 fn a_continuation_wait_of_zero_is_refused_naming_its_key() {
     let mut zero = settings(AMPLE);
@@ -457,6 +484,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
             }]),
         ),
         ("listen_command_wait_frames", json!(128_000)),
+        ("listen_end_silence_frames", json!(19_968)),
         ("transcribe_url", json!("http://127.0.0.1:9/")),
         ("transcribe_language", Value::Null),
         ("transcribe_prompt", json!("Hey Jarvis,")),
@@ -616,8 +644,9 @@ fn verdict_of(settings: &Settings, heard: Result<Transcript, Failure>) -> Verdic
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     let utterance = run.lent().address;
-    let said = run.taken(Taken::Transcript { utterance, heard });
-    said.iter()
+    run.taken(Taken::Transcript { utterance, heard });
+    run.decided()
+        .iter()
         .find_map(|r| match r {
             Rec::Gate(decision) => Some(decision.body.verdict),
             _ => None,

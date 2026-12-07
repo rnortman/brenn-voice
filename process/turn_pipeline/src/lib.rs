@@ -55,11 +55,14 @@
 //! the call of capture's that said it, before the next of that call's
 //! messages is routed. A withdrawn utterance's request is forgone
 //! ([`Said::Forgo`]). A transcript goes to the requests first: one that
-//! comes while its utterance is unsettled is handed to capture as the
-//! utterance's transcript in hand, which settles the utterance and closes
-//! its window; capture's messages are routed, and after the last of them
-//! the gate decides. One that comes for a settled utterance goes to the gate
-//! at once. The gate's decision goes to the ledger, and a decline then to
+//! comes while its utterance is unsettled is held there, and goes to no
+//! stage; capture settles the utterance by its own rule, and the gate
+//! decides at the next reading of the host's clock, an [`Input::Time`] or
+//! an [`Input::Transcript`]. Speech resuming before the settling drops the
+//! held transcript, and the longer utterance is asked for afresh. One that
+//! comes for a settled utterance goes to the gate in its own call. Every
+//! utterance whose decision is due is decided on in the order capture said
+//! them. The gate's decision goes to the ledger, and a decline then to
 //! capture, with the least frame a window can be read from at the next
 //! showing; capture gives back the wait the declined utterance spent. A
 //! dispatch and a notice are handed to capture as nothing.
@@ -114,12 +117,14 @@
 //!   every operation that takes one: the ledger's and the link's clock. No
 //!   reading is compared with a frame index; a [`Stamp`] sets one beside the
 //!   other. No frame operation is handed a reading: a wait that ran out is
-//!   noticed at the next operation that is.
+//!   noticed at the next operation that is, and an utterance a frame
+//!   operation settles with its transcript held is decided on at the next
+//!   reading.
 //! - It holds its own table of which clock each stream is on, with the
 //!   capture's stream, which is also the reference's, and the beams', and
 //!   each clock's epoch beside it. It asks the table before it hands a grant
-//!   to capture, before it places a listen window, before it hands capture
-//!   a transcript in hand, before it hands a decline to capture, which it does only
+//!   to capture, before it places a listen window, before it hands a
+//!   decline to capture, which it does only
 //!   while the utterance's stream's clock is in the epoch the utterance was
 //!   said in, and before it hands a reference block to the wake policy and
 //!   capture: the reference's stream and the beams' share a clock. It asks
@@ -822,13 +827,14 @@ impl Pipeline {
     /// - [`Input::Transcript`]: what was heard of `utterance`, the address of
     ///   a [`Said::Transcribe`] not yet answered, to the transcript requests,
     ///   whose [`Said::Requests`] follow the input's [`Said::Outside`]: the
-    ///   forgone requests it passes over, or itself answered stale when it
-    ///   was forgone. An answer while its utterance is unsettled settles it:
-    ///   capture's settling and closing are said, and then the gate decides.
-    ///   An answer to a settled utterance goes to the gate at once. The gate's
-    ///   decision goes to the ledger with the transcript's text. Refuses,
-    ///   saying nothing and changing nothing, a transcript the requests
-    ///   refuse ([`PipelineError::Transcript`]).
+    ///   forgone requests it passes over, itself answered stale when it was
+    ///   forgone, or itself held in hand while its utterance is unsettled,
+    ///   to go to no stage until capture settles the utterance. Then every
+    ///   request due, an answer to a settled utterance among them, is taken
+    ///   oldest first and decided on at `now`: its ready said, the gate's
+    ///   decision, and that decision to the ledger with the transcript's
+    ///   text. Refuses, saying nothing and changing nothing, a transcript the
+    ///   requests refuse ([`PipelineError::Transcript`]).
     /// - [`Input::BusEvent`]: one event read from the bus, to the link.
     /// - [`Input::BusEnded`]: the bus attachment is over for good, to the
     ///   link.
@@ -843,9 +849,12 @@ impl Pipeline {
     ///   `Started` to no stage. Refuses, saying nothing, a play's fate the
     ///   ledger or the announcements refuse.
     /// - [`Input::Time`]: the host's clock read `now`, to the link and the
-    ///   ledger, and then, once what they said is routed, the device offered
-    ///   to the announcements. Says nothing when none of the three says
-    ///   anything and the ledger did not keep the reading.
+    ///   ledger; once what they said is routed, every request due, an
+    ///   utterance settled with its transcript held, taken oldest first and
+    ///   decided on at `now` as for a transcript; then the device offered to
+    ///   the announcements. Says nothing when none of the three says
+    ///   anything, the ledger did not keep the reading and no request is
+    ///   due.
     ///
     /// **Clocks.** `now` is a reading of the host's monotonic clock from the
     /// caller's origin, as on every operation that takes one; the input is
@@ -885,7 +894,7 @@ impl Pipeline {
         let mut out = Vec::new();
         self.turn
             .requests
-            .answered(utterance, &mut |r| out.push(r))
+            .answered(utterance, heard, &mut |r| out.push(r))
             .map_err(|misuse| PipelineError::Transcript {
                 utterance: *utterance,
                 misuse,
@@ -894,7 +903,10 @@ impl Pipeline {
             stamp: self.stamp(now),
             input: Input::Transcript { utterance, heard },
         });
-        let done = self.turn.answered(out, heard, now, said);
+        for r in out {
+            said.emit(Said::Requests(r));
+        }
+        let done = self.turn.decide_due(now, said);
         self.fault(done)
     }
 
@@ -1038,7 +1050,7 @@ impl Pipeline {
             .ask_link(|link, mut act, _| link.time(now, &mut act));
         let mut out = Vec::new();
         let kept = self.turn.ledger.time(now, &mut |s| out.push(s));
-        let quiet = asked.is_empty() && out.is_empty() && !kept;
+        let quiet = asked.is_empty() && out.is_empty() && !kept && !self.turn.requests.has_due();
         if !quiet {
             said.emit(Said::Outside {
                 stamp: self.stamp(now),
@@ -1047,7 +1059,8 @@ impl Pipeline {
             let done = self
                 .turn
                 .route_link(asked, now, said)
-                .and_then(|()| self.turn.told(out, said));
+                .and_then(|()| self.turn.told(out, said))
+                .and_then(|()| self.turn.decide_due(now, said));
             self.fault(done)?;
         }
         let engaged = self.turn.engaged();

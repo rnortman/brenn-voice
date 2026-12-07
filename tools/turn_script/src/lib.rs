@@ -288,6 +288,7 @@ source = 5
 gain_db = 0
 wake_tail_frames = 8000
 command_wait_frames = 128000
+end_silence_frames = 19968
 
 [transcription]
 url = "http://127.0.0.1:9/"
@@ -1183,11 +1184,50 @@ impl Run {
         self.until(Rec::is_transcribe);
     }
 
-    /// [`Run::hear_command`], then transcribed and dispatched: the turn
-    /// started.
+    /// The utterance last lent, its answer held: blocks until capture
+    /// settles it, then [`Taken::Time`] at the run's reading. What the time
+    /// said, the decision on the utterance among it.
+    ///
+    /// # Panics
+    ///
+    /// Where the last thing the requests said is not
+    /// [`transcript_requests::Said::InHand`] of the utterance last lent,
+    /// naming what was: an utterance already settled when its answer came
+    /// was decided on in the answer's call.
+    pub fn decided(&mut self) -> &[Rec] {
+        let lent = self.lent();
+        let held = self
+            .said
+            .iter()
+            .rposition(|r| matches!(r, Rec::Requests(_)));
+        let last = held.map(|at| &self.said[at]);
+        assert!(
+            matches!(
+                last,
+                Some(Rec::Requests(transcript_requests::Said::InHand(u))) if *u == lent
+            ),
+            "the answer to the utterance last lent is not held: {last:?}"
+        );
+        let settles = |r: &Rec| {
+            matches!(
+                r.capture(),
+                Some(utterance_capture::Said::Settled(m))
+                    if m.stream == lent.address.stream && m.span == lent.address.span
+            )
+        };
+        let held = held.expect("held");
+        if !self.said[held..].iter().any(settles) {
+            self.until(settles);
+        }
+        self.taken(Taken::Time)
+    }
+
+    /// [`Run::hear_command`], then transcribed, the utterance settled and
+    /// dispatched at the reading after: the turn started.
     pub fn dispatch(&mut self) {
         self.hear_command();
         self.transcript("what time is it");
+        self.decided();
     }
 
     /// The waiting turn's publish answered, its reply `body` taken after the

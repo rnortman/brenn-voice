@@ -9,7 +9,7 @@ use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
 use transcript_requests::{Misuse, Requests};
 use utterance_capture::{
-    Barged, Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Transcribed, Utterance,
+    Barged, Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Utterance,
 };
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::{Clipped, channel_to_s16};
@@ -196,20 +196,6 @@ impl Listening {
         self.capture.declined(decline, &mut |s| said.push(s));
         self.follow(&said);
         said
-    }
-
-    /// The transcript of the utterance capture said at `transcribed`'s stream
-    /// and span, and has not settled, is in hand: what capture says, which
-    /// settles it and closes its window.
-    pub(crate) fn transcribed(
-        &mut self,
-        transcribed: Message<Transcribed>,
-    ) -> Result<Vec<Said>, CaptureError> {
-        let mut said = Vec::new();
-        self.capture
-            .transcribed(&self.rule, transcribed, &mut |s| said.push(s))?;
-        self.follow(&said);
-        Ok(said)
     }
 
     /// Speech that cut a reply: what capture says.
@@ -470,6 +456,13 @@ mod tests {
     const BEAMS: StreamKey = StreamKey(2);
     const EPOCH: EpochId = EpochId(5);
 
+    fn heard() -> transcript::Transcript {
+        transcript::Transcript {
+            text: "lights on".into(),
+            confidence: None,
+        }
+    }
+
     fn utterance(start: u64, end: u64) -> Addressed<Utterance> {
         Addressed {
             address: Address {
@@ -566,11 +559,10 @@ mod tests {
             assert_eq!(why, Some(unreadable));
             assert!(!requests.pending());
             let mut out = Vec::new();
-            requests.settled(&u.address, &mut |s| out.push(s)).unwrap();
-            assert!(out.is_empty(), "{out:?}");
+            requests.settled(&u.address).unwrap();
             assert_eq!(requests.outstanding().count(), 0);
             assert_eq!(
-                requests.answered(&u.address, &mut |s| out.push(s)),
+                requests.answered(&u.address, Ok(&heard()), &mut |s| out.push(s)),
                 Err(Misuse::NotAsked)
             );
 
@@ -590,11 +582,15 @@ mod tests {
         let (mut requests, why) = asked(&u, 0, 1_000, 100);
         assert_eq!(why, None);
         let mut out = Vec::new();
-        requests.settled(&u.address, &mut |s| out.push(s)).unwrap();
-        assert!(out.is_empty(), "{out:?}");
+        requests.settled(&u.address).unwrap();
         assert!(requests.pending());
-        requests.answered(&u.address, &mut |s| out.push(s)).unwrap();
+        requests
+            .answered(&u.address, Ok(&heard()), &mut |s| out.push(s))
+            .unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        let taken = requests.due(&mut |s| out.push(s));
         assert_eq!(out, [Asked::Ready(u)]);
+        assert_eq!(taken, Some((u, Ok(heard()))));
     }
 
     #[test]
@@ -603,7 +599,7 @@ mod tests {
         let u = utterance(100, 200);
         let (mut requests, why) = asked(&u, 0, 1_000, 0);
         assert_eq!(why, None);
-        requests.settled(&u.address, &mut |_| {}).unwrap();
+        requests.settled(&u.address).unwrap();
         let samples = vec![0.0f32; 1_000];
         let channels = [samples.as_slice(), samples.as_slice()];
         let ring = Planar::new(BEAMS, 150, &channels).unwrap();
@@ -616,9 +612,8 @@ mod tests {
             ask(&mut requests, &ring, &other, 0),
             Err(Misuse::NotUnsettled)
         );
-        let mut out = Vec::new();
-        requests.settled(&u.address, &mut |s| out.push(s)).unwrap();
-        assert!(out.is_empty() && requests.pending(), "{out:?}");
+        requests.settled(&u.address).unwrap();
+        assert!(requests.pending());
     }
 
     /// Listening with a window open on `channel`, reading from `next`, at a

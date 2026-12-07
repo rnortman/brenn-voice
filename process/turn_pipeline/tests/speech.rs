@@ -163,6 +163,7 @@ fn speech_over_a_reply_under_cut_cuts_it_and_is_dispatched_as_a_barge() {
     let decided = run.said.len();
     run.now += s(1);
     run.transcript("stop");
+    run.decided();
     let said = &run.said[decided..];
     assert!(said.iter().any(|r| matches!(
         r,
@@ -224,6 +225,7 @@ fn a_barge_reads_the_room_from_before_the_reply() {
     let from = run.said.len();
     run.now += s(1);
     run.transcript("stop");
+    run.decided();
     let said = &run.said[from..];
     let levels: Vec<_> = said.iter().filter_map(Rec::level).collect();
     let [(address, level)] = levels[..] else {
@@ -393,7 +395,8 @@ fn a_declined_barge_starts_no_turn_says_the_estimate_alone_and_gives_capture_the
         }
         let utterance = run.lent().address;
         run.now += s(1);
-        let said = run.taken(Taken::Transcript { utterance, heard });
+        run.taken(Taken::Transcript { utterance, heard });
+        let said = run.decided();
         let Some(Rec::Gate(decision)) = said.iter().find(|r| matches!(r, Rec::Gate(_))) else {
             panic!("{said:?}")
         };
@@ -461,6 +464,7 @@ fn a_reply_marked_cut_under_off_is_cut_and_the_unmarked_reply_after_it_is_not() 
     run.until(Rec::is_transcribe);
     run.now += s(1);
     run.transcript("stop");
+    run.decided();
     let next = run.turn();
     assert_ne!(next, turn);
     replied(&mut run, NOON);

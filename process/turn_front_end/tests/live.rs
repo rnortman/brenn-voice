@@ -29,7 +29,7 @@ use announcements::Owner;
 use audio_input::{ClockPair, Gap, InputBlock, LossCause, SampleFormat};
 use block_relay::{Consumer, Handed};
 use brain_codec::TurnRef;
-use brenn_stage::{Address, Span};
+use brenn_stage::{Address, Span, StreamKey};
 use bus::Event;
 use bus_attachment::{Attachment, Params};
 use event_lines::Lines;
@@ -706,6 +706,60 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
         other => panic!("{other:?}"),
     }
     rig.workers.stop();
+}
+
+#[test]
+fn a_transcript_answered_at_once_is_held_until_the_settling_and_decided_at_the_block_after() {
+    let server = Server::start(Script::default());
+    let (transcribe_asked, transcriber_saw) = mpsc::channel();
+    // Never released while the test runs: the transcriber's own answer
+    // comes only once the test has ended.
+    let (_release_transcriber, transcriber_waits) = mpsc::channel();
+    let (say_asked, _synthesiser_saw) = mpsc::channel();
+    let served = served(
+        &server,
+        GatedTranscriber {
+            asked: transcribe_asked,
+            release: transcriber_waits,
+        },
+        ScriptedSynth {
+            asked: say_asked,
+            release: None,
+            answer: Answer::Speech {
+                rate_hz: 16_000,
+                channels: 1,
+            },
+        },
+        Notices::default(),
+    );
+    let mut rig = Rig::new(served);
+    let asked = rig.until("transcribe_asked");
+    transcriber_saw.recv_timeout(WAIT).unwrap();
+    // The answer goes into the inbox here, not from the transcriber's
+    // thread, so it is there when the next block is handed, before the cut.
+    let frame = |key: &str| asked[key].as_u64().unwrap();
+    rig.input(Input::Transcript {
+        utterance: Address {
+            stream: StreamKey(u32::try_from(frame("stream_key")).unwrap()),
+            epoch: EPOCH,
+            span: Span::new(frame("start_frame"), frame("end_frame")).unwrap(),
+        },
+        heard: Ok(spoken("what time is it")),
+    });
+
+    // In hand before the settling, and no turn until it.
+    rig.block().unwrap();
+    let lines = rig.lines();
+    assert_eq!(of(&lines, "transcript_in_hand").len(), 1, "{lines:?}");
+    assert!(of(&lines, "utterance_settled").is_empty(), "{lines:?}");
+    rig.until("utterance_settled");
+    let lines = rig.lines();
+    assert!(of(&lines, "turn_started").is_empty(), "{lines:?}");
+    // The reading handed before the next capture call decides.
+    rig.block().unwrap();
+    let lines = rig.lines();
+    assert_eq!(of(&lines, "transcript_ready").len(), 1, "{lines:?}");
+    assert_eq!(of(&lines, "turn_started").len(), 1, "{lines:?}");
 }
 
 /// A transcript of an utterance nobody asked about, which the pipeline

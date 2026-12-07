@@ -143,6 +143,10 @@ fn quiet_lines_show_nothing_and_move_their_item() {
         "speech_onset",
         "turn_segment",
         "cut_asked",
+        "transcript_ask",
+        "transcript_ready",
+        "transcript_unanswered",
+        "transcribe_forgo_asked",
     ] {
         let out = shown(&mut view, &ev(name, json!({})));
         assert!(
@@ -410,6 +414,34 @@ fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
         let stop = ev("capture_stopped", json!({"frames": 9, "gaps": 0}));
         assert_eq!(after(&mut v2, stop, item), State::Trouble);
     }
+}
+
+#[test]
+fn the_transcription_row_counts_the_forgone_and_a_stale_failure_is_trouble() {
+    let mut v = View::new();
+    let mut out = String::new();
+    let address = json!({"stream_key": 1, "epoch_id": "0123456789abcdef",
+                         "start_frame": 0, "end_frame": 1});
+    let failed = json!({"input": {"kind": "transcript", "heard": {"result": "failed",
+                        "failure_kind": "timed_out", "detail": "d"}}});
+    for line in [
+        ev("transcribe_asked", address.clone()),
+        ev("transcript_forgone", address.clone()),
+        ev("transcribe_forgo_asked", address.clone()),
+        ev("transcribe_asked", address.clone()),
+        ev("turn_input", failed),
+        ev("transcript_stale", address.clone()),
+        ev("transcript_unanswered", address),
+    ] {
+        v.line(&line, Shown::HealthOnly, &mut out);
+    }
+    assert_eq!(v.state(Item::Transcription), State::Trouble);
+    let mut block = String::new();
+    v.health(&mut block);
+    assert!(
+        block.contains("asked 2 · forgone 1 · heard 0 · failed timed_out 1 · declined none"),
+        "{block}"
+    );
 }
 
 #[test]

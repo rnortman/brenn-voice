@@ -42,16 +42,27 @@
 //! reading of the host's clock, after what the link and the ledger said at
 //! it is routed, and at each reference block, they are handed the device as
 //! the pipeline reads it off the other stages ([`announcements::Engaged`]):
-//! whether a window is being read, whether an utterance waits to be lent or
-//! is lent and unanswered, and whether the ledger has a turn open. The
+//! whether a window is being read, whether a transcript is wanted and not
+//! yet decided on, and whether the ledger has a turn open. The
 //! pipeline decides nothing from the three. An announcement's listen request
 //! is placed as a turn's is, and one that opens no window is said
 //! [`Said::Unplaced`] naming the announcement.
 //!
-//! A transcript goes to the gate, the gate's decision to the ledger, and a
-//! decline then to capture, with the least frame a window can be read from
-//! at the next showing; capture gives back the wait the declined utterance
-//! spent. A dispatch and a notice are handed to capture as nothing.
+//! Each utterance capture says, withdraws and settles goes to the transcript
+//! requests, `transcript_requests`, in the order capture says it, and what
+//! they say is said as [`Said::Requests`] where they say it. An utterance is
+//! asked for when capture says it, before it settles: it is lent there, in
+//! the call of capture's that said it, before the next of that call's
+//! messages is routed. A withdrawn utterance's request is forgone
+//! ([`Said::Forgo`]). A transcript goes to the requests first: one that
+//! comes while its utterance is unsettled is handed to capture as the
+//! utterance's transcript in hand, which settles the utterance and closes
+//! its window; capture's messages are routed, and after the last of them
+//! the gate decides. One that comes for a settled utterance goes to the gate
+//! at once. The gate's decision goes to the ledger, and a decline then to
+//! capture, with the least frame a window can be read from at the next
+//! showing; capture gives back the wait the declined utterance spent. A
+//! dispatch and a notice are handed to capture as nothing.
 //!
 //! The room's level is read from one channel of the captured microphones,
 //! [`Config::room_mic`]: at each showing, after the one microphone is
@@ -71,9 +82,10 @@
 //! says to the next, and holds no decision: no threshold, timer or choice of
 //! its own. It owns the frames it retains, in the front end's rings, and
 //! answers for an utterance's audio until its reader is done: the retention
-//! is checked at construction against the endpointing rule, a settled
-//! utterance is lent to its reader inside the call that shows the rings, and
-//! one that cannot be read whole is said [`Said::Unread`].
+//! is checked at construction against the endpointing rule, an utterance is
+//! lent to its reader inside the call of capture's that says it, at a
+//! showing of the rings, and one that cannot be read whole is said
+//! [`Said::Unread`].
 //!
 //! It is fed what a capture produces, as the front end is ([`Pipeline::block`],
 //! [`Pipeline::gap`], [`Pipeline::not_taken`], [`Pipeline::epoch_began`]),
@@ -106,8 +118,8 @@
 //! - It holds its own table of which clock each stream is on, with the
 //!   capture's stream, which is also the reference's, and the beams', and
 //!   each clock's epoch beside it. It asks the table before it hands a grant
-//!   to capture, before it places a listen window, before it lends an
-//!   utterance, before it hands a decline to capture, which it does only
+//!   to capture, before it places a listen window, before it hands capture
+//!   a transcript in hand, before it hands a decline to capture, which it does only
 //!   while the utterance's stream's clock is in the epoch the utterance was
 //!   said in, and before it hands a reference block to the wake policy and
 //!   capture: the reference's stream and the beams' share a clock. It asks
@@ -279,7 +291,7 @@ pub use said::{
     Unreadable,
 };
 
-use crate::listening::{Lending, Listening};
+use crate::listening::Listening;
 use crate::showing::{Deciding, OwnedWord, PENDING_CLAIMS, Showing, Turn, policies};
 
 /// A word scored on every beam and decided on.
@@ -686,7 +698,7 @@ impl Pipeline {
             },
             turn: Turn {
                 listening: Listening::new(models.speech, rule, config.listen_gain),
-                lending: Lending::default(),
+                requests: transcript_requests::Requests::new(),
                 gate,
                 pod: config.ledger.pod.clone(),
                 barge,
@@ -810,9 +822,15 @@ impl Pipeline {
     /// it:
     ///
     /// - [`Input::Transcript`]: what was heard of `utterance`, the address of
-    ///   the oldest [`Said::Transcribe`] not yet answered. The gate decides,
-    ///   and its decision goes to the ledger with the transcript's text.
-    ///   Refuses, saying nothing, a transcript for another address.
+    ///   a [`Said::Transcribe`] not yet answered, to the transcript requests,
+    ///   whose [`Said::Requests`] follow the input's [`Said::Outside`]: the
+    ///   forgone requests it passes over, or itself answered stale when it
+    ///   was forgone. An answer while its utterance is unsettled settles it:
+    ///   capture's settling and closing are said, and then the gate decides.
+    ///   An answer to a settled utterance goes to the gate at once. The gate's
+    ///   decision goes to the ledger with the transcript's text. Refuses,
+    ///   saying nothing and changing nothing, a transcript the requests
+    ///   refuse ([`PipelineError::Transcript`]).
     /// - [`Input::BusEvent`]: one event read from the bus, to the link.
     /// - [`Input::BusEnded`]: the bus attachment is over for good, to the
     ///   link.
@@ -866,21 +884,19 @@ impl Pipeline {
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
         self.check_usable()?;
-        if self.turn.lending.oldest().map(|u| &u.address) != Some(utterance) {
-            return Err(PipelineError::NotOldest {
+        let mut out = Vec::new();
+        self.turn
+            .requests
+            .answered(utterance, &mut |r| out.push(r))
+            .map_err(|misuse| PipelineError::Transcript {
                 utterance: *utterance,
-            });
-        }
+                misuse,
+            })?;
         said.emit(Said::Outside {
             stamp: self.stamp(now),
             input: Input::Transcript { utterance, heard },
         });
-        let asked = self
-            .turn
-            .lending
-            .answered()
-            .expect("the oldest asked was just found");
-        let done = self.turn.transcribed(asked, heard, now, said);
+        let done = self.turn.answered(out, heard, now, said);
         self.fault(done)
     }
 

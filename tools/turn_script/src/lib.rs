@@ -574,6 +574,8 @@ pub enum Rec {
         gain: Resolution,
     },
     Link(brain_link::Said),
+    Requests(transcript_requests::Said),
+    Forgo(Address),
     Transcribe {
         utterance: Addressed<Utterance>,
         frames: Vec<f32>,
@@ -653,6 +655,8 @@ impl Rec {
                 gain,
             },
             Said::Link(s) => Rec::Link(s),
+            Said::Requests(s) => Rec::Requests(s),
+            Said::Forgo { utterance } => Rec::Forgo(utterance),
             Said::Transcribe {
                 utterance,
                 frames,
@@ -765,14 +769,19 @@ pub fn say(wave: &mut VecDeque<[i16; 3]>, after: usize, clip: &[i16]) {
     }
 }
 
-/// The wake phrase laid into `wave` after [`BEFORE`] frames, as [`say`]
-/// lays it, and the command [`PAUSE`] frames after it.
+/// [`phrase_and_command_at`] after [`BEFORE`] frames.
 pub fn phrase_and_command(wave: &mut VecDeque<[i16; 3]>) {
+    phrase_and_command_at(wave, BEFORE);
+}
+
+/// The wake phrase laid into `wave` after `after` frames, as [`say`] lays
+/// it, and the command [`PAUSE`] frames after it.
+pub fn phrase_and_command_at(wave: &mut VecDeque<[i16; 3]>, after: usize) {
     let phrase = oww_test_data::phrase_s16();
-    say(wave, BEFORE, phrase);
+    say(wave, after, phrase);
     say(
         wave,
-        BEFORE + phrase.len() + PAUSE,
+        after + phrase.len() + PAUSE,
         oww_test_data::command_s16(),
     );
 }
@@ -924,6 +933,11 @@ impl Run {
     /// [`phrase_and_command`] on the run's wave.
     pub fn phrase_and_command(&mut self) {
         phrase_and_command(&mut self.wave);
+    }
+
+    /// [`phrase_and_command_at`] on the run's wave.
+    pub fn phrase_and_command_at(&mut self, after: usize) {
+        phrase_and_command_at(&mut self.wave, after);
     }
 
     /// [`sound`] on the run's wave.

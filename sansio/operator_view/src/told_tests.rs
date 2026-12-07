@@ -312,6 +312,24 @@ fn every_told_event_says_its_sentence() {
             "transcription asked of 1.50 s",
         ),
         (
+            "transcript_forgone",
+            address(0, 1),
+            "listen",
+            "transcription forgone: speech resumed",
+        ),
+        (
+            "transcript_stale",
+            address(0, 1),
+            "listen",
+            "transcript of a forgone request dropped",
+        ),
+        (
+            "transcript_in_hand",
+            utterance_fields(),
+            "listen",
+            "transcript in hand: the utterance ends",
+        ),
+        (
             "turn_input",
             json!({"stream_key": 1, "epoch_id": "0123456789abcdef", "at_frame": 9, "now_ns": 1,
                    "input": with(address(0, 1), json!({"kind": "transcript", "heard": {

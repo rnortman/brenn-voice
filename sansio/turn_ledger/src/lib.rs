@@ -10,8 +10,6 @@
 //!
 //! - A granted address asks for the wake nudge ([`Said::Nudge`]); a granted
 //!   command asks for its message to be published ([`Said::Command`]).
-//! - Capture's utterance is held until it is settled, then asked to be
-//!   transcribed ([`Said::Transcribe`]).
 //! - The gate's dispatch begins a turn: [`Said::Started`] and
 //!   [`Said::Dispatch`]. Its notice, a wake that could not be transcribed,
 //!   begins a turn with no dispatch, whose brain's part is over at once
@@ -43,8 +41,8 @@
 //! # Saved state
 //!
 //! [`Ledger::save`] writes the ledger's state to bytes by
-//! `brenn_stage::saved`'s rules: the count of turns minted, the utterance
-//! held, the open turn whole and the estimate waiting. [`Ledger::restore`]
+//! `brenn_stage::saved`'s rules: the count of turns minted, the open turn
+//! whole and the estimate waiting. [`Ledger::restore`]
 //! reads them into a ledger built from a configuration, which then continues
 //! exactly as the saved one would where the configuration is the saved one's.
 //! The configuration is not saved: restored under another, its tag mints the
@@ -113,7 +111,7 @@ use brain_codec::{
 use brenn_acoustics::activity::Block;
 use brenn_stage::{Address, Addressed, StreamKey};
 use transcript_gate::{Decision, Provenance, Verdict};
-use utterance_capture::{Settled, Utterance, Withdrawn};
+use utterance_capture::Utterance;
 use wake_arbiter::Sourced;
 use wake_claim::Direction;
 use wake_policy::Meaning;
@@ -206,9 +204,6 @@ impl std::error::Error for InvalidConfig {}
 /// Why an operation was refused. A refusal changes nothing and says nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Misuse {
-    /// A withdrawal or a settle naming another address than the utterance
-    /// held, or one with none held.
-    NotHeld,
     /// A dispatch with no text, or text that trims to nothing.
     NoText,
     /// A play reported over for the open turn when everything it asked to be
@@ -224,7 +219,6 @@ pub enum Misuse {
 impl fmt::Display for Misuse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Misuse::NotHeld => "the address names no utterance held",
             Misuse::NoText => "a dispatch has no text",
             Misuse::Unasked => "a play the turn did not ask for, or one already settled or started",
             Misuse::VolumeNotFinite => "a volume state holds a number that is not finite",
@@ -336,9 +330,6 @@ pub enum Said {
     /// For the brain link: publish `body`, a granted command word, on that
     /// word's channel.
     Command { body: Command },
-    /// For the transcriber: transcribe this utterance, under its full
-    /// address as capture said it.
-    Transcribe(Addressed<Utterance>),
     /// For the brain link: publish `body` on `route`.
     Dispatch {
         route: String,
@@ -445,15 +436,12 @@ pub enum Said {
     },
 }
 
-/// The ledger: at most one open turn, and the one utterance capture has said
-/// and not yet settled.
+/// The ledger: at most one open turn.
 #[derive(Debug, Clone)]
 pub struct Ledger {
     config: Config,
     /// Turns minted so far.
     minted: u64,
-    /// Capture's utterance said and not yet settled or withdrawn.
-    held: Option<Addressed<Utterance>>,
     open: Option<Turn>,
     /// The reference stream's nominal rate.
     reference_hz: NonZeroU32,
@@ -642,7 +630,7 @@ impl Turn {
 }
 
 impl Ledger {
-    /// A ledger with no turn open and nothing held, reading the reference
+    /// A ledger with no turn open, reading the reference
     /// stream at `reference_hz`, its nominal rate, handed by whoever holds
     /// that stream's clock. Refuses a tag outside its shape, a wait of zero
     /// and `quiet_frames` of zero, in that order.
@@ -666,7 +654,6 @@ impl Ledger {
         Ok(Ledger {
             config,
             minted: 0,
-            held: None,
             open: None,
             reference_hz,
             estimate: None,
@@ -694,42 +681,6 @@ impl Ledger {
                     word: grant.request.body.claim.word.to_owned(),
                 },
             }),
-        }
-    }
-
-    /// Capture said an utterance, under its full address. It is held until it
-    /// is settled or withdrawn, and takes the place of one held before.
-    pub fn utterance(&mut self, utterance: &Addressed<Utterance>) {
-        self.held = Some(*utterance);
-    }
-
-    /// Capture withdrew the utterance at `withdrawn`'s address: it is
-    /// dropped. [`Misuse::NotHeld`] when the address is not the held one's.
-    pub fn withdrawn(&mut self, withdrawn: &Addressed<Withdrawn>) -> Result<(), Misuse> {
-        self.release(withdrawn.address)?;
-        Ok(())
-    }
-
-    /// Capture settled the utterance at `settled`'s address: it is dropped
-    /// and [`Said::Transcribe`] asks for it. [`Misuse::NotHeld`] when the
-    /// address is not the held one's.
-    pub fn settled(
-        &mut self,
-        settled: &Addressed<Settled>,
-        said: &mut impl FnMut(Said),
-    ) -> Result<(), Misuse> {
-        let utterance = self.release(settled.address)?;
-        said(Said::Transcribe(utterance));
-        Ok(())
-    }
-
-    fn release(&mut self, address: Address) -> Result<Addressed<Utterance>, Misuse> {
-        match self.held {
-            Some(held) if held.address == address => {
-                self.held = None;
-                Ok(held)
-            }
-            _ => Err(Misuse::NotHeld),
         }
     }
 

@@ -394,7 +394,7 @@ fn a_declined_barge_starts_no_turn_says_the_estimate_alone_and_gives_capture_the
         let utterance = run.lent().address;
         run.now += s(1);
         let said = run.taken(Taken::Transcript { utterance, heard });
-        let Rec::Gate(decision) = &said[1] else {
+        let Some(Rec::Gate(decision)) = said.iter().find(|r| matches!(r, Rec::Gate(_))) else {
             panic!("{said:?}")
         };
         assert_eq!(

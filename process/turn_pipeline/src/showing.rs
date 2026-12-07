@@ -21,14 +21,15 @@ use silero_vad::SILERO_TIMING;
 use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
 use transcript_gate::Verdict;
+use transcript_requests::Requests;
 use turn_ledger::{Ledger, What};
-use utterance_capture::{Barged, Decline, Ear, Heard, Listen, Opening, Utterance};
+use utterance_capture::{Barged, Decline, Ear, Heard, Listen, Opening, Transcribed, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, WordPolicy};
 use wake_scoring_pipeline::Scoring;
 
-use crate::listening::{Lending, Listening};
+use crate::listening::{self, Listening};
 use crate::said::{PipelineError, Said, Sink};
 
 /// Claims the wake policy holds pending at most.
@@ -108,8 +109,8 @@ impl LinkOuts {
     }
 }
 
-/// Everything after the policy: the listening, the utterances waiting to be
-/// lent, the gate, Barge, the ledger, the announcements, the volume state,
+/// Everything after the policy: the listening, the transcript requests, the
+/// gate, Barge, the ledger, the announcements, the volume state,
 /// the room's meter and the room stage, the link, and the table of clocks
 /// with each clock's epoch beside it.
 ///
@@ -125,7 +126,7 @@ impl LinkOuts {
 /// carried level.
 pub(crate) struct Turn {
     pub(crate) listening: Listening,
-    pub(crate) lending: Lending,
+    pub(crate) requests: Requests,
     pub(crate) gate: transcript_gate::Rule,
     /// Barge's floor, of the ledger's turns and the announcements, and its
     /// speech rule, whose ear is where a turn's talker was heard.
@@ -278,7 +279,8 @@ impl Turn {
             .listening
             .granted(request, on)
             .map_err(PipelineError::Capture)?;
-        self.capture_said(out, said)
+        self.capture_routed(out, said)?;
+        Ok(())
     }
 
     /// A cut Barge said of `owner`'s reply: asked of whatever plays as
@@ -373,20 +375,20 @@ impl Turn {
                 .listening
                 .barged(request)
                 .map_err(PipelineError::Capture)?;
-            self.capture_said(out, said)?;
+            self.capture_routed(out, said)?;
         }
         Ok(())
     }
 
     /// What the device is doing with a person, read off the other stages for
-    /// the announcements: whether a window is being read, whether an
-    /// utterance waits to be lent or is lent and unanswered, and whether the
-    /// ledger has a turn open. Read, not decided on: what the three mean
+    /// the announcements: whether a window is being read, whether a
+    /// transcript is wanted and not yet decided on, and whether the ledger
+    /// has a turn open. Read, not decided on: what the three mean
     /// together is the announcements' rule.
     pub(crate) fn engaged(&self) -> Engaged {
         Engaged {
             listening: self.listening.reading(),
-            deciding: self.lending.pending(),
+            deciding: self.requests.pending(),
             turn: self.ledger.open().is_some(),
         }
     }
@@ -452,14 +454,28 @@ impl Turn {
         Ok(())
     }
 
-    /// What capture said: passed on, then an utterance, a withdrawal and a
-    /// settling to the ledger, and an utterance's span to the room stage as
-    /// speech addressed to the device.
+    /// What capture said, each message passed on in the order said, then an
+    /// utterance, a withdrawal and a settling to the transcript requests, and
+    /// an utterance's span to the room stage as speech addressed to the
+    /// device. What the requests say is passed on where it is said: an
+    /// utterance to transcribe is lent from `ring` there, with the floor as it
+    /// stands, before the next of capture's messages is routed, or said
+    /// [`Said::Unread`] and its request unmade; a request forgone is asked as
+    /// [`Said::Forgo`]; an utterance ready for the gate is returned, for its
+    /// caller to decide on once the last message is passed on.
+    ///
+    /// # Panics
+    ///
+    /// On an utterance with no ring: capture says one only of a probability,
+    /// which is read at a showing of the beams' ring. On two utterances
+    /// ready in one call: a settling says one only of a transcript in hand.
     fn capture_said(
         &mut self,
         out: Vec<utterance_capture::Said>,
+        ring: Option<&dyn FrameSource<f32>>,
         said: &mut impl Sink,
-    ) -> Result<(), PipelineError> {
+    ) -> Result<Option<Addressed<Utterance>>, PipelineError> {
+        let mut ready = None;
         for s in out {
             let stream = match s {
                 utterance_capture::Said::Opened(m) => m.stream,
@@ -475,31 +491,108 @@ impl Turn {
                 .epoch_of(stream)
                 .expect("capture speaks of a stream in an epoch");
             said.emit(Said::Capture { epoch, said: s });
+            let mut out = Vec::new();
             match s {
                 utterance_capture::Said::Utterance(m) => {
-                    self.ledger.utterance(&m.addressed(epoch));
+                    self.requests
+                        .said(&m.addressed(epoch), &mut |r| out.push(r))
+                        .map_err(PipelineError::Requests)?;
+                    self.requests_said(out, ring, said, &mut ready)?;
                     self.addressed(m.stream, m.span)?;
                 }
-                utterance_capture::Said::Withdrawn(m) => self
-                    .ledger
-                    .withdrawn(&m.addressed(epoch))
-                    .map_err(PipelineError::Ledger)?,
+                utterance_capture::Said::Withdrawn(m) => {
+                    self.requests
+                        .withdrawn(&m.addressed(epoch).address, &mut |r| out.push(r))
+                        .map_err(PipelineError::Requests)?;
+                    self.requests_said(out, ring, said, &mut ready)?;
+                }
                 utterance_capture::Said::Settled(m) => {
-                    let mut out = Vec::new();
-                    self.ledger
-                        .settled(&m.addressed(epoch), &mut |s| out.push(s))
-                        .map_err(PipelineError::Ledger)?;
-                    self.turn_said(out, said)?;
+                    self.requests
+                        .settled(&m.addressed(epoch).address, &mut |r| out.push(r))
+                        .map_err(PipelineError::Requests)?;
+                    self.requests_said(out, ring, said, &mut ready)?;
                 }
                 _ => {}
+            }
+        }
+        Ok(ready)
+    }
+
+    /// What capture said of a call with no probability and no transcript in
+    /// hand, routed as [`Turn::capture_said`] states with no ring.
+    ///
+    /// # Panics
+    ///
+    /// As [`Turn::capture_said`] states, and on an utterance made ready,
+    /// which only a transcript in hand makes.
+    fn capture_routed(
+        &mut self,
+        out: Vec<utterance_capture::Said>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        let ready = self.capture_said(out, None, said)?;
+        unready(ready);
+        Ok(())
+    }
+
+    /// What the transcript requests said of capture's messages: passed on,
+    /// then routed. An utterance to transcribe is lent from `ring` as
+    /// [`Said::Transcribe`], or its request unmade and said [`Said::Unread`];
+    /// a request forgone is asked as [`Said::Forgo`]; an utterance ready is
+    /// kept in `ready`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Turn::capture_said`] states, and on what the requests say only of
+    /// an answer: an utterance in hand, a request passed over or one
+    /// answered stale.
+    fn requests_said(
+        &mut self,
+        out: Vec<transcript_requests::Said>,
+        ring: Option<&dyn FrameSource<f32>>,
+        said: &mut impl Sink,
+        ready: &mut Option<Addressed<Utterance>>,
+    ) -> Result<(), PipelineError> {
+        for r in out {
+            said.emit(Said::Requests(r));
+            match r {
+                transcript_requests::Said::Ask(utterance) => {
+                    let ring = ring.expect("an utterance is said at a showing of the beams' ring");
+                    let floor = self
+                        .listening
+                        .floor()
+                        .expect("an utterance is said in a window, which opens after a showing");
+                    match listening::ask(&mut self.requests, ring, &utterance, floor)
+                        .map_err(PipelineError::Requests)?
+                    {
+                        None => said.emit(Said::Transcribe {
+                            utterance,
+                            frames: ring,
+                            gain: self.listening.gain(),
+                            rate_hz: self.rate_hz,
+                        }),
+                        Some(why) => said.emit(Said::Unread { utterance, why }),
+                    }
+                }
+                transcript_requests::Said::Forgo(utterance) => {
+                    said.emit(Said::Forgo { utterance });
+                }
+                transcript_requests::Said::Ready(utterance) => {
+                    assert!(ready.is_none(), "one utterance is ready in a call");
+                    *ready = Some(utterance);
+                }
+                transcript_requests::Said::Unanswered(_)
+                | transcript_requests::Said::Stale(_)
+                | transcript_requests::Said::InHand(_) => {
+                    unreachable!("capture's messages answer no request")
+                }
             }
         }
         Ok(())
     }
 
     /// What the ledger said: passed on, then routed. A nudge, a command, a
-    /// dispatch and an interruption go to the link, a transcript asked makes the utterance one waiting to
-    /// be lent with the floor as it stands, a listen request is placed, a
+    /// dispatch and an interruption go to the link, a listen request is placed, a
     /// segment's `<volume/>` mark goes to the volume state, and a thing asked
     /// to be said goes to Barge with its text and is asked again as
     /// [`Said::Say`] with the gain the volume state resolved for it. A
@@ -536,13 +629,6 @@ impl Turn {
                 }
                 turn_ledger::Said::Dispatch { route, body } => {
                     self.send(&route, Outbound::Utterance(&body), said);
-                }
-                turn_ledger::Said::Transcribe(utterance) => {
-                    let floor = self
-                        .listening
-                        .floor()
-                        .expect("an utterance settles in a window, which opens after a showing");
-                    self.lending.wait(utterance, floor);
                 }
                 turn_ledger::Said::Listen {
                     turn,
@@ -754,7 +840,7 @@ impl Turn {
         }
     }
 
-    /// The transcript of `utterance`, the oldest lent: the gate's decision;
+    /// The transcript of `utterance`, ready for the gate: the gate's decision;
     /// for a dispatch or a notice, where the table says the utterance's
     /// stream's clock is still in the utterance's epoch, its level asked of
     /// the room stage at `now` and said; then the decision with the
@@ -817,7 +903,64 @@ impl Turn {
                 },
             };
             let out = self.listening.declined(decline);
-            self.capture_said(out, said)?;
+            self.capture_routed(out, said)?;
+        }
+        Ok(())
+    }
+
+    /// What the transcript requests said of an answer, the transcript or the
+    /// failure `heard` of `utterance`, read at `now`: passed on and routed.
+    /// An utterance in hand goes to capture, once the table says its
+    /// stream's clock is in its epoch, as its transcript in hand under its
+    /// stream and span; what capture says is routed, and the utterance its
+    /// settling makes ready is decided on after the last of it. An utterance
+    /// ready is decided on with `heard` and `now`.
+    pub(crate) fn answered(
+        &mut self,
+        out: Vec<transcript_requests::Said>,
+        heard: Result<&Transcript, &Failure>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        for r in out {
+            match r {
+                transcript_requests::Said::InHand(utterance) => {
+                    said.emit(Said::Requests(r));
+                    let Address {
+                        stream,
+                        epoch,
+                        span,
+                    } = utterance.address;
+                    assert_eq!(
+                        self.epoch_of(stream),
+                        Some(epoch),
+                        "a window does not outlive its epoch, so an unsettled utterance is of \
+                         the current one"
+                    );
+                    let out = self
+                        .listening
+                        .transcribed(Message {
+                            stream,
+                            span,
+                            body: Transcribed,
+                        })
+                        .map_err(PipelineError::Capture)?;
+                    let ready = self
+                        .capture_said(out, None, said)?
+                        .expect("a transcript in hand settles its utterance ready");
+                    self.transcribed(ready, heard, now, said)?;
+                }
+                transcript_requests::Said::Ready(utterance) => {
+                    said.emit(Said::Requests(r));
+                    self.transcribed(utterance, heard, now, said)?;
+                }
+                transcript_requests::Said::Unanswered(_) | transcript_requests::Said::Stale(_) => {
+                    said.emit(Said::Requests(r));
+                }
+                transcript_requests::Said::Ask(_) | transcript_requests::Said::Forgo(_) => {
+                    unreachable!("an answer asks for no transcript and forgoes no request")
+                }
+            }
         }
         Ok(())
     }
@@ -867,8 +1010,19 @@ impl Turn {
             .listening
             .listen(request)
             .map_err(PipelineError::Capture)?;
-        self.capture_said(out, said)
+        self.capture_routed(out, said)?;
+        Ok(())
     }
+}
+
+/// Holds that a call of capture's other than a transcript's made no
+/// utterance ready: a settling makes one ready only of a transcript in hand,
+/// which is in hand only inside its answer's call.
+fn unready(ready: Option<Addressed<Utterance>>) {
+    assert!(
+        ready.is_none(),
+        "only a transcript in hand settles an utterance ready"
+    );
 }
 
 /// The policy's messages, in `epoch`, passed on: each request ruled on by
@@ -918,18 +1072,16 @@ pub(crate) struct Showing<'s, S: Sink> {
 
 impl<S: Sink> Showing<'_, S> {
     /// One showing of the rings, in order: the floor set when there is none;
-    /// the beams scored, each claim to the policy; the policy's bound; the
-    /// utterances waiting lent; a watch started or ended as Barge asks; an
-    /// open window or a watch read; the utterances waiting lent again; the
-    /// one microphone scored; the room's microphone metered.
+    /// the beams scored, each claim to the policy; the policy's bound; a
+    /// watch started or ended as Barge asks; an open window or a watch read,
+    /// an utterance it says lent there; the one microphone scored; the room's
+    /// microphone metered.
     fn show(&mut self, rings: Rings<'_>) -> Result<(), PipelineError> {
         let beams: &dyn FrameSource<f32> = rings.beams;
         self.turn.listening.shown(beams.held());
         self.turn.shown = Some(beams.held());
         self.score_beams(beams)?;
-        self.lend(beams);
         self.read(beams)?;
-        self.lend(beams);
         let said = &mut *self.said;
         self.scoring
             .score(
@@ -1017,16 +1169,6 @@ impl<S: Sink> Showing<'_, S> {
         decided(turn, arbiter, source, epoch, out, &mut **said)
     }
 
-    /// Each utterance waiting lent from the beams' ring, or said unread.
-    fn lend(&mut self, beams: &dyn FrameSource<f32>) {
-        let current = self.turn.epoch_of(beams.stream());
-        let gain = self.turn.listening.gain();
-        let rate_hz = self.turn.rate_hz;
-        self.turn
-            .lending
-            .lend(beams, current, gain, rate_hz, &mut *self.said);
-    }
-
     /// A watch started or ended as Barge asks; then, while a window is open
     /// or a watch is on, its channel read and scored, each probability
     /// passed on and handed to capture for a window and to Barge for a
@@ -1068,7 +1210,8 @@ impl<S: Sink> Showing<'_, S> {
                 .listening
                 .probability(probability)
                 .map_err(PipelineError::Capture)?;
-            turn.capture_said(out, said)?;
+            let ready = turn.capture_said(out, Some(beams), said)?;
+            unready(ready);
         }
         scored
             .failed
@@ -1122,10 +1265,10 @@ impl<S: Sink> Showing<'_, S> {
                     out,
                     &mut **said,
                 )?;
-                // An utterance this settles is kept with its window's floor,
-                // so the floor moves only once capture's messages are routed.
+                // What this says belongs to the side before it, so the floor
+                // moves only once capture's messages are routed.
                 let out = turn.listening.discontinuity();
-                turn.capture_said(out, &mut **said)?;
+                turn.capture_routed(out, &mut **said)?;
                 turn.listening.moved_floor(span.end());
                 turn.barge.lost();
                 turn.ledger.reference_lost();

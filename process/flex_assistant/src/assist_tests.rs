@@ -793,9 +793,10 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
         &[
             ("the header", &event("turn_record_started")),
             ("a grant", &event("wake_grant")),
-            ("a settled utterance", &event("utterance_settled")),
+            ("an utterance", &event("utterance")),
             ("the transcriber asked", &event("transcribe_asked")),
-            ("the transcript", &input("transcript")),
+            ("its settling", &event("utterance_settled")),
+            ("the transcript ready", &event("transcript_ready")),
             ("a dispatch", &event("turn_dispatch")),
             ("the publish asked", &event("publish_asked")),
             ("the utterance sent", &event("brenn_utterance_sent")),
@@ -804,6 +805,16 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
             ("the play started", &voice("started")),
             ("the play played", &voice("played")),
             ("the turn's end", &event("turn_ended")),
+        ],
+    );
+    // The transcriber is asked before the utterance settles; the transcript
+    // comes before the settling where it was in hand, after it otherwise.
+    in_order(
+        record,
+        &[
+            ("the transcriber asked", &event("transcribe_asked")),
+            ("the transcript", &input("transcript")),
+            ("a dispatch", &event("turn_dispatch")),
         ],
     );
     let ended = first(record, "turn_ended").unwrap();

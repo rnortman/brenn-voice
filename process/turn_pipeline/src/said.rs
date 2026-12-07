@@ -119,8 +119,13 @@ pub enum Said<'a> {
     Cut { owner: Owner },
     /// What the brain link said, every one.
     Link(brain_link::Said),
-    /// A request: transcribe `utterance`. Answered by exactly one
-    /// [`Input::Transcript`], in the order asked.
+    /// What the transcript requests said, every one, for the record. On no
+    /// clock beyond the addresses it carries.
+    Requests(transcript_requests::Said),
+    /// A request: transcribe `utterance`, an utterance capture has said and
+    /// not necessarily settled. Answered by one [`Input::Transcript`], in the
+    /// order asked, unless a [`Said::Forgo`] names it first, after which it is
+    /// answered or not.
     ///
     /// `frames` holds the utterance's whole span on `utterance.body.channel`,
     /// consecutive, none missing, and is read before the sink returns.
@@ -136,14 +141,21 @@ pub enum Said<'a> {
         gain: f64,
         rate_hz: u32,
     },
+    /// A request: the transcript of `utterance`, asked by an earlier
+    /// [`Said::Transcribe`] and not answered, is no longer wanted: capture
+    /// withdrew it. Whoever transcribes does not send to the service a request
+    /// it has not begun, and gives it no answer; one it has begun it answers
+    /// as any other. Nothing is told to the pipeline of a request forgone and
+    /// not sent: the next answer passes over it.
+    Forgo { utterance: Address },
     /// A request: subscribe. Answered by one [`Input::Subscribed`] with
     /// the hold's channel.
     Subscribe(Hold),
     /// A request: publish. Answered by one [`Input::Published`] with
     /// `purpose`.
     Publish { publish: Publish, purpose: Purpose },
-    /// A settled utterance whose frames cannot be lent whole. Nothing is
-    /// asked for it.
+    /// An utterance, said and not necessarily settled, whose frames cannot
+    /// be lent whole. Nothing is asked for it.
     Unread {
         utterance: Addressed<Utterance>,
         why: Unreadable,
@@ -212,6 +224,11 @@ impl fmt::Debug for Said<'_> {
                 .finish(),
             Self::Cut { owner } => f.debug_struct("Cut").field("owner", owner).finish(),
             Self::Link(s) => f.debug_tuple("Link").field(s).finish(),
+            Self::Requests(s) => f.debug_tuple("Requests").field(s).finish(),
+            Self::Forgo { utterance } => f
+                .debug_struct("Forgo")
+                .field("utterance", utterance)
+                .finish(),
             Self::Transcribe {
                 utterance,
                 frames,
@@ -248,19 +265,22 @@ impl fmt::Debug for Said<'_> {
     }
 }
 
-/// Why a settled utterance cannot be lent.
+/// Why an utterance cannot be lent. It is lent in the call capture says it
+/// in, so its epoch is the one its stream's clock is in.
 ///
-/// **Clocks.** Each compares the utterance's address with what is held of
-/// its stream's clock now.
+/// **Clocks.** Each compares the utterance's span with what is held of its
+/// stream's clock in that epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unreadable {
-    /// Its address's epoch is not the one its stream's clock is in: its
-    /// frames went with the epoch that ended.
-    EpochEnded,
-    /// Its span starts before the floor it was kept with: frames of it lie
-    /// across a break or a loss.
+    /// Its span starts before the floor: frames of it lie across a break or a
+    /// loss. An utterance's span reaches back before the frames read for it,
+    /// to its window's start or a preroll before its speech, and neither is
+    /// raised to the floor, so an utterance begun within that reach of a
+    /// loss, a break or an epoch's first frame is said so.
     BeforeFloor,
-    /// The ring does not hold its whole span.
+    /// The ring does not hold its whole span. The retention is checked
+    /// against the figures the pipeline was built with; a window restored
+    /// from a state saved under other figures is outside that check.
     NotHeld,
 }
 
@@ -500,7 +520,7 @@ pub enum Laxer {
 
 /// Why a call of [`crate::Pipeline`]'s refused or failed.
 ///
-/// [`PipelineError::BlockTooLong`], [`PipelineError::NotOldest`],
+/// [`PipelineError::BlockTooLong`], [`PipelineError::Transcript`],
 /// [`PipelineError::Purpose`], [`PipelineError::Voice`],
 /// [`PipelineError::AnnouncementVoice`] and the front end's
 /// refusals before anything changes leave the pipeline as it was. Every other
@@ -527,6 +547,8 @@ pub enum PipelineError {
     BargePlayback(SpanError),
     /// The turn ledger refused what another stage said.
     Ledger(Misuse),
+    /// The transcript requests refused what capture said.
+    Requests(transcript_requests::Misuse),
     /// The table of clocks refused.
     Clock(ClockError),
     /// The room's meter refused the microphones' ring.
@@ -538,9 +560,13 @@ pub enum PipelineError {
     Unmetered { frame: u64, held: Span },
     /// A block of `frames` frames, longer than `longest_block`.
     BlockTooLong { frames: u64, longest_block: u64 },
-    /// A transcript for another address than the oldest asked and
-    /// unanswered, or with none asked.
-    NotOldest { utterance: Address },
+    /// A transcript the transcript requests refused, for `utterance`: no
+    /// request lent and unanswered has the address, or one ahead of it is
+    /// still wanted.
+    Transcript {
+        utterance: Address,
+        misuse: transcript_requests::Misuse,
+    },
     /// A publish outcome the link refused.
     Purpose(UnaskedPurpose),
     /// A play's fate the ledger refused.
@@ -567,6 +593,7 @@ impl fmt::Display for PipelineError {
             Self::Barge(e) => write!(f, "barge: {e}"),
             Self::BargePlayback(e) => write!(f, "barge's playback statement: {e}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
+            Self::Requests(e) => write!(f, "the transcript requests: {e}"),
             Self::Clock(e) => write!(f, "the table of clocks: {e}"),
             Self::Meter(e) => write!(f, "the room's meter: {e}"),
             Self::Room(e) => write!(f, "the room stage: {e}"),
@@ -582,10 +609,9 @@ impl fmt::Display for PipelineError {
                 f,
                 "a block of {frames} frames is longer than longest_block {longest_block}"
             ),
-            Self::NotOldest { utterance } => write!(
-                f,
-                "a transcript for {utterance:?}, which is not the oldest asked"
-            ),
+            Self::Transcript { utterance, misuse } => {
+                write!(f, "a transcript for {utterance:?}: {misuse}")
+            }
             Self::Purpose(e) => write!(f, "the brain link: {e}"),
             Self::Voice(e) => write!(f, "the turn ledger: {e}"),
             Self::AnnouncementVoice(e) => write!(f, "the announcements: {e}"),
@@ -623,8 +649,8 @@ pub enum Part {
     Capture,
     /// The floor and where an open window is read.
     Listening,
-    /// The utterances waiting to be lent and those lent and unanswered.
-    Lending,
+    /// The transcript requests.
+    Requests,
     /// Barge: its floor, the ear, the reply's mark, the run of speech and the
     /// playback statement.
     Barge,
@@ -654,7 +680,7 @@ impl fmt::Display for Part {
             Self::SpeechScorer => f.write_str("the speech scorer"),
             Self::Capture => f.write_str("utterance capture"),
             Self::Listening => f.write_str("the listening"),
-            Self::Lending => f.write_str("the utterances waiting"),
+            Self::Requests => f.write_str("the transcript requests"),
             Self::Barge => f.write_str("barge"),
             Self::Ledger => f.write_str("the turn ledger"),
             Self::Announcements => f.write_str("the announcements"),

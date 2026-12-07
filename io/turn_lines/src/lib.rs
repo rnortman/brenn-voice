@@ -29,8 +29,10 @@
 //!   its body as `utterance` states one, `gain` and `rate_hz`. No frames.
 //! - `subscribe_asked`: a request to subscribe: the hold, every field.
 //! - `publish_asked`: a request to publish: the publish and its purpose.
-//! - `turn_utterance_unread`: a settled utterance not lent, its address and
-//!   body, and `why`: `epoch_ended`, `before_floor` or `not_held`.
+//! - `transcribe_forgo_asked`: a request that an utterance's transcript,
+//!   asked and not answered, be forgone: its address.
+//! - `turn_utterance_unread`: an utterance not lent, its address and body,
+//!   and `why`: `before_floor` or `not_held`.
 //! - `turn_unplaced`: a listen request, a turn's or an announcement's, that
 //!   opened no window: the owner's key, `turn` or `announcement`.
 //! - `barge_cut`, `barge_spared`: what Barge said of a grant or of a run of
@@ -48,6 +50,8 @@
 //!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
 //!   asked to be said, `turn_gain`, by [`gain`].
 //! - The level measured of an utterance, `turn_level`, by [`level`].
+//! - What the transcript requests say, one line for each of their messages,
+//!   `transcript_ask` to `transcript_ready`, by [`requests`].
 //!
 //! A line that names a play's owner names it by `turn`, a turn's token, or
 //! by `announcement`, an announcement's number, and never both:
@@ -246,15 +250,14 @@ pub enum Input {
     Time,
 }
 
-/// Why a settled utterance was not lent: the plain form of the turn
-/// pipeline's reason.
+/// Why an utterance was not lent: the plain form of the turn pipeline's
+/// reason.
 ///
-/// **Clocks.** Each compares the utterance's address with what was held of
-/// its stream's clock.
+/// **Clocks.** Each compares the utterance's span with what was held of its
+/// stream's clock in the epoch it was said in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unread {
-    EpochEnded,
     BeforeFloor,
     NotHeld,
 }
@@ -660,7 +663,7 @@ pub fn publish_asked<W: Write>(lines: &mut Lines<W>, publish: &Publish, purpose:
     );
 }
 
-/// `turn_utterance_unread`: a settled utterance not lent, and why.
+/// `turn_utterance_unread`: an utterance not lent, and why.
 pub fn utterance_unread<W: Write>(
     lines: &mut Lines<W>,
     utterance: &Addressed<Utterance>,
@@ -673,6 +676,35 @@ pub fn utterance_unread<W: Write>(
             why,
         },
     );
+}
+
+/// `transcribe_forgo_asked`: a request that the transcript of the utterance
+/// at `utterance`, asked and not answered, be forgone. Its fields are the
+/// address's.
+///
+/// **Clocks.** The address is of the capture's clock in the epoch it names.
+pub fn forgo_asked<W: Write>(lines: &mut Lines<W>, utterance: &Address) {
+    lines.emit("transcribe_forgo_asked", &AddressLine::of(utterance));
+}
+
+/// What the transcript requests said, as its line:
+///
+/// - `transcript_ask`, `transcript_in_hand`, `transcript_ready`: the
+///   utterance's address and body.
+/// - `transcript_forgone`, `transcript_unanswered`, `transcript_stale`: the
+///   request's address.
+///
+/// **Clocks.** An address is of the capture's clock in the epoch it names.
+pub fn requests<W: Write>(lines: &mut Lines<W>, said: &transcript_requests::Said) {
+    use transcript_requests::Said;
+    match said {
+        Said::Ask(utterance) => lines.emit("transcript_ask", &utterance_fields(utterance)),
+        Said::Forgo(address) => lines.emit("transcript_forgone", &AddressLine::of(address)),
+        Said::Unanswered(address) => lines.emit("transcript_unanswered", &AddressLine::of(address)),
+        Said::Stale(address) => lines.emit("transcript_stale", &AddressLine::of(address)),
+        Said::InHand(utterance) => lines.emit("transcript_in_hand", &utterance_fields(utterance)),
+        Said::Ready(utterance) => lines.emit("transcript_ready", &utterance_fields(utterance)),
+    }
 }
 
 /// `turn_unplaced`: a listen request of `owner`'s, a turn's or an
@@ -1315,7 +1347,6 @@ struct DroppedLine<'a> {
 ///
 /// - `turn_nudge`: `route`.
 /// - `turn_command`: `word`, and `body`, the command body published.
-/// - `turn_transcribe`: the utterance's address and body.
 /// - `turn_dispatch`: `route`, and `body`, the utterance body published.
 /// - `turn_say`: `turn`, `said`, the count of things the turn has asked,
 ///   `what` as `text` with `text` or `notice` with `notice` (`untranscribed`,
@@ -1353,7 +1384,6 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                 body: serde_json::from_str(&body.render()).expect("a command body renders as JSON"),
             },
         ),
-        Said::Transcribe(utterance) => lines.emit("turn_transcribe", &utterance_fields(utterance)),
         Said::Dispatch { route, body } => lines.emit(
             "turn_dispatch",
             &DispatchLine {

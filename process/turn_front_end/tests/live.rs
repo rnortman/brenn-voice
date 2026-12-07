@@ -843,6 +843,64 @@ fn transcripts_come_back_in_the_order_asked_when_the_first_is_the_slower() {
     assert_eq!(heard, [(0, "0".to_owned()), (3_200, "1".to_owned())]);
 }
 
+#[test]
+fn a_request_forgone_while_it_waits_is_never_sent_and_one_forgone_in_flight_is_answered() {
+    let server = Server::start(Script::default());
+    let (said, _) = mpsc::channel();
+    let (asked, saw) = mpsc::channel();
+    let (release, waits) = mpsc::channel();
+    let served = served(
+        &server,
+        GatedTranscriber {
+            asked,
+            release: waits,
+        },
+        ScriptedSynth {
+            asked: said,
+            release: None,
+            answer: Answer::Fails,
+        },
+        Notices::default(),
+    );
+    // Told apart by their lengths.
+    let (first, waiting, next) = (utterance(0), utterance(3_200), utterance(6_400));
+    served
+        .asks
+        .transcribe(first, vec![1; 1_600], 16_000)
+        .unwrap();
+    assert_eq!(saw.recv_timeout(WAIT).unwrap(), (1_600, 16_000));
+    served
+        .asks
+        .transcribe(waiting, vec![1; 800], 16_000)
+        .unwrap();
+    served.asks.transcribe(next, vec![1; 400], 16_000).unwrap();
+    // The one waiting and the one in flight are both forgone.
+    served.asks.forgo(waiting).unwrap();
+    served.asks.forgo(first).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(saw.recv_timeout(WAIT).unwrap(), (400, 16_000));
+    release.send(()).unwrap();
+    let got: Vec<Address> = answers(&served.inbox, 2)
+        .iter()
+        .map(|i| match i {
+            Input::Transcript { utterance, .. } => *utterance,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(got, [first, next]);
+    assert!(
+        saw.try_iter().next().is_none(),
+        "the one waiting is never sent"
+    );
+    assert!(
+        served
+            .inbox
+            .try_iter()
+            .all(|i| matches!(i, Input::BusEvent(_))),
+        "and puts nothing in the inbox"
+    );
+}
+
 /// The workers with a synthesiser answering `answer`, the texts it was
 /// asked arriving on the receiver.
 fn synthesising(answer: Answer, notices: Notices) -> (Server, Served, Receiver<String>) {

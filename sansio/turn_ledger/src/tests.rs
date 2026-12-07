@@ -5,7 +5,7 @@ use brain_codec::{Answers, Mark, TurnRef, read_reply};
 use brenn_acoustics::activity::Block;
 use brenn_stage::{Address, Addressed, EpochId, Span, StreamKey, saved};
 use transcript_gate::{Decision, Provenance, Reason, Verdict};
-use utterance_capture::{End, Opening, Route, Settled, Utterance, Withdrawn};
+use utterance_capture::{End, Opening, Route, Utterance};
 use wake_arbiter::{SourceId, Sourced};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
@@ -369,57 +369,6 @@ fn a_wake_nudges_the_peer_and_a_command_asks_for_its_message() {
         ]
     );
     assert_eq!(bench.ledger.open(), Some(&token("r7-1")));
-}
-
-#[test]
-fn a_settled_utterance_is_transcribed_and_a_later_one_takes_an_unsettled_one_s_place() {
-    let mut ledger = Ledger::new(config(), REFERENCE_HZ).unwrap();
-    let mut out = Vec::new();
-    let settled = |u: &Addressed<Utterance>| Addressed {
-        address: u.address,
-        body: Settled,
-    };
-    let withdrawn = |u: &Addressed<Utterance>| Addressed {
-        address: u.address,
-        body: Withdrawn,
-    };
-    ledger.utterance(&heard(0));
-    ledger.utterance(&heard(500));
-    // The first was replaced: settling it names nothing held.
-    assert_eq!(
-        ledger.settled(&settled(&heard(0)), &mut |s| out.push(s)),
-        Err(Misuse::NotHeld)
-    );
-    assert_eq!(
-        ledger.withdrawn(&withdrawn(&heard(0))),
-        Err(Misuse::NotHeld)
-    );
-    assert!(out.is_empty());
-    ledger
-        .settled(&settled(&heard(500)), &mut |s| out.push(s))
-        .unwrap();
-    assert_eq!(out, vec![Said::Transcribe(heard(500))]);
-    // Settled once: it is no longer held.
-    assert_eq!(
-        ledger.settled(&settled(&heard(500)), &mut |s| out.push(s)),
-        Err(Misuse::NotHeld)
-    );
-    // A withdrawn utterance is dropped, and its settle then names nothing.
-    ledger.utterance(&heard(900));
-    ledger.withdrawn(&withdrawn(&heard(900))).unwrap();
-    assert_eq!(
-        ledger.settled(&settled(&heard(900)), &mut |s| out.push(s)),
-        Err(Misuse::NotHeld)
-    );
-    // Another epoch is another address.
-    ledger.utterance(&heard(1_000));
-    let mut other = settled(&heard(1_000));
-    other.address.epoch = EpochId(1);
-    assert_eq!(
-        ledger.settled(&other, &mut |s| out.push(s)),
-        Err(Misuse::NotHeld)
-    );
-    assert_eq!(out.len(), 1);
 }
 
 #[test]
@@ -2431,49 +2380,34 @@ fn saved_bytes(ledger: &Ledger) -> Vec<u8> {
     out
 }
 
-/// Steps of one run through every part of the ledger's state: an utterance
-/// held and settled, a turn awaiting, a play running and another waiting, an
-/// utterance held while the turn is open, an interruption, an estimate
+/// Steps of one run through every part of the ledger's state: a turn
+/// awaiting, a play running and another waiting, an interruption, an estimate
 /// waiting, a dispatch that carries it, and a turn that asks to listen.
-const SCRIPT_STEPS: usize = 21;
+const SCRIPT_STEPS: usize = 17;
 
 fn script_step(b: &mut Bench, step: usize) {
-    let settled = |start| Addressed {
-        address: heard(start).address,
-        body: Settled,
-    };
     match step {
-        0 => b.ledger.utterance(&heard(0)),
-        1 => b
-            .ledger
-            .settled(&settled(0), &mut |s| b.out.push(s))
-            .unwrap(),
-        2 => b.dispatch_with(0, ROUTE, "hello", Some(level()), secs(0)),
-        3 => b.reply("<continued/>One.", secs(1)),
-        4 => b.voice("r7-1", started(1), secs(1)).unwrap(),
-        5 => b.reference(block(0, 256, true)),
-        6 => b.reply("Two and more words.", secs(2)),
-        7 => b.ledger.utterance(&heard(40_000)),
-        8 => b.reference(block(256, 256, true)),
-        9 => b.interrupted("r7-1"),
-        10 => b.voice("r7-1", Voice::Cut, secs(3)).unwrap(),
-        11 => b.voice("r7-1", Voice::Lost, secs(3)).unwrap(),
-        12 => {
+        0 => b.dispatch_with(0, ROUTE, "hello", Some(level()), secs(0)),
+        1 => b.reply("<continued/>One.", secs(1)),
+        2 => b.voice("r7-1", started(1), secs(1)).unwrap(),
+        3 => b.reference(block(0, 256, true)),
+        4 => b.reply("Two and more words.", secs(2)),
+        5 => b.reference(block(256, 256, true)),
+        6 => b.interrupted("r7-1"),
+        7 => b.voice("r7-1", Voice::Cut, secs(3)).unwrap(),
+        8 => b.voice("r7-1", Voice::Lost, secs(3)).unwrap(),
+        9 => {
             b.time(secs(6));
         }
-        13 => {
+        10 => {
             b.time(secs(7));
         }
-        14 => b
-            .ledger
-            .settled(&settled(40_000), &mut |s| b.out.push(s))
-            .unwrap(),
-        15 => b.dispatch(40_000, "next", secs(8)),
-        16 => b.reply("<listen/>Three.", secs(9)),
-        17 => b.played("r7-2", secs(10)),
-        18 => b.reference(block(1_000, 256, true)),
-        19 => b.reference(block(1_256, 5_000, false)),
-        20 => {
+        11 => b.dispatch(40_000, "next", secs(8)),
+        12 => b.reply("<listen/>Three.", secs(9)),
+        13 => b.played("r7-2", secs(10)),
+        14 => b.reference(block(1_000, 256, true)),
+        15 => b.reference(block(1_256, 5_000, false)),
+        16 => {
             b.time(secs(20));
         }
         _ => unreachable!("the script has {SCRIPT_STEPS} steps"),
@@ -2537,7 +2471,7 @@ fn a_restored_ledger_continues_exactly_as_the_saved_one() {
 /// asked.
 #[test]
 fn a_refused_restore_changes_nothing() {
-    let cut = 7;
+    let cut = 5;
     let mut reference = Bench::new();
     for step in 0..cut {
         script_step(&mut reference, step);

@@ -1,0 +1,43 @@
+"""Transcript requests: which utterances' transcripts are asked for, which are
+forgone, and when a transcript is ready to be decided on. It takes what
+capture says of an utterance and the answers to the requests asked, and says
+what follows: an utterance to transcribe, a request no longer wanted, an
+utterance whose transcript is in hand before it settled, and an utterance
+ready for the gate.
+
+A sans-I/O library and not a brenn_stage stage: it reads no frame and no
+clock. It allocates, and is not in the constrained tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "transcript_requests",
+    srcs = [
+        "src/lib.rs",
+        "src/saving.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/utterance_capture",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "transcript_requests_test",
+    size = "small",
+    crate = ":transcript_requests",
+    deps = ["//sansio/wake_claim"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":transcript_requests",
+        ":transcript_requests_test",
+    ],
+)

@@ -2555,3 +2555,199 @@ fn an_ear_reads_back_and_another_mark_or_short_bytes_are_refused() {
     ));
     assert_eq!(take.left(), short.len());
 }
+
+fn transcribed_on(
+    capture: &mut Capture,
+    stream: StreamKey,
+    utterance: Span,
+) -> Result<Vec<Said>, CaptureError> {
+    let mut said = Vec::new();
+    capture.transcribed(
+        &rule(),
+        Message {
+            stream,
+            span: utterance,
+            body: Transcribed,
+        },
+        &mut |m| said.push(m),
+    )?;
+    Ok(said)
+}
+
+fn transcribed(capture: &mut Capture, utterance: Span) -> Result<Vec<Said>, CaptureError> {
+    transcribed_on(capture, HEARD, utterance)
+}
+
+/// Refuses a transcript of `utterance` on `stream`, saying nothing and
+/// changing nothing.
+fn refused(capture: &mut Capture, stream: StreamKey, utterance: Span) {
+    let before = capture.clone();
+    assert_eq!(
+        transcribed_on(capture, stream, utterance),
+        Err(CaptureError::NotUnsettled)
+    );
+    assert_eq!(*capture, before);
+}
+
+/// A grant at `W` whose window has said [`commanded`] at chunk 113 and not
+/// settled it, having read through chunk 114.
+fn unsettled_wake(capture: &mut Capture) {
+    grant(capture, W);
+    let said = feed(capture, 90, &cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 3)]));
+    assert_eq!(
+        said.last(),
+        Some(&(
+            113,
+            utterance(WAKE_RUN, c(111), grant_opening(W), End::Speech)
+        ))
+    );
+}
+
+#[test]
+fn a_transcript_in_hand_settles_the_utterance_and_closes_the_window_heard() {
+    let mut capture = Capture::new();
+    unsettled_wake(&mut capture);
+    assert_eq!(
+        transcribed(&mut capture, commanded()),
+        Ok(vec![
+            settled(WAKE_RUN, c(111)),
+            closed(FROM, c(114), Closing::Heard),
+        ])
+    );
+    assert_eq!(capture.window, None);
+    // Speech after it belongs to no window.
+    assert_eq!(
+        feed(&mut capture, 114, &cat(&[run(0.9, 4), run(0.1, 40)])),
+        vec![]
+    );
+}
+
+#[test]
+fn a_decline_after_a_transcript_gives_the_wait_back_and_speech_since_is_heard() {
+    let mut capture = Capture::new();
+    unsettled_wake(&mut capture);
+    transcribed(&mut capture, commanded()).unwrap();
+    // Speech resumes while the turn decides; no window reads it.
+    assert_eq!(feed(&mut capture, 114, &run(0.9, 2)), vec![]);
+    // The command ended at chunk 111: the wait runs to 111 plus thirty, from
+    // where the closed window stopped reading.
+    assert_eq!(
+        decline(&mut capture, commanded(), 0),
+        vec![restored(
+            c(114),
+            c(141),
+            grant_opening(W),
+            Some(commanded())
+        )]
+    );
+    // The speech since is read again and heard whole, as a new utterance.
+    let retry = span(c(114), c(118));
+    let said = feed(&mut capture, 114, &cat(&[run(0.9, 4), run(0.1, 7)]));
+    assert_eq!(
+        said,
+        vec![
+            (115, onset(retry.start(), c(116))),
+            (
+                120,
+                utterance(retry.start(), retry.end(), grant_opening(W), End::Speech)
+            ),
+            (124, settled(retry.start(), retry.end())),
+            (124, closed(c(114), c(125), Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn a_transcript_settles_a_listen_window_s_and_a_barge_s_utterance_the_same_way() {
+    let mut capture = Capture::new();
+    listen(&mut capture, c(50));
+    let said = feed(&mut capture, 50, &listened_probs()[..10]);
+    assert_eq!(
+        said.last(),
+        Some(&(
+            59,
+            utterance(
+                listened().start(),
+                listened().end(),
+                Opening::Listen,
+                End::Speech
+            )
+        ))
+    );
+    refused(&mut capture, HEARD, span(listened().start(), c(58)));
+    refused(&mut capture, SCORED, listened());
+    assert_eq!(
+        transcribed(&mut capture, listened()),
+        Ok(vec![
+            settled(listened().start(), listened().end()),
+            closed(c(50), c(60), Closing::Heard),
+        ])
+    );
+    assert_eq!(
+        decline(&mut capture, listened(), 0),
+        vec![restored(c(60), c(80), Opening::Listen, Some(listened()))]
+    );
+
+    let from = c(52) - 100;
+    let cut = span(from, c(54));
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    let said = feed(&mut capture, 52, &cat(&[run(0.9, 2), run(0.1, 3)]));
+    assert_eq!(
+        said.last(),
+        Some(&(56, utterance(from, c(54), Opening::Barge, End::Speech)))
+    );
+    refused(&mut capture, HEARD, span(from, c(55)));
+    refused(&mut capture, SCORED, cut);
+    assert_eq!(
+        transcribed(&mut capture, cut),
+        Ok(vec![
+            settled(from, c(54)),
+            closed(from, c(57), Closing::Heard),
+        ])
+    );
+    assert_eq!(
+        decline(&mut capture, cut, 0),
+        vec![restored(c(57), c(86), Opening::Barge, Some(cut))]
+    );
+}
+
+#[test]
+fn a_transcript_of_no_unsettled_utterance_is_refused_changing_nothing() {
+    // No window.
+    let mut capture = Capture::new();
+    refused(&mut capture, HEARD, commanded());
+
+    // A window with nothing said, and with a run in progress.
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.1, 6));
+    refused(&mut capture, HEARD, commanded());
+    feed(&mut capture, 96, &run(0.9, 4));
+    refused(&mut capture, HEARD, commanded());
+
+    // An utterance already withdrawn, and the longer one before it is said.
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let said = feed(
+        &mut capture,
+        90,
+        &cat(&[run(0.1, 6), run(0.9, 15), run(0.1, 3), run(0.9, 1)]),
+    );
+    assert_eq!(said.last(), Some(&(114, withdrawn(WAKE_RUN, c(111)))));
+    refused(&mut capture, HEARD, commanded());
+
+    // An utterance already settled, its window closed.
+    let mut capture = Capture::new();
+    heard_wake(&mut capture);
+    refused(&mut capture, HEARD, commanded());
+
+    // Another span or another stream than the unsettled utterance's; the
+    // utterance's own transcript is then still taken.
+    let mut capture = Capture::new();
+    unsettled_wake(&mut capture);
+    refused(&mut capture, HEARD, span(WAKE_RUN, c(112)));
+    refused(&mut capture, HEARD, span(WAKE_RUN + 1, c(111)));
+    refused(&mut capture, SCORED, commanded());
+    assert!(transcribed(&mut capture, commanded()).is_ok());
+}

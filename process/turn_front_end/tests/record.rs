@@ -21,7 +21,7 @@ use recorded_series::{Shared, without_ts};
 use serde_json::Value;
 use turn_front_end::Record;
 use turn_lines::{Detail, Read, Started};
-use turn_pipeline::Said;
+use turn_pipeline::{Said, Unreadable};
 use turn_script::{
     AUDIBLE_WAIT, BEAMS, CAPTURED, CLOCK, EPOCH, NEXT_EPOCH, Rec, Run, Taken, s, spoken,
 };
@@ -88,7 +88,6 @@ fn event(rec: &Rec) -> String {
         Rec::Turn(t) => match t {
             turn_ledger::Said::Nudge { .. } => "turn_nudge",
             turn_ledger::Said::Command { .. } => "turn_command",
-            turn_ledger::Said::Transcribe(_) => "turn_transcribe",
             turn_ledger::Said::Dispatch { .. } => "turn_dispatch",
             turn_ledger::Said::Say { .. } => "turn_say",
             turn_ledger::Said::Listen { .. } => "turn_listen",
@@ -121,6 +120,16 @@ fn event(rec: &Rec) -> String {
         Rec::Volume(reply_volume::Said::Refused { .. }) => "turn_volume_refused".into(),
         Rec::Say { .. } => "turn_gain".into(),
         Rec::Link(l) => brain_lines::line(l).0.into(),
+        Rec::Requests(r) => match r {
+            transcript_requests::Said::Ask(_) => "transcript_ask",
+            transcript_requests::Said::Forgo(_) => "transcript_forgone",
+            transcript_requests::Said::Unanswered(_) => "transcript_unanswered",
+            transcript_requests::Said::Stale(_) => "transcript_stale",
+            transcript_requests::Said::InHand(_) => "transcript_in_hand",
+            transcript_requests::Said::Ready(_) => "transcript_ready",
+        }
+        .into(),
+        Rec::Forgo(_) => "transcribe_forgo_asked".into(),
         Rec::Transcribe { .. } => "transcribe_asked".into(),
         Rec::Subscribe(_) => "subscribe_asked".into(),
         Rec::Publish { .. } => "publish_asked".into(),
@@ -186,14 +195,12 @@ fn recorded() -> Recorded {
     run.voice_of(announced.clone(), turn_script::started(1));
     run.voice_of(announced, turn_ledger::Voice::Played);
 
-    // An utterance settled across a loss is unread.
-    run.phrase_and_command();
-    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
+    // A loss with no window open.
     run.gap(Some(1_600));
-    run.until(|r| matches!(r, Rec::Unread { .. }));
 
-    // A turn heard, sent, answered with a listen, played unheard, its
-    // listen asked between a new epoch and its first block: unplaced.
+    // A turn heard, its transcript in hand before the utterance settled,
+    // sent, answered with a listen, played unheard, its listen asked between
+    // a new epoch and its first block: unplaced.
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     run.now = s(2);
@@ -283,7 +290,9 @@ fn every_message_is_its_line_and_decisions_leaves_out_exactly_four() {
         "listen_closed",
         "transcript_gate",
         "turn_nudge",
-        "turn_transcribe",
+        "transcript_ask",
+        "transcript_in_hand",
+        "transcript_ready",
         "turn_dispatch",
         "turn_started",
         "turn_segment",
@@ -301,7 +310,6 @@ fn every_message_is_its_line_and_decisions_leaves_out_exactly_four() {
         "transcribe_asked",
         "subscribe_asked",
         "publish_asked",
-        "turn_utterance_unread",
         "turn_unplaced",
         "turn_input",
     ] {
@@ -371,8 +379,8 @@ fn each_input_reads_back_as_it_was_taken() {
 /// and by speech, a reply's mark set and refused, and a cut asked, all at
 /// one address of the captured stream in [`EPOCH`]; an
 /// announcement dropped, cut, interrupted, listening on a beam, its listen
-/// forgone, and its listen unplaced; and a granted command and its failed
-/// publish.
+/// forgone, and its listen unplaced; a granted command and its failed
+/// publish; and an utterance that cannot be lent.
 fn unreached() -> Vec<Said<'static>> {
     let span = Span::new(14_400, 46_240).unwrap();
     let address = Address {
@@ -535,6 +543,24 @@ fn unreached() -> Vec<Said<'static>> {
             channel: "brenn:pod.commands".to_owned(),
             failure: bus::CallFailure::NotAttached,
         }),
+        Said::Unread {
+            utterance: Addressed {
+                address: Address {
+                    stream: BEAMS,
+                    epoch: EPOCH,
+                    span,
+                },
+                body: utterance_capture::Utterance {
+                    channel: 2,
+                    direction: Direction::FixedBeam { angle: 1.5 },
+                    route: utterance_capture::Route::new("assistant").unwrap(),
+                    opening: utterance_capture::Opening::Listen,
+                    end: utterance_capture::End::Speech,
+                    over_playback: None,
+                },
+            },
+            why: Unreadable::NotHeld,
+        },
     ]
 }
 
@@ -568,6 +594,10 @@ fn unreached_lines() -> Vec<Value> {
             Said::Unplaced { owner } => turn_lines::unplaced(&mut lines, &owner),
             Said::Turn(t) => turn_lines::ledger(&mut lines, &t),
             Said::Link(l) => brain_lines::emit(&mut lines, &l),
+            Said::Unread { utterance, why } => {
+                assert_eq!(why, Unreadable::NotHeld);
+                turn_lines::utterance_unread(&mut lines, &utterance, turn_lines::Unread::NotHeld)
+            }
             other => panic!("not one of the unreached: {other:?}"),
         }
     }
@@ -601,6 +631,7 @@ fn the_messages_no_run_says_are_their_lines() {
             "turn_unplaced",
             "turn_command",
             "brenn_command_publish_failed",
+            "turn_utterance_unread",
         ]
     );
     for detail in [Detail::Everything, Detail::Decisions] {

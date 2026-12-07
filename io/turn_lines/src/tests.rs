@@ -215,7 +215,6 @@ fn publish_asked_states_the_publish_and_its_purpose() {
 fn an_unread_utterance_states_its_address_its_body_and_why() {
     let granted = utterance(grant(), utterance_capture::End::Speech);
     for (why, name) in [
-        (Unread::EpochEnded, "epoch_ended"),
         (Unread::BeforeFloor, "before_floor"),
         (Unread::NotHeld, "not_held"),
     ] {
@@ -1241,7 +1240,7 @@ fn reply() -> (Reply, Value) {
 }
 
 #[test]
-fn the_ledgers_nudge_command_and_transcribe_state_every_field() {
+fn the_ledgers_nudge_and_command_state_every_field() {
     use turn_ledger::Said;
     assert_eq!(
         ledger_line(Said::Nudge {
@@ -1263,15 +1262,41 @@ fn the_ledgers_nudge_command_and_transcribe_state_every_field() {
             "body": {"type": "command", "pod": "pod", "room": "kitchen", "word": "lights_off"},
         })
     );
+}
+
+#[test]
+fn what_the_transcript_requests_say_states_the_utterance_or_its_address() {
+    use transcript_requests::Said;
+    let granted = utterance(grant(), utterance_capture::End::Speech);
+    for (said, event) in [
+        (Said::Ask(granted), "transcript_ask"),
+        (Said::InHand(granted), "transcript_in_hand"),
+        (Said::Ready(granted), "transcript_ready"),
+    ] {
+        assert_eq!(
+            body(&written(|l| requests(l, &said))),
+            with(granted_utterance_fields(), json!({"event": event}))
+        );
+    }
+    let at = json!({
+        "stream_key": 2,
+        "epoch_id": "00000000000000ab",
+        "start_frame": 1600,
+        "end_frame": 32000,
+    });
+    for (said, event) in [
+        (Said::Forgo(granted.address), "transcript_forgone"),
+        (Said::Unanswered(granted.address), "transcript_unanswered"),
+        (Said::Stale(granted.address), "transcript_stale"),
+    ] {
+        assert_eq!(
+            body(&written(|l| requests(l, &said))),
+            with(at.clone(), json!({"event": event}))
+        );
+    }
     assert_eq!(
-        ledger_line(Said::Transcribe(utterance(
-            grant(),
-            utterance_capture::End::Speech
-        ))),
-        with(
-            granted_utterance_fields(),
-            json!({"event": "turn_transcribe"})
-        )
+        body(&written(|l| forgo_asked(l, &granted.address))),
+        with(at, json!({"event": "transcribe_forgo_asked"}))
     );
 }
 

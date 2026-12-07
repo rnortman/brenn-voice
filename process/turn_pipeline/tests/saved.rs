@@ -221,6 +221,126 @@ fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
     }
 }
 
+/// The command lent, said again after a pause, the first request forgone
+/// and the longer one lent and unsettled; then settled; then its transcript
+/// handed, which passes over the forgone one.
+fn requests_script() -> Vec<(Option<&'static str>, Step)> {
+    vec![
+        (
+            None,
+            Box::new(|run: &mut Run| {
+                run.phrase_and_command();
+                run.until(Rec::is_transcribe);
+                run.say(2_000, oww_test_data::command_s16());
+                run.until(|r| matches!(r, Rec::Forgo(_)));
+            }),
+        ),
+        (
+            Some("with a request forgone and one unsettled"),
+            Box::new(|run: &mut Run| {
+                run.until(Rec::is_transcribe);
+            }),
+        ),
+        (
+            Some("with a request forgone and one settled"),
+            Box::new(|run: &mut Run| {
+                run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
+            }),
+        ),
+        (
+            None,
+            Box::new(|run: &mut Run| {
+                run.now = s(1);
+                run.transcript("what time is it");
+                run.feed(4 * BLOCK);
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn a_run_saved_with_requests_outstanding_says_the_same_after_restore() {
+    let steps = requests_script();
+    let mut original = Run::new(Mode::Wake);
+    let mut cuts = Vec::new();
+    for (i, (name, step)) in steps.iter().enumerate() {
+        step(&mut original);
+        if let Some(name) = name {
+            cuts.push((
+                i + 1,
+                Cut {
+                    name,
+                    saved: saved(&original.pipeline),
+                    said: original.said.clone(),
+                    wave: original.wave.clone(),
+                    next: original.next,
+                    now: original.now,
+                    announced: original.announced,
+                },
+            ));
+        }
+    }
+    assert!(
+        original
+            .said
+            .iter()
+            .any(|r| matches!(r, Rec::Requests(transcript_requests::Said::Unanswered(_))))
+    );
+    for (from, cut) in &cuts {
+        let mut resumed = resumed(cut, config(Mode::Wake), models());
+        assert_eq!(saved(&resumed.pipeline), cut.saved, "{}", cut.name);
+        for (_, step) in &steps[*from..] {
+            step(&mut resumed);
+        }
+        let n = cut.said.len();
+        assert_eq!(
+            debug(&resumed.said[n..]),
+            debug(&original.said[n..]),
+            "after the cut {}",
+            cut.name
+        );
+    }
+}
+
+#[test]
+fn a_restore_whose_request_is_off_the_beams_or_of_an_earlier_layout_is_refused() {
+    let bytes = saved_mid_turn(base());
+    // Behind the requests' mark: the count, then the first request's stream.
+    let marks: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, w)| (w == b"trq1").then_some(at))
+        .collect();
+    let [mark] = marks[..] else {
+        panic!("one requests mark: {marks:?}");
+    };
+    let stream = mark + 4 + 8;
+    assert_eq!(bytes[mark + 4..stream], 1_u64.to_le_bytes());
+    assert_eq!(
+        bytes[stream..stream + 4],
+        turn_script::BEAMS.0.to_le_bytes()
+    );
+    let mut patched = bytes.clone();
+    patched[stream..stream + 4].copy_from_slice(&turn_script::CAPTURED.0.to_le_bytes());
+    refused_by(&patched, base(), spec(), Part::Requests);
+
+    let mut earlier = bytes.clone();
+    earlier[..4].copy_from_slice(b"tpl4");
+    let mut offered = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();
+    assert!(
+        matches!(
+            offered.restore(&earlier),
+            Err(RestoreError::Refused {
+                part: Part::Pipeline,
+                ..
+            })
+        ),
+        "a state of the earlier mark"
+    );
+    let mut taken = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();
+    taken.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
+}
+
 #[test]
 fn a_restore_into_a_pipeline_told_an_epoch_or_handed_anything_is_refused() {
     let mut original = Run::new(Mode::Wake);

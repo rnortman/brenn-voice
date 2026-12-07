@@ -90,6 +90,7 @@ pub(crate) struct Wakes {
 pub(crate) struct Transcription {
     pub(crate) seen: bool,
     pub(crate) asked: u64,
+    pub(crate) forgone: u64,
     pub(crate) heard: u64,
     pub(crate) failed: Tally,
     pub(crate) declined: Tally,
@@ -324,8 +325,8 @@ impl Health {
             Item::Transcription => {
                 let t = &self.transcription;
                 format!(
-                    "asked {} · heard {} · failed {} · declined {}",
-                    t.asked, t.heard, t.failed, t.declined
+                    "asked {} · forgone {} · heard {} · failed {} · declined {}",
+                    t.asked, t.forgone, t.heard, t.failed, t.declined
                 )
             }
             Item::Turns => {

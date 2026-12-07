@@ -215,6 +215,7 @@ alsa_rust_test(
         "//sansio/brain_link",
         "//sansio/bus",
         "//sansio/reply_volume",
+        "//sansio/transcript_requests",
         "//sansio/turn_ledger",
         "//sansio/utterance_capture",
         "//sansio/wake_arbiter",

@@ -11,11 +11,11 @@ use utterance_capture::Utterance;
 use crate::{Answer, Awaited, Estimate, Ledger, Phase, Play, ReplyState, Turn};
 
 /// [`Ledger`]'s mark in saved bytes.
-pub(crate) const LEDGER_MARK: u32 = u32::from_le_bytes(*b"ldg2");
+pub(crate) const LEDGER_MARK: u32 = u32::from_le_bytes(*b"ldg3");
 
 impl Ledger {
     /// Appends the ledger's state to `put`: the count of turns minted, the
-    /// utterance held, the open turn whole (its token, route and utterance,
+    /// open turn whole (its token, route and utterance,
     /// the utterance's level, where its brain's part stands, every thing it asked with what was
     /// heard of it, the play running, where its reply stands, its
     /// interruption, its audible span, its quiet count and when it was done),
@@ -25,14 +25,13 @@ impl Ledger {
     /// **Clocks:** the readings saved (a turn's deadline and the start of its
     /// wait, a play's length, when a turn was done, when an estimate's wait
     /// began) are of the clock of `now`, from the origin its caller keeps.
-    /// The addresses saved name their own streams and epochs: the held and
-    /// open utterances' those they were heard on, a play's last block and a
+    /// The addresses saved name their own streams and epochs: the open
+    /// utterance's those it was heard on, a play's last block and a
     /// turn's audible span the reference stream's. The quiet count and what
     /// was heard of each play are frames of the reference stream's clock.
     pub fn save(&self, put: &mut saved::Put<'_>) {
         put.mark(LEDGER_MARK);
         put.u64(self.minted);
-        put.option(self.held.as_ref(), save_addressed);
         put.option(self.open.as_ref(), |put, turn| turn.save(put));
         put.option(self.estimate.as_ref(), |put, estimate| {
             put.str(&estimate.route);
@@ -53,13 +52,12 @@ impl Ledger {
     /// **Clocks:** its caller answers for handing it next readings of the
     /// same clock from the same origin, the reference stream's blocks
     /// continuing where the saved state stood or [`Ledger::reference_lost`]
-    /// first, and the decisions and settles of the utterances capture says
-    /// after those the saved ledger took.
+    /// first, and the decisions on the utterances capture says after those the
+    /// saved ledger took.
     pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
         let mut ahead = take.clone();
         ahead.mark(LEDGER_MARK)?;
         let minted = ahead.u64()?;
-        let held = ahead.option("held utterance", restore_addressed)?;
         let open = ahead.option("open turn", Turn::restore)?;
         let estimate = ahead.option("estimate", |take| {
             Ok(Estimate {
@@ -69,7 +67,6 @@ impl Ledger {
             })
         })?;
         self.minted = minted;
-        self.held = held;
         self.open = open;
         self.estimate = estimate;
         *take = ahead;

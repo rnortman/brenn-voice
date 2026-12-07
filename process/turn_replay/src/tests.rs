@@ -149,14 +149,23 @@ fn published(run: &turn_script::Run) -> Taken {
 }
 
 /// A whole turn, with the bus attached before the first block and ended
-/// after the last: wake, a granted address, the utterance, a transcript,
-/// the publish and its outcome, a reply, the play's start and end, the
-/// turn's end.
+/// after the last: wake, a granted address, the utterance, said again after
+/// a pause so that its first request is forgone, the forgone request's
+/// stale answer, the transcript in hand of the longer one, the publish and
+/// its outcome, a reply, the play's start and end, the turn's end.
 fn whole_turn(run: &mut turn_script::Run) {
     run.now = s(1);
     run.taken(attached());
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
+    let forgone = run.lent().address;
+    run.say(2_000, oww_test_data::command_s16());
+    run.until(|r| matches!(r, Rec::Forgo(a) if *a == forgone));
+    run.until(Rec::is_transcribe);
+    run.taken(Taken::Transcript {
+        utterance: forgone,
+        heard: Ok(turn_script::spoken("what time")),
+    });
     run.now = s(2);
     run.transcript("what time is it");
     let turn = run.turn();
@@ -302,7 +311,15 @@ fn a_live_run_s_record_and_its_replay_s_are_the_same_lines() {
         asked.iter().any(|l| l.to_string().contains(POD)),
         "{asked:?}"
     );
-    for event in ["turn_started", "turn_say", "turn_ended"] {
+    for event in [
+        "transcribe_forgo_asked",
+        "transcript_forgone",
+        "transcript_stale",
+        "transcript_in_hand",
+        "turn_started",
+        "turn_say",
+        "turn_ended",
+    ] {
         assert!(!of(&wrote, event).is_empty(), "{event}");
     }
 

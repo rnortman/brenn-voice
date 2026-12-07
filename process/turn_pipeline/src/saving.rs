@@ -9,7 +9,7 @@ use crate::Pipeline;
 use crate::said::{Layout, Part, PipelineError, RestoreError};
 
 /// [`Pipeline`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"tpl4");
+const MARK: u32 = u32::from_le_bytes(*b"tpl5");
 
 impl Pipeline {
     /// Appends the pipeline's whole state to `out`, as `brenn_stage::saved`
@@ -23,8 +23,8 @@ impl Pipeline {
     /// the microphone scored alone, and the channel the room's level is read
     /// from. Then, in this order: the front end, the wake scoring, the
     /// policy's claims pending, the listening (the speech scorer, capture,
-    /// the floor and where a window or a watch is read), the utterances
-    /// waiting and asked, Barge (its floor, the ear, the reply's mark, the
+    /// the floor and where a window or a watch is read), the transcript
+    /// requests, Barge (its floor, the ear, the reply's mark, the
     /// run of speech and its playback statement), the ledger, the announcements, the volume state,
     /// the room's meter with where it reads next, the room stage, the link,
     /// and the epochs with the beams' position. Figures, the models and the table of clocks are
@@ -69,7 +69,7 @@ impl Pipeline {
         self.deciding.pending.save(&mut put);
         let turn = &self.turn;
         turn.listening.save(&mut put);
-        turn.lending.save(&mut put);
+        turn.requests.save(&mut put);
         turn.barge
             .save(&mut put, |owner, put| owner.save(put), Ear::save);
         turn.ledger.save(&mut put);
@@ -108,7 +108,9 @@ impl Pipeline {
     /// ([`RestoreError::Layout`]). Every refusal after the layout, a part's
     /// ([`RestoreError::Refused`]) or bytes left over
     /// ([`RestoreError::LeftOver`]), is made part-way and leaves the
-    /// pipeline unusable. Among the parts' refusals: a saved place a person
+    /// pipeline unusable. Among the parts' refusals: a saved request whose
+    /// utterance is of another stream than the beams', naming
+    /// [`Part::Requests`]; a saved place a person
     /// was last heard whose stream is not the beams' or whose channel is at
     /// or past the beams' count, naming [`Part::Announcements`]; a saved ear
     /// of the same, naming [`Part::Barge`]; and a saved `<barge/>` mark of
@@ -153,9 +155,21 @@ impl Pipeline {
         turn.listening
             .restore(&mut take, beams)
             .map_err(|(part, refused)| RestoreError::Refused { part, refused })?;
-        turn.lending
-            .restore(&mut take, turn.beams)
-            .map_err(part(Part::Lending))?;
+        turn.requests
+            .restore(&mut take)
+            .map_err(part(Part::Requests))?;
+        if turn
+            .requests
+            .outstanding()
+            .any(|request| request.address.stream != turn.beams)
+        {
+            return Err(RestoreError::Refused {
+                part: Part::Requests,
+                refused: Refused::Value {
+                    what: "utterance's stream",
+                },
+            });
+        }
         let beams_key = turn.beams;
         turn.barge
             .restore(&mut take, Owner::restore, |take| {

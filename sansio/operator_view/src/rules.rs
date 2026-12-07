@@ -23,7 +23,7 @@ pub(crate) enum Outcome {
 // is dispatched by kind in `family`, `turn_input` and `told::turn_input`.
 
 /// The names read into the health and never shown.
-const QUIET: [&str; 23] = [
+const QUIET: [&str; 26] = [
     "front_end_observation",
     "front_end_reference",
     "wake_score",
@@ -33,7 +33,6 @@ const QUIET: [&str; 23] = [
     "turn_checkpoint",
     "turn_horizon",
     "turn_segment",
-    "turn_transcribe",
     "turn_listen",
     "turn_nudge",
     "turn_reply_over",
@@ -47,6 +46,10 @@ const QUIET: [&str; 23] = [
     "subscribe_asked",
     "publish_asked",
     "cut_asked",
+    "transcript_ask",
+    "transcript_ready",
+    "transcript_unanswered",
+    "transcribe_forgo_asked",
 ];
 
 /// The names of the record's and the process's own lines whose names start
@@ -283,6 +286,10 @@ fn rule(h: &mut Health, ev: &Ev, said: &mut Vec<String>) -> Result<Outcome, Miss
         "transcribe_asked" => {
             h.transcription.seen = true;
             h.transcription.asked += 1;
+        }
+        "transcript_forgone" => {
+            h.transcription.seen = true;
+            h.transcription.forgone += 1;
         }
         "transcript_gate" => {
             let verdict = ev.str("verdict")?;

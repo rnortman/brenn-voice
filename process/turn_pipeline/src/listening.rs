@@ -1,23 +1,20 @@
-//! The speech scorer's reading of an open window or of a watch, and the
-//! utterances settled and waiting to be lent.
-
-use std::collections::VecDeque;
+//! The speech scorer's reading of an open window or of a watch, and whether
+//! an utterance can be lent.
 
 use audio_input::ConvertError;
 use brenn_stage::saved::{Put, Refused, Take};
-use brenn_stage::{
-    Address, Addressed, EpochId, FrameSource, Message, MessageSink, Planar, Span, StreamKey,
-};
+use brenn_stage::{Address, Addressed, FrameSource, Message, Planar, Span};
 use own_playback::Playing;
 use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
+use transcript_requests::{Misuse, Requests};
 use utterance_capture::{
-    Barged, Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Utterance,
+    Barged, Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Transcribed, Utterance,
 };
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::{Clipped, channel_to_s16};
 
-use crate::said::{Part, PipelineError, Said as PipelineSaid, Unreadable};
+use crate::said::{Part, PipelineError, Unreadable};
 
 /// Where the speech scorer reads, and what for: an open window, or a watch
 /// for speech over a reply.
@@ -56,7 +53,8 @@ pub(crate) struct Scored {
 /// in the epoch it is in. The floor is the first frame the ring held at the
 /// epoch's first showing, then the end of each discontinuity's span: from it
 /// on, no frame the ring holds is missing and none lies across a break. A
-/// window or a watch is read from no earlier than the floor; a discontinuity
+/// window or a watch is read from no earlier than the floor; an utterance's
+/// span may start before it, and [`lend`] refuses that one. A discontinuity
 /// closes the window and ends the watch, so the floor stands from a window's
 /// opening to its settling and through a watch. A new epoch forgets the
 /// floor. The playback statement capture is handed is of
@@ -198,6 +196,20 @@ impl Listening {
         self.capture.declined(decline, &mut |s| said.push(s));
         self.follow(&said);
         said
+    }
+
+    /// The transcript of the utterance capture said at `transcribed`'s stream
+    /// and span, and has not settled, is in hand: what capture says, which
+    /// settles it and closes its window.
+    pub(crate) fn transcribed(
+        &mut self,
+        transcribed: Message<Transcribed>,
+    ) -> Result<Vec<Said>, CaptureError> {
+        let mut said = Vec::new();
+        self.capture
+            .transcribed(&self.rule, transcribed, &mut |s| said.push(s))?;
+        self.follow(&said);
+        Ok(said)
     }
 
     /// Speech that cut a reply: what capture says.
@@ -389,175 +401,67 @@ impl Listening {
     }
 }
 
-/// A settled utterance, kept with the floor as it stood when its transcript
-/// was asked for: its window's.
+/// Whether `utterance` can be lent from `ring` with `floor`, the floor as it
+/// stood when capture said it: refused [`Unreadable::BeforeFloor`] when its
+/// span starts before `floor`, and [`Unreadable::NotHeld`] when `ring` does
+/// not hold its whole span.
 ///
-/// **Clocks.** The utterance's address is of its stream's clock in the epoch
-/// it was said in; `floor` is an index of that clock in that epoch.
-#[derive(Clone, Copy, Debug)]
-struct Kept {
-    utterance: Addressed<Utterance>,
+/// **Clocks.** `utterance` is of `ring`'s stream, in the epoch that stream's
+/// clock is in; `floor` is an index of that clock in that epoch. Lent, its
+/// frames are consecutive, none missing, none across a break.
+///
+/// # Panics
+///
+/// On an utterance of another stream than `ring`'s.
+fn lend(
+    ring: &dyn FrameSource<f32>,
+    utterance: &Addressed<Utterance>,
     floor: u64,
-}
-
-/// The utterances settled and waiting to be lent, and those lent and not yet
-/// answered, each in order.
-///
-/// **Clocks.** Each utterance's address is of its stream's clock in the
-/// epoch it was said in. An utterance is lent only from a ring of its stream
-/// in that epoch, holding its whole span, with the span starting at or after
-/// the floor it was kept with: consecutive frames, none missing, none across
-/// a break.
-#[derive(Debug, Default)]
-pub(crate) struct Lending {
-    waiting: VecDeque<Kept>,
-    asked: VecDeque<Addressed<Utterance>>,
-}
-
-impl Lending {
-    /// A settled utterance whose transcript was asked for, kept with `floor`.
-    pub(crate) fn wait(&mut self, utterance: Addressed<Utterance>, floor: u64) {
-        self.waiting.push_back(Kept { utterance, floor });
-    }
-
-    /// Each utterance waiting, in order, lent from `ring` as
-    /// [`PipelineSaid::Transcribe`] at `gain` and `rate_hz` and then asked,
-    /// or said [`PipelineSaid::Unread`]: when its epoch is not `current`, the
-    /// epoch `ring`'s stream's clock is in; when its span starts before the
-    /// floor it was kept with; when `ring` does not hold its whole span.
-    ///
-    /// # Panics
-    ///
-    /// On an utterance of another stream than `ring`'s.
-    pub(crate) fn lend<'r>(
-        &mut self,
-        ring: &'r dyn FrameSource<f32>,
-        current: Option<EpochId>,
-        gain: f64,
-        rate_hz: u32,
-        said: &mut impl MessageSink<PipelineSaid<'r>>,
-    ) {
-        let held = ring.held();
-        while let Some(Kept { utterance, floor }) = self.waiting.pop_front() {
-            let Address {
-                stream,
-                epoch,
-                span,
-            } = utterance.address;
-            assert_eq!(
-                stream,
-                ring.stream(),
-                "an utterance is lent from its stream's ring"
-            );
-            let why = if Some(epoch) != current {
-                Some(Unreadable::EpochEnded)
-            } else if span.start() < floor {
-                Some(Unreadable::BeforeFloor)
-            } else if !held.contains(&span) {
-                Some(Unreadable::NotHeld)
-            } else {
-                None
-            };
-            match why {
-                Some(why) => said.emit(PipelineSaid::Unread { utterance, why }),
-                None => {
-                    self.asked.push_back(utterance);
-                    said.emit(PipelineSaid::Transcribe {
-                        utterance,
-                        frames: ring,
-                        gain,
-                        rate_hz,
-                    });
-                }
-            }
-        }
-    }
-
-    /// The oldest utterance lent and not yet answered.
-    pub(crate) fn oldest(&self) -> Option<&Addressed<Utterance>> {
-        self.asked.front()
-    }
-
-    /// The oldest utterance lent is answered.
-    pub(crate) fn answered(&mut self) -> Option<Addressed<Utterance>> {
-        self.asked.pop_front()
-    }
-
-    /// Whether an utterance waits to be lent or is lent and unanswered.
-    pub(crate) fn pending(&self) -> bool {
-        !self.waiting.is_empty() || !self.asked.is_empty()
-    }
-
-    /// Appends the utterances waiting, each under its address with the floor
-    /// it was kept with, then those asked, each under its address, each list
-    /// behind its count and in order.
-    ///
-    /// **Clocks.** Each address and floor is of its stream's clock in the
-    /// epoch the address names.
-    pub(crate) fn save(&self, put: &mut Put<'_>) {
-        put.usize(self.waiting.len());
-        for kept in &self.waiting {
-            save_utterance(put, &kept.utterance);
-            put.u64(kept.floor);
-        }
-        put.usize(self.asked.len());
-        for utterance in &self.asked {
-            save_utterance(put, utterance);
-        }
-    }
-
-    /// Restores what [`Lending::save`] wrote. Refuses, changing nothing, an
-    /// utterance its reader refuses, one of another stream than `stream`,
-    /// the beams', and bytes that end early.
-    pub(crate) fn restore(
-        &mut self,
-        take: &mut Take<'_>,
-        stream: StreamKey,
-    ) -> Result<(), Refused> {
-        let mut ahead = take.clone();
-        let mut waiting = VecDeque::new();
-        for _ in 0..ahead.usize("utterances waiting")? {
-            let utterance = restore_utterance(&mut ahead, stream)?;
-            let floor = ahead.u64()?;
-            waiting.push_back(Kept { utterance, floor });
-        }
-        let mut asked = VecDeque::new();
-        for _ in 0..ahead.usize("utterances asked")? {
-            asked.push_back(restore_utterance(&mut ahead, stream)?);
-        }
-        *take = ahead;
-        self.waiting = waiting;
-        self.asked = asked;
+) -> Result<(), Unreadable> {
+    let Address { stream, span, .. } = utterance.address;
+    assert_eq!(
+        stream,
+        ring.stream(),
+        "an utterance is lent from its stream's ring"
+    );
+    if span.start() < floor {
+        Err(Unreadable::BeforeFloor)
+    } else if !ring.held().contains(&span) {
+        Err(Unreadable::NotHeld)
+    } else {
         Ok(())
     }
 }
 
-/// Appends `utterance`'s address, then its body.
-fn save_utterance(put: &mut Put<'_>, utterance: &Addressed<Utterance>) {
-    put.address(utterance.address);
-    utterance.body.save(put);
-}
-
-/// Reads what [`save_utterance`] wrote, refusing an address of another
-/// stream than `stream`.
-fn restore_utterance(
-    take: &mut Take<'_>,
-    stream: StreamKey,
-) -> Result<Addressed<Utterance>, Refused> {
-    let address = take.address()?;
-    if address.stream != stream {
-        return Err(Refused::Value {
-            what: "utterance's stream",
-        });
+/// Whether `utterance`, whose request `requests` has just asked, is lent
+/// from `ring` with `floor`, as [`lend`] decides: `None` where it is, and
+/// otherwise why not, its request then unmade. A refusal of `requests` is
+/// returned, its request left as it was.
+///
+/// **Clocks.** As [`lend`]; `requests` compares addresses for equality only.
+///
+/// # Panics
+///
+/// As [`lend`].
+pub(crate) fn ask(
+    requests: &mut Requests,
+    ring: &dyn FrameSource<f32>,
+    utterance: &Addressed<Utterance>,
+    floor: u64,
+) -> Result<Option<Unreadable>, Misuse> {
+    match lend(ring, utterance, floor) {
+        Ok(()) => Ok(None),
+        Err(why) => {
+            requests.unmade(&utterance.address)?;
+            Ok(Some(why))
+        }
     }
-    Ok(Addressed {
-        address,
-        body: Utterance::restore(take)?,
-    })
 }
 
 #[cfg(test)]
 mod tests {
+    use brenn_stage::{EpochId, StreamKey};
+    use transcript_requests::Said as Asked;
     use utterance_capture::{End, Opening, Route};
     use wake_claim::Direction;
 
@@ -584,58 +488,38 @@ mod tests {
         }
     }
 
-    /// What lending `kept` from a ring of two channels holding `[first,
-    /// first + len)` says, as `Some(why)` for an unread utterance and `None`
-    /// for one lent, with the frames lent checked against the ring.
-    fn lend(
+    /// What lending each of `kept`, an utterance with its floor, from a ring
+    /// of two channels holding `[first, first + len)` gives, the frames lent
+    /// checked against the ring.
+    fn lend_each(
         kept: &[(Addressed<Utterance>, u64)],
         first: u64,
         len: usize,
-        current: Option<EpochId>,
-    ) -> (Vec<Option<Unreadable>>, Lending) {
+    ) -> Vec<Option<Unreadable>> {
         let samples: Vec<f32> = (0..len).map(|i| i as f32 / len as f32).collect();
         let channels = [samples.as_slice(), samples.as_slice()];
         let ring = Planar::new(BEAMS, first, &channels).unwrap();
-        let mut lending = Lending::default();
-        for &(utterance, floor) in kept {
-            lending.wait(utterance, floor);
-        }
-        let mut out = Vec::new();
-        lending.lend(&ring, current, 2.0, 16_000, &mut |said: PipelineSaid<
-            '_,
-        >| match said {
-            PipelineSaid::Unread { why, .. } => out.push(Some(why)),
-            PipelineSaid::Transcribe {
-                utterance,
-                frames,
-                gain,
-                rate_hz,
-            } => {
-                assert!(frames.held().contains(&utterance.address.span));
-                assert_eq!((frames.stream(), gain, rate_hz), (BEAMS, 2.0, 16_000));
-                out.push(None);
-            }
-            other => panic!("unexpected {other:?}"),
-        });
-        (out, lending)
+        kept.iter()
+            .map(|(utterance, floor)| match lend(&ring, utterance, *floor) {
+                Ok(()) => {
+                    assert!(ring.held().contains(&utterance.address.span));
+                    None
+                }
+                Err(why) => Some(why),
+            })
+            .collect()
     }
 
     #[test]
     fn an_utterance_kept_with_a_floor_above_its_start_is_unread() {
-        let (out, lending) = lend(&[(utterance(100, 200), 101)], 0, 1_000, Some(EPOCH));
+        let out = lend_each(&[(utterance(100, 200), 101)], 0, 1_000);
         assert_eq!(out, [Some(Unreadable::BeforeFloor)]);
-        assert!(lending.oldest().is_none());
     }
 
     #[test]
     fn an_utterance_kept_with_a_floor_at_or_below_its_start_is_lent() {
-        // The floor has since moved past the span: the ring held frames from
-        // 0, and the floor kept is the window's.
         let kept = [(utterance(100, 200), 100), (utterance(300, 400), 0)];
-        let (out, mut lending) = lend(&kept, 0, 1_000, Some(EPOCH));
-        assert_eq!(out, [None, None]);
-        assert_eq!(lending.answered(), Some(kept[0].0));
-        assert_eq!(lending.oldest(), Some(&kept[1].0));
+        assert_eq!(lend_each(&kept, 0, 1_000), [None, None]);
     }
 
     #[test]
@@ -645,47 +529,96 @@ mod tests {
             (utterance(150, 250), 0),
             (utterance(900, 1_001), 0),
         ];
-        let (out, lending) = lend(&kept, 150, 850, Some(EPOCH));
         assert_eq!(
-            out,
+            lend_each(&kept, 150, 850),
             [Some(Unreadable::NotHeld), None, Some(Unreadable::NotHeld)]
         );
-        assert_eq!(lending.oldest(), Some(&kept[1].0));
+    }
+
+    /// `utterance` said to fresh requests and asked from a ring of two
+    /// channels holding `[first, first + len)` with `floor`: the requests,
+    /// what asking gave, and checks that the requests said only its `Ask`.
+    fn asked(
+        utterance: &Addressed<Utterance>,
+        first: u64,
+        len: usize,
+        floor: u64,
+    ) -> (Requests, Option<Unreadable>) {
+        let samples = vec![0.0f32; len];
+        let channels = [samples.as_slice(), samples.as_slice()];
+        let ring = Planar::new(BEAMS, first, &channels).unwrap();
+        let mut requests = Requests::new();
+        let mut out = Vec::new();
+        requests.said(utterance, &mut |s| out.push(s)).unwrap();
+        assert_eq!(out, [Asked::Ask(*utterance)]);
+        let why = ask(&mut requests, &ring, utterance, floor).unwrap();
+        (requests, why)
     }
 
     #[test]
-    fn an_utterance_of_an_epoch_that_ended_is_unread() {
-        let kept = [(utterance(100, 200), 0)];
-        let (out, _) = lend(&kept, 0, 1_000, Some(EpochId(6)));
-        assert_eq!(out, [Some(Unreadable::EpochEnded)]);
-        let (out, _) = lend(&kept, 0, 1_000, None);
-        assert_eq!(out, [Some(Unreadable::EpochEnded)]);
+    fn an_utterance_that_cannot_be_lent_is_unmade_and_goes_silently() {
+        let u = utterance(100, 200);
+        for (first, floor, unreadable) in [
+            (0, 101, Unreadable::BeforeFloor),
+            (150, 0, Unreadable::NotHeld),
+        ] {
+            let (mut requests, why) = asked(&u, first, 1_000, floor);
+            assert_eq!(why, Some(unreadable));
+            assert!(!requests.pending());
+            let mut out = Vec::new();
+            requests.settled(&u.address, &mut |s| out.push(s)).unwrap();
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(requests.outstanding().count(), 0);
+            assert_eq!(
+                requests.answered(&u.address, &mut |s| out.push(s)),
+                Err(Misuse::NotAsked)
+            );
+
+            // Withdrawn: removed with nothing said, so nothing is forgone.
+            let (mut requests, _) = asked(&u, first, 1_000, floor);
+            requests
+                .withdrawn(&u.address, &mut |s| out.push(s))
+                .unwrap();
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(requests.outstanding().count(), 0);
+        }
     }
 
     #[test]
-    fn utterances_of_another_stream_than_the_beams_are_refused_on_restore() {
-        let mut lending = Lending::default();
-        lending.wait(utterance(100, 200), 50);
-        let mut bytes = Vec::new();
-        lending.save(&mut Put::new(&mut bytes));
+    fn an_utterance_lent_stays_asked_and_its_settling_awaits_the_answer() {
+        let u = utterance(100, 200);
+        let (mut requests, why) = asked(&u, 0, 1_000, 100);
+        assert_eq!(why, None);
+        let mut out = Vec::new();
+        requests.settled(&u.address, &mut |s| out.push(s)).unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert!(requests.pending());
+        requests.answered(&u.address, &mut |s| out.push(s)).unwrap();
+        assert_eq!(out, [Asked::Ready(u)]);
+    }
 
-        let mut other = Lending::default();
-        let mut take = Take::new(&bytes);
+    #[test]
+    fn an_unlendable_utterance_with_no_unsettled_request_is_refused_and_changes_nothing() {
+        // Its request already settled: not the unsettled one.
+        let u = utterance(100, 200);
+        let (mut requests, why) = asked(&u, 0, 1_000, 0);
+        assert_eq!(why, None);
+        requests.settled(&u.address, &mut |_| {}).unwrap();
+        let samples = vec![0.0f32; 1_000];
+        let channels = [samples.as_slice(), samples.as_slice()];
+        let ring = Planar::new(BEAMS, 150, &channels).unwrap();
+        assert_eq!(ask(&mut requests, &ring, &u, 0), Err(Misuse::NotUnsettled));
+        assert!(requests.pending());
+        // Another address than the one asked.
+        let (mut requests, _) = asked(&u, 0, 1_000, 0);
+        let other = utterance(120, 200);
         assert_eq!(
-            other.restore(&mut take, StreamKey(3)),
-            Err(Refused::Value {
-                what: "utterance's stream"
-            })
+            ask(&mut requests, &ring, &other, 0),
+            Err(Misuse::NotUnsettled)
         );
-        assert_eq!(take.left(), bytes.len());
-        assert!(!other.pending());
-
-        let mut take = Take::new(&bytes);
-        other.restore(&mut take, BEAMS).unwrap();
-        assert_eq!(take.left(), 0);
-        assert_eq!(other.waiting.len(), 1);
-        assert_eq!(other.waiting[0].utterance, utterance(100, 200));
-        assert_eq!(other.waiting[0].floor, 50);
+        let mut out = Vec::new();
+        requests.settled(&u.address, &mut |s| out.push(s)).unwrap();
+        assert!(out.is_empty() && requests.pending(), "{out:?}");
     }
 
     /// Listening with a window open on `channel`, reading from `next`, at a

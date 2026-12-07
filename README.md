@@ -146,7 +146,10 @@ Sixty libraries and eight processes:
   it spent, from where its window stopped reading: a wake's wait for a
   command, dated once from the end of its first command, or a listen
   window, to the deadline it had. A request to listen opens nothing over a
-  wake's window that waits at least as long, and says so.
+  wake's window that waits at least as long, and says so. An utterance's
+  transcript in hand, handed back to it, settles the utterance as it stands
+  and closes its window heard without waiting out the continuation; nothing
+  else ends that wait early.
   The rule is data; its state is plain data
   and it allocates nothing. The rule states how long an utterance's audio must
   stay readable, from its start to its settling, as `Rule::hold_frames`: 1 128
@@ -344,10 +347,10 @@ Sixty libraries and eight processes:
   clock, and allocates nothing.
 - `//sansio/turn_ledger`, a sans-I/O library: the one open turn, from the
   utterance that begins it to the end of its reply's audio. It takes grants,
-  capture's utterances, the gate's decisions, the brain's replies, what
+  the gate's decisions, the brain's replies, what
   became of each thing it asked to be said and the playback reference's
   blocks, with time as an argument, and says what follows: the wake nudge,
-  the transcription, the dispatch, each segment and what to say of it, how
+  the dispatch, each segment and what to say of it, how
   the brain's part ended with a notice after a failure, where the reply was
   last audible, how the turn ended and, when the reply asked and played
   whole, a request to listen again. A turn's token is a tag of the run and a
@@ -360,6 +363,17 @@ Sixty libraries and eight processes:
   from the reference what of each play was heard when the turn ends, and
   hands the estimate to the next dispatch, or says it alone after a decline
   or a wait.
+- `//sansio/transcript_requests`, a sans-I/O library: which utterances'
+  transcripts are asked for, which are forgone, and when a transcript is
+  ready to be decided on. Each utterance capture says is asked for at once;
+  one whose audio cannot be lent is unmade, asked of nobody; one capture
+  withdraws is forgone, a request whoever transcribes need not send. Answers
+  come in the order asked: an answer passes over the forgone requests ahead
+  of it as unanswered, a forgone request's own answer is stale, an answer
+  before its utterance settled is in hand, for capture to settle it, and an
+  answer to a settled utterance is ready for the gate. It holds no
+  transcript, compares addresses for equality only, reads no frame and no
+  clock, and allocates. `//process/turn_pipeline` runs it.
 - `//sansio/alert_policy`, a sans-I/O library: which of a process's
   troubles is an operator alert, at what severity, with what title and
   body. Each kind of trouble alerts on its first failure and again no sooner
@@ -374,7 +388,10 @@ Sixty libraries and eight processes:
   from them: fifteen items, each unseen, ok or in trouble with its figures,
   as a value and as text, with a line written whenever a state changes. The
   lines that come at the rate of the audio, and the steps between two that
-  matter, are read into the health and not shown. Each line the card, the
+  matter, are read into the health and not shown. The transcription item
+  counts the transcripts asked, forgone because speech resumed, heard,
+  failed and declined; a forgone request's stale answer and a transcript in
+  hand that ends its utterance are told. Each line the card, the
   capture, the wake words, listening, the turns, the brain link, the bus,
   speech, playback, announcements, the record, alerts and the stop write is
   told as a sentence, a span of frames as seconds once the rate is known
@@ -550,7 +567,9 @@ Sixty libraries and eight processes:
   stands at, and the state's length. Any other line reads back as its
   event name.
   It also writes the lines for the turn pipeline's requests to transcribe,
-  subscribe and publish, an utterance not lent and a listen not placed, and
+  to forgo a transcript, to subscribe and to publish, an utterance not lent
+  and a listen not placed, one line for each message of the transcript
+  requests, `transcript_ask` to `transcript_ready`, and
   one line for each message of the turn ledger, replies and the utterance
   bodies published whole; one line for each message of the announcements
   stage, `announcement_taken`, `announcement_dropped`, `announcement_began`,
@@ -937,7 +956,7 @@ Sixty libraries and eight processes:
   to cut the owner's speech and goes to the ledger as the turn's
   interruption, or to the announcements stage for an announcement. At each
   reading of the time it offers the announcements stage what it reads off
-  the listening, the utterances lent and the ledger, deciding nothing from
+  the listening, the transcript requests and the ledger, deciding nothing from
   it; a turn's start goes to the stage too, and so do each grant's stream,
   channel and direction, as where a person was last heard. An
   announcement's listen request is placed as a turn's is, and a listen
@@ -961,9 +980,14 @@ Sixty libraries and eight processes:
   (the capture's position and the reading) before what follows from it, so
   that the blocks and the stamped inputs handed again in the order said say
   the same. Its
-  requests (transcribe, subscribe, publish, say) leave as messages and name
+  requests (transcribe, forgo, subscribe, publish, say) leave as messages and name
   no transport; a transcript's request lends the utterance's frames for the
-  call. The gate's decision goes to the ledger and then, for a decline,
+  call. An utterance is asked for when capture says it, before it settles,
+  through `//sansio/transcript_requests`, and its request is forgone when
+  capture withdraws it; a transcript that comes while its utterance is
+  unsettled is handed to capture, which settles the utterance and closes
+  its window without waiting out the continuation, and the gate then
+  decides. The gate's decision goes to the ledger and then, for a decline,
   to capture, which gives back the wait the utterance spent from the
   earliest frame the ring can still give. Its retention is checked when
   it is built against the endpointing
@@ -1016,7 +1040,10 @@ Sixty libraries and eight processes:
   `checkpoint_interval` an interval whose frames the recording's budget
   cannot hold. A save longer than half the budget is not taken. `serve`
   starts the workers: one thread that transcribes and one that synthesises,
-  each in the order asked, the bus's reader and its calls, every answer and
+  each in the order asked, the bus's reader and its calls; a request to
+  transcribe that is forgone while it still waits in the transcriber's
+  queue is never sent to the service and is answered by nothing, and one
+  already begun is answered; every answer and
   bus event into the inbox and every clip or failed synthesis down a channel
   of its own for a reply player; a failed wake's clip goes down it at the
   gain asked, with nothing asked of the service, and plays as its file. A cut the pipeline asks for goes to the

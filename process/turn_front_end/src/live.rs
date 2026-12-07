@@ -372,6 +372,7 @@ fn sink<'r, F: Write>(
                     .expect("a resolved gain lies inside finite bounds"),
             ),
             Said::Cut { owner } => asks.cut(owner),
+            Said::Forgo { utterance } => asks.forgo(utterance),
             _ => Ok(()),
         };
         if let Err(e) = sent {

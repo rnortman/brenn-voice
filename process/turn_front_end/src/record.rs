@@ -33,7 +33,9 @@ use wake_scoring_pipeline::Clipped;
 /// | `Level` | `turn_level` | written |
 /// | `Volume` | `turn_volume_set`, `turn_volume_refused` | written |
 /// | `Say` | `turn_gain` | written |
+/// | `Requests` | `transcript_ask`, `transcript_forgone`, `transcript_unanswered`, `transcript_stale`, `transcript_in_hand`, `transcript_ready` | written |
 /// | `Transcribe` | `transcribe_asked` | written |
+/// | `Forgo` | `transcribe_forgo_asked` | written |
 /// | `Subscribe` | `subscribe_asked` | written |
 /// | `Publish` | `publish_asked` | written |
 /// | `Unread` | `turn_utterance_unread` | written |
@@ -137,6 +139,8 @@ impl<F: Write> Record<F> {
                 gain,
                 rate_hz,
             } => turn_lines::transcribe_asked(lines, utterance, *gain, *rate_hz),
+            Said::Requests(s) => turn_lines::requests(lines, s),
+            Said::Forgo { utterance } => turn_lines::forgo_asked(lines, utterance),
             Said::Subscribe(hold) => turn_lines::subscribe_asked(lines, hold),
             Said::Publish { publish, purpose } => {
                 turn_lines::publish_asked(lines, publish, purpose)
@@ -174,7 +178,6 @@ fn placed(stamp: &Stamp) -> Placed {
 /// The plain form of `why`.
 fn unread(why: Unreadable) -> Unread {
     match why {
-        Unreadable::EpochEnded => Unread::EpochEnded,
         Unreadable::BeforeFloor => Unread::BeforeFloor,
         Unreadable::NotHeld => Unread::NotHeld,
     }

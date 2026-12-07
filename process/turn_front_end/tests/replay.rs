@@ -326,6 +326,50 @@ fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_r
 }
 
 #[test]
+fn a_forgone_request_its_stale_answer_and_a_transcript_in_hand_replay_as_recorded() {
+    let mut live = Live::new(Mode::Wake);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    let forgone = run.lent().address;
+    // Said again after a pause between the release and the continuation:
+    // the first utterance withdrawn, its request forgone, the longer lent.
+    run.say(2_000, oww_test_data::command_s16());
+    run.until(|r| matches!(r, Rec::Forgo(a) if *a == forgone));
+    run.until(Rec::is_transcribe);
+    run.now = s(2);
+    run.taken(Taken::Transcript {
+        utterance: forgone,
+        heard: Ok(turn_script::spoken("what time")),
+    });
+    run.now = s(3);
+    run.transcript("what time is it");
+    run.feed(BLOCK);
+
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        let replay = replayed_lines(&files, record, detail);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
+
+        let reached: Vec<&str> = wrote.iter().map(event_of).collect();
+        for want in [
+            "transcribe_forgo_asked",
+            "transcript_forgone",
+            "transcript_stale",
+            "transcript_in_hand",
+            "transcript_ready",
+            "turn_started",
+        ] {
+            assert!(reached.contains(&want), "{want}: {reached:?}");
+        }
+    }
+}
+
+#[test]
 fn a_declined_wake_and_its_retry_replay_as_recorded() {
     let mut live = Live::new(Mode::Wake);
     let run = &mut live.run;

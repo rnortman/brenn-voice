@@ -71,6 +71,7 @@ alsa_rust_test(
         "//sansio/bus",
         "//sansio/frame_log",
         "//sansio/turn_ledger",
+        "//tools/oww_test_data",
         "//tools/recorded_series",
         "//tools/statement_text",
         "//tools/turn_script",

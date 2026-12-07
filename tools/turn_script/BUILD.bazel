@@ -39,6 +39,7 @@ rust_library(
         "//sansio/speech_probability",
         "//sansio/transcript",
         "//sansio/transcript_gate",
+        "//sansio/transcript_requests",
         "//sansio/turn_ledger",
         "//sansio/utterance_capture",
         "//sansio/wake_arbiter",

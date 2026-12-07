@@ -70,15 +70,19 @@ fn a_whole_turn() {
         opened,
         is_capture(|s| matches!(s, utterance_capture::Said::Utterance(_))),
     );
-    let settled = first(
-        said,
-        utterance,
-        is_capture(|s| matches!(s, utterance_capture::Said::Settled(_))),
-    );
-    let asked = first(said, settled, |r| {
-        matches!(r.turn(), Some(turn_ledger::Said::Transcribe(_)))
+    // Asked for and lent where capture says it, before it settles.
+    let asked = first(said, utterance, |r| {
+        matches!(r, Rec::Requests(transcript_requests::Said::Ask(_)))
     });
+    assert_eq!(asked, utterance + 1);
     let lent_at = first(said, asked, Rec::is_transcribe);
+    assert_eq!(lent_at, asked + 1);
+    assert!(
+        !said
+            .iter()
+            .any(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_)))),
+        "the utterance is not settled when it is lent"
+    );
     let Rec::Transcribe {
         utterance,
         frames,
@@ -88,6 +92,7 @@ fn a_whole_turn() {
     else {
         unreachable!()
     };
+    let lent = *utterance;
     assert_eq!(utterance.address.stream, BEAMS);
     assert_eq!(utterance.address.epoch, EPOCH);
     assert_eq!(frames.len() as u64, utterance.address.span.len());
@@ -110,11 +115,36 @@ fn a_whole_turn() {
             .any(|r| matches!(r, Rec::Speech(_)))
     );
 
-    // The transcript dispatches; the publish leaves on the route's channel.
+    // The transcript, in hand while the utterance is unsettled, settles it
+    // and closes its window; then the gate decides and the turn dispatches.
+    let from = run.said.len();
     let after = run.transcript("what time is it").to_vec_debug();
     assert!(after[0].starts_with("Outside"), "{after:?}");
+    assert!(after[1].starts_with("Requests(InHand("), "{after:?}");
     let said = &run.said;
-    let gate = first(said, 0, |r| matches!(r, Rec::Gate(_)));
+    let settled = from + 2;
+    assert!(
+        matches!(said[settled].capture(), Some(utterance_capture::Said::Settled(m)) if m.span == lent.address.span),
+        "{after:?}"
+    );
+    assert!(
+        matches!(&said[settled + 1], Rec::Requests(transcript_requests::Said::Ready(u)) if *u == lent),
+        "{after:?}"
+    );
+    assert!(
+        matches!(
+            said[settled + 2].capture(),
+            Some(utterance_capture::Said::Closed(c)) if c.body.reason == Closing::Heard
+        ),
+        "{after:?}"
+    );
+    let gate = settled + 3;
+    assert!(matches!(said[gate], Rec::Gate(_)), "{after:?}");
+    // The window the transcript closed is read no more.
+    assert!(
+        !said[settled..].iter().any(|r| matches!(r, Rec::Speech(_))),
+        "{after:?}"
+    );
     let Rec::Gate(decision) = &said[gate] else {
         unreachable!()
     };
@@ -305,8 +335,8 @@ fn each_decline_starts_no_turn_and_gives_capture_the_wait_back() {
         let utterance = run.lent().address;
         let said = run.taken(Taken::Transcript { utterance, heard });
         assert!(matches!(said[0], Rec::Outside { .. }));
-        let Rec::Gate(decision) = &said[1] else {
-            panic!("{said:?}")
+        let Rec::Gate(decision) = &said[first(said, 0, |r| matches!(r, Rec::Gate(_)))] else {
+            unreachable!()
         };
         assert_eq!(decision.body.verdict, Verdict::Decline(reason));
         assert_eq!(decision.address, utterance);
@@ -326,8 +356,8 @@ fn a_failed_wake_with_a_notice_is_a_turn_that_says_it_and_dispatches_nothing() {
     let utterance = run.lent().address;
     let from = run.said.len();
     let said = run.failed(FailureKind::TimedOut);
-    let Rec::Gate(decision) = &said[1] else {
-        panic!("{said:?}")
+    let Rec::Gate(decision) = &said[first(said, 0, |r| matches!(r, Rec::Gate(_)))] else {
+        unreachable!()
     };
     assert_eq!(
         decision.body,
@@ -455,17 +485,327 @@ fn a_declined_wake_gives_its_wait_back_and_the_command_after_it_is_the_wake_s() 
         .unwrap();
     assert_eq!(opened.span.start(), read, "{opened:?}");
     assert!(opened.span.start() >= declined.span.end());
-    // Gate, ledger, capture: the window follows the gate's line.
+    // Capture's closing, then the gate, then the window given back.
+    let closed = first(
+        said,
+        0,
+        |r| matches!(r.capture(), Some(utterance_capture::Said::Closed(c)) if c.body.reason == Closing::Heard),
+    );
     let gate = first(said, 0, |r| matches!(r, Rec::Gate(_)));
+    assert!(closed < gate);
     assert!(first(said, 0, restoring) > gate);
     run.say(4_000, oww_test_data::command_s16());
     dispatched_as_the_wake_s(&mut run, &opened);
 }
 
+/// The command lent, then said again after a pause longer than the release
+/// and shorter than the continuation: the first utterance withdrawn and its
+/// request forgone, and the longer one lent. The run, and the two
+/// utterances.
+fn said_again() -> (Run, Addressed<Utterance>, Addressed<Utterance>) {
+    let mut run = lent(Mode::Wake);
+    let forgone = run.lent();
+    run.say(2_000, oww_test_data::command_s16());
+    let withdrawn =
+        run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Withdrawn(_))));
+    let said = &run.said[withdrawn..];
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Forgo(a)) if *a == forgone.address),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&said[2], Rec::Forgo(a) if *a == forgone.address),
+        "{said:?}"
+    );
+    run.until(Rec::is_transcribe);
+    let wanted = run.lent();
+    assert_eq!(wanted.address.span.start(), forgone.address.span.start());
+    assert!(wanted.address.span.end() > forgone.address.span.end());
+    (run, forgone, wanted)
+}
+
+#[test]
+fn a_later_answer_passes_over_a_forgone_request_and_dispatches() {
+    let (mut run, forgone, wanted) = said_again();
+    let said = run.transcript("what time is it").to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Unanswered(a)) if *a == forgone.address),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&said[2], Rec::Requests(transcript_requests::Said::InHand(u)) if *u == wanted),
+        "{said:?}"
+    );
+    assert!(said.iter().any(
+        |r| matches!(r, Rec::Gate(d) if d.address == wanted.address && d.body.verdict == Verdict::Dispatch)
+    ));
+}
+
+#[test]
+fn the_answer_to_a_forgone_request_is_stale_and_dispatches_nothing() {
+    let (mut run, forgone, wanted) = said_again();
+    let said = run
+        .taken(Taken::Transcript {
+            utterance: forgone.address,
+            heard: Ok(spoken("what time")),
+        })
+        .to_vec();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(matches!(
+        &said[1],
+        Rec::Requests(transcript_requests::Said::Stale(a)) if *a == forgone.address
+    ));
+    let said = run.transcript("what time is it").to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::InHand(u)) if *u == wanted),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|r| matches!(r, Rec::Gate(d) if d.address == wanted.address))
+    );
+}
+
+#[test]
+fn a_transcript_handed_after_the_continuation_ran_out_is_dispatched() {
+    let mut run = lent(Mode::Wake);
+    let lent = run.lent();
+    let settled = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
+    assert!(
+        !run.said[settled..]
+            .iter()
+            .any(|r| matches!(r, Rec::Requests(_))),
+        "the settling of a request lent says nothing"
+    );
+    let said = run.transcript("what time is it").to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ready(u)) if *u == lent),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&said[2], Rec::Gate(d) if d.body.verdict == Verdict::Dispatch),
+        "{said:?}"
+    );
+    assert!(said.iter().all(|r| r.capture().is_none()), "{said:?}");
+}
+
+#[test]
+fn a_capped_utterance_is_lent_between_its_saying_and_its_settling_and_dispatched() {
+    // A cap shorter than the command: one probability says the utterance
+    // and settles it.
+    let mut c = config(Mode::Wake);
+    c.capture.max_utterance_frames = 6_400;
+    let mut run = Run::with(c);
+    run.phrase_and_command();
+    let at = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
+    let said = &run.said[at..];
+    let ask = first(said, 0, |r| {
+        matches!(r, Rec::Requests(transcript_requests::Said::Ask(_)))
+    });
+    let utterance = match &said[ask] {
+        Rec::Requests(transcript_requests::Said::Ask(u)) => *u,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        utterance.body.end,
+        utterance_capture::End::Capped,
+        "{said:?}"
+    );
+    let lent = first(said, 0, Rec::is_transcribe);
+    let Rec::Transcribe {
+        utterance: lent_utterance,
+        frames,
+        ..
+    } = &said[lent]
+    else {
+        unreachable!()
+    };
+    assert_eq!(*lent_utterance, utterance);
+    assert_eq!(frames.len() as u64, utterance.address.span.len());
+    assert!(utterance.address.span.end() <= run.next);
+    assert!(
+        frames.iter().any(|x| x.abs() > 0.01),
+        "the command is heard"
+    );
+    let settled = first(
+        said,
+        0,
+        |r| matches!(r.capture(), Some(utterance_capture::Said::Settled(u)) if u.span == utterance.address.span),
+    );
+    assert!(ask < lent && lent < settled, "{said:?}");
+    assert_eq!(run.lent(), utterance);
+    assert!(
+        !said.iter().any(|r| matches!(r, Rec::Unread { .. })),
+        "{said:?}"
+    );
+    // The settling of a request lent says nothing; its answer is ready.
+    assert!(
+        !said[settled..]
+            .iter()
+            .any(|r| matches!(r, Rec::Requests(_))),
+        "{said:?}"
+    );
+    let said = run.transcript("what time is it").to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ready(u)) if *u == utterance),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(
+            |r| matches!(r, Rec::Gate(d) if d.address == utterance.address && d.body.verdict == Verdict::Dispatch)
+        ),
+        "{said:?}"
+    );
+}
+
+/// Frames from a loss to the wake phrase in [`said_before_the_floor`]. Below
+/// `preroll_frames` (8 000) less the speech scorer's onset delay, so the
+/// phrase's run starts before the floor, and below `wake_back_frames`
+/// (24 000) less the phrase's `wake_end` offset (about 14 080), so the
+/// grant's window starts before it.
+const LEAD: usize = 2_000;
+
+/// Under `c`, the capture lost frames and the phrase was said [`LEAD`]
+/// frames after the loss, the command [`PAUSE`] frames after the phrase. The
+/// wake claimed less than `wake_back_frames` past the loss opens a window
+/// whose start is before it, and the command's utterance, said from that
+/// start or a preroll before the phrase, starts before the floor. The run
+/// from the record of capture's `Utterance`, and that utterance.
+fn said_before_the_floor(c: Config<'static>) -> (Run, usize, Addressed<Utterance>) {
+    let mut run = Run::with(c);
+    run.feed(BEFORE);
+    run.gap(Some(5 * BLOCK as u64));
+    let floor = run.next;
+    run.phrase_and_command_at(LEAD);
+    let at = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
+    let Some(utterance_capture::Said::Utterance(said)) = run.said[at].capture() else {
+        unreachable!()
+    };
+    let Rec::Capture { epoch, .. } = run.said[at] else {
+        unreachable!()
+    };
+    let utterance = Addressed {
+        address: Address {
+            stream: said.stream,
+            epoch,
+            span: said.span,
+        },
+        body: said.body,
+    };
+    assert!(
+        utterance.address.span.start() < floor,
+        "the utterance starts at {} and the floor is {floor}",
+        utterance.address.span.start()
+    );
+    (run, at, utterance)
+}
+
+/// The phrase and the command laid again, well past the floor: lent and
+/// dispatched on their transcript.
+fn heard_again(run: &mut Run) {
+    run.hear_command();
+    let lent = run.lent();
+    let said = run.transcript("what time is it").to_vec();
+    assert!(
+        said.iter().any(
+            |r| matches!(r, Rec::Gate(d) if d.address == lent.address && d.body.verdict == Verdict::Dispatch)
+        ),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_command_said_soon_after_a_loss_starts_before_the_floor_and_is_unread() {
+    let (mut run, at, utterance) = said_before_the_floor(config(Mode::Wake));
+    let said = run.said[at..].to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ask(u)) if *u == utterance),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&said[2], Rec::Unread { utterance: u, why: Unreadable::BeforeFloor } if *u == utterance),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(Rec::is_transcribe), "{said:?}");
+
+    let settled = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
+    let said = &run.said[settled..];
+    assert!(
+        matches!(said[0].capture(), Some(utterance_capture::Said::Settled(s)) if s.span == utterance.address.span),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(|r| matches!(
+            r.capture(),
+            Some(utterance_capture::Said::Closed(c)) if c.body.reason == Closing::Heard
+        )),
+        "{said:?}"
+    );
+    assert!(
+        !run.said[at + 3..]
+            .iter()
+            .any(|r| matches!(r, Rec::Requests(_)) || r.is_transcribe()),
+        "{:?}",
+        &run.said[at..]
+    );
+
+    let refused = run.refused(Taken::Transcript {
+        utterance: utterance.address,
+        heard: Ok(spoken("what time is it")),
+    });
+    assert!(
+        matches!(
+            refused,
+            PipelineError::Transcript {
+                utterance: u,
+                misuse: transcript_requests::Misuse::NotAsked,
+            } if u == utterance.address
+        ),
+        "{refused}"
+    );
+
+    heard_again(&mut run);
+}
+
+#[test]
+fn a_capped_command_said_soon_after_a_loss_is_unread_and_settled_in_one_showing() {
+    let mut c = config(Mode::Wake);
+    c.capture.max_utterance_frames = 6_400;
+    let (mut run, at, utterance) = said_before_the_floor(c);
+    assert_eq!(utterance.body.end, utterance_capture::End::Capped);
+    let said = run.said[at..].to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ask(u)) if *u == utterance),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&said[2], Rec::Unread { utterance: u, why: Unreadable::BeforeFloor } if *u == utterance),
+        "{said:?}"
+    );
+    assert!(
+        matches!(said[3].capture(), Some(utterance_capture::Said::Settled(s)) if s.span == utterance.address.span),
+        "{said:?}"
+    );
+    assert!(
+        matches!(said[4].capture(), Some(utterance_capture::Said::Closed(_))),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(Rec::is_transcribe), "{said:?}");
+    assert!(
+        !said[3..].iter().any(|r| matches!(r, Rec::Requests(_))),
+        "{said:?}"
+    );
+
+    heard_again(&mut run);
+}
+
 #[test]
 fn a_command_said_while_the_transcriber_answers_is_heard_whole_in_the_wait_given_back() {
+    // The service is slower than the continuation: the utterance settles
+    // first, and the command is said after its window closed.
     let mut run = lent(Mode::Wake);
     let declined = run.lent().address;
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
     let command = oww_test_data::command_s16().len();
     let spoken_at = run.next + 2_000;
     run.say(2_000, oww_test_data::command_s16());
@@ -493,7 +833,11 @@ fn a_decline_after_a_new_epoch_hands_capture_nothing() {
     let mut run = lent(Mode::Wake);
     run.epoch(NEXT_EPOCH);
     let said = run.transcript("  ");
-    assert!(matches!(said[1], Rec::Gate(d) if d.body.verdict == Verdict::Decline(Reason::Empty)));
+    assert!(matches!(
+        said[1],
+        Rec::Requests(transcript_requests::Said::Ready(_))
+    ));
+    assert!(matches!(said[2], Rec::Gate(d) if d.body.verdict == Verdict::Decline(Reason::Empty)));
     assert!(said.iter().all(|r| r.capture().is_none()), "{said:?}");
     run.next = 0;
     run.wave.clear();
@@ -510,6 +854,7 @@ fn a_decline_the_ring_outlived_opens_at_the_readable_bound_and_reading_goes_on()
     let lags = front.canceller_timing().lag + front.beams_timing().lag;
     let mut run = lent(Mode::Wake);
     let declined = run.lent().address;
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
     run.feed(retain as usize + BLOCK);
     let from = run.said.len();
     run.transcript("  ");
@@ -1178,11 +1523,22 @@ fn no_reply_and_a_failed_publish_each_answer_the_turn_and_ask_for_a_notice() {
 
 /// The phrase and the command heard to the utterance said, and then the
 /// capture lost `frames` frames, or broke for `None`: the run, with the
-/// index of the first record after the gap.
+/// index of the first record after the gap. The utterance was lent where it
+/// was said, and the gap settles it with nothing more asked.
 fn settled_by(frames: Option<u64>) -> (Run, usize) {
     let mut run = Run::new(Mode::Wake);
     run.phrase_and_command();
-    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
+    let said = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
+    let Some(Rec::Transcribe {
+        utterance,
+        frames: lent,
+        ..
+    }) = run.said[said..].iter().find(|r| r.is_transcribe())
+    else {
+        panic!("lent where said: {:?}", &run.said[said..]);
+    };
+    assert_eq!(lent.len() as u64, utterance.address.span.len());
+    assert!(utterance.address.span.end() <= run.next);
     let from = run.said.len();
     run.gap(frames);
     let said = &run.said[from..];
@@ -1192,54 +1548,50 @@ fn settled_by(frames: Option<u64>) -> (Run, usize) {
     )));
     assert!(
         said.iter()
-            .any(|r| matches!(r.turn(), Some(turn_ledger::Said::Transcribe(_)))),
+            .any(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_)))),
         "{said:?}"
     );
-    assert!(!said.iter().any(Rec::is_transcribe));
+    assert!(
+        !said
+            .iter()
+            .any(|r| matches!(r, Rec::Requests(_) | Rec::Unread { .. }) || r.is_transcribe()),
+        "{said:?}"
+    );
     let after = run.said.len();
     run.block();
     (run, after)
 }
 
-#[test]
-fn a_loss_closes_the_window_and_the_utterance_it_settled_is_unread() {
-    let (run, after) = settled_by(Some(1_600));
-    let asked = run.said[..after]
-        .iter()
-        .rev()
-        .find_map(|r| match r.turn() {
-            Some(turn_ledger::Said::Transcribe(u)) => Some(*u),
-            _ => None,
-        })
-        .unwrap();
-    let unread: Vec<(Addressed<Utterance>, Unreadable)> = run.said[after..]
-        .iter()
-        .filter_map(|r| match r {
-            Rec::Unread { utterance, why } => Some((*utterance, *why)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(unread, [(asked, Unreadable::NotHeld)]);
-    assert!(!run.said[after..].iter().any(Rec::is_transcribe));
-}
-
-#[test]
-fn an_utterance_a_break_settled_is_lent_at_the_next_showing() {
-    let (run, after) = settled_by(None);
+/// After [`settled_by`], the transcript of the utterance lent goes to the
+/// gate at once and dispatches.
+fn decided_after(frames: Option<u64>) {
+    let (mut run, after) = settled_by(frames);
     assert!(
         !run.said[after..]
             .iter()
-            .any(|r| matches!(r, Rec::Unread { .. }))
+            .any(|r| matches!(r, Rec::Unread { .. }) || r.is_transcribe())
     );
-    let lent = first(&run.said, after, Rec::is_transcribe);
-    let Rec::Transcribe {
-        utterance, frames, ..
-    } = &run.said[lent]
-    else {
-        unreachable!()
-    };
-    assert_eq!(frames.len() as u64, utterance.address.span.len());
-    assert!(utterance.address.span.end() <= run.next);
+    let lent = run.lent();
+    let said = run.transcript("what time is it").to_vec();
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ready(u)) if *u == lent),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&said[2], Rec::Gate(d) if d.body.verdict == Verdict::Dispatch),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|r| r.capture().is_some()), "{said:?}");
+}
+
+#[test]
+fn a_loss_closes_the_window_and_the_utterance_it_settled_is_decided_on_its_transcript() {
+    decided_after(Some(1_600));
+}
+
+#[test]
+fn a_break_closes_the_window_and_the_utterance_it_settled_is_decided_on_its_transcript() {
+    decided_after(None);
 }
 
 #[test]
@@ -1284,10 +1636,7 @@ fn a_new_epoch_ends_the_old_and_listening_goes_on_in_the_new() {
         assert!(*i > ended);
         assert_eq!(address.epoch, EPOCH);
     }
-    assert!(
-        said.iter()
-            .any(|r| matches!(r.turn(), Some(turn_ledger::Said::Transcribe(_))))
-    );
+    assert!(!said.iter().any(|r| matches!(r, Rec::Requests(_))));
     // Capture's settling belongs to the epoch that ended.
     assert!(said.iter().any(|r| matches!(
         r,
@@ -1299,16 +1648,12 @@ fn a_new_epoch_ends_the_old_and_listening_goes_on_in_the_new() {
     run.wave.clear();
     run.phrase_and_command();
     let from = run.said.len();
-    run.block();
-    let unread: Vec<Unreadable> = run.said[from..]
-        .iter()
-        .filter_map(|r| match r {
-            Rec::Unread { why, .. } => Some(*why),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(unread, [Unreadable::EpochEnded]);
     run.until(Rec::is_transcribe);
+    assert!(
+        !run.said[from..]
+            .iter()
+            .any(|r| matches!(r, Rec::Unread { .. }))
+    );
     let lent = run.lent();
     assert_eq!(lent.address.epoch, NEXT_EPOCH);
     let wakes: Vec<EpochId> = run.said[from..]
@@ -1439,7 +1784,13 @@ fn refusals_change_nothing_and_say_nothing() {
         heard: Ok(spoken("hello")),
     });
     assert!(
-        matches!(refused, PipelineError::NotOldest { .. }),
+        matches!(
+            refused,
+            PipelineError::Transcript {
+                misuse: transcript_requests::Misuse::NotAsked,
+                ..
+            }
+        ),
         "{refused}"
     );
 
@@ -1452,7 +1803,13 @@ fn refusals_change_nothing_and_say_nothing() {
         heard: Ok(spoken("hello")),
     });
     assert!(
-        matches!(refused, PipelineError::NotOldest { .. }),
+        matches!(
+            refused,
+            PipelineError::Transcript {
+                misuse: transcript_requests::Misuse::NotAsked,
+                ..
+            }
+        ),
         "{refused}"
     );
     run.transcript("what time is it");

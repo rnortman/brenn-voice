@@ -1,6 +1,6 @@
 //! Capturing utterances allocates nothing: after the state and the sink's
 //! storage are made, a grant, a wake word alone, a command, a withdrawal, a
-//! settlement, its decline giving the wait back, a listen request the wait
+//! settlement by the command's transcript, its decline giving the wait back, a listen request the wait
 //! outlasts, a listen request closed by a play, a window muted by one, a
 //! barge's window over the play, the blocks of a playback statement, a save
 //! of the state and of an ear into reserved room with a restore of each
@@ -15,6 +15,7 @@ use own_playback::{Mode, PORTED_TAIL_FRAMES, Playing};
 use speech_probability::SpeechProbability;
 use utterance_capture::{
     Barged, Capture, Closing, Decline, Ear, Figures, Heard, Listen, Opening, Route, Rule, Said,
+    Transcribed,
 };
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
@@ -72,23 +73,25 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     };
     let mut ear_back = None;
     // The wake word, a pause the continuation bridges, a command with a
-    // pause in it longer than a release, and silence past the continuation,
-    // with the device silent.
-    let script: [(f32, u64); 7] = [
+    // pause in it longer than a release, and silence to the release, with
+    // the device silent.
+    let script: [(f32, u64); 6] = [
         (0.9, 20),
         (0.1, 12),
         (0.9, 30),
         (0.1, 10),
         (0.9, 20),
-        (0.1, 40),
-        (0.9, 6),
+        (0.1, 8),
     ];
 
+    let uttered = Cell::new(None);
     let settled = Cell::new(None);
     let ((), allocated) = allocations(|| {
         let mut sink = |m: Said| {
-            if let Said::Settled(s) = &m {
-                settled.set(Some(s.span));
+            match &m {
+                Said::Utterance(u) => uttered.set(Some(u.span)),
+                Said::Settled(s) => settled.set(Some(s.span)),
+                _ => {}
             }
             said.push(m)
         };
@@ -129,6 +132,18 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
                 step(&mut capture, &mut sink, &mut stated, chunk, p, false);
                 chunk += 1;
             }
+        }
+        // The command's transcript settles it; speech after belongs to no
+        // window.
+        let transcribed = Message {
+            stream: STREAM,
+            span: uttered.get().unwrap(),
+            body: Transcribed,
+        };
+        capture.transcribed(&rule, transcribed, &mut sink).unwrap();
+        for _ in 0..6 {
+            step(&mut capture, &mut sink, &mut stated, chunk, 0.9, false);
+            chunk += 1;
         }
         // The command is declined: the wake's wait comes back, and a listen
         // request it outlasts opens nothing.
@@ -206,6 +221,11 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     assert_eq!(count(|s| matches!(s, Said::Utterance(_))), 2);
     assert_eq!(count(|s| matches!(s, Said::Withdrawn(_))), 1);
     assert_eq!(count(|s| matches!(s, Said::Settled(_))), 1);
+    assert_eq!(settled.get(), uttered.get());
+    assert_eq!(
+        count(|s| matches!(s, Said::Closed(m) if m.body.reason == Closing::Heard)),
+        1
+    );
     assert_eq!(count(|s| matches!(s, Said::Opened(_))), 5);
     assert_eq!(
         count(|s| matches!(s, Said::Opened(m) if m.body.opening == Opening::Barge)),

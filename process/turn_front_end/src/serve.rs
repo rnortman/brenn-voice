@@ -64,7 +64,7 @@ pub struct Served {
 /// flight returns; they are not joined. The calls are stopped and joined as
 /// [`Calls`] is dropped; a publish among them may have landed.
 pub struct Asks {
-    transcribe: Sender<Transcription>,
+    transcribe: Sender<Transcribing>,
     say: Sender<Asked>,
     cut: Sender<Owner>,
     calls: Calls,
@@ -84,11 +84,26 @@ impl Asks {
         rate_hz: u32,
     ) -> Result<(), String> {
         self.transcribe
-            .send(Transcription {
+            .send(Transcribing::Request(Transcription {
                 utterance,
                 samples,
                 rate_hz,
-            })
+            }))
+            .map_err(|_| "the transcriber's thread has ended".to_owned())
+    }
+
+    /// The transcript of the utterance at `utterance`, asked before, is no
+    /// longer wanted: a marker goes down the transcriber's queue, behind its
+    /// request. A request still waiting there when the transcriber reaches
+    /// it is not sent to the service and puts nothing into the inbox; one
+    /// already begun or answered is answered as any other. `Err` where the
+    /// transcriber's thread has ended. Does not wait.
+    ///
+    /// **Clocks.** `utterance` is compared for equality with the addresses
+    /// of the requests asked, and is on no clock of its own here.
+    pub fn forgo(&self, utterance: Address) -> Result<(), String> {
+        self.transcribe
+            .send(Transcribing::Forgo(utterance))
             .map_err(|_| "the transcriber's thread has ended".to_owned())
     }
 
@@ -134,6 +149,13 @@ impl Asks {
     pub fn call(&mut self, action: Action) {
         self.calls.start(action);
     }
+}
+
+/// What the transcriber's thread is handed, in the order asked.
+enum Transcribing {
+    Request(Transcription),
+    /// The request of this address sent before it is no longer wanted.
+    Forgo(Address),
 }
 
 /// One utterance to transcribe.
@@ -232,7 +254,11 @@ impl Workers {
 ///
 /// - The transcriber's thread takes each request in the order sent and sends
 ///   its `Input::Transcript` into the inbox, so answers come in the order
-///   asked.
+///   asked, less those forgone before they began. A request with its forgo
+///   marker already queued behind it is not sent to the service, nothing is
+///   sent into the inbox for it, and the marker is spent; a marker that
+///   reaches the front names a request already begun or answered, and is
+///   dropped.
 /// - The synthesiser's thread takes each `Say` in the order sent. A notice
 ///   is its configured text or clip; with neither, or a text that trims to
 ///   nothing, it sends `Input::Voice` with [`Voice::Lost`] into the inbox
@@ -324,19 +350,41 @@ pub fn serve(services: Services, clock: impl FnMut() -> Duration + Send + 'stati
     }
 }
 
-/// The transcriber's thread: each request in the order sent, its answer
-/// into the inbox, until the requests' sender is dropped.
+/// The transcriber's thread: each request and marker in the order sent,
+/// until the sender is dropped. Before each request everything sent so far
+/// is read; a request with its marker among it was forgone while it waited,
+/// and is dropped with its marker, asking the service nothing. Every other
+/// request's answer goes into the inbox. A marker that reaches the front is
+/// dropped.
 fn transcribing(
     mut transcriber: Box<dyn Transcriber + Send>,
-    requests: Receiver<Transcription>,
+    requests: Receiver<Transcribing>,
     answers: Sender<Input>,
 ) {
-    for Transcription {
-        utterance,
-        samples,
-        rate_hz,
-    } in requests
-    {
+    let mut queued = VecDeque::new();
+    loop {
+        if queued.is_empty() {
+            let Ok(next) = requests.recv() else {
+                return;
+            };
+            queued.push_back(next);
+        }
+        queued.extend(requests.try_iter());
+        let Transcribing::Request(Transcription {
+            utterance,
+            samples,
+            rate_hz,
+        }) = queued.pop_front().expect("one is queued")
+        else {
+            continue;
+        };
+        if let Some(at) = queued
+            .iter()
+            .position(|t| matches!(t, Transcribing::Forgo(forgone) if *forgone == utterance))
+        {
+            queued.remove(at);
+            continue;
+        }
         let audio = Audio::new(&samples, rate_hz)
             .expect("an utterance's span is not empty and its rate is not zero");
         let heard = transcriber.transcribe(audio);

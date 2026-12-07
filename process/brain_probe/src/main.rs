@@ -20,12 +20,22 @@
 //!   `--wait-ms`: run the brain link for the one route, pump until the
 //!   replies channel is listening, send a wake if `--wake` is given and an
 //!   utterance of `TEXT` for turn `TOKEN`, then pump and write every line
-//!   until a reply that is not continued. Any reply on the replies channel
-//!   counts, whatever turn it names: which turn a reply answers is in its
-//!   line. `--wait-ms` bounds the wait for the channel to listen, for the
-//!   first reply after the utterance is sent, and for each reply after a
-//!   continued one; the contract document promises its whole seconds as the
-//!   wait for a continuation. The wake and the utterance are sent back to
+//!   until a reply that counts and is not continued. A reply counts when the
+//!   server did not replay it at subscribe, its `seq` being above the replay
+//!   count of the replies hold's latest `brenn_subscribed`, and it is the
+//!   turn's: it names `TOKEN`, or it names no turn and the last reply that
+//!   counted was continued. A reply read with no hold open, replayed, naming
+//!   another turn, or naming none with no continuation open, is passed over
+//!   and changes nothing; an unnamed reply while a continuation is open
+//!   counts, whoever it was for. Every reply is still written as its line,
+//!   with its `seq` and the turn it names. `--turn` wants a token no earlier
+//!   turn on the route was given: a live reply to an earlier turn of the same
+//!   token counts. `--wait-ms` bounds the wait for the channel to listen, for
+//!   the first reply that counts after the utterance is sent, and for each
+//!   reply that counts after a continued one; the contract document promises
+//!   its whole seconds as the wait for a continuation. A wait that runs out
+//!   says how many replies were passed over, and why. The wake and the
+//!   utterance are sent back to
 //!   back and each publish runs on its own thread, so the server may read
 //!   the utterance first; no line says which it read first.
 //! - `--publish <CHANNEL> --text <BODY> --urgency <U>`: one text publish
@@ -39,7 +49,7 @@
 //! link says.
 //!
 //! Exit status 0 when the mode did what it says: attached, the final reply
-//! read, or the publish accepted. 1 otherwise, with the reason on stderr: a
+//! to its turn read, or the publish accepted. 1 otherwise, with the reason on stderr: a
 //! command line this does not understand, a refused token file, no
 //! attachment, a failed utterance publish, a wait that ran out, the
 //! attachment ending, or the stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`),
@@ -49,6 +59,7 @@
 //! here is handed a frame, a frame index or a stream key.
 
 mod cli;
+mod own;
 
 #[cfg(test)]
 mod tests;
@@ -66,6 +77,7 @@ use brain_link::{Link, Outbound, Said};
 use bus::{CallFailure, Publish, RecvFailure};
 use bus_attachment::{AttachFailure, Attachment, Params};
 use event_lines::Lines;
+use own::{Own, Verdict};
 use serde::Serialize;
 
 const EXIT_OK: u8 = 0;
@@ -213,15 +225,21 @@ fn say<W: Write>(
     );
     let wait_ms = say.wait.as_millis();
 
+    let turn = say.utterance.turn();
+    let mut own = Own::new(replies.clone(), turn.clone());
+
     let deadline = Instant::now() + say.wait;
-    'listening: loop {
+    loop {
         if Instant::now() >= deadline {
             return Err(format!("{replies} was not listening within {wait_ms} ms"));
         }
+        let mut listening = false;
         for said in pump(&mut carrier, lines, interrupted)? {
-            if matches!(&said, Said::Listening { channel, .. } if *channel == replies) {
-                break 'listening;
-            }
+            own.hear(&said);
+            listening |= matches!(&said, Said::Listening { channel, .. } if *channel == replies);
+        }
+        if listening {
+            break;
         }
     }
 
@@ -239,15 +257,20 @@ fn say<W: Write>(
     loop {
         if Instant::now() >= deadline {
             return Err(format!(
-                "no reply that is not continued within {wait_ms} ms of the last"
+                "no reply to turn {turn} that is not continued within {wait_ms} ms of the last{}",
+                own.passed_over()
             ));
         }
         for said in pump(&mut carrier, lines, interrupted)? {
+            own.hear(&said);
             match said {
-                Said::Reply { reply, .. } if reply.continued() => {
-                    deadline = Instant::now() + say.wait;
-                }
-                Said::Reply { .. } => return Ok(()),
+                // The route table holds the one route, so every reply is on
+                // its replies channel.
+                Said::Reply { reply, seq, .. } => match own.judge(seq, &reply) {
+                    Verdict::Continued => deadline = Instant::now() + say.wait,
+                    Verdict::Final => return Ok(()),
+                    Verdict::Passed(_) => {}
+                },
                 Said::SendFailed { failure, .. } => {
                     return Err(format!("the utterance's publish failed: {failure}"));
                 }

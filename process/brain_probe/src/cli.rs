@@ -74,7 +74,7 @@ pub struct Common {
 pub enum Mode {
     /// Attach, write the attached line, close.
     AttachOnly,
-    /// Say one utterance on one route and wait for its reply.
+    /// Say one utterance on one route and wait for a reply to it that counts.
     Say(Box<Say>),
     /// One raw publish through the attachment.
     Publish(Publish),
@@ -90,8 +90,8 @@ pub struct Say {
     pub wake: Option<Wake>,
     pub utterance: Utterance,
     /// How long to wait, on the host's monotonic clock, for the replies
-    /// channel to listen, for the first reply after the utterance is sent, and
-    /// for each reply after a continued one.
+    /// channel to listen, for the first reply that counts after the utterance
+    /// is sent, and for each reply that counts after a continued one.
     pub wait: Duration,
 }
 

@@ -16,6 +16,7 @@ rust_binary(
     srcs = [
         "src/cli.rs",
         "src/main.rs",
+        "src/own.rs",
         "src/tests.rs",
     ],
     edition = "2024",

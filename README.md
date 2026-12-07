@@ -897,7 +897,8 @@ The libraries and the processes:
 - `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
   by hand, against a real server. `--attach-only` reports the attachment's
   facts; `--say` runs the brain link for one route, sends a wake and an
-  utterance, and writes every line until a reply that is not continued;
+  utterance, and writes every line until a reply to its own turn, not
+  replayed by the server, that is not continued;
   `--publish` makes one text publish, standing in for a brain on a test
   server. It opens no device.
 - `//process/aec_beams_pipeline`, glue as a library: the front end's first

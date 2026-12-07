@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use brain_codec::{TurnRef, Utterance, Wake};
 use bus::{Body, Refusal, Subscribed, Urgency};
@@ -261,9 +261,190 @@ fn say_exits_1_when_no_reply_comes_within_the_wait() {
     assert_eq!(status, 1);
     assert_eq!(
         err,
-        "brain_probe: no reply that is not continued within 300 ms of the last\n"
+        "brain_probe: no reply to turn t1 that is not continued within 300 ms of the last\n"
     );
     assert!(events(&lines).contains(&"brenn_subscribed"), "{lines:?}");
+}
+
+/// A server that answers the replies hold's subscribe with `replay_count`.
+fn replaying(replay_count: u32) -> Server {
+    Server::start(Script {
+        subscribes: vec![Subscribed::Open {
+            replay_count,
+            gap: None,
+        }],
+        ..Script::default()
+    })
+}
+
+/// The probe run on `SAY` with `wait_ms` against `server`, the replies
+/// delivered once the utterance has been read.
+fn say_through(server: &Server, wait_ms: u32, replies: &[Delivery]) -> (u8, Vec<Value>, String) {
+    let (_dir, token) = token_file(0o600);
+    let words = args(server.url(), &token, &format!("{SAY} --wait-ms {wait_ms}"));
+    let running = thread::spawn(move || probe(&words, &mut never));
+    server.wait_reads(4, WAIT);
+    for delivery in replies {
+        server.deliver(delivery);
+    }
+    running.join().expect("the probe returns")
+}
+
+#[test]
+fn say_passes_over_the_rows_the_server_replays_at_subscribe() {
+    let server = replaying(2);
+
+    let (status, lines, err) = say_through(
+        &server,
+        10000,
+        &[
+            reply("<reply to=\"t1\"/>Stale.", 1),
+            reply("Older.", 2),
+            reply("<reply to=\"t1\"/>Noon.", 3),
+        ],
+    );
+
+    assert_eq!(status, 0, "stderr {err:?}");
+    let subscribed = lines
+        .iter()
+        .find(|line| line["event"] == "brenn_subscribed")
+        .expect("the subscribed line");
+    assert_eq!(subscribed["replay_count"], 2, "{subscribed}");
+    let replies: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["event"] == "brenn_reply")
+        .collect();
+    assert_eq!(replies.len(), 3, "lines {lines:?}");
+    let last = lines.last().expect("a line");
+    assert_eq!(last["event"], "brenn_reply", "{last}");
+    assert_eq!(last["seq"], 3, "{last}");
+    assert_eq!(last["speech"], "Noon.", "{last}");
+}
+
+#[test]
+fn say_exits_1_when_only_replayed_rows_come_saying_so() {
+    let server = replaying(2);
+
+    let (status, lines, err) = say_through(
+        &server,
+        1000,
+        &[reply("<reply to=\"t1\"/>Stale.", 1), reply("Older.", 2)],
+    );
+
+    assert_eq!(status, 1, "lines {lines:?}");
+    assert_eq!(
+        err,
+        "brain_probe: no reply to turn t1 that is not continued within 1000 ms of the last; \
+         passed over on brenn:pod.replies: 2 replayed\n"
+    );
+    let replies = lines
+        .iter()
+        .filter(|line| line["event"] == "brenn_reply")
+        .count();
+    assert_eq!(replies, 2, "lines {lines:?}");
+}
+
+#[test]
+fn say_judges_the_rows_of_a_span_resubscribed_during_the_wait_by_its_own_replay_count() {
+    let server = Server::start(Script {
+        subscribes: vec![
+            Subscribed::Open {
+                replay_count: 0,
+                gap: None,
+            },
+            Subscribed::Open {
+                replay_count: 1,
+                gap: None,
+            },
+        ],
+        ..Script::default()
+    });
+    let (_dir, token) = token_file(0o600);
+    let words = args(server.url(), &token, &format!("{SAY} --wait-ms 10000"));
+    let running = thread::spawn(move || probe(&words, &mut never));
+    server.wait_reads(4, WAIT);
+
+    server.drop_connections();
+    let deadline = Instant::now() + WAIT;
+    while server
+        .reads()
+        .iter()
+        .filter(|read| matches!(read, Read::Subscribe { channel, .. } if channel == REPLIES))
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline, "no second subscribe was read");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Under the first span's count of 0 this row would end the run.
+    server.deliver(&reply("<reply to=\"t1\"/>Stale.", 1));
+    server.deliver(&reply("<reply to=\"t1\"/>Noon.", 2));
+    let (status, lines, err) = running.join().expect("the probe returns");
+
+    assert_eq!(status, 0, "stderr {err:?}");
+    let counts: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["event"] == "brenn_subscribed")
+        .map(|line| &line["replay_count"])
+        .collect();
+    assert_eq!(counts, [0, 1], "lines {lines:?}");
+    let replies = lines
+        .iter()
+        .filter(|line| line["event"] == "brenn_reply")
+        .count();
+    assert_eq!(replies, 2, "lines {lines:?}");
+    let last = lines.last().expect("a line");
+    assert_eq!(last["event"], "brenn_reply", "{last}");
+    assert_eq!(last["seq"], 2, "{last}");
+    assert_eq!(last["speech"], "Noon.", "{last}");
+}
+
+#[test]
+fn say_passes_over_replies_for_another_turn_and_for_none() {
+    let server = Server::start(Script::default());
+
+    let (status, lines, err) = say_through(
+        &server,
+        10000,
+        &[
+            reply("<reply to=\"t0\"/>Not yours.", 1),
+            reply("Nameless.", 2),
+            reply("<reply to=\"t1\"/>Noon.", 3),
+        ],
+    );
+
+    assert_eq!(status, 0, "stderr {err:?}");
+    let last = lines.last().expect("a line");
+    assert_eq!(last["event"], "brenn_reply", "{last}");
+    assert_eq!(last["answers"], "t1", "{last}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line["event"] == "brenn_reply")
+            .count(),
+        3,
+        "lines {lines:?}"
+    );
+}
+
+#[test]
+fn say_exits_1_when_only_replies_for_another_turn_and_for_none_come() {
+    let server = Server::start(Script::default());
+
+    let (status, lines, err) = say_through(
+        &server,
+        1000,
+        &[
+            reply("<reply to=\"t0\"/>Not yours.", 1),
+            reply("Nameless.", 2),
+        ],
+    );
+
+    assert_eq!(status, 1, "lines {lines:?}");
+    assert!(
+        err.ends_with("1 naming another turn, 1 naming no turn\n"),
+        "stderr {err:?}"
+    );
 }
 
 #[test]

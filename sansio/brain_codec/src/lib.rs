@@ -29,7 +29,8 @@
 //! measures nothing against it and reads no clock. [`Placed::at`] is a byte
 //! offset into text.
 //!
-//! **Saved state.** [`TurnRef`], [`Interrupted`] and [`Reply`] are values
+//! **Saved state.** [`TurnRef`], [`Interrupted`], [`BargeSpeech`] and
+//! [`Reply`] are values
 //! other states hold, and each has a `save` that appends it to a
 //! `brenn_stage::saved::Put` and a `restore` that reads it back, refusing a
 //! value its constructor or [`read_reply`] would never give. They carry no
@@ -45,12 +46,17 @@ mod outbound;
 mod reply;
 mod saving;
 
-pub use contract::{ContractChannels, ContractLevels, ContractTerms, ContractVolume, contract};
+pub use contract::{
+    ContractBarge, ContractChannels, ContractLevels, ContractTerms, ContractVolume, contract,
+};
 pub use outbound::{
     Ambient, Command, Interrupted, Interruption, Level, LevelAdmission, LevelSource, RoomSurvey,
-    Utterance, VolumeState, Wake, heard_prefix,
+    Utterance, Via, VolumeState, Wake, heard_prefix,
 };
-pub use reply::{Answers, Cue, CueKind, Mark, Placed, Reply, VolumeMark, read_reply};
+pub use reply::{
+    Answers, BargeMark, BargeSpeech, Cue, CueKind, Mark, Placed, Reply, UnknownBargeSpeech,
+    VolumeMark, read_reply,
+};
 
 #[cfg(test)]
 mod tests;

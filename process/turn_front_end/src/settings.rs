@@ -34,14 +34,14 @@ use line_series::Limits;
 use turn_lines::Detail;
 use wake_scoring_front_end::{DecideArgs, ListenArgs, TranscribeArgs, WakeArgs, WakeConfig};
 
-/// The turn's figures, `[turn]`'s keys with `[own_playback]`'s mode. The
+/// The turn's figures, `[turn]`'s keys with `[own_playback]`'s. The
 /// ledger refuses a zero wait or count when the pipeline is built; the
 /// reader refuses a zero `listen_wait_frames`.
 ///
-/// **Clocks.** `quiet_frames` and `listen_wait_frames` are frames of the
-/// captured stream's clock; the four waits are durations on the host's
-/// monotonic clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// **Clocks.** `quiet_frames`, `listen_wait_frames` and `speech`'s
+/// `sustain.frames` are frames of the captured stream's clock; the four
+/// waits are durations on the host's monotonic clock.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnArgs {
     pub room: String,
     pub response_wait: Duration,
@@ -57,6 +57,11 @@ pub struct TurnArgs {
     pub listen_wait_frames: u64,
     /// What the device does with sound heard over its own playback.
     pub own_playback: own_playback::Mode,
+    /// `own_playback.speech`, `speech_threshold` and
+    /// `speech_sustain_frames`: what sustained speech over a reply that
+    /// carries no `<barge/>` mark does, and the rule's figures. Barge and
+    /// the pipeline refuse a figure out of range when the pipeline is built.
+    pub speech: barge::Speech,
 }
 
 /// One route: its name and its channels. The link's table refuses a name
@@ -212,12 +217,8 @@ impl Settings {
             }
         }
         let gate = statement.section("gate", read_gate)?;
-        let own_playback = statement.section("own_playback", |own| {
-            let mode = own.text("mode")?;
-            mode.parse::<own_playback::Mode>()
-                .map_err(|e| format!("{} {} is {e}", own.name("mode"), quoted(&mode)))
-        })?;
-        let turn = statement.section("turn", |turn| read_turn(turn, own_playback))?;
+        let (own_playback, speech) = statement.section("own_playback", read_own_playback)?;
+        let turn = statement.section("turn", |turn| read_turn(turn, own_playback, speech))?;
         let routes = statement.sections("route", read_route)?;
         if routes.is_empty() {
             return Err("[[route]] states no route: one or more is attached".to_owned());
@@ -256,9 +257,33 @@ fn read_gate(gate: &mut Section) -> Result<transcript_gate::Figures, String> {
     })
 }
 
+/// `[own_playback]`: `mode`, `wake` or `mute`; `speech`, `off` or `cut`;
+/// `speech_threshold`, a finite number; `speech_sustain_frames`, a whole
+/// number. Barge and the pipeline refuse a figure out of range, or `cut`
+/// under `mute`, when the pipeline is built.
+fn read_own_playback(own: &mut Section) -> Result<(own_playback::Mode, barge::Speech), String> {
+    let mode = own.text("mode")?;
+    let mode = mode
+        .parse::<own_playback::Mode>()
+        .map_err(|e| format!("{} {} is {e}", own.name("mode"), quoted(&mode)))?;
+    let unmarked = own.text("speech")?;
+    let unmarked = unmarked
+        .parse::<brain_codec::BargeSpeech>()
+        .map_err(|e| format!("{} {e}", own.name("speech")))?;
+    let sustain = barge::Sustain {
+        threshold: own.finite("speech_threshold")?,
+        frames: own.count("speech_sustain_frames")?,
+    };
+    Ok((mode, barge::Speech { unmarked, sustain }))
+}
+
 /// `[turn]`: `room`, not empty, then the waits in milliseconds and whole
-/// seconds and the quiet frames, with the mode.
-fn read_turn(turn: &mut Section, own_playback: own_playback::Mode) -> Result<TurnArgs, String> {
+/// seconds and the quiet frames, with `[own_playback]`'s.
+fn read_turn(
+    turn: &mut Section,
+    own_playback: own_playback::Mode,
+    speech: barge::Speech,
+) -> Result<TurnArgs, String> {
     let room = turn.text("room")?;
     if room.is_empty() {
         return Err(format!("{} is empty", turn.name("room")));
@@ -272,6 +297,7 @@ fn read_turn(turn: &mut Section, own_playback: own_playback::Mode) -> Result<Tur
         interruption_wait: Duration::from_secs(turn.count("interruption_wait_s")?),
         listen_wait_frames: turn.count_above_zero("listen_wait_frames")?,
         own_playback,
+        speech,
     })
 }
 
@@ -528,6 +554,9 @@ listen_wait_frames = 128000
 
 [own_playback]
 mode = "wake"
+speech = "off"
+speech_threshold = 0.6
+speech_sustain_frames = 4096
 
 [[route]]
 name = "assistant"
@@ -649,6 +678,10 @@ repeat_after_ms = 900000
                     interruption_wait: Duration::from_secs(30),
                     listen_wait_frames: 128_000,
                     own_playback: own_playback::Mode::Wake,
+                    speech: barge::Speech {
+                        unmarked: brain_codec::BargeSpeech::Off,
+                        sustain: barge::Sustain::PORTED,
+                    },
                 },
                 routes: vec![RouteArgs {
                     name: "assistant".to_owned(),
@@ -796,6 +829,50 @@ repeat_after_ms = 900000
             ),
         ] {
             assert_eq!(with(header, key, value).unwrap_err(), why);
+        }
+    }
+
+    #[test]
+    fn the_speech_rule_is_off_or_cut_with_a_threshold_and_a_length() {
+        let cut = with("[own_playback]", "speech", "\"cut\"").unwrap();
+        assert_eq!(cut.turn.speech.unmarked, brain_codec::BargeSpeech::Cut);
+        let read = with("[own_playback]", "speech_threshold", "0.75").unwrap();
+        assert_eq!(read.turn.speech.sustain.threshold, 0.75);
+        let read = with("[own_playback]", "speech_sustain_frames", "2048").unwrap();
+        assert_eq!(read.turn.speech.sustain.frames, 2_048);
+        for (key, value, why) in [
+            (
+                "speech",
+                "\"wake\"",
+                "own_playback.speech \"wake\" is neither \"off\" nor \"cut\"",
+            ),
+            (
+                "speech",
+                "\"Cut\"",
+                "own_playback.speech \"Cut\" is neither \"off\" nor \"cut\"",
+            ),
+            (
+                "speech_threshold",
+                "nan",
+                "own_playback.speech_threshold nan is not a finite number",
+            ),
+            (
+                "speech_threshold",
+                "\"high\"",
+                "own_playback.speech_threshold \"high\" is not a finite number",
+            ),
+            (
+                "speech_sustain_frames",
+                "1.5",
+                "own_playback.speech_sustain_frames 1.5 is not a whole number",
+            ),
+            (
+                "speech_sustain_frames",
+                "-1",
+                "own_playback.speech_sustain_frames -1 is not a whole number that fits u64",
+            ),
+        ] {
+            assert_eq!(with("[own_playback]", key, value).unwrap_err(), why);
         }
     }
 
@@ -1116,7 +1193,15 @@ repeat_after_ms = 900000
                     "listen_wait_frames",
                 ],
             ),
-            ("[own_playback]", &["mode"]),
+            (
+                "[own_playback]",
+                &[
+                    "mode",
+                    "speech",
+                    "speech_threshold",
+                    "speech_sustain_frames",
+                ],
+            ),
             ("[[route]]", &["name", "utterances", "replies"]),
             ("[bus]", &["url", "token_file", "ident", "first_attach_ms"]),
             ("[speech]", &["url", "model", "voice"]),

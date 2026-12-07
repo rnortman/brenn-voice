@@ -198,6 +198,7 @@ fn say<W: Write>(
         motions: Vec::new(),
         continued_wait_s: say.wait.as_secs(),
         volume: None,
+        barge: None,
     };
     let replies = say
         .routes

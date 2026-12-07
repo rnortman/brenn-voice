@@ -241,7 +241,16 @@ pub(crate) mod tests {
                 "listen_wait_frames",
             ],
         ),
-        ("[own_playback]", "own_playback", &["mode"]),
+        (
+            "[own_playback]",
+            "own_playback",
+            &[
+                "mode",
+                "speech",
+                "speech_threshold",
+                "speech_sustain_frames",
+            ],
+        ),
         ("[[route]]", "route[0]", &["name", "utterances", "replies"]),
         (
             "[bus]",

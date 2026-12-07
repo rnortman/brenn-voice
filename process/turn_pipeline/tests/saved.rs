@@ -786,6 +786,139 @@ fn a_restore_whose_place_is_off_the_beams_is_refused_naming_the_announcements() 
     taken.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// [`config`] under [`Mode::Wake`], every unmarked reply `off`, with the
+/// least sustain capture's onset allows.
+fn watched() -> Config<'static> {
+    let mut c = config(Mode::Wake);
+    c.speech.sustain = barge::Sustain {
+        threshold: c.capture.onset,
+        frames: c.capture.onset_frames,
+    };
+    c
+}
+
+/// What `run` holds now, as a cut named `name`.
+fn cut_of(run: &Run, name: &'static str) -> Cut {
+    Cut {
+        name,
+        saved: saved(&run.pipeline),
+        said: run.said.clone(),
+        wave: run.wave.clone(),
+        next: run.next,
+        now: run.now,
+        announced: run.announced,
+    }
+}
+
+/// Whether `r` is Barge's cut by a run of speech.
+fn cut_by_speech(r: &Rec) -> bool {
+    matches!(
+        r,
+        Rec::Barge {
+            spared: None,
+            speech: Some(_),
+            ..
+        }
+    )
+}
+
+/// The command said over the reply, fed until a probability of the watch
+/// counts.
+fn into_a_run(run: &mut Run) {
+    run.say(2_000, oww_test_data::command_s16());
+    run.until(|r| matches!(r, Rec::Speech(p) if p.body.p >= 0.5));
+}
+
+/// Fed until the speech cuts the reply and the utterance that cut it is
+/// lent.
+fn to_the_cut(run: &mut Run) {
+    run.until(cut_by_speech);
+    run.until(Rec::is_transcribe);
+}
+
+/// A run of [`watched`] whose turn's reply carries `<barge speech="cut"/>`,
+/// started and sounding, four blocks into its watch.
+fn watching() -> Run {
+    let mut run = Run::with(watched());
+    run.dispatch();
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/><barge speech=\"cut\"/>It is noon."
+    ))));
+    run.voice(started(1));
+    run.sound(60_000);
+    run.feed(4 * BLOCK);
+    run
+}
+
+/// What a run does after a cut.
+type Rest = dyn Fn(&mut Run);
+
+#[test]
+fn a_run_saved_during_a_watch_a_mark_began_or_mid_run_says_the_same_after_restore() {
+    let mut original = watching();
+    assert!(original.said.iter().any(|r| matches!(r, Rec::Speech(_))));
+    let in_the_watch = cut_of(&original, "during a watch a mark began");
+    into_a_run(&mut original);
+    assert!(!original.said.iter().any(cut_by_speech));
+    let in_the_run = cut_of(&original, "with a run of speech in progress");
+    to_the_cut(&mut original);
+
+    let steps: [(&Cut, &Rest); 2] = [
+        (&in_the_watch, &|run| {
+            into_a_run(run);
+            to_the_cut(run);
+        }),
+        (&in_the_run, &to_the_cut),
+    ];
+    for (cut, rest) in steps {
+        let mut resumed = resumed(cut, watched(), models());
+        assert_eq!(saved(&resumed.pipeline), cut.saved, "{}", cut.name);
+        rest(&mut resumed);
+        let n = cut.said.len();
+        assert_eq!(
+            debug(&resumed.said[n..]),
+            debug(&original.said[n..]),
+            "after the cut {}",
+            cut.name
+        );
+        assert_eq!(saved(&resumed.pipeline), saved(&original.pipeline));
+    }
+}
+
+#[test]
+fn a_restore_whose_ear_is_off_the_beams_is_refused_naming_barge() {
+    let bytes = saved(&watching().pipeline);
+    // Behind the ear's mark: its stream, then its channel.
+    let marks: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, w)| (w == b"ear1").then_some(at))
+        .collect();
+    let [mark] = marks[..] else {
+        panic!("one ear mark: {marks:?}");
+    };
+    let ear = mark + 4;
+    assert_eq!(bytes[ear..ear + 4], turn_script::BEAMS.0.to_le_bytes());
+    let mut channel = bytes.clone();
+    channel[ear + 4..ear + 12].copy_from_slice(&99_u64.to_le_bytes());
+    let mut stream = bytes.clone();
+    stream[ear..ear + 4].copy_from_slice(&turn_script::CAPTURED.0.to_le_bytes());
+    for (name, patched) in [("channel", channel), ("stream", stream)] {
+        eprintln!("{name}");
+        refused_by(&patched, watched(), spec(), Part::Barge);
+    }
+    let mut taken = Pipeline::new(watched(), spec(), models()).unwrap();
+    taken.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// A saved state whose meter's position the microphones' ring does not hold
 /// is restored, and the next block's showing refuses to meter it.
 #[test]

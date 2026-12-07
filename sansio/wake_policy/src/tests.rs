@@ -941,10 +941,10 @@ fn a_statement_behind_a_claim_to_decide_is_refused_and_changes_nothing() {
     let c = word_ending(RUN_START, 0, 0.9);
     state.claim(mute, c, &mut nothing).unwrap();
     let before = state.clone();
-    let behind = PolicyError::PlaybackBehind {
+    let behind = PolicyError::PlaybackBehind(Behind {
         through: None,
-        wake_end: RUN_START,
-    };
+        end: RUN_START,
+    });
     assert_eq!(
         state.heard_through(mute, THROUGH, &mut nothing),
         Err(behind)
@@ -956,10 +956,10 @@ fn a_statement_behind_a_claim_to_decide_is_refused_and_changes_nothing() {
     let mut next = 0;
     play(&mut state, mute, &mut next, RUN_START - BLOCK, &[]);
     let before = state.clone();
-    let behind = PolicyError::PlaybackBehind {
+    let behind = PolicyError::PlaybackBehind(Behind {
         through: Some(RUN_START - BLOCK),
-        wake_end: RUN_START,
-    };
+        end: RUN_START,
+    });
     assert_eq!(
         state.heard_through(mute, THROUGH, &mut nothing),
         Err(behind)

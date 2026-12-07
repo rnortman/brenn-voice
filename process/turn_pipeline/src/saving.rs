@@ -3,12 +3,13 @@
 use announcements::Owner;
 use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{ClockId, FrameSource, StreamKey};
+use utterance_capture::Ear;
 
 use crate::Pipeline;
 use crate::said::{Layout, Part, PipelineError, RestoreError};
 
 /// [`Pipeline`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"tpl3");
+const MARK: u32 = u32::from_le_bytes(*b"tpl4");
 
 impl Pipeline {
     /// Appends the pipeline's whole state to `out`, as `brenn_stage::saved`
@@ -22,8 +23,9 @@ impl Pipeline {
     /// the microphone scored alone, and the channel the room's level is read
     /// from. Then, in this order: the front end, the wake scoring, the
     /// policy's claims pending, the listening (the speech scorer, capture,
-    /// the floor and where a window is read), the utterances waiting and
-    /// asked, Barge's floor, the ledger, the announcements, the volume state,
+    /// the floor and where a window or a watch is read), the utterances
+    /// waiting and asked, Barge (its floor, the ear, the reply's mark, the
+    /// run of speech and its playback statement), the ledger, the announcements, the volume state,
     /// the room's meter with where it reads next, the room stage, the link,
     /// and the epochs with the beams' position. Figures, the models and the table of clocks are
     /// configuration and are not saved.
@@ -68,7 +70,8 @@ impl Pipeline {
         let turn = &self.turn;
         turn.listening.save(&mut put);
         turn.lending.save(&mut put);
-        turn.barge.save(&mut put, |owner, put| owner.save(put));
+        turn.barge
+            .save(&mut put, |owner, put| owner.save(put), Ear::save);
         turn.ledger.save(&mut put);
         turn.announcements.save(&mut put);
         turn.volume.save(&mut put);
@@ -107,7 +110,9 @@ impl Pipeline {
     /// ([`RestoreError::LeftOver`]), is made part-way and leaves the
     /// pipeline unusable. Among the parts' refusals: a saved place a person
     /// was last heard whose stream is not the beams' or whose channel is at
-    /// or past the beams' count, naming [`Part::Announcements`].
+    /// or past the beams' count, naming [`Part::Announcements`]; a saved ear
+    /// of the same, naming [`Part::Barge`]; and a saved `<barge/>` mark of
+    /// `cut` under an own-playback mode of `mute`, naming [`Part::Barge`].
     ///
     /// **Clocks.** Its caller hands it next the capture stream from the
     /// saved index, in the saved epoch, after telling it that epoch, and
@@ -151,27 +156,29 @@ impl Pipeline {
         turn.lending
             .restore(&mut take, turn.beams)
             .map_err(part(Part::Lending))?;
+        let beams_key = turn.beams;
         turn.barge
-            .restore(&mut take, Owner::restore)
+            .restore(&mut take, Owner::restore, |take| {
+                let ear = Ear::restore(take)?;
+                on_beams(
+                    (ear.stream, ear.channel),
+                    (beams_key, beams),
+                    ("ear's stream", "ear's channel"),
+                )?;
+                Ok(ear)
+            })
             .map_err(part(Part::Barge))?;
         turn.ledger.restore(&mut take).map_err(part(Part::Ledger))?;
         turn.announcements
             .restore(&mut take)
             .map_err(part(Part::Announcements))?;
         if let Some(place) = turn.announcements.place() {
-            let what = if place.stream != turn.beams {
-                Some("place's stream")
-            } else if place.channel >= beams {
-                Some("place's channel")
-            } else {
-                None
-            };
-            if let Some(what) = what {
-                return Err(RestoreError::Refused {
-                    part: Part::Announcements,
-                    refused: Refused::Value { what },
-                });
-            }
+            on_beams(
+                (place.stream, place.channel),
+                (turn.beams, beams),
+                ("place's stream", "place's channel"),
+            )
+            .map_err(part(Part::Announcements))?;
         }
         turn.volume.restore(&mut take).map_err(part(Part::Volume))?;
         turn.meter.restore(&mut take).map_err(part(Part::Meter))?;
@@ -262,6 +269,23 @@ impl Pipeline {
             self.front.cancelled().stream(),
             self.turn.beams,
         ]
+    }
+}
+
+/// Refuses a restored place, `(stream, channel)`, off the beams, `(key,
+/// channels)`: a stream not the beams', named by `what.0`, or a channel the
+/// beams do not have, named by `what.1`. On no clock.
+fn on_beams(
+    (stream, channel): (StreamKey, usize),
+    (key, channels): (StreamKey, usize),
+    what: (&'static str, &'static str),
+) -> Result<(), Refused> {
+    if stream != key {
+        Err(Refused::Value { what: what.0 })
+    } else if channel >= channels {
+        Err(Refused::Value { what: what.1 })
+    } else {
+        Ok(())
     }
 }
 

@@ -31,7 +31,6 @@ rust_library(
         "//sansio/frame_log",
         "//sansio/reply_volume",
         "//sansio/transcript",
-        "//sansio/transcript_gate",
         "//sansio/turn_ledger",
         "//sansio/utterance_capture",
         "//sansio/wake_claim",
@@ -47,6 +46,7 @@ rust_test(
     size = "small",
     crate = ":turn_lines",
     deps = [
+        "//sansio/transcript_gate",
         "//sansio/wake_arbiter",
         "//sansio/wake_policy",
     ],

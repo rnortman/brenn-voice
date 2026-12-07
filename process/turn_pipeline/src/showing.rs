@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
 use announcements::{Announcements, Engaged, Owner, Place};
-use barge::Barge;
+use barge::{Barge, By};
 use brain_codec::{Ambient, Level, LevelSource, RoomSurvey, Wake};
 use brain_link::{Action, Link, Outbound};
 use brenn_acoustics::activity::{Activity, Block};
@@ -18,10 +18,11 @@ use own_playback::Playing;
 use reply_volume::Volume;
 use room_level::{Asked, Reading, Room, RoomError};
 use silero_vad::SILERO_TIMING;
+use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
 use transcript_gate::Verdict;
 use turn_ledger::{Ledger, What};
-use utterance_capture::{Decline, Heard, Listen, Opening, Utterance};
+use utterance_capture::{Barged, Decline, Ear, Heard, Listen, Opening, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, WordPolicy};
@@ -126,8 +127,9 @@ pub(crate) struct Turn {
     pub(crate) listening: Listening,
     pub(crate) lending: Lending,
     pub(crate) gate: transcript_gate::Rule,
-    /// Barge's floor, of the ledger's turns and the announcements.
-    pub(crate) barge: Barge<Owner>,
+    /// Barge's floor, of the ledger's turns and the announcements, and its
+    /// speech rule, whose ear is where a turn's talker was heard.
+    pub(crate) barge: Barge<Owner, Ear>,
     pub(crate) ledger: Ledger,
     pub(crate) announcements: Announcements,
     /// The volume state, for the pipeline's life, across epochs.
@@ -195,7 +197,7 @@ impl Turn {
                     utterance_start: span.start(),
                 }
             }
-            Opening::Listen => {
+            Opening::Listen | Opening::Barge => {
                 self.clocks
                     .shared(&[utterance.address.stream, self.captured])
                     .map_err(PipelineError::Clock)?;
@@ -246,22 +248,7 @@ impl Turn {
         for b in barged {
             said.emit(Said::Barge(b.clone()));
             if let barge::Said::Cut { owner, .. } = b.body {
-                said.emit(Said::Cut {
-                    owner: owner.clone(),
-                });
-                match owner {
-                    Owner::Turn(turn) => {
-                        let mut out = Vec::new();
-                        self.ledger.interrupted(&turn, &mut |s| out.push(s));
-                        self.turn_said(out, said)?;
-                    }
-                    Owner::Announcement(announcement) => {
-                        let mut out = Vec::new();
-                        self.announcements
-                            .interrupted(announcement, &mut |s| out.push(s));
-                        self.announced(out, said)?;
-                    }
-                }
+                self.cut(owner, said)?;
             }
         }
         let mut out = Vec::new();
@@ -292,6 +279,103 @@ impl Turn {
             .granted(request, on)
             .map_err(PipelineError::Capture)?;
         self.capture_said(out, said)
+    }
+
+    /// A cut Barge said of `owner`'s reply: asked of whatever plays as
+    /// [`Said::Cut`], then handed to the ledger as a turn's interruption or to
+    /// the announcements as an announcement's.
+    fn cut(&mut self, owner: Owner, said: &mut impl Sink) -> Result<(), PipelineError> {
+        said.emit(Said::Cut {
+            owner: owner.clone(),
+        });
+        match owner {
+            Owner::Turn(turn) => {
+                let mut out = Vec::new();
+                self.ledger.interrupted(&turn, &mut |s| out.push(s));
+                self.turn_said(out, said)
+            }
+            Owner::Announcement(announcement) => {
+                let mut out = Vec::new();
+                self.announcements
+                    .interrupted(announcement, &mut |s| out.push(s));
+                self.announced(out, said)
+            }
+        }
+    }
+
+    /// Before the scorer reads at a showing of the beams' ring holding
+    /// `held`: with no window being read, Barge is asked where speech is
+    /// wanted. An ear starts a watch on its channel where none is on it,
+    /// reading from `held`'s end, once the table says the ear's stream shares
+    /// the beams' clock; no ear ends a watch.
+    ///
+    /// # Panics
+    ///
+    /// On an ear of another stream than the beams': an ear is told only from
+    /// an utterance, which is heard on the beams.
+    fn watch(&mut self, held: Span) -> Result<(), PipelineError> {
+        if self.listening.reading() {
+            return Ok(());
+        }
+        let Some(ear) = self.barge.ear() else {
+            self.listening.unwatch();
+            return Ok(());
+        };
+        self.clocks
+            .shared(&[ear.stream, self.beams])
+            .map_err(PipelineError::Clock)?;
+        assert_eq!(ear.stream, self.beams, "an ear is of the beams' stream");
+        if self.listening.watching() != Some(ear.channel) {
+            self.listening.watch(ear.channel, held.end());
+        }
+        Ok(())
+    }
+
+    /// One probability of a watch, under its full address, to Barge with no
+    /// prior; what Barge says is passed on. A cut by speech is asked of
+    /// whatever plays as [`Said::Cut`], handed to the ledger as the turn's
+    /// interruption, and then to capture as speech that cut the reply, with
+    /// the run's address, the ear's channel, direction and route, and the
+    /// least frame readable at the next showing.
+    fn watched(
+        &mut self,
+        probability: &Addressed<SpeechProbability>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        let mut out = Vec::new();
+        self.barge
+            .speech(probability, None, &mut |b| out.push(b))
+            .map_err(PipelineError::Barge)?;
+        for b in out {
+            said.emit(Said::Barge(b.clone()));
+            let barge::Said::Cut {
+                owner,
+                by: By::Speech(ear),
+            } = b.body
+            else {
+                continue;
+            };
+            self.cut(owner, said)?;
+            let shown = self
+                .shown
+                .expect("a watch is read at a showing of the epoch");
+            let request = Message {
+                stream: b.address.stream,
+                span: b.address.span,
+                body: Barged {
+                    channel: ear.channel,
+                    direction: ear.direction,
+                    route: ear.route.as_str(),
+                    readable_from: self.readable_from(shown),
+                },
+            };
+            let out = self
+                .listening
+                .barged(request)
+                .map_err(PipelineError::Capture)?;
+            self.capture_said(out, said)?;
+        }
+        Ok(())
     }
 
     /// What the device is doing with a person, read off the other stages for
@@ -419,11 +503,15 @@ impl Turn {
     /// segment's `<volume/>` mark goes to the volume state, and a thing asked
     /// to be said goes to Barge with its text and is asked again as
     /// [`Said::Say`] with the gain the volume state resolved for it. A
-    /// segment comes before its own `Say`, so a standing change in a reply
-    /// governs that reply's speech. A reply over goes to Barge, and a cut is
-    /// asked as [`Said::Cut`]. A turn's start goes to the announcements,
-    /// before anything the turn asks to be said, so Barge's floor has left an
-    /// announcement the start cuts before the turn takes it.
+    /// segment's `<barge/>` mark goes to Barge as the turn's, said as
+    /// [`Said::BargeMark`]. A segment comes before its own `Say`, so a
+    /// standing change in a reply, and a reply's mark, governs that reply's
+    /// speech. A reply over goes to Barge, and a cut is asked as
+    /// [`Said::Cut`]. A turn's start goes to Barge as where a talker over the
+    /// turn's reply is heard, the utterance's stream, channel, direction and
+    /// route, then to the announcements, before anything the turn asks to be
+    /// said, so Barge's floor has left an announcement the start cuts before
+    /// the turn takes it.
     fn turn_said(
         &mut self,
         out: Vec<turn_ledger::Said>,
@@ -472,9 +560,14 @@ impl Turn {
                     after,
                     said,
                 )?,
-                turn_ledger::Said::Segment { reply, .. } => {
+                turn_ledger::Said::Segment { turn, reply, .. } => {
                     if let Some(mark) = reply.volume() {
                         self.volume.mark(mark, &mut |v| said.emit(Said::Volume(v)));
+                    }
+                    if let Some(mark) = reply.barge() {
+                        self.barge.mark(&Owner::Turn(turn), mark, &mut |m| {
+                            said.emit(Said::BargeMark(m))
+                        });
                     }
                 }
                 turn_ledger::Said::Say {
@@ -500,7 +593,22 @@ impl Turn {
                 turn_ledger::Said::Cut { turn } => said.emit(Said::Cut {
                     owner: Owner::Turn(turn),
                 }),
-                turn_ledger::Said::Started { .. } => {
+                turn_ledger::Said::Started {
+                    turn, utterance, ..
+                } => {
+                    let Utterance {
+                        channel,
+                        direction,
+                        route,
+                        ..
+                    } = utterance.body;
+                    let ear = Ear {
+                        stream: utterance.address.stream,
+                        channel,
+                        direction,
+                        route,
+                    };
+                    self.barge.hears(&Owner::Turn(turn), ear);
                     let mut out = Vec::new();
                     self.announcements.turn_began(&mut |s| out.push(s));
                     self.announced(out, said)?;
@@ -811,8 +919,9 @@ pub(crate) struct Showing<'s, S: Sink> {
 impl<S: Sink> Showing<'_, S> {
     /// One showing of the rings, in order: the floor set when there is none;
     /// the beams scored, each claim to the policy; the policy's bound; the
-    /// utterances waiting lent; an open window read; the utterances waiting
-    /// lent again; the one microphone scored; the room's microphone metered.
+    /// utterances waiting lent; a watch started or ended as Barge asks; an
+    /// open window or a watch read; the utterances waiting lent again; the
+    /// one microphone scored; the room's microphone metered.
     fn show(&mut self, rings: Rings<'_>) -> Result<(), PipelineError> {
         let beams: &dyn FrameSource<f32> = rings.beams;
         self.turn.listening.shown(beams.held());
@@ -918,12 +1027,16 @@ impl<S: Sink> Showing<'_, S> {
             .lend(beams, current, gain, rate_hz, &mut *self.said);
     }
 
-    /// While a window is open, its channel read and scored, each probability
-    /// passed on and handed to capture; those after the window closes in the
+    /// A watch started or ended as Barge asks; then, while a window is open
+    /// or a watch is on, its channel read and scored, each probability
+    /// passed on and handed to capture for a window and to Barge for a
+    /// watch; those after the window closes, or after the watch ends, in the
     /// call dropped unsaid.
     fn read(&mut self, beams: &dyn FrameSource<f32>) -> Result<(), PipelineError> {
         let turn = &mut *self.turn;
         let said = &mut *self.said;
+        turn.watch(beams.held())?;
+        let watch = turn.listening.watching().is_some();
         let Some(scored) = turn.listening.score(beams)? else {
             return Ok(());
         };
@@ -934,13 +1047,23 @@ impl<S: Sink> Showing<'_, S> {
             said.emit(Said::SpeechClipped(clipped.addressed(epoch)));
         }
         for probability in scored.probabilities {
-            if !turn.listening.reading() {
+            let on = if watch {
+                turn.listening.watching().is_some()
+            } else {
+                turn.listening.reading()
+            };
+            if !on {
                 break;
             }
+            let addressed = probability.addressed(epoch);
             said.emit(Said::Speech {
                 channel: scored.channel,
-                probability: probability.addressed(epoch),
+                probability: addressed,
             });
+            if watch {
+                turn.watched(&addressed, said)?;
+                continue;
+            }
             let out = turn
                 .listening
                 .probability(probability)
@@ -953,11 +1076,11 @@ impl<S: Sink> Showing<'_, S> {
     }
 
     /// What the front end said: passed on; a reference block to the ledger,
-    /// the announcements, the policy, capture and the room stage; a
+    /// the announcements, the policy, capture, Barge and the room stage; a
     /// discontinuity, unless the end of an epoch, to the scoring for both
-    /// scored streams, then any to the policy, to capture, the floor, the
-    /// ledger, the announcements, the meter, whose block cut short goes to
-    /// the room stage, and the room stage. The meter reads
+    /// scored streams, then any to the policy, to capture, which ends a
+    /// watch, the floor, Barge, the ledger, the announcements, the meter,
+    /// whose block cut short goes to the room stage, and the room stage. The meter reads
     /// next from the discontinuity's end.
     fn front_said(&mut self, s: FrontSaid) -> Result<(), PipelineError> {
         self.said.emit(Said::Front(s));
@@ -1004,6 +1127,7 @@ impl<S: Sink> Showing<'_, S> {
                 let out = turn.listening.discontinuity();
                 turn.capture_said(out, &mut **said)?;
                 turn.listening.moved_floor(span.end());
+                turn.barge.lost();
                 turn.ledger.reference_lost();
                 turn.announcements.reference_lost();
                 let Turn { meter, room, .. } = &mut **turn;
@@ -1022,8 +1146,8 @@ impl<S: Sink> Showing<'_, S> {
     /// One block of the reference to the ledger; then under its full address
     /// to the announcements, with the device as read once what the ledger
     /// said is routed; then, where the table says the block's stream and the
-    /// beams' share a clock, whether it was active to the policy, to capture
-    /// and to the room stage, under the block's stream and span. The block is
+    /// beams' share a clock, whether it was active to the policy, to capture,
+    /// to Barge and to the room stage, under the block's stream and span. The block is
     /// of the epoch that clock is in: the one cut short at an epoch's end is
     /// said before the new epoch is stated.
     fn reference(&mut self, block: &Addressed<Block>) -> Result<(), PipelineError> {
@@ -1071,6 +1195,9 @@ impl<S: Sink> Showing<'_, S> {
         turn.listening
             .playback(playing)
             .map_err(PipelineError::Capture)?;
+        turn.barge
+            .playback(playing)
+            .map_err(PipelineError::BargePlayback)?;
         turn.room.playing(playing).map_err(PipelineError::Room)
     }
 }

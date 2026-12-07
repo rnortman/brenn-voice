@@ -33,8 +33,12 @@
 //!   body, and `why`: `epoch_ended`, `before_floor` or `not_held`.
 //! - `turn_unplaced`: a listen request, a turn's or an announcement's, that
 //!   opened no window: the owner's key, `turn` or `announcement`.
-//! - `barge_cut`, `barge_spared`: what Barge said of a grant over a play's
-//!   owner in progress, by [`barge`].
+//! - `barge_cut`, `barge_spared`: what Barge said of a grant or of a run of
+//!   speech over a play's owner in progress, by [`barge`]: `by` `wake`, with
+//!   the grant's `word` and `source`, or `by` `speech`, with the ear's
+//!   `channel` and `route` and no `word` or `source`.
+//! - `barge_mark_set`, `barge_mark_refused`: what Barge said of a reply's
+//!   `<barge/>` mark, by [`barge_mark`].
 //! - `cut_asked`: a request that everything held to be said of an owner go.
 //! - What the turn ledger says, one line for each of its messages, `turn_nudge`
 //!   to `turn_reply_dropped`, by [`ledger`].
@@ -47,7 +51,8 @@
 //!
 //! A line that names a play's owner names it by `turn`, a turn's token, or
 //! by `announcement`, an announcement's number, and never both:
-//! `barge_cut`, `barge_spared`, `cut_asked`, `turn_gain`, and `turn_input` of
+//! `barge_cut`, `barge_spared`, `barge_mark_set`, `barge_mark_refused`,
+//! `cut_asked`, `turn_gain`, and `turn_input` of
 //! kind `voice`. A turn's lines are what they were before an announcement
 //! could own a play, so an older record reads as it did.
 //!
@@ -98,10 +103,9 @@ use reply_volume::{AutoStatus, Refusal, Resolution};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use transcript::{Failure, Transcript};
-use transcript_gate::Provenance;
 use turn_ledger::{Answer, DropReason, Notice, Voice, What};
-use utterance_capture::Utterance;
-use wake_lines::{DirectionLine, UtteranceFields};
+use utterance_capture::{Ear, Utterance};
+use wake_lines::{DirectionLine, ProvenanceName, UtteranceFields};
 
 use wire::{
     EventWire, HeardWire, OutcomeWire, PurposeWire, ResumeWire, SubscribedWire, UrgencyWire,
@@ -691,22 +695,38 @@ enum SparedName {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BargeBy {
+    Wake,
+    Speech,
+}
+
+#[derive(Serialize)]
 struct BargeLine<'a> {
     #[serde(flatten)]
     owner: OwnerLine<'a>,
-    word: &'a str,
-    source: u32,
+    by: BargeBy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    word: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'a str>,
     #[serde(flatten)]
     at: AddressLine,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<SparedName>,
 }
 
-/// What Barge said of a grant over an owner's speech in progress, as its
-/// line, under the grant's address: `barge_cut` or `barge_spared`, with the
-/// owner (`turn` or `announcement`), the granted `word`, its `source`, and
-/// for a sparing `reason`, `says_word` or `nobody`.
-pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, Owner>>) {
+/// What Barge said over an owner's speech in progress, as its line:
+/// `barge_cut` or `barge_spared`, with the owner (`turn` or `announcement`),
+/// `by`, and for a sparing `reason`, `says_word` or `nobody`. A grant's
+/// (`by` `wake`) is under the grant's address and carries the granted
+/// `word` and its `source`; a run of speech's (`by` `speech`) is under the
+/// run's address and carries the ear's `channel` and `route`.
+pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, Owner, Ear>>) {
     let (event, owner, by, reason) = match &said.body {
         barge::Said::Cut { owner, by } => ("barge_cut", owner, by, None),
         barge::Said::Spared { owner, by, why } => (
@@ -719,16 +739,84 @@ pub fn barge<W: Write>(lines: &mut Lines<W>, said: &Addressed<barge::Said<'_, Ow
             }),
         ),
     };
+    let (by, word, source, channel, route) = match by {
+        barge::By::Wake(grant) => (
+            BargeBy::Wake,
+            Some(grant.request.body.claim.word),
+            Some(grant.source.0),
+            None,
+            None,
+        ),
+        barge::By::Speech(ear) => (
+            BargeBy::Speech,
+            None,
+            None,
+            Some(ear.channel),
+            Some(ear.route.as_str()),
+        ),
+    };
     lines.emit(
         event,
         &BargeLine {
             owner: OwnerLine::of(owner),
-            word: by.request.body.claim.word,
-            source: by.source.0,
+            by,
+            word,
+            source,
+            channel,
+            route,
             at: AddressLine::of(&said.address),
             reason,
         },
     );
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MarkRefusalName {
+    Deaf,
+}
+
+#[derive(Serialize)]
+struct BargeMarkLine<'a> {
+    #[serde(flatten)]
+    owner: OwnerLine<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speech: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<MarkRefusalName>,
+}
+
+/// What Barge said of a reply's `<barge/>` mark, as its line:
+/// `barge_mark_set` with the owner (`turn` or `announcement`) and `speech`,
+/// the reply's value from now (`off` or `cut`); or `barge_mark_refused` with
+/// the owner, `asked`, the value the mark asked, and `why`, `deaf`. On no
+/// clock.
+pub fn barge_mark<W: Write>(lines: &mut Lines<W>, said: &barge::Marked<Owner>) {
+    let (event, line) = match said {
+        barge::Marked::Set { owner, speech } => (
+            "barge_mark_set",
+            BargeMarkLine {
+                owner: OwnerLine::of(owner),
+                speech: Some(speech.name()),
+                asked: None,
+                why: None,
+            },
+        ),
+        barge::Marked::Refused { owner, asked, why } => (
+            "barge_mark_refused",
+            BargeMarkLine {
+                owner: OwnerLine::of(owner),
+                speech: None,
+                asked: Some(asked.name()),
+                why: Some(match why {
+                    barge::Refusal::Deaf => MarkRefusalName::Deaf,
+                }),
+            },
+        ),
+    };
+    lines.emit(event, &line);
 }
 
 /// `cut_asked`: a request that everything held to be said of `owner` go,
@@ -903,7 +991,8 @@ pub fn level<W: Write>(lines: &mut Lines<W>, utterance: &Address, level: &Level)
 /// ([`StartedWord`], [`StartedRoute`]); `[deciding]`'s keys as
 /// `wake_saying_frames` and `wake_source`; `[listening]`'s as `listen_` and
 /// the key; `[transcription]`'s as `transcribe_url` and `transcribe_model`;
-/// `own_playback.mode` as `own_playback`. `own_playback_tail_frames` is a
+/// `own_playback.mode` as `own_playback`, and `[own_playback]`'s other keys
+/// under its section's name and their own. `own_playback_tail_frames` is a
 /// fixed figure of the mode.
 ///
 /// **Clocks.** `stream_key`, `clock_id` and `nominal_rate_hz` are the
@@ -958,6 +1047,10 @@ pub struct PipelineStarted<'a> {
     /// The tail after the device's own playback in frames, a fixed
     /// figure of the mode and no setting's.
     pub own_playback_tail_frames: u64,
+    /// `off` or `cut`, as `brain_codec::BargeSpeech::name` writes it.
+    pub own_playback_speech: &'a str,
+    pub own_playback_speech_threshold: f32,
+    pub own_playback_speech_sustain_frames: u64,
     pub routes: &'a [StartedRoute<'a>],
     pub bus_url: &'a str,
     /// The file's path; the token is never written.
@@ -1145,13 +1238,6 @@ struct ListenLine<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ProvenanceName {
-    Wake,
-    Listen,
-}
-
-#[derive(Serialize)]
 struct TurnStartedLine<'a> {
     turn: &'a TurnRef,
     turn_route: &'a str,
@@ -1242,7 +1328,7 @@ struct DroppedLine<'a> {
 ///   `direction`, `route`, and `after`, the audible span's address as an
 ///   object, or `null`.
 /// - `turn_started`: `turn`, `turn_route`, the utterance's address and body,
-///   and `provenance`, `wake` or `listen`.
+///   and `provenance`, `wake`, `listen` or `barge`.
 /// - `turn_segment`: `turn`, `index`, `assumed`, and the reply.
 /// - `turn_answered`: `turn`, and `answer`: `final` with `listen`, `capped`,
 ///   `untranscribed`, `unsent`, `interrupted`, or `unanswered` or `unfinished` with
@@ -1332,10 +1418,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
                 turn,
                 turn_route: route,
                 utterance: utterance_fields(utterance),
-                provenance: match provenance {
-                    Provenance::Wake => ProvenanceName::Wake,
-                    Provenance::Listen => ProvenanceName::Listen,
-                },
+                provenance: (*provenance).into(),
             },
         ),
         Said::Segment {

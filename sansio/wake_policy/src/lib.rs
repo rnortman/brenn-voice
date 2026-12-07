@@ -120,7 +120,7 @@
 use std::fmt;
 
 use brenn_stage::{Message, MessageSink, Span, SpanError, StreamKey, Timing, saved};
-use own_playback::{Mode, Playing, Sounding};
+use own_playback::{Behind, Mode, Playing, Sounding};
 use wake_claim::{Direction, WakeClaim};
 
 /// Runs of the playback statement a state keeps.
@@ -344,8 +344,8 @@ pub enum PolicyError {
     /// A block of the playback statement that does not continue the last.
     Playback(SpanError),
     /// Under `Mute`, a claim to be decided whose `wake_end` is past the
-    /// statement's end, `None` where no block has been handed.
-    PlaybackBehind { through: Option<u64>, wake_end: u64 },
+    /// statement's end, or with no block handed.
+    PlaybackBehind(Behind),
 }
 
 impl fmt::Display for PolicyError {
@@ -366,20 +366,7 @@ impl fmt::Display for PolicyError {
                 write!(f, "a policy of {given} words for a state used with {used}")
             }
             Self::Playback(e) => write!(f, "a playback block refused: {e}"),
-            Self::PlaybackBehind {
-                through: Some(through),
-                wake_end,
-            } => write!(
-                f,
-                "a claim whose word ends at {wake_end} where the playback statement reaches {through}"
-            ),
-            Self::PlaybackBehind {
-                through: None,
-                wake_end,
-            } => write!(
-                f,
-                "a claim whose word ends at {wake_end} where no playback has been stated"
-            ),
+            Self::PlaybackBehind(behind) => write!(f, "a claim whose word {behind}"),
         }
     }
 }
@@ -592,10 +579,9 @@ impl<const C: usize> Pending<C> {
         if policy.mute().is_none() {
             return Ok(());
         }
-        let through = self.sounding.through();
         if self
             .pending()
-            .all(|(_, held)| through.is_some_and(|through| held.wake_end <= through))
+            .all(|(_, held)| self.sounding.reaches(held.wake_end).is_ok())
         {
             return Ok(());
         }
@@ -606,12 +592,12 @@ impl<const C: usize> Pending<C> {
                 Said::Request(m) => m.body.claim.wake_end,
                 Said::Dropped(m) => m.body.claim.wake_end,
             };
-            if behind.is_none() && through.is_none_or(|through| wake_end > through) {
-                behind = Some(wake_end);
+            if behind.is_none() {
+                behind = self.sounding.reaches(wake_end).err();
             }
         });
         match behind {
-            Some(wake_end) => Err(PolicyError::PlaybackBehind { through, wake_end }),
+            Some(behind) => Err(PolicyError::PlaybackBehind(behind)),
             None => Ok(()),
         }
     }

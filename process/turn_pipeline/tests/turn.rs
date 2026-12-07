@@ -816,11 +816,13 @@ fn barged(run: &mut Run, turn: &TurnRef, spared: Option<barge::Spared>) -> usize
         address,
         owner,
         spared: why,
+        speech,
     } = &run.said[at]
     else {
         unreachable!()
     };
     assert_eq!((owner, *why), (&Owner::Turn(turn.clone()), spared));
+    assert_eq!(*speech, None, "a grant's");
     assert_eq!((address.stream, address.epoch), (BEAMS, EPOCH));
     // Barge speaks of a grant, after its ruling.
     assert!(matches!(run.said[at - 1], Rec::Ruling { granted: true }));

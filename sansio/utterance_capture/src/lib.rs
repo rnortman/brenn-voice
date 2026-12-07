@@ -10,8 +10,11 @@
 //! - [`Capture`] is the state: no window, or one window with its
 //!   [`Endpointer`]. A window is opened by [`Capture::granted`], for a wake
 //!   request an arbiter granted, or by [`Capture::listen`], for a request
-//!   to listen after a turn's reply or an announcement, or by [`Capture::declined`], which gives back
-//!   the wait a declined utterance spent. [`Capture::probability`] takes one
+//!   to listen after a turn's reply or an announcement, or by
+//!   [`Capture::barged`], for speech that cut the source's own reply with no
+//!   wake word, or by [`Capture::declined`], which gives back the wait a
+//!   declined utterance spent. [`Ear`] names where a talker over a reply is
+//!   listened for, for whoever decides that speech cut it. [`Capture::probability`] takes one
 //!   speech probability of the stream and channel the window names, and
 //!   [`Capture::discontinuity`] closes the window. [`Capture::playback`]
 //!   takes one block of the source's own playback statement, kept where the
@@ -28,7 +31,11 @@
 //! `wake_back_frames` (`from`) to `wake_end` plus `command_wait_frames` (the
 //! deadline); a granted command opens nothing, being complete in itself. A
 //! listen request opens one from the end of its span for
-//! `listen_wait_frames`. Probabilities whose span starts before `from` are
+//! `listen_wait_frames`. Speech that cut the source's own reply (a barge)
+//! opens one from the run of speech's start less `preroll_frames`, raised to
+//! the earliest frame its caller can still read, to the run's end plus
+//! `command_wait_frames`: the endpointer, reading the same speech again,
+//! places the run's start a preroll before its onset run. Probabilities whose span starts before `from` are
 //! not listened to. Each probability the window reads goes to its
 //! endpointer, and then:
 //!
@@ -41,8 +48,8 @@
 //! 3. an utterance in a grant's first window starts at the window's first
 //!    run's start if that is at or before `wake_end`, and at `from`
 //!    otherwise, so it holds the wake's end whether or not the speech scorer
-//!    heard the wake word; one of a listen request, or in a window given
-//!    back, starts at its run's start, raised to `from`. It ends where the
+//!    heard the wake word; one of a listen request or a barge, or in a
+//!    window given back, starts at its run's start, raised to `from`. It ends where the
 //!    run ended;
 //! 4. speech resuming after an utterance was said says [`Said::Withdrawn`],
 //!    and a longer utterance with the same start follows;
@@ -69,7 +76,7 @@
 //! any kept before: its stream, channel, direction, route and opening, the
 //! utterance's span, the end of the last probability it read, and the
 //! deadline the wait comes back with. That is the window's own deadline for
-//! a window a listen request opened or that was itself given back, and the
+//! a window a listen request or a barge opened or that was itself given back, and the
 //! utterance's end plus `command_wait_frames` for a grant's first window:
 //! a wake's wait is dated once, by its first command. No other closing
 //! keeps one. Any window opening, and a discontinuity, forget it; a granted
@@ -101,7 +108,8 @@
 //!    device plays closes the window: a run in progress is dropped unsaid, an
 //!    utterance said and not settled is settled as it stands, and the window
 //!    closes [`Closing::Playback`], with no onset said of that probability.
-//!    That holds in either mode;
+//!    That holds in either mode. No other window is closed for playback: a
+//!    grant's and a barge's read on while the device's sound dies away;
 //! 3. under `Mute`, a probability in whose span the device sounds, playing
 //!    or in the tail after, is read as zero. No speech begins there, and a run
 //!    in progress when the device starts is ended by the endpointer's own
@@ -137,7 +145,11 @@
 //! stream's clock in the epoch the utterance was said in: glue hands a
 //! decline only while the stream's clock is in that epoch. The stage compares
 //! the span for equality and `readable_from` with frames of the same stream.
-//! A discontinuity forgets the wait spent, so none outlives one.
+//! A discontinuity forgets the wait spent, so none outlives one. A
+//! [`Barged`]'s span is the run of speech that cut, and its `readable_from`
+//! a frame, both of the clock of the stream it names in the epoch the run
+//! was scored in; glue hands it only while that holds. An [`Ear`] names a
+//! stream and holds no frame.
 //!
 //! The playback statement handed to one state is of a stream on the clock of
 //! every stream it opens a window on, in one epoch: glue's to hold with its
@@ -179,8 +191,8 @@
 //! [`Capture::save`] and [`Capture::restore`] carry the state under
 //! `brenn_stage::saved`'s rules: the window open with its endpointer, the
 //! wait spent and the playback statement. The rule is configuration and is
-//! handed in again. [`Route`], [`Opening`] and [`Utterance`], which other
-//! states hold, each have a `save` and a `restore` of their own, and so does
+//! handed in again. [`Route`], [`Opening`], [`Utterance`] and [`Ear`], which
+//! other states hold, each have a `save` and a `restore` of their own, and so does
 //! the [`Endpointer`].
 //!
 //! # Allocation
@@ -192,7 +204,7 @@
 use std::fmt;
 
 use brenn_stage::{Message, MessageSink, Span, SpanError, StreamKey, Timing};
-use own_playback::{Mode, Playing, Sounding};
+use own_playback::{Behind, Mode, Playing, Sounding};
 use speech_probability::SpeechProbability;
 use wake_claim::Direction;
 use wake_policy::{Meaning, WakeRequest};
@@ -526,6 +538,39 @@ pub enum Opening {
     },
     /// A listen request.
     Listen,
+    /// Speech that cut the source's own reply, with no wake word.
+    Barge,
+}
+
+/// Where a talker is listened for without the wake word, and where what is
+/// heard goes: a stream, one channel of it, where that channel listens, and
+/// a route. On no clock: it names a stream and holds no frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ear {
+    /// The stream listened on.
+    pub stream: StreamKey,
+    /// Which channel of it.
+    pub channel: usize,
+    /// Where that channel listens.
+    pub direction: Direction,
+    /// Where what is heard goes.
+    pub route: Route,
+}
+
+/// Speech that cut the source's own reply: the body of a `Message` whose
+/// stream is the stream to listen on and whose span is the run of speech
+/// that cut, frames of that stream's clock in its epoch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Barged<'r> {
+    /// Which channel of the stream to listen on.
+    pub channel: usize,
+    /// Where that channel listens.
+    pub direction: Direction,
+    /// Where what is heard goes.
+    pub route: &'r str,
+    /// The earliest frame of that stream the caller can still give
+    /// probabilities from.
+    pub readable_from: u64,
 }
 
 /// A window opened. Stamped with the stream listened on and the span from
@@ -671,9 +716,9 @@ pub enum CaptureError {
     Probability,
     /// A block of the playback statement that does not continue the last.
     Playback(SpanError),
-    /// A probability a window would read whose span ends at `end`, past the
-    /// playback statement's end; `None` where no block has been handed.
-    PlaybackBehind { through: Option<u64>, end: u64 },
+    /// A probability a window would read whose span ends past the playback
+    /// statement's end, or with no block handed.
+    PlaybackBehind(Behind),
 }
 
 impl fmt::Display for CaptureError {
@@ -686,17 +731,7 @@ impl fmt::Display for CaptureError {
                 "a speech probability that is not finite or not in [0, 1]"
             ),
             Self::Playback(e) => write!(f, "a playback block refused: {e}"),
-            Self::PlaybackBehind {
-                through: Some(through),
-                end,
-            } => write!(
-                f,
-                "a speech probability ending at {end} where the playback statement reaches {through}"
-            ),
-            Self::PlaybackBehind { through: None, end } => write!(
-                f,
-                "a speech probability ending at {end} where no playback has been stated"
-            ),
+            Self::PlaybackBehind(behind) => write!(f, "a speech probability that {behind}"),
         }
     }
 }
@@ -948,6 +983,42 @@ impl Capture {
         Ok(())
     }
 
+    /// Speech that cut the source's own reply, stamped with the stream to
+    /// listen on and the run of speech that cut: a window on that stream from
+    /// the run's start less `preroll_frames`, raised to `readable_from`, to
+    /// the run's end plus `command_wait_frames` raised to that start, both
+    /// saturating, superseding a window open. Its opening is
+    /// [`Opening::Barge`]. Refuses, changing nothing, a route [`Route`] does
+    /// not take.
+    pub fn barged(
+        &mut self,
+        rule: &Rule,
+        request: Message<Barged<'_>>,
+        said: &mut impl MessageSink<Said>,
+    ) -> Result<(), CaptureError> {
+        let route = Route::new(request.body.route).map_err(CaptureError::Route)?;
+        let figures = rule.figures();
+        let from = request
+            .span
+            .start()
+            .saturating_sub(figures.preroll_frames)
+            .max(request.body.readable_from);
+        let deadline = request
+            .span
+            .end()
+            .saturating_add(figures.command_wait_frames);
+        let on = Heard {
+            stream: request.stream,
+            channel: request.body.channel,
+            direction: request.body.direction,
+        };
+        self.open(
+            Window::new(on, route, Opening::Barge, from, deadline.max(from)),
+            said,
+        );
+        Ok(())
+    }
+
     /// The turn's decline of an utterance this state said, stamped with its
     /// stream and span. Where that is the utterance whose window last closed
     /// [`Closing::Heard`], and nothing has opened or broken since, the wait
@@ -1040,13 +1111,9 @@ impl Capture {
             // The span is checked against the window's before the statement,
             // so that a gap is refused as a gap.
             endpointer.check(span).map_err(CaptureError::Gap)?;
-            let through = self.sounding.through();
-            if through.is_none_or(|through| span.end() > through) {
-                return Err(CaptureError::PlaybackBehind {
-                    through,
-                    end: span.end(),
-                });
-            }
+            self.sounding
+                .reaches(span.end())
+                .map_err(CaptureError::PlaybackBehind)?;
             if window.opening == Opening::Listen && self.sounding.plays_in(span) {
                 window.read = span.end();
                 window.close(Closing::Playback, said);
@@ -1087,7 +1154,7 @@ impl Capture {
                     Opening::Grant { wake_end, .. } => (run.end().saturating_sub(wake_end)
                         < figures.wake_tail_frames)
                         .then_some(wake_end),
-                    Opening::Listen => None,
+                    Opening::Listen | Opening::Barge => None,
                 };
                 if let Some(wake_end) = alone {
                     window.deadline = run.end().saturating_add(figures.command_wait_frames);

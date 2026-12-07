@@ -356,6 +356,55 @@ fn a_gate_figure_out_of_range_and_a_route_s_bad_channel_name_their_keys() {
 }
 
 #[test]
+fn each_refusal_of_the_speech_rule_names_its_key() {
+    type Set = fn(&mut Settings);
+    let refusals: [(Set, &str); 6] = [
+        (
+            |s| s.turn.speech.unmarked = brain_codec::BargeSpeech::Cut,
+            "own_playback.speech: ",
+        ),
+        (
+            |s| s.turn.speech.sustain.threshold = 1.0,
+            "own_playback.speech_threshold: ",
+        ),
+        (
+            |s| s.turn.speech.sustain.threshold = 0.0,
+            "own_playback.speech_threshold: ",
+        ),
+        (
+            |s| s.turn.speech.sustain.threshold = 0.4,
+            "own_playback.speech_threshold: ",
+        ),
+        (
+            |s| s.turn.speech.sustain.frames = 0,
+            "own_playback.speech_sustain_frames: ",
+        ),
+        (
+            |s| s.turn.speech.sustain.frames = 1_535,
+            "own_playback.speech_sustain_frames: ",
+        ),
+    ];
+    for (set, key) in refusals {
+        let mut bad = settings(AMPLE);
+        set(&mut bad);
+        let refused = built(&bad).err().unwrap();
+        assert!(refused.starts_with(key), "{key}{refused}");
+    }
+    // `turn_script`'s mode is mute, under which `cut` is refused; under wake
+    // it is taken, and so are figures at capture's onset.
+    let mut at_onset = settings(AMPLE);
+    at_onset.turn.own_playback = own_playback::Mode::Wake;
+    at_onset.turn.speech = barge::Speech {
+        unmarked: brain_codec::BargeSpeech::Cut,
+        sustain: barge::Sustain {
+            threshold: 0.5,
+            frames: 1_536,
+        },
+    };
+    built(&at_onset).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
 fn the_started_line_states_what_the_pipeline_was_built_from() {
     let least = least();
     let mut settings = settings(least as usize);
@@ -407,6 +456,9 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("listen_wait_frames", json!(128_000)),
         ("own_playback", json!("mute")),
         ("own_playback_tail_frames", json!(6_400)),
+        ("own_playback_speech", json!("off")),
+        ("own_playback_speech_threshold", json!(0.6)),
+        ("own_playback_speech_sustain_frames", json!(4_096)),
         (
             "routes",
             json!([{

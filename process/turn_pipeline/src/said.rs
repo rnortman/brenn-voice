@@ -8,7 +8,9 @@ use announcements::Owner;
 use brain_link::{Purpose, UnaskedPurpose};
 use brenn_acoustics::activity::ActivityError;
 use brenn_stage::saved::Refused;
-use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink, Span};
+use brenn_stage::{
+    Address, Addressed, ClockError, EpochId, FrameSource, MessageSink, Span, SpanError,
+};
 use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
 use reply_volume::Resolution;
 use room_level::RoomError;
@@ -17,7 +19,7 @@ use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
 use transcript_gate::Decision;
 use turn_ledger::{Misuse, Voice, What};
-use utterance_capture::{CaptureError, Utterance};
+use utterance_capture::{CaptureError, Ear, Utterance};
 use wake_arbiter::Ruling;
 use wake_policy::PolicyError;
 use wake_scoring_pipeline::{Clipped, ScoringError};
@@ -50,11 +52,19 @@ pub enum Said<'a> {
     },
     /// The arbiter's ruling on a request.
     Ruling(Ruling<'a>),
-    /// What Barge said of a grant over an owner's speech in progress, a
-    /// turn's reply or an announcement, under the grant's address; said after
-    /// the grant's [`Said::Ruling`] and before anything the grant leads to.
-    Barge(Addressed<barge::Said<'a, Owner>>),
-    /// One speech probability of `channel` of the stream listened on.
+    /// What Barge said over an owner's speech in progress, a turn's reply or
+    /// an announcement: of a grant, under the grant's address, said after the
+    /// grant's [`Said::Ruling`] and before anything the grant leads to; or of
+    /// a run of speech over a turn's reply, under the run's address, said
+    /// after the [`Said::Speech`] that completed it and before anything the
+    /// cut leads to.
+    Barge(Addressed<barge::Said<'a, Owner, Ear>>),
+    /// What Barge said of a `<barge/>` mark in a reply taken for a turn, said
+    /// after the reply's [`turn_ledger::Said::Segment`] and its
+    /// [`Said::Volume`], and before its speech's [`Said::Say`]. On no clock.
+    BargeMark(barge::Marked<Owner>),
+    /// One speech probability of `channel` of the stream listened on, scored
+    /// for an open window or for a watch over a reply.
     Speech {
         channel: usize,
         probability: Addressed<SpeechProbability>,
@@ -162,6 +172,7 @@ impl fmt::Debug for Said<'_> {
                 .finish(),
             Self::Ruling(s) => f.debug_tuple("Ruling").field(s).finish(),
             Self::Barge(s) => f.debug_tuple("Barge").field(s).finish(),
+            Self::BargeMark(s) => f.debug_tuple("BargeMark").field(s).finish(),
             Self::Speech {
                 channel,
                 probability,
@@ -322,6 +333,11 @@ pub enum BuildError {
     Capture(utterance_capture::InvalidRule),
     /// The own-playback rule refused its figures.
     OwnPlayback(own_playback::InvalidRule),
+    /// Barge refused its speech rule: a figure, or `cut` under `mute`.
+    Speech(barge::InvalidSpeech),
+    /// The speech rule's sustain is laxer than capture's onset on one axis:
+    /// a run that cut would not be one the window's endpointer begins on.
+    Sustain(Laxer),
     /// The transcript gate refused its figures.
     Gate(transcript_gate::InvalidRule),
     /// The turn ledger refused its configuration.
@@ -385,6 +401,19 @@ impl fmt::Display for BuildError {
             Self::Policy(e) => write!(f, "the wake policy: {e:?}"),
             Self::Capture(e) => write!(f, "utterance capture: {e:?}"),
             Self::OwnPlayback(e) => write!(f, "the own-playback rule: {e}"),
+            Self::Speech(e) => write!(f, "barge's speech rule: {e}"),
+            Self::Sustain(Laxer::Threshold { threshold, onset }) => write!(
+                f,
+                "the speech rule's threshold {threshold} is below capture's onset {onset}"
+            ),
+            Self::Sustain(Laxer::Frames {
+                frames,
+                onset_frames,
+            }) => write!(
+                f,
+                "the speech rule's sustain of {frames} frames is below capture's onset of \
+                 {onset_frames}"
+            ),
             Self::Gate(e) => write!(f, "the transcript gate: {e:?}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Volume(e) => write!(f, "the volume state: {e}"),
@@ -456,6 +485,19 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// Which axis of the speech rule's sustain is laxer than capture's onset, as
+/// [`BuildError::Sustain`] names it.
+///
+/// **Clocks.** Frame counts are of the capture's clock; a threshold is on no
+/// clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Laxer {
+    /// `speech.sustain.threshold` is below `capture.onset`.
+    Threshold { threshold: f32, onset: f32 },
+    /// `speech.sustain.frames` is below `capture.onset_frames`.
+    Frames { frames: u64, onset_frames: u64 },
+}
+
 /// Why a call of [`crate::Pipeline`]'s refused or failed.
 ///
 /// [`PipelineError::BlockTooLong`], [`PipelineError::NotOldest`],
@@ -479,6 +521,10 @@ pub enum PipelineError {
     Speech(SileroError),
     /// Utterance capture refused.
     Capture(CaptureError),
+    /// Barge refused a speech probability of a watch.
+    Barge(barge::SpeechError),
+    /// Barge refused a block of the playback statement.
+    BargePlayback(SpanError),
     /// The turn ledger refused what another stage said.
     Ledger(Misuse),
     /// The table of clocks refused.
@@ -518,6 +564,8 @@ impl fmt::Display for PipelineError {
             Self::Policy(e) => write!(f, "the wake policy: {e:?}"),
             Self::Speech(e) => write!(f, "the speech scorer: {e}"),
             Self::Capture(e) => write!(f, "utterance capture: {e}"),
+            Self::Barge(e) => write!(f, "barge: {e}"),
+            Self::BargePlayback(e) => write!(f, "barge's playback statement: {e}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Clock(e) => write!(f, "the table of clocks: {e}"),
             Self::Meter(e) => write!(f, "the room's meter: {e}"),
@@ -577,7 +625,8 @@ pub enum Part {
     Listening,
     /// The utterances waiting to be lent and those lent and unanswered.
     Lending,
-    /// Barge's floor.
+    /// Barge: its floor, the ear, the reply's mark, the run of speech and the
+    /// playback statement.
     Barge,
     /// The turn ledger.
     Ledger,

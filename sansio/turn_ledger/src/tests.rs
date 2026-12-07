@@ -428,7 +428,8 @@ fn a_turn_publishes_its_utterance_and_speaks_the_reply() {
     bench.dispatch(0, " what time is it ", secs(5));
     let body =
         brain_codec::Utterance::new(token("r7-1"), "kitchen-pod", "kitchen", " what time is it ")
-            .unwrap();
+            .unwrap()
+            .with_via(brain_codec::Via::Wake);
     assert_eq!(
         bench.said(),
         vec![
@@ -446,7 +447,7 @@ fn a_turn_publishes_its_utterance_and_speaks_the_reply() {
     );
     assert_eq!(
         body.render(),
-        r#"{"type":"utterance","utterance":"r7-1","pod":"kitchen-pod","room":"kitchen","text":" what time is it "}"#
+        r#"{"type":"utterance","utterance":"r7-1","pod":"kitchen-pod","room":"kitchen","text":" what time is it ","via":"wake"}"#
     );
     bench.reply(r#"<reply to="r7-1"/>It is noon."#, secs(6));
     assert_eq!(
@@ -457,6 +458,37 @@ fn a_turn_publishes_its_utterance_and_speaks_the_reply() {
             answered("r7-1", Answer::Final { listen: false }),
         ]
     );
+}
+
+#[test]
+fn a_dispatch_says_what_opened_its_window_by_the_decision_s_provenance() {
+    for (provenance, via) in [
+        (Provenance::Wake, brain_codec::Via::Wake),
+        (Provenance::Listen, brain_codec::Via::Listen),
+        (Provenance::Barge, brain_codec::Via::Barge),
+    ] {
+        let mut ledger = Ledger::new(config(), REFERENCE_HZ).unwrap();
+        let mut out = Vec::new();
+        ledger
+            .decided(
+                &heard(0),
+                Decision {
+                    provenance,
+                    verdict: Verdict::Dispatch,
+                },
+                Some("hello"),
+                None,
+                None,
+                secs(0),
+                &mut |s| out.push(s),
+            )
+            .unwrap();
+        let expected =
+            brain_codec::Utterance::new(token("r7-1"), "kitchen-pod", "kitchen", "hello")
+                .unwrap()
+                .with_via(via);
+        assert_eq!(dispatched(&out), &expected, "{provenance:?}");
+    }
 }
 
 #[test]
@@ -1412,8 +1444,8 @@ fn a_dispatch_renders_the_volume_state_given_and_none_without() {
     assert_eq!(
         bodies,
         vec![
-            r#"{"type":"utterance","utterance":"r7-1","pod":"kitchen-pod","room":"kitchen","text":"hi","volume":{"held_db":-6.0,"auto":false,"level_source":"raw_mic","k_ambient":0.5,"ambient_ref_dbfs":-50.0,"auto_min_db":-6.0,"auto_max_db":6.0,"min_db":-30.0,"max_db":6.0}}"#.to_owned(),
-            r#"{"type":"utterance","utterance":"r7-2","pod":"kitchen-pod","room":"kitchen","text":"again"}"#.to_owned(),
+            r#"{"type":"utterance","utterance":"r7-1","pod":"kitchen-pod","room":"kitchen","text":"hi","via":"wake","volume":{"held_db":-6.0,"auto":false,"level_source":"raw_mic","k_ambient":0.5,"ambient_ref_dbfs":-50.0,"auto_min_db":-6.0,"auto_max_db":6.0,"min_db":-30.0,"max_db":6.0}}"#.to_owned(),
+            r#"{"type":"utterance","utterance":"r7-2","pod":"kitchen-pod","room":"kitchen","text":"again","via":"wake"}"#.to_owned(),
         ]
     );
 }
@@ -1499,7 +1531,7 @@ fn a_dispatch_carries_its_level_in_the_body_and_on_every_say_of_the_turn() {
     assert!(
         dispatched(&said)
             .render()
-            .ends_with(r#""text":"hello","level":{"speech_dbfs":-30.5,"ambient":{"dbfs":-71.25,"blocks":100,"age_ms":300,"carried":false},"source":"raw_mic","room":{"held":140,"playing":30,"addressed":8,"dead":2}}}"#),
+            .ends_with(r#""text":"hello","via":"wake","level":{"speech_dbfs":-30.5,"ambient":{"dbfs":-71.25,"blocks":100,"age_ms":300,"carried":false},"source":"raw_mic","room":{"held":140,"playing":30,"addressed":8,"dead":2}}}"#),
         "{}",
         dispatched(&said).render()
     );
@@ -1618,10 +1650,12 @@ fn interruption(turn: &str, heard_ms: u64, total_ms: u64, text: Option<&str>) ->
     }
 }
 
-/// The utterance body a dispatch of `words` for `turn` publishes, carrying
-/// `interrupted`.
+/// The utterance body a dispatch of `words` for `turn`, heard in a wake's
+/// window, publishes, carrying `interrupted`.
 fn body(turn: &str, words: &str, interrupted: Option<Interrupted>) -> brain_codec::Utterance {
-    let body = brain_codec::Utterance::new(token(turn), "kitchen-pod", "kitchen", words).unwrap();
+    let body = brain_codec::Utterance::new(token(turn), "kitchen-pod", "kitchen", words)
+        .unwrap()
+        .with_via(brain_codec::Via::Wake);
     match interrupted {
         Some(interrupted) => body.with_interrupted(interrupted),
         None => body,
@@ -1721,6 +1755,80 @@ fn an_interrupt_chains_the_turns_transcript_and_response() {
     assert_eq!(
         dispatched(&bench.said()),
         &body("r7-3", "and the year", None)
+    );
+}
+
+impl Bench {
+    /// Dispatches `words` heard at `start` on the bench's route, in a window
+    /// a barge opened, at `now`.
+    fn dispatch_barge(&mut self, start: u64, words: &str, now: Duration) {
+        let decision = Decision {
+            provenance: Provenance::Barge,
+            verdict: Verdict::Dispatch,
+        };
+        self.ledger
+            .decided(
+                &heard(start),
+                decision,
+                Some(words),
+                None,
+                None,
+                now,
+                &mut |s| self.out.push(s),
+            )
+            .unwrap();
+    }
+}
+
+fn barge_body(turn: &str, words: &str, interrupted: Option<Interrupted>) -> brain_codec::Utterance {
+    let body = brain_codec::Utterance::new(token(turn), "kitchen-pod", "kitchen", words)
+        .unwrap()
+        .with_via(brain_codec::Via::Barge);
+    match interrupted {
+        Some(interrupted) => body.with_interrupted(interrupted),
+        None => body,
+    }
+}
+
+#[test]
+fn a_barge_utterance_carries_the_chain_and_a_plain_one_does_not() {
+    // Speech cut the turn's reply: the barge's dispatch on the same route
+    // carries the estimate, as a wake's does, and says it came by a barge.
+    let mut bench = Bench::new();
+    bench.dispatch(0, "tell me a story", secs(0));
+    bench.reply("Once upon a time there was a pod.", secs(1));
+    bench
+        .voice(
+            "r7-1",
+            Voice::Started {
+                said: 1,
+                length: secs(2),
+            },
+            secs(1),
+        )
+        .unwrap();
+    bench.reference(block(0, 500, true));
+    bench.interrupted("r7-1");
+    bench.voice("r7-1", Voice::Cut, secs(2)).unwrap();
+    bench.reference(block(500, 4_000, false));
+    bench.said();
+    bench.dispatch_barge(40_000, "no, a short one", secs(3));
+    let heard = interruption("r7-1", 500, 2_000, Some("Once"));
+    assert_eq!(
+        dispatched(&bench.said()),
+        &barge_body("r7-2", "no, a short one", Some(heard))
+    );
+    bench.dispatch(80_000, "thanks", secs(4));
+    assert_eq!(dispatched(&bench.said()), &body("r7-3", "thanks", None));
+}
+
+#[test]
+fn a_barge_utterance_whose_chain_is_empty_dispatches_plain() {
+    let mut bench = Bench::new();
+    bench.dispatch_barge(0, "hello", secs(0));
+    assert_eq!(
+        dispatched(&bench.said()),
+        &barge_body("r7-1", "hello", None)
     );
 }
 

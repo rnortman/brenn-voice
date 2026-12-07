@@ -1,6 +1,7 @@
 """Utterance capture: where an utterance starts and ends. A brenn_stage stage
-that owns the endpointing rule and the listen window: a granted address or a
-request to listen after a turn's reply or an announcement opens a window, speech probabilities of the
+that owns the endpointing rule and the listen window: a granted address, a
+request to listen after a turn's reply or an announcement, or speech that cut
+the source's own reply with no wake word opens a window, speech probabilities of the
 stream and channel it names are endpointed, and it says an utterance as the
 address of its audio, or that the window closed with nothing heard. Holds
 the hold after a wake and the wake-alone rule, and the rules over the

@@ -16,6 +16,24 @@
 //! ended. A play's owner is an [`announcements::Owner`]: a turn or an
 //! announcement.
 //!
+//! Barge also holds the speech rule. It is told, at each turn's start, where
+//! a talker over the turn's reply is heard, the utterance's stream, channel,
+//! direction and route ([`utterance_capture::Ear`]); each `<barge/>` mark of
+//! a reply the ledger takes, before the reply's speech is asked, said as
+//! [`Said::BargeMark`]; every block of the playback statement, after
+//! capture; and each discontinuity. At each showing, with no window being
+//! read, it is asked where speech is wanted, and while it names an ear the
+//! speech scorer reads that channel of the beams for a watch, by the bounds
+//! a window is read under; each probability of a watch is said as
+//! [`Said::Speech`] and handed to Barge, with no prior. A cut by speech is
+//! asked as [`Said::Cut`], told to the ledger as the turn's interruption,
+//! and handed to capture, whose window it opens from before the run of
+//! speech; the probabilities after it in the call are dropped, and the
+//! window reads them again. A window of any opening takes the scorer from a
+//! watch, a discontinuity ends one, and the next showing starts it again
+//! where the ear still stands. A watch is not a window being read, so the
+//! announcements are told no window by it.
+//!
 //! The announcements are handed each announcement the link reads, each
 //! turn's start the ledger says, each cut of Barge's that names an
 //! announcement, each fate of an announcement's play, the stream, channel
@@ -122,8 +140,17 @@
 //! - An age the room stage says counts frames of the capture's clock at its
 //!   nominal rate; a carried level's age grows by the host's clock, the
 //!   `now` of the transcript that asked for the level.
-//! - Barge is handed grants under the address the arbiter ruled on, and
-//!   nothing else of a clock.
+//! - Barge is handed grants under the address the arbiter ruled on; the
+//!   reference's blocks under the block's stream and span, of the capture's
+//!   clock in the epoch it is in, and each discontinuity, a new epoch's
+//!   included, as [`barge::Barge::lost`]; and a watch's probabilities under
+//!   their full address, the beams' stream on the same clock, read no
+//!   further than the statement reaches and nothing before the floor. A
+//!   watch is read from the beams' ring's end at the showing it starts, and
+//!   a discontinuity ends it. The cut's run is of the beams' clock, and the
+//!   window it opens is placed by it, as a decline's is, with the least
+//!   frame readable at the next showing. `speech.sustain.frames` is frames
+//!   of the capture's clock. An ear and a mark are on no clock.
 //! - A transcript, a bus event, a route, a turn's token, an announcement's
 //!   number and a phrase are on no clock. The announcements are offered the
 //!   device, and told each fate of an announcement's play, with the reading
@@ -186,10 +213,18 @@
 //!    volume's bounds where they do not hold the saved held level; the
 //!    reference's block where it is no longer than the part of a block the
 //!    saved state holds; the bound on announcements waiting where more wait.
+//!    A saved `<barge/>` mark of `cut` is refused by Barge where the
+//!    restoring `own_playback` mode is `mute`. A saved ear whose stream is
+//!    not the beams' or whose channel the beams do not have is refused,
+//!    naming Barge, as a place of the announcements' is.
 //! 4. **Every other item is a figure**: the restore is taken and the figure
 //!    rules from the restore on, over state the saved run's figures made. The
 //!    volume's held level and automatic figures are the exception: a reply's
-//!    mark moves them, so they are state, and the saved values rule.
+//!    mark moves them, so they are state, and the saved values rule. An open
+//!    reply's `<barge/>` mark is state too, saved with the reply's floor and
+//!    ended with the reply. `speech.unmarked` is a figure: a restore under
+//!    another governs every unmarked reply by the new one, the reply in
+//!    progress included; so is `speech.sustain`.
 //!
 //! A refusal of the second or third kind is made part-way and leaves the
 //! pipeline unusable.
@@ -216,7 +251,7 @@ use aec_beams_pipeline::PipelineError as FrontError;
 use announcements::{Announcements, Fate, Owner};
 use audio_input::{Gap, InputBlock, StreamSpec};
 use barge::Barge;
-use brain_codec::{ContractLevels, ContractTerms};
+use brain_codec::{ContractBarge, ContractLevels, ContractTerms};
 use brain_link::{Link, Purpose, Routes};
 use brenn_acoustics::activity::{Activity, ActivityConfig};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
@@ -240,7 +275,8 @@ mod saving;
 mod showing;
 
 pub use said::{
-    BuildError, Input, Layout, Part, PipelineError, RestoreError, Said, Sink, Stamp, Unreadable,
+    BuildError, Input, Laxer, Layout, Part, PipelineError, RestoreError, Said, Sink, Stamp,
+    Unreadable,
 };
 
 use crate::listening::{Lending, Listening};
@@ -313,6 +349,9 @@ pub struct Config<'a> {
     pub routes: Routes,
     /// Barge's phrases: one for every word of `words`.
     pub barge: barge::Config,
+    /// Barge's speech rule: what sustained speech over a reply that carries
+    /// no `<barge/>` mark does, and the rule's two figures.
+    pub speech: barge::Speech,
     /// How many announcements wait beyond the one in progress. The
     /// announcements end a listen request's wait by `ledger`'s
     /// `quiet_frames` and `audible_wait`, the figures a turn's reply ends
@@ -388,7 +427,10 @@ impl Pipeline {
     /// configuration under which more claims could pend than the policy
     /// holds; an `own_playback` the rule refuses; a `room_mic` not below the
     /// array's microphones; `room` figures the room stage refuses, or whose
-    /// `block_frames` is past what this machine addresses; a
+    /// `block_frames` is past what this machine addresses; a `speech` Barge
+    /// refuses, among them `cut` under `mute`; a `speech.sustain` whose
+    /// threshold is below `capture.onset` or whose frames are below
+    /// `capture.onset_frames`, naming the axis; a
     /// `front.reference_block`
     /// above the wake scorer's lag plus the beams' lag plus one, under which
     /// the statement could fall behind a claim decided, naming the most; and
@@ -414,8 +456,23 @@ impl Pipeline {
         let front =
             aec_beams_pipeline::Pipeline::new(config.front, spec).map_err(BuildError::Front)?;
         let own = own_playback::Rule::new(config.own_playback).map_err(BuildError::OwnPlayback)?;
+        let barge =
+            Barge::new(config.barge.clone(), own, config.speech).map_err(BuildError::Speech)?;
         let rule =
             utterance_capture::Rule::new(config.capture, Some(own)).map_err(BuildError::Capture)?;
+        let sustain = config.speech.sustain;
+        if sustain.threshold < config.capture.onset {
+            return Err(BuildError::Sustain(Laxer::Threshold {
+                threshold: sustain.threshold,
+                onset: config.capture.onset,
+            }));
+        }
+        if sustain.frames < config.capture.onset_frames {
+            return Err(BuildError::Sustain(Laxer::Frames {
+                frames: sustain.frames,
+                onset_frames: config.capture.onset_frames,
+            }));
+        }
         let gate = transcript_gate::Rule::new(config.gate).map_err(BuildError::Gate)?;
         // The reference is the capture's stream, on the capture's clock.
         let ledger =
@@ -573,12 +630,18 @@ impl Pipeline {
                 most: most_block,
             });
         }
-        let reach = config
+        let wake_reach = config
             .saying_frames
             .saturating_add(OWW_TIMING.lag)
             .saturating_add(WAKE_HEARD_SAMPLES)
             .saturating_add(rule.figures().wake_back_frames)
             .saturating_add(SILERO_TIMING.context);
+        let speech_reach = sustain
+            .frames
+            .saturating_add(SILERO_CHUNK as u64)
+            .saturating_add(rule.figures().preroll_frames)
+            .saturating_add(SILERO_TIMING.context);
+        let reach = wake_reach.max(speech_reach);
         let least_retain_frames = lags
             .saturating_add(config.longest_block)
             .saturating_add(reach)
@@ -604,6 +667,10 @@ impl Pipeline {
                 motions: Vec::new(),
                 continued_wait_s: continuation_wait.as_secs(),
                 volume: Some(contract_volume),
+                barge: Some(ContractBarge {
+                    speech: config.speech.unmarked,
+                    deaf: own.mode() == own_playback::Mode::Mute,
+                }),
             },
         );
         Ok(Pipeline {
@@ -622,7 +689,7 @@ impl Pipeline {
                 lending: Lending::default(),
                 gate,
                 pod: config.ledger.pod.clone(),
-                barge: Barge::new(config.barge),
+                barge,
                 ledger,
                 announcements: Announcements::new(announcements),
                 volume,
@@ -654,8 +721,10 @@ impl Pipeline {
 
     /// The least `front.retain_frames` it was built to take, frames of the
     /// capture's clock: the front end's lags, plus `longest_block`, plus the
-    /// reach back of the scoring and an opening window (`saying_frames`, the
+    /// greater reach back of a window a grant opens (`saying_frames`, the
     /// wake scorer's lag, `WAKE_HEARD_SAMPLES`, `wake_back_frames` and the
+    /// speech scorer's context) and of one speech that cut a reply opens
+    /// (`speech.sustain.frames`, one speech chunk, `preroll_frames` and the
     /// speech scorer's context), plus `Rule::hold_frames(SILERO_CHUNK)`,
     /// plus `front.reference_block - 1`, the most a window's reading can
     /// trail the ring's end for the statement. Under it the beams' ring still

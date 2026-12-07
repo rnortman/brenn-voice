@@ -21,6 +21,7 @@ use wake_scoring_pipeline::Clipped;
 /// | `Policy` | `wake_request`, `wake_dropped` | written |
 /// | `Ruling` | `wake_grant`, `wake_refusal` | written |
 /// | `Barge` | `barge_cut`, `barge_spared` | written |
+/// | `BargeMark` | `barge_mark_set`, `barge_mark_refused` | written |
 /// | `Cut` | `cut_asked` | written |
 /// | `Speech` | `speech_probability` | left out |
 /// | `SpeechClipped` | `speech_clipped` | written |
@@ -97,6 +98,7 @@ impl<F: Write> Record<F> {
             },
             Said::Ruling(r) => wake_lines::ruling(lines, r),
             Said::Barge(s) => turn_lines::barge(lines, s),
+            Said::BargeMark(s) => turn_lines::barge_mark(lines, s),
             Said::Cut { owner } => turn_lines::cut_asked(lines, owner),
             Said::Speech {
                 channel,

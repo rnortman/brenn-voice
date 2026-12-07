@@ -1456,10 +1456,10 @@ fn a_probability_past_the_statement_is_refused_and_changes_nothing() {
                 .probability(&rig.rule, probability(span(c(95), c(96)), 0.9), &mut |m| {
                     said.push(m)
                 }),
-            Err(CaptureError::PlaybackBehind {
+            Err(CaptureError::PlaybackBehind(Behind {
                 through: stated,
                 end: c(96)
-            })
+            }))
         );
         assert!(said.is_empty());
         assert_eq!(rig.capture, before);
@@ -2284,10 +2284,274 @@ fn the_value_types_read_back_and_bad_ones_are_refused() {
         );
         assert_eq!(take.left(), out.len());
     }
-    let mut take = saved::Take::new(&[2]);
+    let mut take = saved::Take::new(&[3]);
     assert_eq!(
         Opening::restore(&mut take),
         Err(saved::Refused::Value { what: "opening" })
     );
     assert_eq!(take.left(), 1);
+}
+
+// A barge: speech that cut the source's own reply.
+
+fn barge_request(run: Span, route: &str, readable_from: u64) -> Message<Barged<'_>> {
+    Message {
+        stream: HEARD,
+        span: run,
+        body: Barged {
+            channel: CHANNEL,
+            direction: DIRECTION,
+            route,
+            readable_from,
+        },
+    }
+}
+
+fn barge_under(rule: &Rule, capture: &mut Capture, run: Span, readable_from: u64) -> Vec<Said> {
+    let mut said = Vec::new();
+    capture
+        .barged(
+            rule,
+            barge_request(run, "assistant", readable_from),
+            &mut |m| said.push(m),
+        )
+        .unwrap();
+    said
+}
+
+fn barge(capture: &mut Capture, run: Span, readable_from: u64) -> Vec<Said> {
+    barge_under(&rule(), capture, run, readable_from)
+}
+
+/// The run of speech that cut: chunks 52 to 55.
+fn cutting() -> Span {
+    span(c(52), c(56))
+}
+
+#[test]
+fn a_barge_opens_from_a_preroll_before_its_run_to_the_command_wait_after() {
+    let mut capture = Capture::new();
+    assert_eq!(
+        barge(&mut capture, cutting(), 0),
+        vec![opened(c(52) - 100, c(86), Opening::Barge)]
+    );
+
+    // The earliest frame still readable raises the start.
+    let mut capture = Capture::new();
+    assert_eq!(
+        barge(&mut capture, cutting(), c(53)),
+        vec![opened(c(53), c(86), Opening::Barge)]
+    );
+
+    // Both ends saturate.
+    let mut capture = Capture::new();
+    assert_eq!(
+        barge(&mut capture, span(50, u64::MAX - 10), 0),
+        vec![opened(0, u64::MAX, Opening::Barge)]
+    );
+
+    // A readable bound past the deadline opens an empty window there.
+    let mut capture = Capture::new();
+    assert_eq!(
+        barge(&mut capture, cutting(), c(90)),
+        vec![opened(c(90), c(90), Opening::Barge)]
+    );
+}
+
+#[test]
+fn a_barge_s_utterance_starts_at_its_run_and_a_short_run_is_never_held() {
+    let from = c(52) - 100;
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    // Speech as short as a wake word alone.
+    let said = feed(&mut capture, 52, &cat(&[run(0.9, 2), run(0.1, 7)]));
+    assert_eq!(
+        said,
+        vec![
+            (53, onset(from, c(54))),
+            (56, utterance(from, c(54), Opening::Barge, End::Speech)),
+            (60, settled(from, c(54))),
+            (60, closed(from, c(61), Closing::Heard)),
+        ]
+    );
+
+    // Nothing heard closes at the deadline.
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    assert_eq!(
+        feed(&mut capture, 52, &run(0.1, 34)),
+        vec![(85, closed(from, c(86), Closing::NothingHeard))]
+    );
+}
+
+#[test]
+fn a_barge_window_is_not_closed_by_the_reply_it_cut_in_either_mode() {
+    for mode in [Mode::Wake, Mode::Mute] {
+        let mut rig = Rig::new(mode).play(c(40), c(70));
+        rig.state(c(52));
+        let said = barge_under(&rig.rule, &mut rig.capture, cutting(), 0);
+        assert_eq!(said.len(), 1, "{mode:?}");
+        let said = rig.feed(52, &run(0.1, 4));
+        assert_eq!(said, vec![], "{mode:?}");
+        assert!(rig.capture.window.is_some(), "{mode:?}");
+    }
+
+    // Under `Wake` speech over the dying reply is heard and marked.
+    let from = c(52) - 100;
+    let mut rig = Rig::new(Mode::Wake).play(c(40), c(70));
+    barge_under(&rig.rule, &mut rig.capture, cutting(), 0);
+    let said = rig.feed(52, &cat(&[run(0.9, 5), run(0.1, 7)]));
+    assert_eq!(
+        said,
+        vec![
+            (53, onset(from, c(54))),
+            (59, marked(from, c(57), Opening::Barge, true)),
+            (63, settled(from, c(57))),
+            (63, closed(from, c(64), Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn a_barge_s_utterance_withdrawn_and_said_again_keeps_its_opening() {
+    let from = c(52) - 100;
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    let probs = cat(&[run(0.9, 4), run(0.1, 3), run(0.9, 3), run(0.1, 7)]);
+    let said = feed(&mut capture, 52, &probs);
+    assert_eq!(
+        said,
+        vec![
+            (53, onset(from, c(54))),
+            (58, utterance(from, c(56), Opening::Barge, End::Speech)),
+            (59, withdrawn(from, c(56))),
+            (64, utterance(from, c(62), Opening::Barge, End::Speech)),
+            (68, settled(from, c(62))),
+            (68, closed(from, c(69), Closing::Heard)),
+        ]
+    );
+}
+
+#[test]
+fn a_declined_barge_gives_its_window_back_to_its_own_deadline() {
+    let from = c(52) - 100;
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    feed(&mut capture, 52, &cat(&[run(0.9, 5), run(0.1, 7)]));
+    let heard = span(from, c(57));
+    assert_eq!(
+        decline(&mut capture, heard, 0),
+        vec![restored(c(64), c(86), Opening::Barge, Some(heard))]
+    );
+}
+
+#[test]
+fn a_barge_supersedes_a_window_and_a_listen_or_a_grant_supersedes_it() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.1, 5));
+    let run_ = span(c(96), c(100));
+    assert_eq!(
+        barge(&mut capture, run_, 0),
+        vec![
+            closed(FROM, c(95), Closing::Superseded),
+            opened(c(96) - 100, c(130), Opening::Barge),
+        ]
+    );
+
+    // A listen request supersedes it even where its deadline is earlier.
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    assert_eq!(
+        listen(&mut capture, c(53)),
+        vec![
+            closed(c(52) - 100, c(52) - 100, Closing::Superseded),
+            opened(c(53), c(83), Opening::Listen),
+        ]
+    );
+
+    let mut capture = Capture::new();
+    barge(&mut capture, span(c(92), c(96)), 0);
+    assert_eq!(
+        grant(&mut capture, W),
+        vec![
+            closed(c(92) - 100, c(92) - 100, Closing::Superseded),
+            opened(FROM, DEADLINE, grant_opening(W)),
+        ]
+    );
+}
+
+#[test]
+fn a_barge_with_a_route_refused_changes_nothing() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    let before = capture.clone();
+    let mut said = Vec::new();
+    assert_eq!(
+        capture.barged(&rule(), barge_request(cutting(), "", 0), &mut |m| {
+            said.push(m)
+        }),
+        Err(CaptureError::Route(RouteError::Empty))
+    );
+    assert_eq!(said, vec![]);
+    assert_eq!(capture, before);
+}
+
+#[test]
+fn a_barge_window_and_its_utterance_save_and_restore() {
+    let mut capture = Capture::new();
+    barge(&mut capture, cutting(), 0);
+    feed(&mut capture, 52, &run(0.9, 3));
+    let bytes = saved_bytes(&capture);
+    let mut back = Capture::new();
+    back.restore(&mut saved::Take::new(&bytes)).unwrap();
+    assert_eq!(back, capture);
+    let rest = cat(&[run(0.9, 2), run(0.1, 7)]);
+    assert_eq!(feed(&mut back, 55, &rest), feed(&mut capture, 55, &rest));
+
+    let body = Utterance {
+        channel: 1,
+        direction: DIRECTION,
+        route: route(),
+        opening: Opening::Barge,
+        end: End::Speech,
+        over_playback: Some(true),
+    };
+    let mut out = Vec::new();
+    body.save(&mut saved::Put::new(&mut out));
+    let mut take = saved::Take::new(&out);
+    assert_eq!(Utterance::restore(&mut take), Ok(body));
+    take.finish().unwrap();
+}
+
+#[test]
+fn an_ear_reads_back_and_another_mark_or_short_bytes_are_refused() {
+    let ear = Ear {
+        stream: HEARD,
+        channel: CHANNEL,
+        direction: DIRECTION,
+        route: Route::new("kitchen").unwrap(),
+    };
+    let mut out = Vec::new();
+    ear.save(&mut saved::Put::new(&mut out));
+    let mut take = saved::Take::new(&out);
+    assert_eq!(Ear::restore(&mut take), Ok(ear));
+    take.finish().unwrap();
+
+    let mut other = out.clone();
+    other[0] ^= 0xff;
+    let mut take = saved::Take::new(&other);
+    assert!(matches!(
+        Ear::restore(&mut take),
+        Err(saved::Refused::Mark { .. })
+    ));
+    assert_eq!(take.left(), other.len());
+
+    let short = &out[..out.len() - 1];
+    let mut take = saved::Take::new(short);
+    assert!(matches!(
+        Ear::restore(&mut take),
+        Err(saved::Refused::Short { .. })
+    ));
+    assert_eq!(take.left(), short.len());
 }

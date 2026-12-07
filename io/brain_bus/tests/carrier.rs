@@ -58,6 +58,7 @@ fn terms() -> ContractTerms {
         motions: Vec::new(),
         continued_wait_s: 12,
         volume: None,
+        barge: None,
     }
 }
 

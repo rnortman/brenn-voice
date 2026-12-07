@@ -68,6 +68,8 @@ fn event(rec: &Rec) -> String {
         Rec::Barge {
             spared: Some(_), ..
         } => "barge_spared".into(),
+        Rec::BargeMark(barge::Marked::Set { .. }) => "barge_mark_set".into(),
+        Rec::BargeMark(barge::Marked::Refused { .. }) => "barge_mark_refused".into(),
         Rec::Cut(_) => "cut_asked".into(),
         Rec::Speech(_) => "speech_probability".into(),
         Rec::SpeechClipped => "speech_clipped".into(),
@@ -365,8 +367,9 @@ fn each_input_reads_back_as_it_was_taken() {
 }
 
 /// The messages the scripted run never says: a crossing, a clipping, a
-/// drop, a refusal, a speech clipping, Barge's cut and sparing, and a cut
-/// asked, all at one address of the captured stream in [`EPOCH`]; an
+/// drop, a refusal, a speech clipping, Barge's cut and sparing by a grant
+/// and by speech, a reply's mark set and refused, and a cut asked, all at
+/// one address of the captured stream in [`EPOCH`]; an
 /// announcement dropped, cut, interrupted, listening on a beam, its listen
 /// forgone, and its listen unplaced; and a granted command and its failed
 /// publish.
@@ -397,6 +400,12 @@ fn unreached() -> Vec<Said<'static>> {
         },
     };
     let owner = || Owner::Turn(TurnRef::new("t-1").unwrap());
+    let ear = utterance_capture::Ear {
+        stream: BEAMS,
+        channel: 2,
+        direction: Direction::FixedBeam { angle: 1.5 },
+        route: utterance_capture::Route::new("assistant").unwrap(),
+    };
     let announcement = Id::new(NonZeroU64::new(2).unwrap());
     vec![
         Said::Wake(wake_scoring_pipeline::Said::Crossing(Addressed {
@@ -451,16 +460,40 @@ fn unreached() -> Vec<Said<'static>> {
             address,
             body: barge::Said::Cut {
                 owner: owner(),
-                by: grant,
+                by: barge::By::Wake(grant),
             },
         }),
         Said::Barge(Addressed {
             address,
             body: barge::Said::Spared {
                 owner: owner(),
-                by: grant,
+                by: barge::By::Wake(grant),
                 why: barge::Spared::SaysWord,
             },
+        }),
+        Said::Barge(Addressed {
+            address,
+            body: barge::Said::Cut {
+                owner: owner(),
+                by: barge::By::Speech(ear),
+            },
+        }),
+        Said::Barge(Addressed {
+            address,
+            body: barge::Said::Spared {
+                owner: owner(),
+                by: barge::By::Speech(ear),
+                why: barge::Spared::Nobody,
+            },
+        }),
+        Said::BargeMark(barge::Marked::Set {
+            owner: owner(),
+            speech: brain_codec::BargeSpeech::Cut,
+        }),
+        Said::BargeMark(barge::Marked::Refused {
+            owner: owner(),
+            asked: brain_codec::BargeSpeech::Cut,
+            why: barge::Refusal::Deaf,
         }),
         Said::Cut { owner: owner() },
         Said::Announcements(announcements::Said::Dropped {
@@ -529,6 +562,7 @@ fn unreached_lines() -> Vec<Value> {
                 },
             ),
             Said::Barge(b) => turn_lines::barge(&mut lines, &b),
+            Said::BargeMark(m) => turn_lines::barge_mark(&mut lines, &m),
             Said::Cut { owner } => turn_lines::cut_asked(&mut lines, &owner),
             Said::Announcements(a) => turn_lines::announcements(&mut lines, &a),
             Said::Unplaced { owner } => turn_lines::unplaced(&mut lines, &owner),
@@ -554,6 +588,10 @@ fn the_messages_no_run_says_are_their_lines() {
             "speech_clipped",
             "barge_cut",
             "barge_spared",
+            "barge_cut",
+            "barge_spared",
+            "barge_mark_set",
+            "barge_mark_refused",
             "cut_asked",
             "announcement_dropped",
             "announcement_cut",
@@ -576,6 +614,70 @@ fn the_messages_no_run_says_are_their_lines() {
         let want: Vec<Value> = want.iter().map(without_ts).collect();
         assert_eq!(got, want, "{detail:?}");
     }
+}
+
+/// `run` with a record of `decisions` tee'd from it: the record's lines.
+fn teed(run: &mut Run) -> Shared {
+    let out = Shared::default();
+    let mut record =
+        Record::start(Lines::new("test", out.clone()), &header(Detail::Decisions)).unwrap();
+    run.tee = Some(Box::new(move |said| record.said(said)));
+    out
+}
+
+/// The `barge_cut` lines of `out`.
+fn barge_cuts(out: &Shared) -> Vec<Value> {
+    out.lines()
+        .into_iter()
+        .filter(|l| event_of(l) == "barge_cut")
+        .collect()
+}
+
+#[test]
+fn the_barge_line_names_the_rule_that_cut() {
+    // A wake over a sounding reply: `by` the wake, with its word.
+    let mut run = Run::new(turn_script::Mode::Wake);
+    let out = teed(&mut run);
+    run.dispatch();
+    run.answer("It is noon, and the weather is fine all afternoon.");
+    let turn = run.turn();
+    run.sound(turn_script::BEFORE + oww_test_data::phrase_s16().len() + 4_000);
+    run.phrase_and_command();
+    run.until(|r| matches!(r, Rec::Cut(Owner::Turn(t)) if *t == turn));
+    let [cut] = &barge_cuts(&out)[..] else {
+        panic!("{:?}", out.lines());
+    };
+    assert_eq!(cut["by"], "wake", "{cut}");
+    assert_eq!(cut["word"], "hey_jarvis", "{cut}");
+    assert_eq!(cut["turn"], turn.as_str(), "{cut}");
+
+    // Speech over a reply under `cut`: `by` speech, with the ear's channel
+    // and route and no word.
+    let mut config = turn_script::config(turn_script::Mode::Wake);
+    config.speech = barge::Speech {
+        unmarked: brain_codec::BargeSpeech::Cut,
+        sustain: barge::Sustain {
+            threshold: config.capture.onset,
+            frames: config.capture.onset_frames,
+        },
+    };
+    let mut run = Run::with(config);
+    let out = teed(&mut run);
+    run.dispatch();
+    run.answer("It is noon, and the weather is fine all afternoon.");
+    let turn = run.turn();
+    let command = oww_test_data::command_s16();
+    run.say(4_000, command);
+    run.sound(4_000 + command.len() + 8_000);
+    run.until(|r| matches!(r, Rec::Cut(Owner::Turn(t)) if *t == turn));
+    let [cut] = &barge_cuts(&out)[..] else {
+        panic!("{:?}", out.lines());
+    };
+    assert_eq!(cut["by"], "speech", "{cut}");
+    assert_eq!(cut["route"], turn_script::ROUTE, "{cut}");
+    assert!(cut["channel"].is_u64(), "{cut}");
+    assert!(cut.get("word").is_none(), "{cut}");
+    assert_eq!(cut["turn"], turn.as_str(), "{cut}");
 }
 
 /// A writer into `out` that refuses every write while `broken` is set.

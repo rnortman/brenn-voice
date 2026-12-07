@@ -68,6 +68,7 @@ use brenn_stage::{Cursor, Message, Span, SpanError, saved};
 /// | a window a listen request opened, at a probability over which the device plays | closed for playback | the same |
 /// | an utterance | says whether the device played over it | the same |
 /// | a grant over a reply in progress | cuts it | the same; such a grant is of a word that ended while the device was silent |
+/// | sustained speech over a reply in progress whose value in Barge, by its `<barge/>` mark or the configuration, is `cut` | cuts it, "over" being [`Sounding::plays_in`]'s, a pause of at most the tail included | no reply's value can be `cut` |
 ///
 /// Under `Wake` the wake word heard over a play interrupts it; under `Mute`
 /// nothing heard over the device's own sound does anything.
@@ -201,6 +202,30 @@ pub struct Playing {
     pub active: bool,
 }
 
+/// Why [`Sounding::reaches`] refused: `end` is past the statement's end,
+/// `through`, or `through` is `None` where no block has been stated. Both are
+/// frames of the reference stream's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Behind {
+    pub through: Option<u64>,
+    pub end: u64,
+}
+
+impl fmt::Display for Behind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.through {
+            Some(through) => write!(
+                f,
+                "ends at {} where the playback statement reaches {through}",
+                self.end
+            ),
+            None => write!(f, "ends at {} where no playback has been stated", self.end),
+        }
+    }
+}
+
+impl std::error::Error for Behind {}
+
 /// One run: frames `start..end` played.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
@@ -296,6 +321,18 @@ impl<const N: usize> Sounding<N> {
     /// [`Sounding::lost`].
     pub fn through(&self) -> Option<u64> {
         self.cursor.anchored().then(|| self.cursor.end())
+    }
+
+    /// Whether the statement reaches `end`, a frame of the reference stream's
+    /// clock: refuses with [`Behind`] where no block has been stated since
+    /// [`Sounding::new`] or [`Sounding::lost`], or the last block stated ends
+    /// before `end`.
+    pub fn reaches(&self, end: u64) -> Result<(), Behind> {
+        let through = self.through();
+        if through.is_none_or(|through| end > through) {
+            return Err(Behind { through, end });
+        }
+        Ok(())
     }
 
     /// Whether the device sounds in `frame`: plays there, or `frame` lies

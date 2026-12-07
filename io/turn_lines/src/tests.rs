@@ -4,6 +4,7 @@ use brenn_stage::{ClockId, StreamKey};
 use bus::{Body, Delivery, Facts, Gap, Refusal, Resume, Urgency};
 use serde_json::{Value, json};
 use transcript::{Confidence, FailureKind};
+use transcript_gate::Provenance;
 use utterance_capture::{Opening, Route};
 use wake_claim::Direction;
 
@@ -327,6 +328,9 @@ fn configured() -> PipelineStarted<'static> {
         listen_wait_frames: 160_000,
         own_playback: "mute",
         own_playback_tail_frames: 6_400,
+        own_playback_speech: "off",
+        own_playback_speech_threshold: 0.75,
+        own_playback_speech_sustain_frames: 2_048,
         routes: &[
             StartedRoute {
                 name: "assistant",
@@ -418,6 +422,8 @@ fn the_pipeline_s_start_states_every_figure() {
         "audible_wait_ms": 3_000, "interruption_wait_s": 30,
         "listen_wait_frames": 160_000,
         "own_playback": "mute", "own_playback_tail_frames": 6_400,
+        "own_playback_speech": "off", "own_playback_speech_threshold": 0.75,
+        "own_playback_speech_sustain_frames": 2_048,
         "routes": [
             {
                 "name": "assistant", "utterances": "pod.utterances",
@@ -1645,7 +1651,11 @@ fn a_listen_states_its_stream_channel_direction_route_and_after() {
 
 #[test]
 fn a_turn_started_states_its_route_the_utterance_and_its_provenance() {
-    for (provenance, name) in [(Provenance::Wake, "wake"), (Provenance::Listen, "listen")] {
+    for (provenance, name) in [
+        (Provenance::Wake, "wake"),
+        (Provenance::Listen, "listen"),
+        (Provenance::Barge, "barge"),
+    ] {
         assert_eq!(
             ledger_line(turn_ledger::Said::Started {
                 turn: turn("run7-3"),
@@ -1799,7 +1809,7 @@ fn an_interruption_and_its_marks_state_every_field() {
 
 #[test]
 fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
-    let by = wake_arbiter::Sourced {
+    let grant = wake_arbiter::Sourced {
         source: wake_arbiter::SourceId(5),
         request: Addressed {
             address: address(9, 0x1f, 6_400, 12_800),
@@ -1817,12 +1827,13 @@ fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
             },
         },
     };
+    let by = barge::By::Wake(grant);
     let line = |said| {
         body(&written(|l| {
             barge(
                 l,
                 &Addressed {
-                    address: by.request.address,
+                    address: grant.request.address,
                     body: said,
                 },
             )
@@ -1830,6 +1841,7 @@ fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
     };
     let fields = json!({
         "turn": "run7-1",
+        "by": "wake",
         "word": "hey_jarvis",
         "source": 5,
         "stream_key": 9,
@@ -1898,6 +1910,95 @@ fn barge_s_cut_and_sparing_and_the_cut_asked_state_every_field() {
     assert_eq!(
         body(&written(|l| cut_asked(l, &announcement()))),
         json!({"event": "cut_asked", "announcement": 2})
+    );
+}
+
+/// A run of speech's cut and sparing: `by` `speech`, under the run's
+/// address, with the ear's channel and route and no word or source.
+#[test]
+fn barge_s_speech_cut_and_sparing_state_every_field() {
+    let ear = Ear {
+        stream: StreamKey(9),
+        channel: 2,
+        direction: Direction::FixedBeam { angle: 0.5 },
+        route: Route::new("assistant").unwrap(),
+    };
+    let line = |said| {
+        body(&written(|l| {
+            barge(
+                l,
+                &Addressed {
+                    address: address(9, 0x1f, 4_096, 8_192),
+                    body: said,
+                },
+            )
+        }))
+    };
+    let fields = |event: &str| {
+        json!({
+            "event": event,
+            "turn": "run7-1",
+            "by": "speech",
+            "channel": 2,
+            "route": "assistant",
+            "stream_key": 9,
+            "epoch_id": "000000000000001f",
+            "start_frame": 4_096,
+            "end_frame": 8_192,
+        })
+    };
+    assert_eq!(
+        line(barge::Said::Cut {
+            owner: Owner::Turn(turn("run7-1")),
+            by: barge::By::Speech(ear),
+        }),
+        fields("barge_cut")
+    );
+    let mut spared = fields("barge_spared");
+    spared
+        .as_object_mut()
+        .unwrap()
+        .insert("reason".to_owned(), json!("nobody"));
+    assert_eq!(
+        line(barge::Said::Spared {
+            owner: Owner::Turn(turn("run7-1")),
+            by: barge::By::Speech(ear),
+            why: barge::Spared::Nobody,
+        }),
+        spared
+    );
+}
+
+#[test]
+fn a_barge_mark_set_and_refused_state_every_field() {
+    use brain_codec::BargeSpeech;
+    let line = |said: barge::Marked<Owner>| body(&written(|l| barge_mark(l, &said)));
+    assert_eq!(
+        line(barge::Marked::Set {
+            owner: Owner::Turn(turn("run7-1")),
+            speech: BargeSpeech::Cut,
+        }),
+        json!({"event": "barge_mark_set", "turn": "run7-1", "speech": "cut"})
+    );
+    assert_eq!(
+        line(barge::Marked::Set {
+            owner: Owner::Turn(turn("run7-1")),
+            speech: BargeSpeech::Off,
+        }),
+        json!({"event": "barge_mark_set", "turn": "run7-1", "speech": "off"})
+    );
+    assert_eq!(
+        line(barge::Marked::Refused {
+            owner: Owner::Turn(turn("run7-2")),
+            asked: BargeSpeech::Cut,
+            why: barge::Refusal::Deaf,
+        }),
+        json!({
+            "event": "barge_mark_refused",
+            "turn": "run7-2",
+            "asked": "cut",
+            "why": "deaf",
+        })
     );
 }
 

@@ -1,5 +1,5 @@
 //! Saving and restoring the values other states hold: [`TurnRef`],
-//! [`Interrupted`], [`Level`] and [`Reply`] with its marks, in
+//! [`Interrupted`], [`Level`], [`BargeSpeech`] and [`Reply`] with its marks, in
 //! `brenn_stage`'s saved layout.
 //!
 //! Each value's `save` appends it to a [`saved::Put`]; its `restore` is an
@@ -14,8 +14,8 @@
 use brenn_stage::saved;
 
 use crate::{
-    Ambient, Cue, CueKind, Interrupted, Level, LevelSource, Mark, Placed, Reply, RoomSurvey,
-    TurnRef, VolumeMark,
+    Ambient, BargeMark, BargeSpeech, Cue, CueKind, Interrupted, Level, LevelSource, Mark, Placed,
+    Reply, RoomSurvey, TurnRef, VolumeMark,
 };
 
 /// Reads an optional `f32`, refusing one present that is not finite as
@@ -182,6 +182,33 @@ impl VolumeMark {
     }
 }
 
+impl BargeSpeech {
+    /// Appends the value to `put`, one byte. On no clock.
+    pub fn save(self, put: &mut saved::Put<'_>) {
+        put.u8(match self {
+            BargeSpeech::Off => 0,
+            BargeSpeech::Cut => 1,
+        });
+    }
+
+    /// Reads a value [`BargeSpeech::save`] wrote. Refuses, consuming nothing,
+    /// a byte past the last value, and bytes that end early.
+    pub fn restore(take: &mut saved::Take<'_>) -> Result<BargeSpeech, saved::Refused> {
+        let mut ahead = take.clone();
+        let speech = match ahead.u8()? {
+            0 => BargeSpeech::Off,
+            1 => BargeSpeech::Cut,
+            _ => {
+                return Err(saved::Refused::Value {
+                    what: "barge speech",
+                });
+            }
+        };
+        *take = ahead;
+        Ok(speech)
+    }
+}
+
 impl Mark {
     fn save(&self, put: &mut saved::Put<'_>) {
         match self {
@@ -207,6 +234,10 @@ impl Mark {
             Mark::Unknown { raw } => {
                 put.u8(5);
                 put.str(raw);
+            }
+            Mark::Barge(barge) => {
+                put.u8(6);
+                barge.speech.save(put);
             }
         }
     }
@@ -236,6 +267,9 @@ impl Mark {
             5 => Mark::Unknown {
                 raw: take.str("unknown mark")?.to_owned(),
             },
+            6 => Mark::Barge(BargeMark {
+                speech: BargeSpeech::restore(take)?,
+            }),
             _ => return Err(saved::Refused::Value { what: "mark" }),
         })
     }

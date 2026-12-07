@@ -187,6 +187,19 @@ listen_wait_frames = 128000
 # wake word heard over a reply cuts it; "mute", the device is deaf to wake
 # words and speech while its own playback sounds and for 0.4 s after.
 mode = "mute"
+# What sustained speech heard over a reply does, for every reply that carries
+# no <barge/> mark: "off", only the wake word cuts a reply; "cut", a person
+# who talks over a reply cuts it without the wake word, and what they said is
+# sent to the brain as the next turn. A reply's own mark overrides this for
+# that reply alone. "cut" is refused under mode "mute". The rule is not
+# measured on this card: the device may cut a reply on its own voice.
+speech = "off"
+# The speech probability at or above which a chunk counts towards a cut,
+# inside (0, 1) and not below capture's onset threshold (0.5).
+speech_threshold = 0.6
+# How long counted speech over the reply runs before it cuts, in frames of
+# the captured stream, not below capture's onset length (1536).
+speech_sustain_frames = 4096
 
 [[route]]
 # One table or more, each a route: its name, which a word's `route` names,

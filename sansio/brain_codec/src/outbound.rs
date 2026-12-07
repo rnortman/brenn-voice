@@ -255,6 +255,19 @@ impl Level {
     }
 }
 
+/// What opened the window an utterance was heard in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Via {
+    /// A wake word.
+    Wake,
+    /// A listen request: the microphone kept open after a reply or an
+    /// announcement.
+    Listen,
+    /// Speech over a reply in progress that cut it, with no wake word.
+    Barge,
+}
+
 /// The conversation turn: who said what, where, and, when it cut a reply off,
 /// where that reply had reached. One message carries both, so the estimate can
 /// neither be reordered against the new speech nor half-delivered.
@@ -265,6 +278,7 @@ pub struct Utterance {
     room: String,
     speaker: Option<String>,
     text: String,
+    via: Option<Via>,
     interrupted: Option<Interrupted>,
     volume: Option<VolumeState>,
     level: Option<Level>,
@@ -281,6 +295,8 @@ struct UtteranceWire<'a> {
     speaker: Option<&'a str>,
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<Via>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     interrupted: Option<&'a Interrupted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     volume: Option<&'a VolumeState>,
@@ -289,8 +305,8 @@ struct UtteranceWire<'a> {
 }
 
 impl Utterance {
-    /// An utterance of `text` for `turn`, with no speaker, no interruption, no
-    /// volume state and no level. [`Invalid::EmptyText`] when `text` is empty
+    /// An utterance of `text` for `turn`, with no speaker, no opening, no
+    /// interruption, no volume state and no level. [`Invalid::EmptyText`] when `text` is empty
     /// after trimming. The text is rendered as given, untrimmed.
     pub fn new(
         turn: TurnRef,
@@ -308,10 +324,19 @@ impl Utterance {
             room: room.into(),
             speaker: None,
             text,
+            via: None,
             interrupted: None,
             volume: None,
             level: None,
         })
+    }
+
+    /// What opened the window the utterance was heard in.
+    pub fn with_via(self, via: Via) -> Self {
+        Self {
+            via: Some(via),
+            ..self
+        }
     }
 
     /// Who was recognised speaking.
@@ -355,8 +380,8 @@ impl Utterance {
     }
 
     /// `{"type":"utterance","utterance":…,"pod":…,"room":…,"speaker":…,
-    /// "text":…,"interrupted":…,"volume":…,"level":…}`, in that order, each
-    /// absent optional field omitted.
+    /// "text":…,"via":…,"interrupted":…,"volume":…,"level":…}`, in that
+    /// order, each absent optional field omitted.
     pub fn render(&self) -> String {
         render(&UtteranceWire {
             kind: "utterance",
@@ -365,6 +390,7 @@ impl Utterance {
             room: &self.room,
             speaker: self.speaker.as_deref(),
             text: &self.text,
+            via: self.via,
             interrupted: self.interrupted.as_ref(),
             volume: self.volume.as_ref(),
             level: self.level.as_ref(),

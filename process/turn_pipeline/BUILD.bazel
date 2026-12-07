@@ -93,6 +93,26 @@ onnxruntime_rust_test(
 )
 
 onnxruntime_rust_test(
+    name = "speech_test",
+    size = "small",
+    srcs = ["tests/speech.rs"],
+    edition = "2024",
+    deps = [
+        ":turn_pipeline",
+        "//sansio/announcements",
+        "//sansio/barge",
+        "//sansio/brain_codec",
+        "//sansio/brain_link",
+        "//sansio/transcript",
+        "//sansio/transcript_gate",
+        "//sansio/turn_ledger",
+        "//sansio/utterance_capture",
+        "//tools/oww_test_data",
+        "//tools/turn_script",
+    ],
+)
+
+onnxruntime_rust_test(
     name = "saved_test",
     size = "medium",
     srcs = ["tests/saved.rs"],
@@ -119,6 +139,7 @@ rustfmt_test(
     size = "small",
     targets = [
         ":saved_test",
+        ":speech_test",
         ":turn_pipeline",
         ":turn_pipeline_test",
         ":turn_test",

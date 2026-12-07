@@ -171,12 +171,19 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             given(ev.object("asked")?),
             ev.str("why")?
         ),
-        "barge_cut" => format!("barge: {} cut {}", ev.str("word")?, owner(ev)?),
+        "barge_cut" => format!("barge: {} cut {}", barge_by(ev)?, owner(ev)?),
         "barge_spared" => format!(
             "barge: {} spared {}: {}",
-            ev.str("word")?,
+            barge_by(ev)?,
             owner(ev)?,
             ev.str("reason")?
+        ),
+        "barge_mark_set" => format!("barge mark: {} speech {}", owner(ev)?, ev.str("speech")?),
+        "barge_mark_refused" => format!(
+            "barge mark refused: {} asked {}: {}",
+            owner(ev)?,
+            ev.str("asked")?,
+            ev.str("why")?
         ),
         "brenn_reply" => reply("reply", ev)?,
         "brenn_announcement" => reply("announcement", ev)?,
@@ -398,6 +405,15 @@ fn owner(ev: &Ev) -> Result<String, Miss> {
         return Ok(format!("turn {turn}"));
     }
     Ok(format!("announcement {}", ev.u64("announcement")?))
+}
+
+/// What a Barge line was said by: `speech` for a run of speech's, and the
+/// granted word for a grant's, which a line with no `by` is.
+fn barge_by(ev: &Ev) -> Result<String, Miss> {
+    match ev.opt_str("by")? {
+        Some("speech") => Ok("speech".to_owned()),
+        _ => Ok(ev.str("word")?.to_owned()),
+    }
 }
 
 fn word_on(ev: &Ev) -> Result<String, Miss> {

@@ -111,8 +111,9 @@ Sixty libraries and eight processes:
   sounds or in the tail after does anything), the tail, and the playback
   statement (whether the reference held playing audio, block by block) kept
   as runs of playing audio, so a reader can ask whether the device played
-  or sounded in frames already passed. The wake policy and utterance capture
-  read it. Plain data; it allocates nothing.
+  or sounded in frames already passed. The wake policy, utterance capture
+  and Barge's speech rule read it; under `mute` no reply can be cut by
+  speech. Plain data; it allocates nothing.
 - `//sansio/room_level`, a sans-I/O library and a stage on brenn-acoustics'
   stage protocol: the room's level before an utterance. It keeps the last
   minute of 100 ms level readings of one unprocessed microphone, sets aside
@@ -128,8 +129,10 @@ Sixty libraries and eight processes:
   message. Plain data, `no_std` and with no dependency.
 - `//sansio/utterance_capture`, a sans-I/O library and a stage on
   brenn-acoustics' stage protocol: where an utterance starts and ends. A
-  granted address, or a request to listen after a turn's reply or an
-  announcement, opens a listen window on a stream and channel; speech probabilities of it are endpointed
+  granted address, a request to listen after a turn's reply or an
+  announcement, or a run of speech that cut a reply (a barge, its window
+  reaching back one preroll before the run and not closed by the reply's
+  sound), opens a listen window on a stream and channel; speech probabilities of it are endpointed
   by the legacy listener's rule, re-expressed in frames, and the stage says
   an utterance as the address of its audio (stream, span, channel) with the
   direction and route that opened the window, withdraws and settles it, holds
@@ -179,21 +182,32 @@ Sixty libraries and eight processes:
   else is dispatched. Where the rule's `notice_failed_wake` is on, a
   failure of a wake's utterance is a notice instead: a turn the device
   answers itself, with nothing dispatched. The decision carries what opened the utterance's
-  window, a wake or a listen request, and the utterance's address. It holds
+  window, a wake, a listen request or a barge, and the utterance's address;
+  only a wake's failure can be a notice. It holds
   no state and allocates nothing. Nothing in a process calls it yet.
 - `//sansio/wake_arbiter`, a sans-I/O library: which source answers a wake.
   It takes wake requests, each from one source and under its full address,
   and says a grant or a refusal carrying the request whole. The arbiter for
   one source grants its requests at once; none among several sources is
   built. It is not a stage: it reads no frame.
-- `//sansio/barge`, a sans-I/O library: whether a wake granted while the
-  device is replying cuts the reply. Told what each reply in progress asks to
-  be said and when it is over, it says for a grant over one a cut naming the
-  reply's owner, or a sparing when the reply's own words said the granted
-  word's phrase or a prior says nobody is present; one cut per reply. Speech
-  over a reply cuts nothing. A reply here is whatever one owner asked to be
-  said: a turn's answer or an announcement. It is not a stage: it reads no
-  frame.
+- `//sansio/barge`, a sans-I/O library: whether a wake granted, or speech
+  heard, while the device is replying cuts the reply. Told what each reply
+  in progress asks to be said and when it is over, it says for a grant over
+  one a cut naming the reply's owner, or a sparing when the reply's own
+  words said the granted word's phrase or a prior says nobody is present;
+  one cut per reply, by either rule. The speech rule: each reply has a value,
+  `off` or `cut`, its own `<barge/>` mark's where it carries one and
+  otherwise the configured one; while it is `cut` under the `wake` mode, and
+  its caller has said where a talker over it is heard (the ear), speech
+  probabilities at or above a threshold, consecutive, each over a span in
+  which the device plays, form a run, and a run as long as the sustain cuts.
+  "Plays" is the playback statement's: a run of playing audio, a pause of at
+  most the tail (0.4 s) between two stretches included, so speech that began
+  before a play or goes on across a longer pause sustains itself again over
+  what follows. A mark governs its own reply and no other. A reply here is
+  whatever one owner asked to be said: a turn's answer or an announcement.
+  It is not a stage: it reads no frame, and keeps the playback statement
+  handed to it.
 - `//sansio/announcements`, a sans-I/O library: when speech nobody asked
   for is said. It takes each announcement read on a route's announcements
   channel and keeps it waiting, at most `PORTED_WAITING` (4) beyond the one
@@ -284,8 +298,14 @@ Sixty libraries and eight processes:
   brain. It renders a wake, an utterance and an interruption as JSON, and
   the contract document that tells the brain what to send back; it reads a
   reply into speech and the marks lifted out of it (what turn it answers, a
-  continuation, a request to listen, cues, volume, and anything unknown),
-  never failing. A turn is named by a short token. The contract's volume
+  continuation, a request to listen, cues, volume, what speech over the
+  reply does (`<barge speech="cut"/>` or `"off"`), and anything unknown),
+  never failing. A turn is named by a short token. An utterance carries
+  `via`, what opened the window it was heard in: `wake`, `listen` or
+  `barge`, the last with no wake word over a reply it cut. The contract's
+  barge section, where its caller gives one, states the configured value,
+  that a mark governs its own reply only, and whether the pod is deaf over
+  its own playback. The contract's volume
   section states whether the caller's utterances carry a measured level;
   one that measures none tells the brain that the room is not measured. The
   turn pipeline's contract says that every utterance carries one.
@@ -922,7 +942,14 @@ Sixty libraries and eight processes:
   channel and direction, as where a person was last heard. An
   announcement's listen request is placed as a turn's is, and a listen
   request of either that opens no window is said unplaced, naming its
-  owner. Every word needs a phrase in Barge's configuration, and a route
+  owner. While a turn's reply is in progress whose value in Barge is `cut`
+  and no window is open, it scores speech on the channel the turn's
+  utterance was heard on with the one speech scorer (a watch) and hands
+  each probability to Barge; a cut by speech is asked of what plays, told to
+  the ledger as a wake's is, and opens capture's barge window from the run
+  that cut, whose utterance the gate gives the provenance `barge` and the
+  ledger dispatches with `via` `barge`. A reply's `<barge/>` mark goes to
+  Barge when its message is taken, before its speech. Every word needs a phrase in Barge's configuration, and a route
   with an announcements channel a name capture takes, or the pipeline is
   refused when built. The reference's blocks go to the ledger and the
   announcements stage, then to the wake policy and capture, both handed
@@ -1068,7 +1095,7 @@ The rules of the statement, the same for every section:
 | `[transcription]` | `url` `model` | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
 | `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` | `//process/turn_front_end` |
-| `[own_playback]` | `mode` (`"wake"` or `"mute"`) | `//process/turn_front_end` |
+| `[own_playback]` | `mode` (`"wake"` or `"mute"`) `speech` (`"off"` or `"cut"`) `speech_threshold` `speech_sustain_frames` | `//process/turn_front_end` |
 | `[[route]]`, one or more | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
 | `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` `[notice_untranscribed]` `[notice_untranscribed_clip]` (at most one of the last two) | `//process/turn_front_end` |
@@ -1204,6 +1231,32 @@ in three, and in the other two the listen window closed with nothing heard.
 In either mode a listen window closes when the device plays over it (`listen_closed` with the
 reason `playback`), and every `utterance` line says whether the device
 played over it (`over_playback`).
+
+`own_playback.speech`, which has no default, says what sustained speech
+heard over a turn's reply does, for every reply that carries no `<barge/>`
+mark. Under `off`, only the wake word cuts a reply. Under `cut`, a person
+who talks over a reply cuts it without the wake word: speech probabilities
+of the turn's own beam at or above `own_playback.speech_threshold`, one
+after another, each over audio the device plays (a pause of at most the
+0.4 s tail between two stretches counts as played over; a longer pause, or
+the time after the reply's last sound, does not) and together as long as
+`own_playback.speech_sustain_frames`, cut it once. The speech is then
+captured from one preroll before the run, transcribed, gated, and sent to
+the brain as the next turn with `via` `barge` and the cut reply's
+`interrupted`; a declined one tells the brain of the cut alone. `cut` is
+refused under `mode = "mute"`, and either figure below capture's onset
+(0.5, 1536 frames) is refused at start. The brain overrides the setting for
+one reply by sending `<barge speech="cut"/>` or `<barge speech="off"/>` in
+it; the mark governs that reply, its continuation messages included, until
+a later message's mark replaces it, and no later reply. Speech over an
+announcement cuts nothing. The speech rule is not measured on this card:
+the one recorded run of a request over a reply held a probability of 0.5
+or more for at most five consecutive chunks, and the legacy host reported
+the rule cutting its own reply through the microphones on most replies. It
+may cut a reply on the device's own voice, or not fire for a person. Under
+`turn_record.detail = "everything"` the probabilities the watch scored are
+written as `speech_probability` lines, so the two figures can be tuned by
+replaying a recording.
 
 `flex_assistant` sets the card's playback mixer: `card.playback_mixer`,
 which it requires, gives one figure for each of the card's `PCM` playback
@@ -1404,7 +1457,11 @@ replay where a claim is pending at the checkpoint. The volume's movable
 figures, `volume.db`, `auto`, `k_ambient`, `ambient_ref_dbfs`,
 `auto_min_db` and `auto_max_db`, are state the run moves: from a checkpoint
 the run's values rule and the statement's are not used, so they are tuned
-from a run's start. A checkpoint is of the build that wrote it: a build
+from a run's start. `own_playback.speech`, `speech_threshold` and
+`speech_sustain_frames` are taken from a checkpoint on: the new value
+governs every reply that carries no mark, the one in progress included,
+and a reply's own mark saved with the checkpoint stands; a saved mark of
+`cut` is refused under `mode = "mute"`. A checkpoint is of the build that wrote it: a build
 whose layout of a stage's state has changed refuses it, exit 2 naming the
 stage, and a run recorded before that change is replayed from its start
 while its first files last.

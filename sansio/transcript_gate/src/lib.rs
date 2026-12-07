@@ -27,9 +27,11 @@
 //! The verdict depends on the provenance in rule 1 alone. The decision
 //! carries it, because a decline is answered by provenance (a wake's wait
 //! given back, or a listen window), and so that a provenance is classified in
-//! this one place. Both provenances are of the opening of the window the
-//! utterance was heard in: an utterance heard in a window given back to a
-//! grant is a wake's.
+//! this one place. The three provenances are of the opening of the window the
+//! utterance was heard in: a wake's, a listen request's, and a barge's,
+//! speech that cut the device's own reply with no wake word. An utterance
+//! heard in a window given back keeps the provenance of the window it was
+//! given back to: one given back to a grant is a wake's.
 //!
 //! An utterance's `over_playback`, whether the device's own playback played
 //! over it, passes with the utterance and bears on no verdict.
@@ -138,6 +140,8 @@ pub enum Provenance {
     Wake,
     /// A request to listen after a turn's reply or an announcement.
     Listen,
+    /// Speech that cut the device's own reply, with no wake word.
+    Barge,
 }
 
 /// Whether an utterance becomes a turn.
@@ -182,9 +186,9 @@ pub struct Decision {
 /// The decision on `utterance`, which was `heard` as a transcript or a
 /// failure, under `rule`. The decision's envelope is the utterance's,
 /// unchanged.
-// TODO(transcript-gate-own-playback-provenances): a barge with no wake and
-// speech over the device's own playback with no window are utterances no
-// opening produces, so neither is a provenance.
+// TODO(transcript-gate-own-playback-provenances): speech over the device's
+// own playback that cut nothing is an utterance no opening produces, so it is
+// no provenance.
 pub fn decide(
     rule: &Rule,
     utterance: &Message<Utterance>,
@@ -193,6 +197,7 @@ pub fn decide(
     let provenance = match utterance.body.opening {
         Opening::Grant { .. } => Provenance::Wake,
         Opening::Listen => Provenance::Listen,
+        Opening::Barge => Provenance::Barge,
     };
     let verdict = match heard {
         Err(failure) if rule.figures.notice_failed_wake && provenance == Provenance::Wake => {

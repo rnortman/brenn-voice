@@ -507,6 +507,46 @@ fn every_told_event_says_its_sentence() {
             "barge: stop spared announcement 4: says_word",
         ),
         (
+            "barge_cut",
+            with(
+                json!({"turn": "t-1", "by": "wake", "word": "hey_brenn", "source": 0}),
+                address(0, 1),
+            ),
+            "turn",
+            "barge: hey_brenn cut turn t-1",
+        ),
+        (
+            "barge_cut",
+            with(
+                json!({"turn": "t-1", "by": "speech", "channel": 1, "route": "kitchen"}),
+                address(0, 1),
+            ),
+            "turn",
+            "barge: speech cut turn t-1",
+        ),
+        (
+            "barge_spared",
+            with(
+                json!({"turn": "t-1", "by": "speech", "channel": 1, "route": "kitchen",
+                       "reason": "nobody"}),
+                address(0, 1),
+            ),
+            "turn",
+            "barge: speech spared turn t-1: nobody",
+        ),
+        (
+            "barge_mark_set",
+            json!({"turn": "t-1", "speech": "cut"}),
+            "turn",
+            "barge mark: turn t-1 speech cut",
+        ),
+        (
+            "barge_mark_refused",
+            json!({"turn": "t-1", "asked": "cut", "why": "deaf"}),
+            "turn",
+            "barge mark refused: turn t-1 asked cut: deaf",
+        ),
+        (
             "brenn_reply",
             with(
                 json!({"route": "kitchen", "channel": "c", "message_id": "m", "seq": 4, "dropped": 0}),

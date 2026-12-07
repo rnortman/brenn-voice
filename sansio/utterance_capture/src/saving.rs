@@ -1,5 +1,5 @@
 //! Saving and restoring [`Capture`], and the value types other states hold:
-//! [`Route`], [`Opening`] and [`Utterance`].
+//! [`Route`], [`Opening`], [`Utterance`] and [`Ear`].
 //!
 //! Clocks: every index written here is a frame of the clock of the stream
 //! listened on, in its epoch, or of the claim's stream for a grant's
@@ -9,10 +9,15 @@
 use brenn_stage::saved;
 use wake_policy::{restore_direction, save_direction};
 
-use crate::{Capture, End, Endpointer, Heard, Opening, Route, Sounding, Spent, Utterance, Window};
+use crate::{
+    Capture, Ear, End, Endpointer, Heard, Opening, Route, Sounding, Spent, Utterance, Window,
+};
 
 /// [`Capture`]'s mark in saved bytes.
 const CAPTURE_MARK: u32 = u32::from_le_bytes(*b"cap1");
+
+/// [`Ear`]'s mark in saved bytes.
+const EAR_MARK: u32 = u32::from_le_bytes(*b"ear1");
 
 impl Route {
     /// Appends the route's name to `put`, after its length. On no clock.
@@ -52,6 +57,7 @@ impl Opening {
                 put.u64(wake_end);
             }
             Opening::Listen => put.u8(1),
+            Opening::Barge => put.u8(2),
         }
     }
 
@@ -67,6 +73,7 @@ impl Opening {
                 wake_end: ahead.u64()?,
             },
             1 => Opening::Listen,
+            2 => Opening::Barge,
             _ => return Err(saved::Refused::Value { what: "opening" }),
         };
         *take = ahead;
@@ -133,6 +140,44 @@ impl Utterance {
             end,
             over_playback,
         })
+    }
+}
+
+impl Ear {
+    /// Appends the ear to `put`, after a mark of its own: its stream as held,
+    /// channel, direction and route. On no clock.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.mark(EAR_MARK);
+        save_heard(
+            put,
+            &Heard {
+                stream: self.stream,
+                channel: self.channel,
+                direction: self.direction,
+            },
+        );
+        self.route.save(put);
+    }
+
+    /// Reads an ear [`Ear::save`] wrote. Refuses, consuming nothing, another
+    /// mark, a direction or route its reader refuses, and bytes that end
+    /// early.
+    pub fn restore(take: &mut saved::Take<'_>) -> Result<Ear, saved::Refused> {
+        let mut ahead = take.clone();
+        ahead.mark(EAR_MARK)?;
+        let Heard {
+            stream,
+            channel,
+            direction,
+        } = restore_heard(&mut ahead)?;
+        let ear = Ear {
+            stream,
+            channel,
+            direction,
+            route: Route::restore(&mut ahead)?,
+        };
+        *take = ahead;
+        Ok(ear)
     }
 }
 

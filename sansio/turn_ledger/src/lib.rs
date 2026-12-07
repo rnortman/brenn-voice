@@ -835,7 +835,12 @@ impl Ledger {
         .map_err(|invalid| match invalid {
             brain_codec::Invalid::EmptyText => Misuse::NoText,
             other => unreachable!("an utterance body refuses only empty text: {other}"),
-        })?;
+        })?
+        .with_via(match decision.provenance {
+            Provenance::Wake => brain_codec::Via::Wake,
+            Provenance::Listen => brain_codec::Via::Listen,
+            Provenance::Barge => brain_codec::Via::Barge,
+        });
         let body = match volume {
             Some(volume) => body.with_volume(volume).map_err(|invalid| match invalid {
                 brain_codec::Invalid::NonFinite { .. } => Misuse::VolumeNotFinite,

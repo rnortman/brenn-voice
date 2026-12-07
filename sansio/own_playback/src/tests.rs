@@ -80,6 +80,41 @@ fn nothing_stated_is_sounding_and_played_over() {
 }
 
 #[test]
+fn the_statement_reaches_its_last_block_s_end_and_no_further() {
+    let rule = rule();
+    let mut state = Sounding::<4>::new();
+    let nothing = Behind {
+        through: None,
+        end: 0,
+    };
+    assert_eq!(state.reaches(0), Err(nothing));
+    assert_eq!(
+        nothing.to_string(),
+        "ends at 0 where no playback has been stated"
+    );
+    state.block(&rule, block(1_000, BLOCK, false)).unwrap();
+    assert_eq!(state.reaches(0), Ok(()));
+    assert_eq!(state.reaches(1_010), Ok(()));
+    let past = Behind {
+        through: Some(1_010),
+        end: 1_011,
+    };
+    assert_eq!(state.reaches(1_011), Err(past));
+    assert_eq!(
+        past.to_string(),
+        "ends at 1011 where the playback statement reaches 1010"
+    );
+    state.lost();
+    assert_eq!(
+        state.reaches(0),
+        Err(Behind {
+            through: None,
+            end: 0
+        })
+    );
+}
+
+#[test]
 fn a_frame_before_the_first_block_is_sounding() {
     let rule = rule();
     let mut state = Sounding::<4>::new();

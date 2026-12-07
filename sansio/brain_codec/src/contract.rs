@@ -4,7 +4,7 @@
 //! parser can only diverge if someone edits one of them alone, and here that
 //! is one library.
 
-use crate::{Invalid, finite};
+use crate::{BargeSpeech, Invalid, finite};
 
 /// The channel names the contract document names for its reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +82,16 @@ impl ContractVolume {
     }
 }
 
+/// The barge facts the contract document states: what the pod is configured
+/// to do with sustained speech over a reply that carries no `<barge/>`
+/// marker, and whether it is deaf to speech over its own playback, in which
+/// case a marker asking for `cut` is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContractBarge {
+    pub speech: BargeSpeech,
+    pub deaf: bool,
+}
+
 /// What the contract document may tell its reader to ask for. All are
 /// deployment facts, so the document states the ones the caller holds rather
 /// than an example of them.
@@ -98,6 +108,9 @@ pub struct ContractTerms {
     /// The volume facts; `None` when the caller has no volume state, and the
     /// document then has no volume section.
     pub volume: Option<ContractVolume>,
+    /// The barge facts; `None` when the caller takes no `<barge/>` marker,
+    /// and the document then has no barge section.
+    pub barge: Option<ContractBarge>,
 }
 
 /// The contract document, written at the language model that answers on the
@@ -148,25 +161,71 @@ Motions you may name: {motions}.
         .as_ref()
         .map(|volume| volume_section(volume, channels.announcements.is_some()))
         .unwrap_or_default();
+    let barge = terms.barge.as_ref().map(barge_section).unwrap_or_default();
     let announcements = channels
         .announcements
         .as_deref()
-        .map(|channel| announcements_section(channel, &channels.replies))
+        .map(|channel| announcements_section(channel, &channels.replies, terms.barge.is_some()))
         .unwrap_or_default();
     format!(
         "{INTRO}\n\
          Utterances from the pods arrive on the channel `{utterances}`.\n\
          Publish every reply on the channel `{replies}`.\n\
-         {wake_section}{BODY}\n{markers}\n{volume}{announcements}{TAIL}",
+         {wake_section}{BODY}\n{markers}\n{volume}{barge}{announcements}{TAIL}",
         utterances = channels.utterances,
         replies = channels.replies,
     )
 }
 
+/// The `# Talking over a reply` section: the marker, what each value does,
+/// that it governs the reply that carries it and no other, what the pod is
+/// configured with, what an utterance by way of it means, and, where the pod
+/// is deaf, that `cut` is refused.
+fn barge_section(b: &ContractBarge) -> String {
+    let deaf = if b.deaf {
+        "\nThis pod does not listen while it speaks: a marker asking for `cut` is\n\
+         refused, and only the wake word stops a reply.\n"
+    } else {
+        ""
+    };
+    format!(
+        "\
+# Talking over a reply
+
+  <barge speech=\"cut\"/>    a person who talks over this reply stops it without the
+                           wake word. What they said arrives as an utterance whose
+                           `via` is `barge`, with `interrupted` saying how much of
+                           the reply was heard.
+  <barge speech=\"off\"/>    only the wake word stops this reply.
+
+A marker governs the reply that carries it and no other: from the message that
+carries it to the end of that reply, its continuation messages included, unless
+a later one carries another marker, which then governs from there.
+
+This pod is configured with `{configured}`, and a reply with no marker gets that.
+So send a marker on each reply that should differ, as you send `<listen/>` on
+each reply that wants the microphone kept open; a reply sent without one falls
+back to the configuration.
+
+An utterance whose `via` is `barge` came with no wake word. It may not have been
+meant for the pod: someone in the room may have been talking to someone else.
+{deaf}
+",
+        configured = b.speech.name(),
+    )
+}
+
 /// The `# Announcements` section: where speech nobody asked for is
 /// published, how it is written, when it is spoken and what can befall it,
-/// and that a reply for no pending turn is dropped.
-fn announcements_section(channel: &str, replies: &str) -> String {
+/// and that a reply for no pending turn is dropped; where the caller takes
+/// `<barge/>` (`barge`), that it does nothing there.
+fn announcements_section(channel: &str, replies: &str, barge: bool) -> String {
+    let barge = if barge {
+        " `<barge/>` does nothing there either: only the wake word cuts an\n\
+         announcement."
+    } else {
+        ""
+    };
     format!(
         "\
 # Announcements
@@ -182,7 +241,7 @@ keeps the microphone open so the person can answer without the wake word, and
 what they say arrives as an utterance like any other. It listens where it last
 heard the wake word, so it does not listen before it has heard one, nor when
 someone is already talking to it. `<continued/>` does nothing there: an
-announcement is one message.
+announcement is one message.{barge}
 
 The pod speaks an announcement once nobody is talking to it or being answered
 by it, so it may wait. A few may wait; one more beyond those is dropped. One
@@ -318,6 +377,9 @@ Each message on the utterance channel is one JSON object with a `type` field.
   room         which room that pod is in.
   speaker      who was recognized speaking, when known; absent when not.
   text         the speech-to-text transcript. This is what to answer.
+  via          what opened the microphone for this speech: `wake`, the wake
+               word; `listen`, kept open by your `<listen/>`;
+               `barge`, speech over your reply that cut it, with no wake word.
   interrupted  present only when this person cut your previous reply off
                mid-sentence. See below.
 

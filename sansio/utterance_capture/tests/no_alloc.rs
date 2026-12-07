@@ -1,8 +1,9 @@
 //! Capturing utterances allocates nothing: after the state and the sink's
 //! storage are made, a grant, a wake word alone, a command, a withdrawal, a
 //! settlement, its decline giving the wait back, a listen request the wait
-//! outlasts, a listen request closed by a play, a window muted by one, the
-//! blocks of a playback statement, a save into reserved room with a restore
+//! outlasts, a listen request closed by a play, a window muted by one, a
+//! barge's window over the play, the blocks of a playback statement, a save
+//! of the state and of an ear into reserved room with a restore of each
 //! from it, and a discontinuity are counted by a
 //! global allocator that counts this thread's allocations.
 
@@ -12,7 +13,9 @@ use brenn_stage::{Message, Span, StreamKey, saved};
 use counting_alloc::{Counting, allocations};
 use own_playback::{Mode, PORTED_TAIL_FRAMES, Playing};
 use speech_probability::SpeechProbability;
-use utterance_capture::{Capture, Closing, Decline, Figures, Heard, Listen, Rule, Said};
+use utterance_capture::{
+    Barged, Capture, Closing, Decline, Ear, Figures, Heard, Listen, Opening, Route, Rule, Said,
+};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
 
@@ -61,6 +64,13 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     let mut said: Vec<Said> = Vec::with_capacity(1024);
     let mut out = Vec::with_capacity(4096);
     let mut back = Capture::new();
+    let ear = Ear {
+        stream: STREAM,
+        channel: 0,
+        direction: DIRECTION,
+        route: Route::new("assistant").unwrap(),
+    };
+    let mut ear_back = None;
     // The wake word, a pause the continuation bridges, a command with a
     // pause in it longer than a release, and silence past the continuation,
     // with the device silent.
@@ -160,14 +170,34 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
             step(&mut capture, &mut sink, &mut stated, chunk, 0.9, true);
             chunk += 1;
         }
+        // Speech that cut the play opens a barge's window over it, which
+        // the play does not close.
+        let barged = Message {
+            stream: STREAM,
+            span: Span::new((chunk - 8) * CHUNK, chunk * CHUNK).unwrap(),
+            body: Barged {
+                channel: 0,
+                direction: DIRECTION,
+                route: "assistant",
+                readable_from: 0,
+            },
+        };
+        capture.barged(&rule, barged, &mut sink).unwrap();
+        for _ in 0..4 {
+            step(&mut capture, &mut sink, &mut stated, chunk, 0.9, true);
+            chunk += 1;
+        }
         capture.save(&mut saved::Put::new(&mut out));
+        ear.save(&mut saved::Put::new(&mut out));
         let mut take = saved::Take::new(&out);
         back.restore(&mut take).unwrap();
+        ear_back = Some(Ear::restore(&mut take).unwrap());
         take.finish().unwrap();
         capture.discontinuity(&mut sink);
     });
 
     assert_eq!(allocated, 0);
+    assert_eq!(ear_back, Some(ear));
     let mut restored = Vec::new();
     back.discontinuity(&mut |m| restored.push(m));
     assert_eq!(restored.as_slice(), &said[said.len() - 1..]);
@@ -176,7 +206,11 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     assert_eq!(count(|s| matches!(s, Said::Utterance(_))), 2);
     assert_eq!(count(|s| matches!(s, Said::Withdrawn(_))), 1);
     assert_eq!(count(|s| matches!(s, Said::Settled(_))), 1);
-    assert_eq!(count(|s| matches!(s, Said::Opened(_))), 4);
+    assert_eq!(count(|s| matches!(s, Said::Opened(_))), 5);
+    assert_eq!(
+        count(|s| matches!(s, Said::Opened(m) if m.body.opening == Opening::Barge)),
+        1
+    );
     assert_eq!(
         count(|s| matches!(s, Said::Opened(m) if m.body.restores.is_some())),
         1
@@ -184,7 +218,7 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
     assert_eq!(count(|s| matches!(s, Said::Unopened(_))), 1);
     assert_eq!(
         count(|s| matches!(s, Said::Closed(m) if m.body.reason == Closing::Superseded)),
-        1
+        2
     );
     // Only the wake word onsets: the command resumes its run, and nothing
     // begins in the listen window or under the mute.

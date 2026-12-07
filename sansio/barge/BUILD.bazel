@@ -1,11 +1,13 @@
-"""Barge: the rule of the cut. It takes what each reply in progress asks to be
-said, when that reply is over, and the arbiter's grants, and says for each
-grant over a reply in progress whether it cuts that reply or spares it, with
-the reason.
+"""Barge: the rules of the cut. It takes what each reply in progress asks to
+be said, when that reply is over, the arbiter's grants, the playback
+statement, where a talker over a reply is heard, each reply's <barge/> mark
+and the speech probabilities scored there, and says for each grant, and each
+sustained run of speech over a reply whose value is cut, whether it cuts that
+reply or spares it, with the reason.
 
-A sans-I/O library and not a brenn_stage stage: it reads no frame, no clock
-and no randomness. Taking a reply's text allocates, so it is not in the
-constrained tier.
+A sans-I/O library and not a brenn_stage stage: it consumes no span and reads
+no clock and no randomness. Taking a reply's text allocates, so it is not in
+the constrained tier.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
@@ -19,6 +21,9 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/brain_codec",
+        "//sansio/own_playback",
+        "//sansio/speech_probability",
         "//sansio/wake_arbiter",
         "//sansio/wake_policy",
         "@brenn_acoustics//brenn_stage",

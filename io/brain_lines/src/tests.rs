@@ -229,6 +229,26 @@ fn a_reply_line_carries_its_speech_its_marks_at_their_offsets_and_what_it_answer
 }
 
 #[test]
+fn a_barge_mark_is_written_with_its_speech() {
+    let said = Said::Reply {
+        route: ROUTE.to_owned(),
+        channel: REPLIES.to_owned(),
+        reply: read_reply("<reply to=\"t-7\"/>Go on.<barge speech=\"cut\"/>"),
+        message_id: ID.to_owned(),
+        seq: 2,
+        dropped: 0,
+    };
+    let (_, fields) = rendered(&said);
+    assert_eq!(
+        fields["marks"],
+        json!([
+            { "at": 0, "mark": "reply", "to": "t-7" },
+            { "at": 6, "mark": "barge", "speech": "cut" },
+        ])
+    );
+}
+
+#[test]
 fn a_reply_that_names_no_turn_answers_null() {
     let said = Said::Reply {
         route: ROUTE.to_owned(),

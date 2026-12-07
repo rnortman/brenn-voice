@@ -757,6 +757,7 @@ struct ProbabilityLine {
 enum OpeningName {
     Grant,
     Listen,
+    Barge,
 }
 
 /// What opened a window, as `listen_opened` and `utterance` state it.
@@ -787,13 +788,19 @@ impl OpeningFields {
                 claim_end_frame: Some(span.end()),
                 wake_end_frame: Some(wake_end),
             },
-            Opening::Listen => Self {
-                opening: OpeningName::Listen,
-                claim_stream_key: None,
-                claim_start_frame: None,
-                claim_end_frame: None,
-                wake_end_frame: None,
-            },
+            Opening::Listen => Self::named(OpeningName::Listen),
+            Opening::Barge => Self::named(OpeningName::Barge),
+        }
+    }
+
+    /// An opening with no claim behind it.
+    fn named(opening: OpeningName) -> Self {
+        Self {
+            opening,
+            claim_stream_key: None,
+            claim_start_frame: None,
+            claim_end_frame: None,
+            wake_end_frame: None,
         }
     }
 }
@@ -1131,11 +1138,26 @@ struct FailedLine<'a> {
     detail: &'a str,
 }
 
+/// A provenance's name, as every line that states one writes it: `wake`,
+/// `listen` or `barge`.
+///
+/// **Clocks.** On no clock.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ProvenanceName {
+pub enum ProvenanceName {
     Wake,
     Listen,
+    Barge,
+}
+
+impl From<Provenance> for ProvenanceName {
+    fn from(provenance: Provenance) -> Self {
+        match provenance {
+            Provenance::Wake => Self::Wake,
+            Provenance::Listen => Self::Listen,
+            Provenance::Barge => Self::Barge,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1245,10 +1267,7 @@ pub fn transcript_gate<W: Write>(lines: &mut Lines<W>, decision: &Addressed<Deci
     } = decision.body;
     let mut line = GateLine {
         at: AddressLine::of(&decision.address),
-        provenance: match provenance {
-            Provenance::Wake => ProvenanceName::Wake,
-            Provenance::Listen => ProvenanceName::Listen,
-        },
+        provenance: provenance.into(),
         verdict: VerdictName::Dispatch,
         reason: None,
         failure: None,
@@ -1891,6 +1910,7 @@ mod tests {
                 "wake_end_frame": 40_000,
             }),
             Opening::Listen => json!({ "opening": "listen" }),
+            Opening::Barge => json!({ "opening": "barge" }),
         };
         let all = fields.as_object_mut().unwrap();
         for extra in [opened, more] {
@@ -1902,10 +1922,10 @@ mod tests {
     }
 
     #[test]
-    fn an_opening_and_an_utterance_state_the_window_for_a_grant_and_a_listen() {
+    fn an_opening_and_an_utterance_state_the_window_for_each_opening() {
         let route = utterance_capture::Route::new("assistant").unwrap();
         let direction = Direction::FixedBeam { angle: 1.5 };
-        for opening in [grant(), Opening::Listen] {
+        for opening in [grant(), Opening::Listen, Opening::Barge] {
             let opened = utterance_capture::Opened {
                 channel: 2,
                 direction,
@@ -2247,7 +2267,11 @@ mod tests {
                 json!({ "verdict": "notice", "failure": name }),
             ));
         }
-        for (provenance, name) in [(Provenance::Wake, "wake"), (Provenance::Listen, "listen")] {
+        for (provenance, name) in [
+            (Provenance::Wake, "wake"),
+            (Provenance::Listen, "listen"),
+            (Provenance::Barge, "barge"),
+        ] {
             for (verdict, fields) in &cases {
                 let decision = Decision {
                     provenance,

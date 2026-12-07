@@ -1,6 +1,6 @@
 """The transcript gate: whether a transcribed utterance becomes a turn. It
 owns the rule (empty text, the source's confidence) and classifies what
-opened the utterance's window, and says dispatch or decline with the reason,
+opened the utterance's window (a wake, a listen request or a barge), and says dispatch or decline with the reason,
 stamped with the utterance's address.
 
 A sans-I/O library with no state that allocates nothing. It is not in the

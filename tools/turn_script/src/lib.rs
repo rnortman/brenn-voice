@@ -168,6 +168,10 @@ pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
             phrase: PHRASE,
         }])
         .unwrap(),
+        speech: barge::Speech {
+            unmarked: brain_codec::BargeSpeech::Off,
+            sustain: barge::Sustain::PORTED,
+        },
         announcements_waiting: announcements::PORTED_WAITING,
     }
 }
@@ -194,19 +198,23 @@ pub const VOLUME: reply_volume::Config = reply_volume::Config {
 };
 
 /// The least retention of `config`, summed here from its parts: the front
-/// end's lags, the longest block, the reach back of the scoring and an
-/// opening window, the endpointing rule's hold, and the most a window's
-/// reading trails the ring for the playback statement.
+/// end's lags, the longest block, the greater reach back of a grant's window
+/// (the scoring's) and of a barge's (the speech rule's sustain, a chunk and
+/// the preroll), the speech scorer's context, the endpointing rule's hold,
+/// and the most a window's reading trails the ring for the playback
+/// statement.
 pub fn least(config: &Config<'_>) -> u64 {
     let front = aec_beams_pipeline::Pipeline::new(config.front, spec()).unwrap();
     let rule = utterance_capture::Rule::new(config.capture, None).unwrap();
+    let wake = config.saying_frames
+        + OWW_TIMING.lag
+        + WAKE_HEARD_SAMPLES
+        + config.capture.wake_back_frames;
+    let barge = config.speech.sustain.frames + SILERO_CHUNK as u64 + config.capture.preroll_frames;
     front.canceller_timing().lag
         + front.beams_timing().lag
         + config.longest_block
-        + config.saying_frames
-        + OWW_TIMING.lag
-        + WAKE_HEARD_SAMPLES
-        + config.capture.wake_back_frames
+        + wake.max(barge)
         + SILERO_TIMING.context
         + rule.hold_frames(SILERO_CHUNK as u64)
         + (config.front.reference_block as u64 - 1)
@@ -292,6 +300,9 @@ listen_wait_frames = 128000
 
 [own_playback]
 mode = "mute"
+speech = "off"
+speech_threshold = 0.6
+speech_sustain_frames = 4096
 
 [[route]]
 name = "{ROUTE}"
@@ -530,13 +541,16 @@ pub enum Rec {
     Ruling {
         granted: bool,
     },
-    /// What Barge said: under the grant's address, of `owner`'s speech,
-    /// `None` for a cut and the reason for a sparing.
+    /// What Barge said: under the grant's or the run of speech's address, of
+    /// `owner`'s speech, `None` for a cut and the reason for a sparing;
+    /// `speech` the ear for a run of speech's, `None` for a grant's.
     Barge {
         address: Address,
         owner: Owner,
         spared: Option<barge::Spared>,
+        speech: Option<utterance_capture::Ear>,
     },
+    BargeMark(barge::Marked<Owner>),
     Cut(Owner),
     Speech(Addressed<SpeechProbability>),
     SpeechClipped,
@@ -601,16 +615,21 @@ impl Rec {
                 granted: matches!(r, Ruling::Granted(_)),
             },
             Said::Barge(Addressed { address, body }) => {
-                let (owner, spared) = match body {
-                    barge::Said::Cut { owner, .. } => (owner, None),
-                    barge::Said::Spared { owner, why, .. } => (owner, Some(why)),
+                let (owner, by, spared) = match body {
+                    barge::Said::Cut { owner, by } => (owner, by, None),
+                    barge::Said::Spared { owner, by, why } => (owner, by, Some(why)),
                 };
                 Rec::Barge {
                     address,
                     owner,
                     spared,
+                    speech: match by {
+                        barge::By::Wake(_) => None,
+                        barge::By::Speech(ear) => Some(ear),
+                    },
                 }
             }
+            Said::BargeMark(m) => Rec::BargeMark(m),
             Said::Cut { owner } => Rec::Cut(owner),
             Said::Speech { probability, .. } => Rec::Speech(probability),
             Said::SpeechClipped(_) => Rec::SpeechClipped,

@@ -372,6 +372,9 @@ enum MarkFields<'a> {
         speed: Option<f64>,
     },
     Volume(VolumeMarkFields),
+    Barge {
+        speech: &'static str,
+    },
     Unknown {
         raw: &'a str,
     },
@@ -560,6 +563,9 @@ fn mark_fields(mark: &Mark) -> MarkFields<'_> {
             speed: cue.speed,
         },
         Mark::Volume(volume) => MarkFields::Volume(VolumeMarkFields::of(volume)),
+        Mark::Barge(barge) => MarkFields::Barge {
+            speech: barge.speech.name(),
+        },
         Mark::Unknown { raw } => MarkFields::Unknown { raw },
     }
 }

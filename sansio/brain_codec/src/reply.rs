@@ -1,5 +1,6 @@
 //! The reading of an inbound reply: speech with tag-shaped markers in it.
 
+use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -39,10 +40,76 @@ pub enum Mark {
     Cue(Cue),
     /// A volume change the reply asked for.
     Volume(VolumeMark),
+    /// What sustained speech over the reply that carries it does.
+    Barge(BargeMark),
     /// A tag-shaped island the vocabulary does not cover, one mangled past
-    /// reading, or a `<volume/>` superseded by a later one in the same body.
-    /// Never spoken and never to be acted on.
+    /// reading, or a `<volume/>` or `<barge/>` superseded by a later one of
+    /// its name in the same body. Never spoken and never to be acted on.
     Unknown { raw: String },
+}
+
+/// What sustained speech over a reply in progress does: the value of a
+/// `<barge/>` mark, and of a setting that holds for every reply carrying
+/// none. Its meaning is its reader's; the codec only names it.
+// TODO(speech-over-reply-plays-on): a third value, the reply playing on while
+// the speech over it is transcribed and sent, joins here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BargeSpeech {
+    /// Only the wake word stops the reply.
+    Off,
+    /// A person who talks over the reply stops it without the wake word.
+    Cut,
+}
+
+impl BargeSpeech {
+    /// `off` or `cut`, as the mark and the setting spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            BargeSpeech::Off => "off",
+            BargeSpeech::Cut => "cut",
+        }
+    }
+}
+
+impl FromStr for BargeSpeech {
+    type Err = UnknownBargeSpeech;
+
+    fn from_str(name: &str) -> Result<Self, UnknownBargeSpeech> {
+        match name {
+            "off" => Ok(BargeSpeech::Off),
+            "cut" => Ok(BargeSpeech::Cut),
+            _ => Err(UnknownBargeSpeech {
+                name: name.to_owned(),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for BargeSpeech {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A name that is neither `off` nor `cut`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownBargeSpeech {
+    pub name: String,
+}
+
+impl fmt::Display for UnknownBargeSpeech {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} is neither \"off\" nor \"cut\"", self.name)
+    }
+}
+
+impl std::error::Error for UnknownBargeSpeech {}
+
+/// What one `<barge/>` marker asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BargeMark {
+    /// The `speech` attribute.
+    pub speech: BargeSpeech,
 }
 
 /// Which kind of movement a cue asks for.
@@ -128,6 +195,14 @@ impl Reply {
     pub fn volume(&self) -> Option<&VolumeMark> {
         self.marks.iter().find_map(|p| match &p.mark {
             Mark::Volume(v) => Some(v),
+            _ => None,
+        })
+    }
+
+    /// The barge mark; a body keeps at most one.
+    pub fn barge(&self) -> Option<&BargeMark> {
+        self.marks.iter().find_map(|p| match &p.mark {
+            Mark::Barge(b) => Some(b),
             _ => None,
         })
     }
@@ -238,6 +313,10 @@ static VOLUME_AMBIENT_REF: LazyLock<MarkerAttr> = LazyLock::new(|| MarkerAttr::n
 static VOLUME_MIN: LazyLock<MarkerAttr> = LazyLock::new(|| MarkerAttr::new("min"));
 static VOLUME_MAX: LazyLock<MarkerAttr> = LazyLock::new(|| MarkerAttr::new("max"));
 
+/// The `speech` attribute of a barge marker. Required, so it has no key
+/// check: absent and unreadable both mangle the marker.
+static BARGE_SPEECH: LazyLock<Regex> = LazyLock::new(|| attr_pattern("speech"));
+
 /// Read a reply body into its speech and its marks. Never fails.
 ///
 /// Known markers are lifted out as their [`Mark`]; unknown or mangled
@@ -246,20 +325,27 @@ static VOLUME_MAX: LazyLock<MarkerAttr> = LazyLock::new(|| MarkerAttr::new("max"
 /// entity-decoded), and the whitespace around and between islands (nothing
 /// outside an island is trimmed).
 ///
-/// A body keeps at most one [`Mark::Volume`]: when it has several, the last
-/// is kept and every earlier one becomes [`Mark::Unknown`], so it is reported
-/// as stripped rather than dropped unseen. One marker's attributes are one
-/// request, and the vocabulary has no rule for combining two.
+/// A body keeps at most one [`Mark::Volume`] and at most one
+/// [`Mark::Barge`]: when it has several of one, the last is kept and every
+/// earlier one becomes [`Mark::Unknown`], so it is reported as stripped
+/// rather than dropped unseen. One marker's attributes are one request, and
+/// the vocabulary has no rule for combining two.
 pub fn read_reply(body: &str) -> Reply {
     let mut speech = String::with_capacity(body.len());
     let mut marks: Vec<Placed> = Vec::new();
     let mut cursor = 0;
     let mut volume_at: Option<(usize, &str)> = None;
+    let mut barge_at: Option<(usize, &str)> = None;
     for island in ISLAND.find_iter(body) {
         speech.push_str(&body[cursor..island.start()]);
         let mark = read_island(island.as_str());
-        if matches!(mark, Mark::Volume(_))
-            && let Some((earlier, raw)) = volume_at.replace((marks.len(), island.as_str()))
+        let kept = match mark {
+            Mark::Volume(_) => Some(&mut volume_at),
+            Mark::Barge(_) => Some(&mut barge_at),
+            _ => None,
+        };
+        if let Some(kept) = kept
+            && let Some((earlier, raw)) = kept.replace((marks.len(), island.as_str()))
         {
             marks[earlier].mark = Mark::Unknown { raw: raw.into() };
         }
@@ -306,6 +392,9 @@ fn read_island(raw: &str) -> Mark {
         "pose" => read_cue(attrs, raw, CueKind::Pose),
         "motion" => read_cue(attrs, raw, CueKind::Motion),
         "volume" => read_volume(attrs).map_or_else(unknown, Mark::Volume),
+        "barge" => attr_value(&BARGE_SPEECH, attrs)
+            .and_then(|speech| speech.trim().parse().ok())
+            .map_or_else(unknown, |speech| Mark::Barge(BargeMark { speech })),
         _ => unknown(),
     }
 }

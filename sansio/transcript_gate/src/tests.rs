@@ -37,6 +37,10 @@ fn listen() -> Message<Utterance> {
     utterance(Opening::Listen)
 }
 
+fn barge() -> Message<Utterance> {
+    utterance(Opening::Barge)
+}
+
 fn conf(no_speech_prob: f32, avg_logprob: f32) -> Option<Confidence> {
     Some(Confidence::new(avg_logprob, no_speech_prob, 1.2, 1).unwrap())
 }
@@ -295,6 +299,72 @@ fn a_failed_listen_utterance_is_declined_even_when_noticing() {
             }
         );
     }
+}
+
+#[test]
+fn a_barge_utterance_that_trips_the_gate_is_declined_not_dispatched() {
+    // A barge's transcript past a confidence bound is declined under the
+    // barge's provenance, not the wake's.
+    let decision = decide(
+        &rule(0.2, None),
+        &barge(),
+        Ok(&said("phantom", conf(0.37, -0.99))),
+    )
+    .body;
+    assert_eq!(
+        decision,
+        Decision {
+            provenance: Provenance::Barge,
+            verdict: low(0.37, -0.99),
+        }
+    );
+}
+
+#[test]
+fn a_confident_barge_utterance_still_dispatches() {
+    let decision = decide(
+        &rule(0.2, None),
+        &barge(),
+        Ok(&said("stop, I meant the other one", conf(0.01, -0.2))),
+    )
+    .body;
+    assert_eq!(
+        decision,
+        Decision {
+            provenance: Provenance::Barge,
+            verdict: Verdict::Dispatch,
+        }
+    );
+}
+
+#[test]
+fn failed_barge_stt_still_declines_with_clip() {
+    // A barge's utterance is not a wake's: its failure is declined, and no
+    // notice is said for it, whatever the figure.
+    for rule in [rule(0.2, None), noticing()] {
+        for kind in ALL_KINDS {
+            let decision = decide(&rule, &barge(), Err(&failure(kind))).body;
+            assert_eq!(
+                decision,
+                Decision {
+                    provenance: Provenance::Barge,
+                    verdict: Verdict::Decline(Reason::Failed(kind)),
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_barge_is_declined_as_empty_under_its_provenance() {
+    let decision = decide(&rule(0.2, None), &barge(), Ok(&said("  ", None))).body;
+    assert_eq!(
+        decision,
+        Decision {
+            provenance: Provenance::Barge,
+            verdict: Verdict::Decline(Reason::Empty),
+        }
+    );
 }
 
 #[test]

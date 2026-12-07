@@ -11,7 +11,7 @@ use transcript_gate::InvalidRule;
 use turn_ledger::InvalidConfig;
 use turn_lines::PipelineStarted;
 use turn_lines::{StartedRoute, StartedWord};
-use turn_pipeline::{BuildError, Config, Models, Pipeline, Word};
+use turn_pipeline::{BuildError, Config, Laxer, Models, Pipeline, Word};
 use wake_arbiter::SourceId;
 use wake_policy::{InvalidPolicy, Meaning};
 use wake_scoring_front_end::MeaningArg;
@@ -133,6 +133,7 @@ pub fn build(
         room: room_level::Figures::PORTED,
         routes,
         barge,
+        speech: turn.speech,
         announcements_waiting: announcements::PORTED_WAITING,
     };
     let mut pipeline = Pipeline::new(config, spec, models).map_err(|e| keys.refusal(&e))?;
@@ -225,6 +226,15 @@ impl Keys<'_> {
             BuildError::Policy(InvalidPolicy::DuplicateWord { index })
             | BuildError::Scoring(ScoringError::DuplicateWord { index }) => {
                 format!("word[{index}].name")
+            }
+            BuildError::Speech(barge::InvalidSpeech::Deaf) => "own_playback.speech".to_owned(),
+            BuildError::Speech(barge::InvalidSpeech::Threshold)
+            | BuildError::Sustain(Laxer::Threshold { .. }) => {
+                "own_playback.speech_threshold".to_owned()
+            }
+            BuildError::Speech(barge::InvalidSpeech::ZeroFrames)
+            | BuildError::Sustain(Laxer::Frames { .. }) => {
+                "own_playback.speech_sustain_frames".to_owned()
             }
             BuildError::ContinuationWait { .. } => "turn.continuation_wait_s".to_owned(),
             BuildError::ReferenceBlock { .. } => "front_end.reference_block_frames".to_owned(),
@@ -398,6 +408,9 @@ pub fn pipeline_started<W: Write>(
             listen_wait_frames: turn.listen_wait_frames,
             own_playback: turn.own_playback.name(),
             own_playback_tail_frames: own_playback_figures(turn.own_playback).tail_frames,
+            own_playback_speech: turn.speech.unmarked.name(),
+            own_playback_speech_threshold: turn.speech.sustain.threshold,
+            own_playback_speech_sustain_frames: turn.speech.sustain.frames,
             routes: &routes,
             bus_url: &bus.url,
             bus_token_file: &bus.token_file,

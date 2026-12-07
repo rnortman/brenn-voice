@@ -121,6 +121,28 @@ fn utterance_body_carries_the_turn_and_omits_an_unknown_speaker() {
 }
 
 #[test]
+fn utterance_body_carries_what_opened_its_window_after_the_text() {
+    for (via, name) in [
+        (Via::Wake, "wake"),
+        (Via::Listen, "listen"),
+        (Via::Barge, "barge"),
+    ] {
+        let rendered = test_utterance("go on")
+            .with_speaker("ann")
+            .with_via(via)
+            .with_interrupted(cut("41", Some("one two"), 500, 1000))
+            .render();
+        assert_eq!(parsed(&rendered)["via"], json!(name), "{rendered}");
+        let text = rendered.find("\"text\"").expect("text");
+        let at = rendered.find("\"via\"").expect("via");
+        let interrupted = rendered.find("\"interrupted\"").expect("interrupted");
+        assert!(text < at && at < interrupted, "{rendered}");
+    }
+    let rendered = test_utterance("go on").render();
+    assert!(parsed(&rendered).get("via").is_none(), "{rendered}");
+}
+
+#[test]
 fn utterance_body_carries_the_measured_level_when_there_is_one() {
     let u = test_utterance("hi")
         .with_level(Level {
@@ -668,6 +690,98 @@ fn a_mangled_volume_marker_is_unknown() {
     }
 }
 
+fn barge(speech: BargeSpeech) -> Mark {
+    Mark::Barge(BargeMark { speech })
+}
+
+#[test]
+fn a_barge_marker_is_read_in_each_quoting_with_and_without_the_slash() {
+    for (body, speech) in [
+        ("<barge speech=\"cut\"/>", BargeSpeech::Cut),
+        ("<barge speech='cut'/>", BargeSpeech::Cut),
+        ("<barge speech=cut/>", BargeSpeech::Cut),
+        ("<barge speech=\"off\">", BargeSpeech::Off),
+        ("<barge speech = 'off' >", BargeSpeech::Off),
+        ("<barge speech=off>", BargeSpeech::Off),
+    ] {
+        assert_eq!(tags(body), vec![barge(speech)], "{body}");
+    }
+    let (text, marks) = scan("<reply to=\"3\"/>Sure.<barge speech=\"cut\"/> Go on.");
+    assert_eq!(text, "Sure. Go on.");
+    assert_eq!(
+        marks,
+        vec![(reply_to("3"), 0), (barge(BargeSpeech::Cut), 5)]
+    );
+}
+
+#[test]
+fn a_barge_marker_with_no_speech_or_another_value_is_unknown() {
+    for body in [
+        "<barge/>",
+        "<barge>",
+        "<barge speech=\"\"/>",
+        "<barge speech=\"on\"/>",
+        "<barge speech=\"CUT\"/>",
+        "<barge mode=\"cut\"/>",
+        "<barge speech=\"cut\"",
+    ] {
+        assert_eq!(
+            tags(body),
+            vec![Mark::Unknown { raw: body.into() }],
+            "{body} must be stripped and reported"
+        );
+    }
+}
+
+#[test]
+fn only_the_last_barge_marker_in_a_message_is_kept() {
+    let reply = read_reply(
+        "<barge speech=\"cut\"/>Hi<volume db=\"-3\"/><barge speech=\"off\"/> there\
+         <barge speech=\"loud\"/>",
+    );
+    assert_eq!(
+        reply
+            .marks
+            .iter()
+            .map(|p| p.mark.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Mark::Unknown {
+                raw: "<barge speech=\"cut\"/>".into()
+            },
+            Mark::Volume(VolumeMark {
+                db: Some(-3.0),
+                ..VolumeMark::default()
+            }),
+            barge(BargeSpeech::Off),
+            Mark::Unknown {
+                raw: "<barge speech=\"loud\"/>".into()
+            },
+        ]
+    );
+    assert_eq!(
+        reply.barge(),
+        Some(&BargeMark {
+            speech: BargeSpeech::Off
+        })
+    );
+    assert_eq!(read_reply("No marker.").barge(), None);
+}
+
+#[test]
+fn a_barge_speech_reads_and_names_its_two_values() {
+    for speech in [BargeSpeech::Off, BargeSpeech::Cut] {
+        assert_eq!(speech.name().parse::<BargeSpeech>(), Ok(speech));
+        assert_eq!(speech.to_string(), speech.name());
+    }
+    assert_eq!(
+        "mute".parse::<BargeSpeech>(),
+        Err(UnknownBargeSpeech {
+            name: "mute".into()
+        })
+    );
+}
+
 #[test]
 fn a_volume_marker_is_lifted_out_of_the_speech() {
     let (text, tags) = scan("<reply to=\"3\"/><volume db=\"-6\"/>Quietly now.");
@@ -704,6 +818,7 @@ fn help_cues() -> ContractTerms {
             )
             .unwrap(),
         ),
+        barge: None,
     }
 }
 
@@ -954,6 +1069,97 @@ fn a_contract_with_no_volume_states_nothing_of_volume_or_levels() {
     ] {
         assert!(!help.contains(needle), "{needle:?} in {help}");
     }
+}
+
+fn help_with_barge(speech: BargeSpeech, deaf: bool) -> String {
+    contract(
+        &help_channels(),
+        &ContractTerms {
+            barge: Some(ContractBarge { speech, deaf }),
+            ..help_cues()
+        },
+    )
+}
+
+const BARGE_DEAF: &str = "This pod does not listen while it speaks: a marker asking for `cut` is\n\
+                          refused, and only the wake word stops a reply.";
+
+#[test]
+fn the_barge_section_states_the_marker_the_configuration_and_its_reach() {
+    for speech in [BargeSpeech::Off, BargeSpeech::Cut] {
+        let help = help_with_barge(speech, false);
+        for needle in [
+            "# Talking over a reply",
+            "<barge speech=\"cut\"/>",
+            "<barge speech=\"off\"/>",
+            "a person who talks over this reply stops it without the\n                           wake word.",
+            "`via` is `barge`",
+            "only the wake word stops this reply.",
+            "A marker governs the reply that carries it and no other",
+            "its continuation messages included, unless\na later one carries another marker, \
+             which then governs from there.",
+            &format!("This pod is configured with `{}`", speech.name()),
+            "a reply with no marker gets that.",
+            "as you send `<listen/>` on\neach reply that wants the microphone kept open",
+            "a reply sent without one falls\nback to the configuration.",
+            "came with no wake word. It may not have been\nmeant for the pod",
+        ] {
+            assert!(
+                help.contains(needle),
+                "{speech:?}: missing {needle:?} in {help}"
+            );
+        }
+        assert!(!help.contains(BARGE_DEAF), "{help}");
+        assert!(help.find("# Talking over a reply") > help.find("# Volume"));
+    }
+    let deaf = help_with_barge(BargeSpeech::Off, true);
+    assert!(deaf.contains(BARGE_DEAF), "{deaf}");
+    assert!(deaf.contains("This pod is configured with `off`"), "{deaf}");
+}
+
+#[test]
+fn a_contract_with_no_barge_states_no_barge_section() {
+    let help = contract(&help_channels(), &help_cues());
+    for needle in ["# Talking over a reply", "<barge", BARGE_DEAF] {
+        assert!(!help.contains(needle), "{needle:?} in {help}");
+    }
+}
+
+#[test]
+fn every_utterance_field_is_stated_with_via_and_its_three_values() {
+    let help = contract(&help_channels(), &help_cues());
+    for needle in [
+        "  via          what opened the microphone for this speech: `wake`, the wake",
+        "`listen`, kept open by your `<listen/>`;",
+        "`barge`, speech over your reply that cut it, with no wake word.",
+    ] {
+        assert!(help.contains(needle), "{needle:?} in {help}");
+    }
+}
+
+#[test]
+fn the_announcements_section_says_barge_does_nothing_there_when_it_is_taken() {
+    let sentence =
+        "`<barge/>` does nothing there either: only the wake word cuts an\nannouncement.";
+    let with = |barge| {
+        contract(
+            &ContractChannels {
+                announcements: Some("brenn:pod.announce".into()),
+                ..help_channels()
+            },
+            &ContractTerms {
+                barge,
+                ..help_cues()
+            },
+        )
+    };
+    let taken = with(Some(ContractBarge {
+        speech: BargeSpeech::Cut,
+        deaf: false,
+    }));
+    let start = taken.find("# Announcements").expect("the section");
+    assert!(taken[start..].contains(sentence), "{taken}");
+    assert!(!with(None).contains(sentence));
 }
 
 #[test]
@@ -1247,6 +1453,21 @@ fn saved_values_read_back_equal() {
     );
     assert_eq!(reply.marks.len(), 9);
     assert_eq!(round_trip(&reply, Reply::save, Reply::restore), reply);
+    for body in ["Go on.<barge speech=\"cut\"/>", "<barge speech='off'/>"] {
+        let reply = read_reply(body);
+        assert!(reply.barge().is_some(), "{body}");
+        assert_eq!(round_trip(&reply, Reply::save, Reply::restore), reply);
+    }
+    for speech in [BargeSpeech::Off, BargeSpeech::Cut] {
+        assert_eq!(
+            round_trip(
+                &speech,
+                |speech, put| speech.save(put),
+                BargeSpeech::restore
+            ),
+            speech
+        );
+    }
     let empty = read_reply("");
     assert_eq!(round_trip(&empty, Reply::save, Reply::restore), empty);
     for level in [
@@ -1360,10 +1581,32 @@ fn saved_values_never_read_are_refused_consuming_nothing() {
     put.bytes(b"");
     put.usize(1);
     put.usize(0);
-    put.u8(6);
+    put.u8(7);
     assert_eq!(
         refused(&untagged, &as_reply),
         Refused::Value { what: "mark" }
+    );
+
+    // A barge mark's value past the last.
+    let mut unvalued = Vec::new();
+    let mut put = Put::new(&mut unvalued);
+    put.bytes(b"");
+    put.usize(1);
+    put.usize(0);
+    put.u8(6);
+    put.u8(2);
+    assert_eq!(
+        refused(&unvalued, &as_reply),
+        Refused::Value {
+            what: "barge speech"
+        }
+    );
+    let as_speech = |take: &mut Take<'_>| BargeSpeech::restore(take).map(drop);
+    assert_eq!(
+        refused(&[2], &as_speech),
+        Refused::Value {
+            what: "barge speech"
+        }
     );
 
     // A count of marks the bytes cannot hold.

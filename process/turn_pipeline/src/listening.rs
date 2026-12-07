@@ -1,5 +1,5 @@
-//! The speech scorer's reading of an open window, and the utterances settled
-//! and waiting to be lent.
+//! The speech scorer's reading of an open window or of a watch, and the
+//! utterances settled and waiting to be lent.
 
 use std::collections::VecDeque;
 
@@ -11,19 +11,24 @@ use brenn_stage::{
 use own_playback::Playing;
 use silero_vad::{SILERO_TIMING, SileroError, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
-use utterance_capture::{Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Utterance};
+use utterance_capture::{
+    Barged, Capture, CaptureError, Decline, Heard, Listen, Rule, Said, Utterance,
+};
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::{Clipped, channel_to_s16};
 
 use crate::said::{Part, PipelineError, Said as PipelineSaid, Unreadable};
 
-/// Where the speech scorer reads while a window is open.
+/// Where the speech scorer reads, and what for: an open window, or a watch
+/// for speech over a reply.
 ///
 /// **Clocks.** `next` is a frame index of the listened stream's clock in the
 /// epoch it is in.
 #[derive(Clone, Copy, Debug)]
 struct Reading {
-    /// The channel the window listens on.
+    /// Whether it reads for a watch rather than a window.
+    watch: bool,
+    /// The channel read.
     channel: usize,
     /// The next frame to read.
     next: u64,
@@ -43,18 +48,20 @@ pub(crate) struct Scored {
 }
 
 /// The listening: the speech model and scorer, utterance capture and its
-/// rule, the gain a window's channel is converted at, the floor, and where an
-/// open window is read.
+/// rule, the gain a channel is converted at, the floor, and where an open
+/// window or a watch is read. A window takes the scorer from a watch; a watch
+/// is started only with no window being read.
 ///
 /// **Clocks.** Every index is of the listened stream's clock, the capture's,
 /// in the epoch it is in. The floor is the first frame the ring held at the
 /// epoch's first showing, then the end of each discontinuity's span: from it
 /// on, no frame the ring holds is missing and none lies across a break. A
-/// window is read from no earlier than the floor; a discontinuity closes the
-/// window, so the floor stands from a window's opening to its settling. A new
-/// epoch forgets the floor. The playback statement capture is handed is of
+/// window or a watch is read from no earlier than the floor; a discontinuity
+/// closes the window and ends the watch, so the floor stands from a window's
+/// opening to its settling and through a watch. A new epoch forgets the
+/// floor. The playback statement capture is handed is of
 /// the reference's stream, on the listened stream's clock in the same epoch,
-/// and a window is read no further than it reaches.
+/// and a window or a watch is read no further than it reaches.
 pub(crate) struct Listening {
     model: SileroModel,
     vad: SileroVad,
@@ -87,8 +94,8 @@ impl Listening {
     }
 
     /// Appends the speech scorer's state, capture's, the floor and where an
-    /// open window is read: the channel, the next frame and whether the
-    /// scorer is reset before it reads. The model, the rule and the gain are
+    /// open window or a watch is read: the channel, the next frame, whether
+    /// the scorer is reset before it reads and whether it is a watch. The model, the rule and the gain are
     /// configuration; the samples are scratch.
     ///
     /// **Clocks.** Every index is of the listened stream's clock in the epoch
@@ -101,6 +108,7 @@ impl Listening {
             put.usize(reading.channel);
             put.u64(reading.next);
             put.bool(reading.fresh);
+            put.bool(reading.watch);
         });
     }
 
@@ -131,6 +139,7 @@ impl Listening {
                     channel,
                     next: take.u64()?,
                     fresh: take.bool("reading's freshness")?,
+                    watch: take.bool("reading's purpose")?,
                 })
             })?;
             Ok((floor, reading))
@@ -191,10 +200,23 @@ impl Listening {
         said
     }
 
-    /// A discontinuity: capture is told. What capture says, which belongs to
-    /// the side before it and is routed under the floor as it stood there,
-    /// before [`Listening::moved_floor`].
+    /// Speech that cut a reply: what capture says.
+    pub(crate) fn barged(
+        &mut self,
+        request: Message<Barged<'_>>,
+    ) -> Result<Vec<Said>, CaptureError> {
+        let mut said = Vec::new();
+        self.capture
+            .barged(&self.rule, request, &mut |s| said.push(s))?;
+        self.follow(&said);
+        Ok(said)
+    }
+
+    /// A discontinuity: a watch ends and capture is told. What capture says,
+    /// which belongs to the side before it and is routed under the floor as
+    /// it stood there, before [`Listening::moved_floor`].
     pub(crate) fn discontinuity(&mut self) -> Vec<Said> {
+        self.unwatch();
         let mut said = Vec::new();
         self.capture.discontinuity(&mut |s| said.push(s));
         self.follow(&said);
@@ -211,16 +233,50 @@ impl Listening {
         self.floor = Some(end);
     }
 
-    /// Whether a window is being read.
+    /// Whether a window is being read. A watch is not a window.
     pub(crate) fn reading(&self) -> bool {
-        self.reading.is_some()
+        self.reading.is_some_and(|reading| !reading.watch)
     }
 
-    /// While a window is open, its channel of `ring` from where it reads, no
-    /// earlier than the floor, to the ring's end or to where the playback
-    /// statement reaches, whichever is less, converted at the gain and
-    /// scored; with a rule that takes a statement, nothing before its first
-    /// block. `None` with no window open or nothing new to read.
+    /// The channel a watch reads, `None` with no watch.
+    pub(crate) fn watching(&self) -> Option<usize> {
+        self.reading
+            .filter(|reading| reading.watch)
+            .map(|reading| reading.channel)
+    }
+
+    /// A watch on `channel` from `from`, raised to the floor, the scorer reset
+    /// before it reads; in place of a watch on another channel.
+    ///
+    /// # Panics
+    ///
+    /// With a window being read, or with no floor.
+    pub(crate) fn watch(&mut self, channel: usize, from: u64) {
+        assert!(!self.reading(), "a window has the scorer");
+        let floor = self
+            .floor
+            .expect("a watch starts at a showing, which sets the floor");
+        self.reading = Some(Reading {
+            watch: true,
+            channel,
+            next: from.max(floor),
+            fresh: true,
+        });
+    }
+
+    /// A watch ends; a window being read goes on.
+    pub(crate) fn unwatch(&mut self) {
+        if self.watching().is_some() {
+            self.reading = None;
+        }
+    }
+
+    /// While a window is open or a watch is on, its channel of `ring` from
+    /// where it reads, no earlier than the floor, to the ring's end or to
+    /// where the playback statement reaches, whichever is less, converted at
+    /// the gain and scored; with a rule that takes a statement, nothing
+    /// before its first block. `None` with nothing being read or nothing new
+    /// to read.
     ///
     /// Fails, with nothing scored: the ring no longer holds the next frame
     /// to read ([`PipelineError::ListenUnread`]); a sample that is not finite
@@ -305,9 +361,9 @@ impl Listening {
         Ok(said)
     }
 
-    /// An opening sets where to read: its span's start less the speech
-    /// scorer's context, saturating, raised to the floor. A closing stops
-    /// the reading.
+    /// An opening sets where to read, in place of a watch: its span's start
+    /// less the speech scorer's context, saturating, raised to the floor. A
+    /// closing stops the reading.
     fn follow(&mut self, said: &[Said]) {
         for said in said {
             match said {
@@ -316,6 +372,7 @@ impl Listening {
                         .floor
                         .expect("a window opens only after a showing of the epoch");
                     self.reading = Some(Reading {
+                        watch: false,
                         channel: opened.body.channel,
                         next: opened
                             .span
@@ -638,6 +695,7 @@ mod tests {
         let rule = Rule::new(utterance_capture::Figures::PORTED, None).unwrap();
         let mut listening = Listening::new(model, rule, 1.0);
         listening.reading = Some(Reading {
+            watch: false,
             channel,
             next,
             fresh: true,
@@ -709,6 +767,74 @@ mod tests {
     fn read_at(listening: &Listening) -> (u64, bool) {
         let reading = listening.reading.expect("a window is open");
         (reading.next, reading.fresh)
+    }
+
+    /// Listening with a floor at 500 and a watch on channel 1 from 2 000.
+    fn watching() -> Listening {
+        let mut listening = reading_from(0, 0);
+        listening.reading = None;
+        listening.shown(Span::new(500, 1_500).unwrap());
+        listening.watch(1, 2_000);
+        listening
+    }
+
+    #[test]
+    fn a_watch_is_no_window_and_an_opening_takes_the_scorer_from_it() {
+        let mut listening = watching();
+        assert!(!listening.reading());
+        assert_eq!(listening.watching(), Some(1));
+        assert_eq!(read_at(&listening), (2_000, true));
+
+        // Raised to the floor; another channel's watch replaces it.
+        listening.watch(0, 100);
+        assert_eq!(listening.watching(), Some(0));
+        assert_eq!(read_at(&listening), (500, true));
+
+        let request = Message {
+            stream: BEAMS,
+            span: Span::new(3_000, 3_000).unwrap(),
+            body: Listen {
+                channel: 1,
+                direction: Direction::FixedBeam { angle: 0.0 },
+                route: "assistant",
+            },
+        };
+        let said = listening.listen(request).unwrap();
+        let [Said::Opened(opened)] = said[..] else {
+            panic!("{said:?}");
+        };
+        assert!(listening.reading());
+        assert_eq!(listening.watching(), None);
+        let from = opened
+            .span
+            .start()
+            .saturating_sub(SILERO_TIMING.context)
+            .max(500);
+        assert_eq!(read_at(&listening), (from, true));
+        // Ending a watch leaves the window.
+        listening.unwatch();
+        assert!(listening.reading());
+    }
+
+    #[test]
+    fn a_discontinuity_ends_a_watch() {
+        let mut listening = watching();
+        assert!(listening.discontinuity().is_empty());
+        assert_eq!(listening.watching(), None);
+        assert!(listening.reading.is_none());
+    }
+
+    #[test]
+    fn a_watch_is_saved_and_restored_as_a_watch() {
+        let mut bytes = Vec::new();
+        watching().save(&mut Put::new(&mut bytes));
+        let mut restored = reading_from(0, 0);
+        let mut take = Take::new(&bytes);
+        restored.restore(&mut take, 2).unwrap();
+        assert_eq!(take.left(), 0);
+        assert_eq!(restored.watching(), Some(1));
+        assert!(!restored.reading());
+        assert_eq!(read_at(&restored), (2_000, true));
     }
 
     #[test]

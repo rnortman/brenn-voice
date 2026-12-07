@@ -88,6 +88,10 @@
 //!   most one for each ([`Ledger::decided`]).
 //! - A token, a route, a count of things said and a segment index are on no
 //!   clock.
+//! - A [`Level`] handed to [`Ledger::decided`] is checked to hold finite
+//!   numbers and is otherwise carried as handed: its age is its measurer's
+//!   statement, in milliseconds, and the ledger neither ages it nor sets it
+//!   beside any reading or index.
 //! - Where frames are missing: a discontinuity of the reference is told with
 //!   [`Ledger::reference_lost`], after which the inactive count starts again,
 //!   `audible_wait` still bounds the turn, and the next active block adds its
@@ -99,7 +103,9 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use brain_codec::{Answers, Command, Interrupted, Interruption, Reply, TurnRef, VolumeState};
+use brain_codec::{
+    Answers, Command, Interrupted, Interruption, Level, Reply, TurnRef, VolumeState,
+};
 use brenn_acoustics::activity::Block;
 use brenn_stage::{Address, Addressed, Span, StreamKey};
 use transcript_gate::{Decision, Provenance, Verdict};
@@ -207,6 +213,8 @@ pub enum Misuse {
     Unasked,
     /// A dispatch handed a volume state holding a number that is not finite.
     VolumeNotFinite,
+    /// A dispatch handed a level holding a number that is not finite.
+    LevelNotFinite,
 }
 
 impl fmt::Display for Misuse {
@@ -216,6 +224,7 @@ impl fmt::Display for Misuse {
             Misuse::NoText => "a dispatch has no text",
             Misuse::Unasked => "a play the turn did not ask for, or one already settled or started",
             Misuse::VolumeNotFinite => "a volume state holds a number that is not finite",
+            Misuse::LevelNotFinite => "a level holds a number that is not finite",
         })
     }
 }
@@ -340,12 +349,17 @@ pub enum Said {
     /// `db` is the gain the reply asked for this speech alone, its
     /// `<volume/>` mark's `db`, as asked and unbounded; `None` where the
     /// reply asked for none and for every notice.
+    ///
+    /// `level` is the level of the utterance that began `turn`, as handed to
+    /// [`Ledger::decided`], the same on every thing the turn asks, its
+    /// notices included; `None` where none was handed.
     Say {
         turn: TurnRef,
         said: u32,
         what: What,
         interruptible: bool,
         db: Option<f32>,
+        level: Option<Level>,
     },
     /// For whatever plays: everything held of `turn`'s speech goes. Each
     /// thing it asked is still answered through [`Ledger::voice`].
@@ -485,6 +499,8 @@ struct Turn {
     token: TurnRef,
     route: String,
     utterance: Addressed<Utterance>,
+    /// The level of the utterance, carried on every thing the turn asks.
+    level: Option<Level>,
     phase: Phase,
     /// Of the things asked to be said, how many are settled.
     settled: u32,
@@ -525,11 +541,18 @@ enum Phase {
 
 impl Turn {
     /// A turn begun, in `phase`, having asked nothing.
-    fn new(token: TurnRef, route: String, utterance: Addressed<Utterance>, phase: Phase) -> Turn {
+    fn new(
+        token: TurnRef,
+        route: String,
+        utterance: Addressed<Utterance>,
+        level: Option<Level>,
+        phase: Phase,
+    ) -> Turn {
         Turn {
             token,
             route,
             utterance,
+            level,
             phase,
             settled: 0,
             played: 0,
@@ -584,6 +607,7 @@ impl Turn {
             what,
             interruptible: true,
             db,
+            level: self.level,
         });
     }
 
@@ -720,7 +744,9 @@ impl Ledger {
     /// [`Said::Started`] and [`Said::Dispatch`] of an utterance body for the
     /// utterance's route, and the turn waits for its first reply until `now`
     /// plus [`Config::response_wait`]. The body carries `volume` as its
-    /// volume state, and no `volume` field when it is `None`. The estimate
+    /// volume state, and no `volume` field when it is `None`; it carries
+    /// `level` as the utterance's level, and no `level` field when it is
+    /// `None`. The estimate
     /// waiting, the superseded turn's included, rides the body as its
     /// `interrupted` when it is of the utterance's route, and is otherwise
     /// said alone as [`Said::Interruption`] before [`Said::Started`].
@@ -734,7 +760,12 @@ impl Ledger {
     /// [`Said::Started`], [`Said::Answered`] with [`Answer::Untranscribed`],
     /// and [`Said::Say`] of [`Notice::Untranscribed`]. The turn then ends by
     /// the rules every answered turn has, and never asks to listen again.
-    /// `text` and `volume` are not read, and nothing is refused.
+    /// `text` and `volume` are not read.
+    ///
+    /// The turn a dispatch or a notice begins keeps `level`, and every
+    /// [`Said::Say`] of it carries it. Whatever the decision, a `level` that
+    /// holds a number that is not finite is [`Misuse::LevelNotFinite`], and
+    /// nothing is said or changed.
     ///
     /// Decisions are taken to arrive in the order capture said their
     /// utterances, at most one for each: a dispatch or a notice is the
@@ -742,15 +773,23 @@ impl Ledger {
     /// turn's, so a dispatch handed out of that order supersedes the open turn
     /// all the same, and a second dispatch for one utterance publishes it
     /// again.
+    #[allow(clippy::too_many_arguments)]
     pub fn decided(
         &mut self,
         utterance: &Addressed<Utterance>,
         decision: Decision,
         text: Option<&str>,
         volume: Option<VolumeState>,
+        level: Option<Level>,
         now: Duration,
         said: &mut impl FnMut(Said),
     ) -> Result<(), Misuse> {
+        if let Some(level) = &level {
+            level.check().map_err(|invalid| match invalid {
+                brain_codec::Invalid::NonFinite { .. } => Misuse::LevelNotFinite,
+                other => unreachable!("a level refuses only a non-finite number: {other}"),
+            })?;
+        }
         match decision.verdict {
             Verdict::Decline(_) => {
                 self.apply(now, said);
@@ -776,6 +815,7 @@ impl Ledger {
                     token,
                     route,
                     *utterance,
+                    level,
                     Phase::Answered(Answer::Untranscribed),
                 ));
                 self.answer(Answer::Untranscribed, now, said);
@@ -801,6 +841,12 @@ impl Ledger {
                 brain_codec::Invalid::NonFinite { .. } => Misuse::VolumeNotFinite,
                 other => unreachable!("a volume state refuses only a non-finite number: {other}"),
             })?,
+            None => body,
+        };
+        let body = match level {
+            Some(level) => body
+                .with_level(level)
+                .unwrap_or_else(|invalid| unreachable!("the level was checked: {invalid}")),
             None => body,
         };
         self.apply(now, said);
@@ -830,6 +876,7 @@ impl Ledger {
             token,
             route,
             *utterance,
+            level,
             Phase::Awaiting {
                 deadline: now.saturating_add(self.config.response_wait),
                 since: now,

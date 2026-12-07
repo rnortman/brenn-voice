@@ -34,6 +34,7 @@ rust_library(
         "//sansio/openwakeword",
         "//sansio/own_playback",
         "//sansio/reply_volume",
+        "//sansio/room_level",
         "//sansio/silero_vad",
         "//sansio/speech_probability",
         "//sansio/transcript",

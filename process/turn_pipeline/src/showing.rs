@@ -7,20 +7,21 @@ use std::time::Duration;
 use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
 use announcements::{Announcements, Engaged, Owner};
 use barge::Barge;
-use brain_codec::{TurnRef, Wake};
+use brain_codec::{Ambient, Level, LevelSource, RoomSurvey, TurnRef, Wake};
 use brain_link::{Action, Link, Outbound};
-use brenn_acoustics::activity::Block;
+use brenn_acoustics::activity::{Activity, Block};
 use brenn_stage::{
     Address, Addressed, ClockEpochs, EpochId, FrameSource, Message, MessageSink, Span,
     StreamClocks, StreamKey,
 };
 use own_playback::Playing;
 use reply_volume::Volume;
+use room_level::{Asked, Reading, Room, RoomError};
 use silero_vad::SILERO_TIMING;
 use transcript::{Failure, Transcript};
 use transcript_gate::Verdict;
 use turn_ledger::{Ledger, What};
-use utterance_capture::{Decline, Heard, Listen, Utterance};
+use utterance_capture::{Decline, Heard, Listen, Opening, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, WordPolicy};
@@ -108,15 +109,19 @@ impl LinkOuts {
 
 /// Everything after the policy: the listening, the utterances waiting to be
 /// lent, the gate, Barge, the ledger, the announcements, the volume state,
-/// the link, and the table of clocks with each clock's epoch beside it.
+/// the room's meter and the room stage, the link, and the table of clocks
+/// with each clock's epoch beside it.
 ///
 /// **Clocks.** The table holds the capture's stream, which is also the
 /// reference's, and the beams'. `shown` is the span the beams' ring held at
 /// the last showing of the epoch its clock is in, `None` before the epoch's
 /// first; `advance` is the most frames the ring's end moves between two
 /// showings, the longest block and the front end's lags; `rate_hz` is the
-/// nominal rate of the beams' clock. `now` is a reading of the host's clock,
-/// never set beside a frame index here.
+/// nominal rate of the beams' clock. `metered` is the frame of the captured
+/// microphones' ring the meter reads from next, in the epoch the capture's
+/// clock is in, `None` before the epoch's first showing. `now` is a reading
+/// of the host's clock, set beside a frame index only by the room stage's
+/// carried level.
 pub(crate) struct Turn {
     pub(crate) listening: Listening,
     pub(crate) lending: Lending,
@@ -136,6 +141,14 @@ pub(crate) struct Turn {
     pub(crate) shown: Option<Span>,
     pub(crate) advance: u64,
     pub(crate) rate_hz: u32,
+    /// The room's level, for the pipeline's life: its readings within an
+    /// epoch, its last level read across epochs.
+    pub(crate) room: Room,
+    /// The meter of the microphone the room is read from.
+    pub(crate) meter: Activity,
+    /// The channel the meter reads.
+    pub(crate) room_mic: usize,
+    pub(crate) metered: Option<u64>,
 }
 
 impl Turn {
@@ -146,16 +159,82 @@ impl Turn {
         self.epochs.of(clock.id)
     }
 
-    /// A new epoch of the capture's clock: the floor and the beams' position
-    /// are forgotten.
+    /// A new epoch of the capture's clock: the floor, the beams' position,
+    /// the meter's position and the room's readings are forgotten. The block
+    /// the epoch's end cut short went to the room stage at its
+    /// discontinuity, so the meter holds none.
     pub(crate) fn forget(&mut self) {
         self.listening.forget();
         self.shown = None;
+        self.room.forget();
+        self.metered = None;
+    }
+
+    /// The room stage's level of `utterance`, asked at `now` as its opening
+    /// says: a grant's as the wake word's end, the claim's start and the
+    /// utterance's start, a listen's as the utterance's span. The table is
+    /// asked that the streams named share the microphones' clock.
+    fn level_of(
+        &mut self,
+        utterance: &Addressed<Utterance>,
+        now: Duration,
+    ) -> Result<Level, PipelineError> {
+        let span = utterance.address.span;
+        let asked = match utterance.body.opening {
+            Opening::Grant {
+                stream,
+                span: claim,
+                wake_end,
+            } => {
+                self.clocks
+                    .shared(&[stream, utterance.address.stream, self.captured])
+                    .map_err(PipelineError::Clock)?;
+                Asked::Wake {
+                    wake_end,
+                    claim_start: claim.start(),
+                    utterance_start: span.start(),
+                }
+            }
+            Opening::Listen => {
+                self.clocks
+                    .shared(&[utterance.address.stream, self.captured])
+                    .map_err(PipelineError::Clock)?;
+                Asked::Listen { utterance: span }
+            }
+        };
+        let level = self.room.level(asked, now);
+        Ok(Level {
+            speech_dbfs: level.speech_dbfs,
+            ambient: level.ambient.map(|a| Ambient {
+                dbfs: a.dbfs,
+                blocks: a.blocks,
+                age_ms: a.age_ms,
+                carried: a.carried,
+            }),
+            source: LevelSource::RawMic,
+            room: RoomSurvey {
+                held: level.survey.held,
+                playing: level.survey.playing,
+                addressed: level.survey.addressed,
+                dead: level.survey.dead,
+            },
+        })
+    }
+
+    /// `span` of `stream` to the room stage as speech addressed to the
+    /// device, once the table says `stream` shares the microphones' clock.
+    fn addressed(&mut self, stream: StreamKey, span: Span) -> Result<(), PipelineError> {
+        self.clocks
+            .shared(&[stream, self.captured])
+            .map_err(PipelineError::Clock)?;
+        self.room.addressed(span);
+        Ok(())
     }
 
     /// A request the arbiter granted: to Barge, with no prior; then to the
-    /// ledger, then to capture, listening on the claim's own stream, channel
-    /// and direction. What Barge says is passed on, and a cut is asked of
+    /// ledger, then its claim's span to the room stage as speech addressed
+    /// to the device, then to capture, listening on the claim's own stream,
+    /// channel and direction. What Barge says is passed on, and a cut is asked of
     /// whatever plays as [`Said::Cut`], then handed to the ledger as a turn's
     /// interruption or to the announcements as an announcement's.
     fn granted(&mut self, granted: Sourced<'_>, said: &mut impl Sink) -> Result<(), PipelineError> {
@@ -193,6 +272,7 @@ impl Turn {
             channel: body.claim.channel,
             direction: body.claim.direction,
         };
+        self.addressed(address.stream, address.span)?;
         self.clocks
             .shared(&[address.stream, on.stream])
             .map_err(PipelineError::Clock)?;
@@ -247,6 +327,7 @@ impl Turn {
                     What::Text(text),
                     true,
                     db,
+                    None,
                     said,
                 ),
                 announcements::Said::Cut { announcement } => said.emit(Said::Cut {
@@ -262,7 +343,8 @@ impl Turn {
     }
 
     /// What capture said: passed on, then an utterance, a withdrawal and a
-    /// settling to the ledger.
+    /// settling to the ledger, and an utterance's span to the room stage as
+    /// speech addressed to the device.
     fn capture_said(
         &mut self,
         out: Vec<utterance_capture::Said>,
@@ -284,7 +366,10 @@ impl Turn {
                 .expect("capture speaks of a stream in an epoch");
             said.emit(Said::Capture { epoch, said: s });
             match s {
-                utterance_capture::Said::Utterance(m) => self.ledger.utterance(&m.addressed(epoch)),
+                utterance_capture::Said::Utterance(m) => {
+                    self.ledger.utterance(&m.addressed(epoch));
+                    self.addressed(m.stream, m.span)?;
+                }
                 utterance_capture::Said::Withdrawn(m) => self
                     .ledger
                     .withdrawn(&m.addressed(epoch))
@@ -364,7 +449,16 @@ impl Turn {
                     what,
                     interruptible,
                     db,
-                } => self.say(Owner::Turn(turn), asked, what, interruptible, db, said),
+                    level,
+                } => self.say(
+                    Owner::Turn(turn),
+                    asked,
+                    what,
+                    interruptible,
+                    db,
+                    level.as_ref(),
+                    said,
+                ),
                 turn_ledger::Said::Interruption { route, body } => {
                     self.send(&route, Outbound::Interruption(&body), said);
                 }
@@ -384,7 +478,10 @@ impl Turn {
     }
 
     /// One thing `owner` asks to be said, the `asked`th, emitted as
-    /// [`Said::Say`] after Barge is told of it.
+    /// [`Said::Say`] after Barge is told of it, with the gain the volume
+    /// state resolves for `db` against `level`: a turn's the level its
+    /// utterance carried, an announcement's none.
+    #[allow(clippy::too_many_arguments)]
     fn say(
         &mut self,
         owner: Owner,
@@ -392,6 +489,7 @@ impl Turn {
         what: What,
         interruptible: bool,
         db: Option<f32>,
+        level: Option<&Level>,
         said: &mut impl Sink,
     ) {
         let text = match &what {
@@ -399,9 +497,7 @@ impl Turn {
             What::Notice(_) => None,
         };
         self.barge.saying(&owner, text);
-        // TODO(room-level-for-volume): nothing measures the room's level, so
-        // every gain is resolved with none.
-        let gain = self.volume.resolve(db, None);
+        let gain = self.volume.resolve(db, level);
         said.emit(Said::Say {
             owner,
             said: asked,
@@ -516,8 +612,11 @@ impl Turn {
         }
     }
 
-    /// The transcript of `utterance`, the oldest lent: the gate's decision,
-    /// then the decision with the transcript's text to the ledger, then, for
+    /// The transcript of `utterance`, the oldest lent: the gate's decision;
+    /// for a dispatch or a notice, where the table says the utterance's
+    /// stream's clock is still in the utterance's epoch, its level asked of
+    /// the room stage at `now` and said; then the decision with the
+    /// transcript's text and the level to the ledger, then, for
     /// a decline, the decline to capture where the table says the
     /// utterance's stream's clock is still in the utterance's epoch, with
     /// the least frame readable at the next showing.
@@ -540,6 +639,17 @@ impl Turn {
         };
         let decision = transcript_gate::decide(&self.gate, &message, heard);
         said.emit(Said::Gate(decision.addressed(epoch)));
+        let declined = matches!(decision.body.verdict, Verdict::Decline(_));
+        let level = if !declined && self.epoch_of(stream) == Some(epoch) {
+            let level = self.level_of(&utterance, now)?;
+            said.emit(Said::Level {
+                utterance: utterance.address,
+                level,
+            });
+            Some(level)
+        } else {
+            None
+        };
         let mut out = Vec::new();
         self.ledger
             .decided(
@@ -547,14 +657,13 @@ impl Turn {
                 decision.body,
                 heard.ok().map(|t| t.text.as_str()),
                 Some(self.volume.state()),
+                level,
                 now,
                 &mut |s| out.push(s),
             )
             .map_err(PipelineError::Ledger)?;
         self.turn_said(out, said)?;
-        if matches!(decision.body.verdict, Verdict::Decline(_))
-            && self.epoch_of(stream) == Some(epoch)
-        {
+        if declined && self.epoch_of(stream) == Some(epoch) {
             let shown = self
                 .shown
                 .expect("an utterance of the epoch was said after a showing of it");
@@ -668,7 +777,7 @@ impl<S: Sink> Showing<'_, S> {
     /// One showing of the rings, in order: the floor set when there is none;
     /// the beams scored, each claim to the policy; the policy's bound; the
     /// utterances waiting lent; an open window read; the utterances waiting
-    /// lent again; the one microphone scored.
+    /// lent again; the one microphone scored; the room's microphone metered.
     fn show(&mut self, rings: Rings<'_>) -> Result<(), PipelineError> {
         let beams: &dyn FrameSource<f32> = rings.beams;
         self.turn.listening.shown(beams.held());
@@ -683,7 +792,30 @@ impl<S: Sink> Showing<'_, S> {
                 rings.captured_mics,
                 &mut |s: wake_scoring_pipeline::Said<'_>| said.emit(Said::Wake(s)),
             )
-            .map_err(PipelineError::Scoring)
+            .map_err(PipelineError::Scoring)?;
+        self.meter(rings.captured_mics)
+    }
+
+    /// The room's microphone metered from where the meter reads next, or the
+    /// ring's start at the epoch's first showing, to the ring's end, each
+    /// block to the room stage.
+    fn meter(&mut self, mics: &dyn FrameSource<f32>) -> Result<(), PipelineError> {
+        let held = mics.held();
+        let from = self.turn.metered.unwrap_or(held.start());
+        if from < held.start() || from > held.end() {
+            return Err(PipelineError::Unmetered { frame: from, held });
+        }
+        let span = Span::new(from, held.end()).expect("from is within what is held");
+        let Turn { meter, room, .. } = &mut *self.turn;
+        let mut refused = None;
+        meter
+            .process(mics, span, &mut |block| read(room, block, &mut refused))
+            .map_err(PipelineError::Meter)?;
+        if let Some(error) = refused {
+            return Err(PipelineError::Room(error));
+        }
+        self.turn.metered = Some(held.end());
+        Ok(())
     }
 
     /// The beams scored, each claim handed to the policy as it is said, then
@@ -786,10 +918,11 @@ impl<S: Sink> Showing<'_, S> {
     }
 
     /// What the front end said: passed on; a reference block to the ledger,
-    /// the policy and capture; a discontinuity, unless the end of an epoch,
-    /// to the scoring for both
-    /// scored streams, then any to the policy, to capture, the floor, and
-    /// the ledger.
+    /// the policy, capture and the room stage; a discontinuity, unless the
+    /// end of an epoch, to the scoring for both scored streams, then any to
+    /// the policy, to capture, the floor, the ledger, the meter, whose block
+    /// cut short goes to the room stage, and the room stage. The meter reads
+    /// next from the discontinuity's end.
     fn front_said(&mut self, s: FrontSaid) -> Result<(), PipelineError> {
         self.said.emit(Said::Front(s));
         match s {
@@ -836,6 +969,14 @@ impl<S: Sink> Showing<'_, S> {
                 turn.capture_said(out, &mut **said)?;
                 turn.listening.moved_floor(span.end());
                 turn.ledger.reference_lost();
+                let Turn { meter, room, .. } = &mut **turn;
+                let mut refused = None;
+                meter.lost(&mut |block| read(room, block, &mut refused));
+                if let Some(error) = refused {
+                    return Err(PipelineError::Room(error));
+                }
+                room.discontinuity();
+                turn.metered = Some(span.end());
                 Ok(())
             }
         }
@@ -843,8 +984,8 @@ impl<S: Sink> Showing<'_, S> {
 
     /// One block of the reference to the ledger; then, where the table says
     /// the block's stream and the beams' share a clock, whether it was
-    /// active to the policy and then to capture, under the block's stream
-    /// and span. The block is of the epoch that clock is in: the one cut
+    /// active to the policy, to capture and to the room stage, under the
+    /// block's stream and span. The block is of the epoch that clock is in: the one cut
     /// short at an epoch's end is said before the new epoch is stated.
     fn reference(&mut self, block: &Addressed<Block>) -> Result<(), PipelineError> {
         let mut out = Vec::new();
@@ -882,7 +1023,27 @@ impl<S: Sink> Showing<'_, S> {
             .map_err(PipelineError::Policy)?;
         turn.listening
             .playback(playing)
-            .map_err(PipelineError::Capture)
+            .map_err(PipelineError::Capture)?;
+        turn.room.playing(playing).map_err(PipelineError::Room)
+    }
+}
+
+/// One block of the meter's to `room` as a reading, under the block's stream
+/// and span; the first refusal kept in `refused`, and nothing handed after
+/// it.
+fn read(room: &mut Room, block: Message<Block>, refused: &mut Option<RoomError>) {
+    if refused.is_some() {
+        return;
+    }
+    let reading = Message {
+        stream: block.stream,
+        span: block.span,
+        body: Reading {
+            mean_square: block.body.mean_square,
+        },
+    };
+    if let Err(error) = room.reading(reading) {
+        *refused = Some(error);
     }
 }
 

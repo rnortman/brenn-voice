@@ -1,6 +1,6 @@
 //! Saving and restoring the values other states hold: [`TurnRef`],
-//! [`Interrupted`] and [`Reply`] with its marks, in `brenn_stage`'s saved
-//! layout.
+//! [`Interrupted`], [`Level`] and [`Reply`] with its marks, in
+//! `brenn_stage`'s saved layout.
 //!
 //! Each value's `save` appends it to a [`saved::Put`]; its `restore` is an
 //! associated function that reads one back and gives it, or refuses,
@@ -8,12 +8,15 @@
 //! [`read_reply`](crate::read_reply) would never give.
 //!
 //! Clocks: none of these values is on a frame clock or carries a frame index.
-//! [`Interrupted`]'s durations are written as held; [`Placed::at`] is a byte
-//! offset into text.
+//! [`Interrupted`]'s durations and [`Ambient::age_ms`] are written as held;
+//! [`Placed::at`] is a byte offset into text.
 
 use brenn_stage::saved;
 
-use crate::{Cue, CueKind, Interrupted, Mark, Placed, Reply, TurnRef, VolumeMark};
+use crate::{
+    Ambient, Cue, CueKind, Interrupted, Level, LevelSource, Mark, Placed, Reply, RoomSurvey,
+    TurnRef, VolumeMark,
+};
 
 /// Reads an optional `f32`, refusing one present that is not finite as
 /// `what`.
@@ -75,6 +78,66 @@ impl Interrupted {
             total_ms,
             heard_text,
         })
+    }
+}
+
+impl Level {
+    /// Appends the level to `put`: the speech's level, the room's, the
+    /// source and the survey, its counts as `u32`. On no clock.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.option(self.speech_dbfs, saved::Put::f32);
+        put.option(self.ambient.as_ref(), |put, ambient| {
+            put.f32(ambient.dbfs);
+            put.u32(u32::from(ambient.blocks));
+            put.u32(ambient.age_ms);
+            put.bool(ambient.carried);
+        });
+        put.u8(match self.source {
+            LevelSource::RawMic => 0,
+            LevelSource::Beam => 1,
+        });
+        put.u32(u32::from(self.room.held));
+        put.u32(u32::from(self.room.playing));
+        put.u32(u32::from(self.room.addressed));
+        put.u32(u32::from(self.room.dead));
+    }
+
+    /// Reads a level [`Level::save`] wrote. Refuses, consuming nothing, a
+    /// number that is not finite, a count past a `u16`, a source past the
+    /// last, and bytes that end early.
+    pub fn restore(take: &mut saved::Take<'_>) -> Result<Level, saved::Refused> {
+        const WHAT: &str = "level";
+        let refused = || saved::Refused::Value { what: WHAT };
+        let count = |take: &mut saved::Take<'_>| u16::try_from(take.u32()?).map_err(|_| refused());
+        let mut ahead = take.clone();
+        let speech_dbfs = ahead.option(WHAT, saved::Take::f32)?;
+        let ambient = ahead.option(WHAT, |take| {
+            Ok(Ambient {
+                dbfs: take.f32()?,
+                blocks: count(take)?,
+                age_ms: take.u32()?,
+                carried: take.bool(WHAT)?,
+            })
+        })?;
+        let source = match ahead.u8()? {
+            0 => LevelSource::RawMic,
+            1 => LevelSource::Beam,
+            _ => return Err(refused()),
+        };
+        let level = Level {
+            speech_dbfs,
+            ambient,
+            source,
+            room: RoomSurvey {
+                held: count(&mut ahead)?,
+                playing: count(&mut ahead)?,
+                addressed: count(&mut ahead)?,
+                dead: count(&mut ahead)?,
+            },
+        };
+        level.check().map_err(|_| refused())?;
+        *take = ahead;
+        Ok(level)
     }
 }
 

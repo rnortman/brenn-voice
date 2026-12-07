@@ -127,6 +127,8 @@ pub fn build(
             interruption_wait: turn.interruption_wait,
         },
         volume: settings.volume,
+        room_mic: settings.room_mic,
+        room: room_level::Figures::PORTED,
         routes,
         barge,
         announcements: announcements::Config::new(announcements::PORTED_WAITING)
@@ -206,6 +208,9 @@ impl Keys<'_> {
             BuildError::Ledger(InvalidConfig::QuietFrames) => "turn.quiet_frames".to_owned(),
             BuildError::Rate { .. } => "card.rate_hz".to_owned(),
             BuildError::ListenGain { .. } => "listening.gain_db".to_owned(),
+            BuildError::RoomMic { mic, mics } => {
+                return format!("volume.room_mic {mic} is not below front_end.array_mics {mics}");
+            }
             BuildError::RouteName { word, .. } | BuildError::UnknownRoute { word, .. } => {
                 match self.word(word, 0) {
                     Some(index) => format!("word[{index}].route"),
@@ -312,6 +317,7 @@ pub fn pipeline_started<W: Write>(
         bus,
         speech,
         volume,
+        room_mic,
         record,
         alerts,
     } = settings;
@@ -404,6 +410,7 @@ pub fn pipeline_started<W: Write>(
             volume_ambient_ref_dbfs: volume.auto.ambient_ref_dbfs,
             volume_auto_min_db: volume.auto.min_db,
             volume_auto_max_db: volume.auto.max_db,
+            volume_room_mic: *room_mic as u64,
             notice_unsent: speech.notices.unsent.as_deref(),
             notice_unanswered: speech.notices.unanswered.as_deref(),
             notice_unfinished: speech.notices.unfinished.as_deref(),

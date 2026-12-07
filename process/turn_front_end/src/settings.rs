@@ -168,6 +168,10 @@ pub struct Settings {
     pub speech: SpeechArgs,
     /// The volume state at start, as `reply_volume` accepts it. On no clock.
     pub volume: reply_volume::Config,
+    /// `[volume]`'s `room_mic`: the array microphone the room's level is
+    /// read from. [`build`](crate::build) refuses one not below
+    /// `front_end.array_mics`.
+    pub room_mic: usize,
     pub record: RecordArgs,
     pub alerts: AlertArgs,
 }
@@ -214,6 +218,7 @@ impl Settings {
         }
         let bus = statement.section("bus", read_bus)?;
         let speech = statement.section("speech", read_speech)?;
+        let (volume, room_mic) = statement.section("volume", read_volume)?;
         Ok(Settings {
             front,
             wake: scoring,
@@ -225,7 +230,8 @@ impl Settings {
             routes,
             bus,
             speech,
-            volume: statement.section("volume", read_volume)?,
+            volume,
+            room_mic,
             record: statement.section("turn_record", read_record)?,
             alerts: statement.section("alerts", read_alerts)?,
         })
@@ -374,20 +380,12 @@ fn read_speech(speech: &mut Section) -> Result<SpeechArgs, String> {
     })
 }
 
-/// `[volume]`, read into the volume state's configuration: `auto`, which
-/// must be false, since nothing measures the room's level; `auto_source`,
-/// `"raw_mic"` or `"any"`; the seven figures; then the state's own checks.
-fn read_volume(volume: &mut Section) -> Result<reply_volume::Config, String> {
+/// `[volume]`, read into the volume state's configuration and the room's
+/// microphone: `room_mic`, a count; `auto`; `auto_source`, `"raw_mic"` or
+/// `"any"`; the seven figures; then the state's own checks.
+fn read_volume(volume: &mut Section) -> Result<(reply_volume::Config, usize), String> {
+    let room_mic: usize = volume.count("room_mic")?;
     let enabled = volume.flag("auto")?;
-    if enabled {
-        // TODO(room-level-for-volume): nothing measures the room's level, so
-        // an automatic adjustment asked for at start could never act.
-        return Err(format!(
-            "{} = true is refused: nothing measures the room's level, so the automatic \
-             adjustment would never act",
-            volume.name("auto")
-        ));
-    }
     let source = volume.text("auto_source")?;
     let level_source = match source.as_str() {
         "raw_mic" => LevelAdmission::RawMic,
@@ -416,7 +414,7 @@ fn read_volume(volume: &mut Section) -> Result<reply_volume::Config, String> {
         },
     };
     reply_volume::Volume::new(config).map_err(|refused| format!("[volume]: {refused}"))?;
-    Ok(config)
+    Ok((config, room_mic))
 }
 
 /// `[turn_record]`: `detail`, `"decisions"` or `"everything"`, then the two
@@ -543,6 +541,7 @@ voice = "af_heart"
 db = -6
 min_db = -30
 max_db = 6
+room_mic = 0
 auto = false
 auto_source = "raw_mic"
 k_ambient = 0.5
@@ -680,6 +679,7 @@ repeat_after_ms = 900000
                         max_db: 6.0,
                     },
                 },
+                room_mic: 0,
                 record: RecordArgs {
                     detail: Detail::Everything,
                     limits: Limits::new(65_536, 1_048_576).unwrap(),
@@ -952,6 +952,10 @@ repeat_after_ms = 900000
     fn the_volume_reads_into_the_state_s_configuration() {
         let any = with("[volume]", "auto_source", "\"any\"").unwrap();
         assert_eq!(any.volume.auto.level_source, LevelAdmission::Any);
+        let on = with("[volume]", "auto", "true").unwrap();
+        assert!(on.volume.auto.enabled);
+        let last = with("[volume]", "room_mic", "3").unwrap();
+        assert_eq!(last.room_mic, 3);
         for key in [
             "db",
             "min_db",
@@ -970,10 +974,9 @@ repeat_after_ms = 900000
         }
         for (key, value, why) in [
             (
-                "auto",
-                "true",
-                "volume.auto = true is refused: nothing measures the room's level, so the \
-                 automatic adjustment would never act",
+                "room_mic",
+                "-1",
+                "volume.room_mic -1 is not a whole number that fits usize",
             ),
             (
                 "auto",
@@ -1101,6 +1104,7 @@ repeat_after_ms = 900000
                     "db",
                     "min_db",
                     "max_db",
+                    "room_mic",
                     "auto",
                     "auto_source",
                     "k_ambient",

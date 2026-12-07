@@ -29,7 +29,7 @@ use turn_script::{
     AUDIBLE_WAIT, BEAMS, BEFORE, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
     Mode, NEXT_EPOCH, PAUSE, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES,
     WAKE, answered, config, configured, dispatched, first, least, lent, models, noticing, reply, s,
-    spec, spoken, started,
+    spec, spoken, started, tone_dbfs,
 };
 use utterance_capture::{Closing, Opened, Opening, Utterance};
 use wake_policy::Meaning;
@@ -2184,6 +2184,279 @@ fn bodies(said: &[Rec]) -> Vec<String> {
         .collect()
 }
 
+/// The room's sound in the microphones, a tone's peak in 16 bits: above the
+/// dead level and well under the clips'.
+const ROOM: i16 = 100;
+/// A reply's sound in the microphones, louder than the room.
+const REPLY_HEARD: i16 = 2_000;
+
+/// `config` with the automatic adjustment on.
+fn automatic() -> Config<'static> {
+    let mut c = config(Mode::Wake);
+    c.volume.auto.enabled = true;
+    c
+}
+
+/// A run of `config` in which the room sounds before the phrase, and the
+/// phrase and the command, lent.
+fn lent_in_a_room(config: Config<'static>) -> Run {
+    let mut run = Run::with(config);
+    run.room(0, BEFORE, ROOM);
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    run
+}
+
+/// [`lent_in_a_room`], transcribed, sent, answered with `body` after the
+/// reply marker, and its one play started.
+fn answered_in_a_room(config: Config<'static>, body: &str) -> Run {
+    let mut run = lent_in_a_room(config);
+    run.transcript("what time is it");
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.taken(Taken::BusEvent(reply(format!(
+        "<reply to=\"{turn}\"/>{body}"
+    ))));
+    run.voice(started(1));
+    run
+}
+
+/// The reply played: the reference sounding over `frames` frames and the
+/// reply heard in the microphones, then the play's end.
+fn played_in_a_room(run: &mut Run, frames: usize) {
+    run.sound(frames);
+    run.room(0, frames, REPLY_HEARD);
+    run.feed(frames);
+    run.voice(Voice::Played);
+}
+
+/// The levels said in `said`, with their utterances' addresses.
+fn levels(said: &[Rec]) -> Vec<(Address, brain_codec::Level)> {
+    said.iter()
+        .filter_map(Rec::level)
+        .map(|(a, l)| (*a, *l))
+        .collect()
+}
+
+/// `level`'s ambient, which was read now and not carried.
+fn heard(level: &brain_codec::Level) -> brain_codec::Ambient {
+    let ambient = level.ambient.expect("the room was heard");
+    assert!(!ambient.carried, "{level:?}");
+    ambient
+}
+
+#[test]
+fn an_utterance_carries_the_room_s_level_heard_before_its_wake() {
+    let mut run = lent_in_a_room(config(Mode::Wake));
+    let utterance = run.lent().address;
+    let from = run.said.len();
+    run.transcript("what time is it");
+    let said = &run.said[from..];
+    let [(address, level)] = levels(said)[..] else {
+        panic!("one level: {said:?}");
+    };
+    assert_eq!(address, utterance);
+    let ambient = heard(&level);
+    assert!(
+        (ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0,
+        "{ambient:?} for a room at {}",
+        tone_dbfs(ROOM)
+    );
+    assert_eq!(level.source, brain_codec::LevelSource::RawMic);
+    assert_eq!((level.room.addressed, level.room.playing), (0, 0));
+    let speech = level.speech_dbfs.expect("the wake word was heard");
+    assert!(speech > ambient.dbfs + 20.0, "{level:?}");
+    // Said before the ledger starts the turn, and put in its body.
+    let at = first(said, 0, |r| r.level().is_some());
+    let dispatched = first(said, 0, |r| {
+        matches!(r.turn(), Some(turn_ledger::Said::Dispatch { .. }))
+    });
+    assert!(at < dispatched);
+    let body = &bodies(said)[0];
+    assert!(body.contains(r#""level":{"speech_dbfs":"#), "{body}");
+    assert!(body.contains(r#""source":"raw_mic""#), "{body}");
+}
+
+#[test]
+fn with_the_adjustment_on_every_segment_of_the_reply_follows_the_room() {
+    let mut run = lent_in_a_room(automatic());
+    run.transcript("what time is it");
+    let [(_, level)] = levels(&run.said)[..] else {
+        panic!("one level");
+    };
+    let ambient = heard(&level);
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn,
+        },
+        outcome: Ok(()),
+    });
+    let one = replied(&mut run, "<continued/>One.");
+    let two = replied(&mut run, "Two.");
+    let term = (0.5 * (ambient.dbfs - -50.0)).clamp(-6.0, 6.0);
+    for said in [&one, &two] {
+        let gains: Vec<&Resolution> = said.iter().filter_map(Rec::say).map(|s| s.1).collect();
+        let [gain] = gains[..] else {
+            panic!("one say: {said:?}");
+        };
+        assert_eq!(gain.auto, AutoStatus::Applied);
+        assert_eq!(gain.ambient_weight, Some(1.0));
+        assert!((gain.auto_db - term).abs() < 1e-4, "{gain:?} for {term}");
+        assert!((gain.applied_db() - (-3.0 + term)).abs() < 1e-4, "{gain:?}");
+    }
+}
+
+#[test]
+fn a_second_turn_sets_the_reply_and_the_first_turn_aside() {
+    let mut run = answered_in_a_room(config(Mode::Wake), "It is noon.");
+    played_in_a_room(&mut run, 6_400);
+    let phrase = oww_test_data::phrase_s16();
+    let gap = 40_000;
+    run.room(0, gap, ROOM);
+    run.say(gap, phrase);
+    run.say(gap + phrase.len() + PAUSE, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    let from = run.said.len();
+    run.now += s(5);
+    run.transcript("and the date");
+    let [(_, level)] = levels(&run.said[from..])[..] else {
+        panic!("one level");
+    };
+    let ambient = heard(&level);
+    assert!((ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0, "{level:?}");
+    // The reply's four readings and its tail's; the first turn's phrase and
+    // command.
+    assert!(level.room.playing >= 4, "{level:?}");
+    assert!(level.room.addressed >= 10, "{level:?}");
+}
+
+#[test]
+fn a_follow_up_in_a_listen_window_reads_the_room_before_its_own_speech() {
+    let mut run = answered_in_a_room(config(Mode::Wake), "Anything else?<listen/>");
+    played_in_a_room(&mut run, 3_200);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Listen { .. })));
+    // Past the reply's tail, the room alone for a while.
+    let quiet = 40_000;
+    run.room(0, quiet, ROOM);
+    run.say(quiet, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    let utterance = run.lent();
+    assert_eq!(utterance.body.opening, Opening::Listen);
+    let from = run.said.len();
+    run.now += s(1);
+    run.transcript("and the date");
+    let [(address, level)] = levels(&run.said[from..])[..] else {
+        panic!("one level");
+    };
+    assert_eq!(address, utterance.address);
+    let ambient = heard(&level);
+    assert!((ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0, "{level:?}");
+    // Read before the guard ahead of the command, from the room after the
+    // reply, and not before the first wake.
+    assert!(ambient.age_ms <= 500, "{level:?}");
+    assert!(level.room.playing > 0, "{level:?}");
+}
+
+#[test]
+fn silence_before_the_phrase_is_no_room_and_is_counted_dead() {
+    let mut run = lent(Mode::Wake);
+    let from = run.said.len();
+    run.transcript("what time is it");
+    let [(_, level)] = levels(&run.said[from..])[..] else {
+        panic!("one level");
+    };
+    assert_eq!(level.ambient, None);
+    assert!(level.room.dead > 0, "{level:?}");
+    assert_eq!(level.room.held, level.room.dead + level.room.addressed);
+}
+
+/// The level `run` says for the utterance it lent next, transcribed.
+fn level_of_next(run: &mut Run) -> brain_codec::Level {
+    run.until(Rec::is_transcribe);
+    let from = run.said.len();
+    run.transcript("what time is it");
+    let [(_, level)] = levels(&run.said[from..])[..] else {
+        panic!("one level: {:?}", &run.said[from..]);
+    };
+    level
+}
+
+#[test]
+fn a_new_epoch_reads_the_room_of_that_epoch_alone() {
+    let louder = 4 * ROOM;
+    let mut run = Run::with(config(Mode::Wake));
+    run.room(0, BEFORE, louder);
+    run.feed(BEFORE);
+    run.epoch(NEXT_EPOCH);
+    run.room(0, BEFORE, ROOM);
+    run.phrase_and_command();
+    let level = level_of_next(&mut run);
+    assert_eq!(run.lent().address.epoch, NEXT_EPOCH);
+    let ambient = heard(&level);
+    assert!((ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0, "{level:?}");
+    // No reading of the first epoch is held, so fewer readings than its
+    // room alone gave.
+    assert!(
+        u64::from(level.room.held) < BEFORE as u64 / 1_600,
+        "{level:?}"
+    );
+}
+
+#[test]
+fn after_a_loss_or_a_break_the_room_is_metered_on() {
+    for frames in [Some(5 * BLOCK as u64), None] {
+        let mut run = Run::with(config(Mode::Wake));
+        run.room(0, BEFORE, ROOM);
+        run.feed(BEFORE);
+        run.gap(frames);
+        run.room(0, BEFORE, ROOM);
+        run.phrase_and_command();
+        let level = level_of_next(&mut run);
+        let ambient = heard(&level);
+        assert!(
+            (ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0,
+            "{frames:?}: {level:?}"
+        );
+        // Readings from both sides of the gap.
+        assert!(
+            u64::from(level.room.held) > BEFORE as u64 / 1_600,
+            "{frames:?}: {level:?}"
+        );
+    }
+}
+
+#[test]
+fn an_announcement_resolves_with_no_level() {
+    let mut run = Run::with(automatic());
+    run.room(0, BEFORE, ROOM);
+    run.feed(BEFORE);
+    run.attached();
+    run.announce("Dinner is ready.");
+    run.now = s(1);
+    let said = run.taken(Taken::Time).to_vec();
+    assert_eq!(gains(&said), vec![(-3.0, AutoStatus::NoLevel)]);
+    assert!(levels(&said).is_empty());
+}
+
+#[test]
+fn a_room_mic_past_the_array_is_refused_at_build() {
+    let mut c = config(Mode::Wake);
+    c.room_mic = 2;
+    let got = refusal(c);
+    assert!(
+        matches!(got, BuildError::RoomMic { mic: 2, mics: 2 }),
+        "{got:?}"
+    );
+}
+
 #[test]
 fn a_hold_governs_its_own_message_and_the_next_utterance_reports_it() {
     let run = dispatched(Mode::Wake);
@@ -2211,7 +2484,8 @@ fn a_hold_governs_its_own_message_and_the_next_utterance_reports_it() {
     ));
     let (what, gain) = run.said[say].say().unwrap();
     assert_eq!(*what, What::Text("Anything else?".to_owned()));
-    // On, with nothing that measures the room: no level, the standing volume.
+    // On, and the microphones read dead before the phrase: no room was
+    // heard, so the standing volume.
     assert_eq!((gain.applied_db(), gain.auto), (-6.0, AutoStatus::NoLevel));
     assert_eq!((gain.held_db, gain.auto_db), (-6.0, 0.0));
 
@@ -2358,7 +2632,7 @@ fn a_notice_resolves_at_the_standing_volume() {
 }
 
 #[test]
-fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() {
+fn the_contract_published_states_the_volume_and_that_every_utterance_carries_a_level() {
     let mut c = config(Mode::Wake);
     c.routes = Routes::new(
         vec![(
@@ -2397,11 +2671,11 @@ fn the_contract_published_states_the_volume_and_that_the_room_is_not_measured() 
     assert!(text.contains("Defaults: A 0.5, B -50."), "{text}");
     assert!(text.contains("Defaults: -6 and 6."), "{text}");
     assert!(
-        text.contains("This pod does not measure the room"),
+        !text.contains("This pod does not measure the room"),
         "{text}"
     );
     assert!(
-        !text.contains("Every utterance also carries a `level` object"),
+        text.contains("Every utterance also carries a `level` object"),
         "{text}"
     );
 }

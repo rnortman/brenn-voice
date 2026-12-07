@@ -43,6 +43,7 @@
 //! - What the volume state says of a mark, `turn_volume_set` or
 //!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
 //!   asked to be said, `turn_gain`, by [`gain`].
+//! - The level measured of an utterance, `turn_level`, by [`level`].
 //!
 //! A line that names a play's owner names it by `turn`, a turn's token, or
 //! by `announcement`, an announcement's number, and never both:
@@ -87,7 +88,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use announcements::{By, How, Owner};
-use brain_codec::{LevelAdmission, TurnRef, VolumeState};
+use brain_codec::{Ambient, Level, LevelAdmission, LevelSource, TurnRef, VolumeState};
 use brain_lines::{EndFields, ReplyFields, VolumeMarkFields};
 use brain_link::Purpose;
 use brenn_stage::{Address, Addressed, ClockId, EpochId, Span, StreamKey};
@@ -843,6 +844,43 @@ pub fn gain<W: Write>(lines: &mut Lines<W>, owner: &Owner, said: u32, gain: &Res
     );
 }
 
+#[derive(Serialize)]
+struct LevelLine<'a> {
+    #[serde(flatten)]
+    at: AddressLine,
+    speech_dbfs: Option<f32>,
+    ambient: Option<&'a Ambient>,
+    source: LevelSource,
+    held: u16,
+    playing: u16,
+    addressed: u16,
+    dead: u16,
+}
+
+/// `turn_level`: the level measured of `utterance`, under its address:
+/// `speech_dbfs` (`null` where none was measured), `ambient`, an object of
+/// `dbfs`, `blocks`, `age_ms` and `carried`, or `null` where the room was
+/// never heard, `source` (`raw_mic` or `beam`), and the survey's counts of
+/// the readings before the speech, `held`, then those set aside as
+/// `playing`, `addressed` and `dead`. Its address is of the capture's clock
+/// in its epoch; `age_ms` counts that clock's frames at its nominal rate,
+/// grown by the host's clock where `carried`.
+pub fn level<W: Write>(lines: &mut Lines<W>, utterance: &Address, level: &Level) {
+    lines.emit(
+        "turn_level",
+        &LevelLine {
+            at: AddressLine::of(utterance),
+            speech_dbfs: level.speech_dbfs,
+            ambient: level.ambient.as_ref(),
+            source: level.source,
+            held: level.room.held,
+            playing: level.room.playing,
+            addressed: level.room.addressed,
+            dead: level.room.dead,
+        },
+    );
+}
+
 /// What `turn_pipeline_started` states: a live turn pipeline's whole
 /// configuration as its process was given it, the figures the run adds, and
 /// the least retention the pipeline was built to take. Plain values, as the
@@ -937,6 +975,7 @@ pub struct PipelineStarted<'a> {
     pub volume_ambient_ref_dbfs: f32,
     pub volume_auto_min_db: f32,
     pub volume_auto_max_db: f32,
+    pub volume_room_mic: u64,
     pub notice_unsent: Option<&'a str>,
     pub notice_unanswered: Option<&'a str>,
     pub notice_unfinished: Option<&'a str>,
@@ -1240,6 +1279,7 @@ pub fn ledger<W: Write>(lines: &mut Lines<W>, said: &turn_ledger::Said) {
             what,
             interruptible,
             db,
+            level: _,
         } => lines.emit(
             "turn_say",
             &SayLine {

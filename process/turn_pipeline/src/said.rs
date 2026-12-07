@@ -7,10 +7,12 @@ use aec_beams_pipeline::{PipelineError as FrontError, Said as FrontSaid};
 use announcements::Owner;
 use brain_codec::TurnRef;
 use brain_link::{Purpose, UnaskedPurpose};
+use brenn_acoustics::activity::ActivityError;
 use brenn_stage::saved::Refused;
-use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink};
+use brenn_stage::{Address, Addressed, ClockError, EpochId, FrameSource, MessageSink, Span};
 use bus::{CallFailure, End, Event, Hold, Publish, Subscribed};
 use reply_volume::Resolution;
+use room_level::RoomError;
 use silero_vad::SileroError;
 use speech_probability::SpeechProbability;
 use transcript::{Failure, Transcript};
@@ -75,6 +77,13 @@ pub enum Said<'a> {
     /// request its [`announcements::Said::Say`] makes is [`Said::Say`], said
     /// after it, and its [`announcements::Said::Cut`] is [`Said::Cut`].
     Announcements(announcements::Said),
+    /// The level the room stage said of `utterance`, a dispatch's or a
+    /// notice's, said after its [`Said::Gate`] and before what the ledger
+    /// says of the decision, which carries it.
+    Level {
+        utterance: Address,
+        level: brain_codec::Level,
+    },
     /// What the volume state said of a `<volume/>` mark: one in a reply taken
     /// for a turn, said after the reply's [`turn_ledger::Said::Segment`] and
     /// before its speech's [`Said::Say`]; or one in an announcement, said
@@ -169,6 +178,11 @@ impl fmt::Debug for Said<'_> {
             Self::Gate(s) => f.debug_tuple("Gate").field(s).finish(),
             Self::Turn(s) => f.debug_tuple("Turn").field(s).finish(),
             Self::Announcements(s) => f.debug_tuple("Announcements").field(s).finish(),
+            Self::Level { utterance, level } => f
+                .debug_struct("Level")
+                .field("utterance", utterance)
+                .field("level", level)
+                .finish(),
             Self::Volume(s) => f.debug_tuple("Volume").field(s).finish(),
             Self::Say {
                 owner,
@@ -313,6 +327,12 @@ pub enum BuildError {
     Ledger(turn_ledger::InvalidConfig),
     /// The volume state refused its configuration.
     Volume(reply_volume::InvalidConfig),
+    /// `room_mic` is not below the array's `mics` microphones.
+    RoomMic { mic: usize, mics: usize },
+    /// The room stage refused its figures.
+    Room(room_level::InvalidFigures),
+    /// The room's `block_frames` is past what this machine addresses.
+    RoomBlock { frames: u64 },
     /// The capture's clock is not at the scorers' rate.
     Rate { hz: u32, scorers_hz: u32 },
     /// `listen_gain`'s factor is not finite and above zero.
@@ -358,6 +378,15 @@ impl fmt::Display for BuildError {
             Self::Gate(e) => write!(f, "the transcript gate: {e:?}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Volume(e) => write!(f, "the volume state: {e}"),
+            Self::RoomMic { mic, mics } => write!(
+                f,
+                "room_mic {mic} is not below the array's {mics} microphones"
+            ),
+            Self::Room(e) => write!(f, "the room stage: {e}"),
+            Self::RoomBlock { frames } => write!(
+                f,
+                "the room's block of {frames} frames is past what this machine addresses"
+            ),
             Self::Rate { hz, scorers_hz } => write!(
                 f,
                 "the capture's clock is at {hz} Hz and the scorers take {scorers_hz} Hz"
@@ -440,6 +469,13 @@ pub enum PipelineError {
     Ledger(Misuse),
     /// The table of clocks refused.
     Clock(ClockError),
+    /// The room's meter refused the microphones' ring.
+    Meter(ActivityError),
+    /// The room stage refused a reading or a reference block.
+    Room(RoomError),
+    /// The captured microphones' ring held `held`, which does not reach
+    /// `frame`, the next frame the room's meter had to read.
+    Unmetered { frame: u64, held: Span },
     /// A block of `frames` frames, longer than `longest_block`.
     BlockTooLong { frames: u64, longest_block: u64 },
     /// A transcript for another address than the oldest asked and
@@ -470,6 +506,13 @@ impl fmt::Display for PipelineError {
             Self::Capture(e) => write!(f, "utterance capture: {e}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Clock(e) => write!(f, "the table of clocks: {e}"),
+            Self::Meter(e) => write!(f, "the room's meter: {e}"),
+            Self::Room(e) => write!(f, "the room stage: {e}"),
+            Self::Unmetered { frame, held } => write!(
+                f,
+                "the microphones' ring held {held}, not frame {frame}, which the room's meter \
+                 had to read"
+            ),
             Self::BlockTooLong {
                 frames,
                 longest_block,
@@ -528,6 +571,10 @@ pub enum Part {
     Announcements,
     /// The volume state.
     Volume,
+    /// The room's meter and where it read to.
+    Meter,
+    /// The room stage.
+    Room,
     /// The brain link.
     Link,
     /// The epochs and the beams' position.
@@ -549,6 +596,8 @@ impl fmt::Display for Part {
             Self::Ledger => f.write_str("the turn ledger"),
             Self::Announcements => f.write_str("the announcements"),
             Self::Volume => f.write_str("the volume state"),
+            Self::Meter => f.write_str("the room's meter"),
+            Self::Room => f.write_str("the room stage"),
             Self::Link => f.write_str("the brain link"),
             Self::Clocks => f.write_str("the epochs"),
         }
@@ -574,6 +623,8 @@ pub enum Layout {
     Clock,
     /// The channel of the microphone scored alone.
     Mic,
+    /// The channel the room's level is read from.
+    RoomMic,
 }
 
 impl fmt::Display for Layout {
@@ -585,6 +636,7 @@ impl fmt::Display for Layout {
             Self::Streams => "the streams' keys",
             Self::Clock => "the capture's clock",
             Self::Mic => "the microphone scored alone",
+            Self::RoomMic => "the microphone the room is read from",
         })
     }
 }

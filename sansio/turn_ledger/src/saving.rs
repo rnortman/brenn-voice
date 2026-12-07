@@ -3,19 +3,19 @@
 
 use std::time::Duration;
 
-use brain_codec::{Interrupted, TurnRef};
+use brain_codec::{Interrupted, Level, TurnRef};
 use brenn_stage::{Addressed, saved};
 use utterance_capture::Utterance;
 
 use crate::{Answer, Awaited, Estimate, Ledger, Phase, Play, ReplyState, Turn};
 
 /// [`Ledger`]'s mark in saved bytes.
-pub(crate) const LEDGER_MARK: u32 = u32::from_le_bytes(*b"ldg1");
+pub(crate) const LEDGER_MARK: u32 = u32::from_le_bytes(*b"ldg2");
 
 impl Ledger {
     /// Appends the ledger's state to `put`: the count of turns minted, the
     /// utterance held, the open turn whole (its token, route and utterance,
-    /// where its brain's part stands, every thing it asked with what was
+    /// the utterance's level, where its brain's part stands, every thing it asked with what was
     /// heard of it, the play running, where its reply stands, its
     /// interruption, its audible span, its quiet count and when it was done),
     /// and the estimate waiting. The configuration and the reference rate are
@@ -45,8 +45,9 @@ impl Ledger {
     /// another mark, a value no ledger holds (an open turn that has settled
     /// more than it asked or played more than it settled, a running play it
     /// never asked, a tag no value has, a reading's nanoseconds of a second or
-    /// more, a token, route or utterance its reader refuses, text that is not
-    /// UTF-8) and bytes that end early.
+    /// more, a token, route or utterance its reader refuses, a level holding
+    /// a number that is not finite or a source no level has, text that is
+    /// not UTF-8) and bytes that end early.
     ///
     /// **Clocks:** its caller answers for handing it next readings of the
     /// same clock from the same origin, the reference stream's blocks
@@ -80,6 +81,7 @@ impl Turn {
         self.token.save(put);
         put.str(&self.route);
         save_addressed(put, &self.utterance);
+        put.option(self.level.as_ref(), |put, level| level.save(put));
         match self.phase {
             Phase::Awaiting {
                 deadline,
@@ -123,6 +125,7 @@ impl Turn {
         let token = TurnRef::restore(take)?;
         let route = take.str("turn's route")?.to_owned();
         let utterance = restore_addressed(take)?;
+        let level = take.option("turn's level", Level::restore)?;
         let phase = match take.u8()? {
             0 => Phase::Awaiting {
                 deadline: restore_reading(take)?,
@@ -168,6 +171,7 @@ impl Turn {
             token,
             route,
             utterance,
+            level,
             phase,
             settled,
             played,

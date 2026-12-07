@@ -358,6 +358,41 @@ fn every_told_event_says_its_sentence() {
             "to kitchen: \"and now?\" (after an interruption)",
         ),
         (
+            "turn_level",
+            with(
+                address(16000, 40000),
+                json!({"speech_dbfs": -31.25, "source": "raw_mic",
+                       "ambient": {"dbfs": -62.5, "blocks": 100, "age_ms": 300, "carried": false},
+                       "held": 120, "playing": 12, "addressed": 5, "dead": 3}),
+            ),
+            "turn",
+            "level of 1.50 s: speech -31.2 dBFS, room -62.5 dBFS over 100 readings, 300 ms old; \
+             of 120 readings before, 12 playing, 5 addressed, 3 dead",
+        ),
+        (
+            "turn_level",
+            with(
+                address(16000, 40000),
+                json!({"speech_dbfs": null, "source": "raw_mic", "ambient": null,
+                       "held": 4, "playing": 0, "addressed": 0, "dead": 4}),
+            ),
+            "turn",
+            "level of 1.50 s: speech unmeasured, room never heard; of 4 readings before, \
+             0 playing, 0 addressed, 4 dead",
+        ),
+        (
+            "turn_level",
+            with(
+                address(16000, 40000),
+                json!({"speech_dbfs": -40.0, "source": "raw_mic",
+                       "ambient": {"dbfs": -70.0, "blocks": 30, "age_ms": 61000, "carried": true},
+                       "held": 600, "playing": 600, "addressed": 0, "dead": 0}),
+            ),
+            "turn",
+            "level of 1.50 s: speech -40.0 dBFS, room -70.0 dBFS over 30 readings, 61000 ms old, \
+             carried; of 600 readings before, 600 playing, 0 addressed, 0 dead",
+        ),
+        (
             "turn_command",
             json!({"word": "stop", "body": {"type": "command", "pod": "p", "room": "r", "word": "stop"}}),
             "turn",

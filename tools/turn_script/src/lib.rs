@@ -160,6 +160,8 @@ pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
             interruption_wait: INTERRUPTION_WAIT,
         },
         volume: VOLUME,
+        room_mic: 0,
+        room: room_level::Figures::PORTED,
         routes: routes(),
         barge: barge::Config::new(&[barge::Phrase {
             word: JARVIS.name,
@@ -312,6 +314,7 @@ notice_unsent = "Not sent."
 db = -3
 min_db = -30
 max_db = 6
+room_mic = 0
 auto = false
 auto_source = "raw_mic"
 k_ambient = 0.5
@@ -543,6 +546,10 @@ pub enum Rec {
     Gate(Addressed<Decision>),
     Turn(turn_ledger::Said),
     Announcements(announcements::Said),
+    Level {
+        utterance: Address,
+        level: brain_codec::Level,
+    },
     Volume(reply_volume::Said),
     Say {
         owner: Owner,
@@ -610,6 +617,7 @@ impl Rec {
             Said::Gate(d) => Rec::Gate(d),
             Said::Turn(s) => Rec::Turn(s),
             Said::Announcements(s) => Rec::Announcements(s),
+            Said::Level { utterance, level } => Rec::Level { utterance, level },
             Said::Volume(s) => Rec::Volume(s),
             Said::Say {
                 owner,
@@ -676,6 +684,14 @@ impl Rec {
     pub fn announcements(&self) -> Option<&announcements::Said> {
         match self {
             Rec::Announcements(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The level said of an utterance: its address, and the level.
+    pub fn level(&self) -> Option<(&Address, &brain_codec::Level)> {
+        match self {
+            Rec::Level { utterance, level } => Some((utterance, level)),
             _ => None,
         }
     }
@@ -749,12 +765,44 @@ pub fn sound(wave: &mut VecDeque<[i16; 3]>, frames: usize) {
 /// The reference of `wave` sounding a tone over `frames` frames from
 /// `after` frames on.
 pub fn sound_at(wave: &mut VecDeque<[i16; 3]>, after: usize, frames: usize) {
+    tone_at(wave, &[0], after, frames, 8_000, 0.05);
+}
+
+/// The room's sound laid into `wave`: a tone of peak `amplitude` on both
+/// microphone channels and not on the reference, over `frames` frames from
+/// `after` frames on. Laid before [`say`], whose clip replaces it over the
+/// clip's span. Its level is [`tone_dbfs`] of `amplitude`.
+pub fn room_at(wave: &mut VecDeque<[i16; 3]>, after: usize, frames: usize, amplitude: i16) {
+    tone_at(wave, &[1, 2], after, frames, amplitude, 0.3);
+}
+
+/// A sine of peak `amplitude`, advancing `step` radians a frame, laid on
+/// `channels` of `wave` over `frames` frames from `after` frames on,
+/// lengthening `wave` with silence to reach them.
+fn tone_at(
+    wave: &mut VecDeque<[i16; 3]>,
+    channels: &[usize],
+    after: usize,
+    frames: usize,
+    amplitude: i16,
+    step: f64,
+) {
     if wave.len() < after + frames {
         wave.resize(after + frames, [0; 3]);
     }
     for (i, frame) in wave.iter_mut().skip(after).take(frames).enumerate() {
-        frame[0] = (8_000.0 * (i as f64 * 0.05).sin()) as i16;
+        let sample = (f64::from(amplitude) * (i as f64 * step).sin()) as i16;
+        for &channel in channels {
+            frame[channel] = sample;
+        }
     }
+}
+
+/// The level of a tone of peak `amplitude` in 16 bits, dBFS at the samples'
+/// scale of `[-1, 1)`: its mean square is half its peak's square.
+pub fn tone_dbfs(amplitude: i16) -> f32 {
+    let peak = f64::from(amplitude) / 32_768.0;
+    (10.0 * (peak * peak / 2.0).log10()) as f32
 }
 
 /// A second sink of a [`Run`]'s: handed each thing the pipeline says, in the
@@ -866,6 +914,11 @@ impl Run {
     /// [`sound_at`] on the run's wave.
     pub fn sound_at(&mut self, after: usize, frames: usize) {
         sound_at(&mut self.wave, after, frames);
+    }
+
+    /// [`room_at`] on the run's wave.
+    pub fn room(&mut self, after: usize, frames: usize, amplitude: i16) {
+        room_at(&mut self.wave, after, frames, amplitude);
     }
 
     /// One block of [`BLOCK`] frames from `next`.

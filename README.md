@@ -113,6 +113,16 @@ Sixty libraries and eight processes:
   as runs of playing audio, so a reader can ask whether the device played
   or sounded in frames already passed. The wake policy and utterance capture
   read it. Plain data; it allocates nothing.
+- `//sansio/room_level`, a sans-I/O library and a stage on brenn-acoustics'
+  stage protocol: the room's level before an utterance. It keeps the last
+  minute of 100 ms level readings of one unprocessed microphone, sets aside
+  those over which the device sounds, by the playback statement under the
+  own-playback rule, and those over speech addressed to the device, and says,
+  for an utterance a wake word opened or one heard in a listen window, the
+  median of the newest 10 s of room before it, its age, the speech's own
+  level and a survey of what was set aside; with no room heard, the last
+  level read, carried and aged on the host's clock. Its state is fixed
+  arrays; it allocates nothing after it is made.
 - `//sansio/speech_probability`, a sans-I/O library: how likely a span of
   one channel of a stream holds speech; the body of a speech scorer's
   message. Plain data, `no_std` and with no dependency.
@@ -270,7 +280,8 @@ Sixty libraries and eight processes:
   continuation, a request to listen, cues, volume, and anything unknown),
   never failing. A turn is named by a short token. The contract's volume
   section states whether the caller's utterances carry a measured level;
-  one that measures none tells the brain that the room is not measured.
+  one that measures none tells the brain that the room is not measured. The
+  turn pipeline's contract says that every utterance carries one.
 - `//sansio/reply_volume`, a sans-I/O library: the volume state of one pod.
   It holds the operator's bounds, the standing volume and the automatic
   policy, refuses a start outside them, applies a reply's volume mark whole
@@ -278,9 +289,10 @@ Sixty libraries and eight processes:
   standing volume, the play's own override and the room's level where one is
   given, with the reason the automatic term is what it is, and reports the
   state an utterance carries. It allocates nothing in any operation. The
-  turn pipeline holds one: each reply's mark goes to it, each thing said is
-  asked for at the gain it resolves, with no level of the room, since
-  nothing measures one, and each utterance carries its state.
+  turn pipeline holds one: each reply's mark goes to it, each thing a turn
+  asks to be said is asked for at the gain it resolves against the level
+  `//sansio/room_level` said of the turn's utterance, an announcement's
+  against none, and each utterance carries its state.
 - `//sansio/brain_link`, a sans-I/O library: the brain link's own knowledge
   for a table of routes, each its channels: the replies channel and, where
   the route names one, the announcements channel, each held on its own and
@@ -1034,7 +1046,7 @@ The rules of the statement, the same for every section:
 | `[[route]]`, one or more | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
 | `[speech]` | `url` `model` `voice` `[notice_unsent]` `[notice_unanswered]` `[notice_unfinished]` `[notice_untranscribed]` `[notice_untranscribed_clip]` (at most one of the last two) | `//process/turn_front_end` |
-| `[volume]` | `db` `min_db` `max_db` `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
+| `[volume]` | `db` `min_db` `max_db` `room_mic` (required: the array microphone the room's level is read from, below `front_end.array_mics`) `auto` (boolean) `auto_source` (`"raw_mic"` or `"any"`) `k_ambient` `ambient_ref_dbfs` `auto_min_db` `auto_max_db` | `//process/turn_front_end` |
 | `[turn_record]` | `detail` (`"decisions"` or `"everything"`) `budget_bytes` `file_bytes` `checkpoint_every_frames` `checkpoint_budget_bytes` | `//process/turn_front_end` |
 | `[alerts]` | `repeat_after_ms` | `//process/turn_front_end` |
 
@@ -1180,9 +1192,22 @@ the same key, optionally. The mixer moves the echo reference's level as
 well as the reply's, since the chip takes its reference after both
 controls. A reply's level in the room is the gain the volume state resolved
 for it, `volume.db` until a reply's `<volume/>` marker changes it, under
-that mixer setting. `volume.auto = true` is refused: nothing measures
-the room's level, and every gain is resolved with none (`no_level` on
-`turn_gain`). Above 0 dB the gain saturates any sample it pushes past full
+that mixer setting. The room's level is read from one raw microphone,
+`volume.room_mic`, in readings of 100 ms: the readings of the minute
+before an utterance, setting aside those over the device's own playback
+and its 0.4 s tail and those over speech addressed to it, give the room as
+it was before the wake (or before a follow-up's speech). It is written for
+every utterance a turn takes as a `turn_level` line, whether `volume.auto`
+is on or off. With `auto` on, each reply plays `k_ambient` dB louder for
+every dB that level is above `ambient_ref_dbfs` (quieter below it), held to
+`auto_min_db` to `auto_max_db`; an announcement answers no utterance and
+plays at the standing volume. `ambient_ref_dbfs` is the level the card's
+microphone reads in the room in which speech should play at the standing
+volume. It is in the scale of the microphone read, so a figure taken on
+another device does not carry over: the one reading of this card below, a
+room at about −72 dBFS, is the example's first figure, and one's own is the
+`ambient.dbfs` of the `turn_level` lines of a few turns in the room as it
+usually is. Above 0 dB the gain saturates any sample it pushes past full
 scale, with no limiter (tracked as `reply-gain-no-limiter`), so how far
 above 0 dB a gain can go is the headroom the speech service's audio
 leaves below full scale; each reply's `speech_synthesised` line states the

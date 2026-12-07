@@ -3,8 +3,9 @@
 //process/wake_scoring_pipeline over its rings, the playback statement
 handed to the wake policy and capture by one //sansio/own_playback rule, the
 wake policy, the
-arbiter, barge, utterance capture with the speech scorer, the transcript gate, the
-turn ledger and the brain link, called in one fixed order, with what
+arbiter, barge, utterance capture with the speech scorer, the room's level of
+//sansio/room_level read from one captured microphone, the transcript gate,
+the turn ledger and the brain link, called in one fixed order, with what
 happens outside them (a transcript, the bus, a play's fate, the time) taken
 in and stamped.
 
@@ -40,6 +41,7 @@ rust_library(
         "//sansio/openwakeword",
         "//sansio/own_playback",
         "//sansio/reply_volume",
+        "//sansio/room_level",
         "//sansio/silero_vad",
         "//sansio/speech_probability",
         "//sansio/transcript",

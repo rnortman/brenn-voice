@@ -253,12 +253,13 @@ fn published(run: &Run) -> Taken {
 }
 
 /// A whole turn, with the bus attached before the first block and ended
-/// after the last: wake, utterance, transcript, dispatch, the publish's
-/// outcome, a reply, a say, the play's fate, the horizon, the end. The index
-/// the run stands at after the last block.
+/// after the last: the room's sound, wake, utterance, transcript, its level,
+/// dispatch, the publish's outcome, a reply, a say, the play's fate, the
+/// horizon, the end. The index the run stands at after the last block.
 fn whole_turn(run: &mut Run) -> u64 {
     run.now = s(1);
     run.taken(attached());
+    run.room(0, turn_script::BEFORE, 100);
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     run.now = s(2);
@@ -298,6 +299,7 @@ fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_r
         assert_eq!(inputs.last().unwrap()["input"]["kind"], "bus_ended");
         let reached: Vec<&str> = wrote.iter().map(event_of).collect();
         for want in [
+            "turn_level",
             "turn_started",
             "turn_say",
             "turn_horizon",
@@ -306,6 +308,8 @@ fn a_whole_turn_and_inputs_before_the_first_block_and_after_the_last_replay_as_r
         ] {
             assert!(reached.contains(&want), "{want}: {reached:?}");
         }
+        let level = wrote.iter().find(|l| event_of(l) == "turn_level").unwrap();
+        assert!(level["ambient"]["dbfs"].is_f64(), "{level}");
 
         // The replay's own lines name the record it replayed.
         let started: Vec<&Value> = replay

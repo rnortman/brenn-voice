@@ -11,12 +11,12 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
 use std::time::Duration;
 
 use announcements::Owner;
-use audio_input::{ChannelRole, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, InputBlock, SampleFormat, StreamSpec};
 use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_acoustics::array::LineArray;
 use brenn_stage::{ClockId, ClockSpec, StreamKey};
 use turn_ledger::Voice;
-use turn_pipeline::{Config, Layout, Models, Part, Pipeline, RestoreError, Word};
+use turn_pipeline::{Config, Layout, Models, Part, Pipeline, PipelineError, RestoreError, Word};
 use turn_script::{
     ANNOUNCEMENTS, BLOCK, CLOCK, EPOCH, JARVIS, Mode, REPLIES, ROUTE, Rec, Run, Taken, UTTERANCES,
     WAKE, config, models, reply, s, spec, started,
@@ -48,7 +48,7 @@ fn saved(pipeline: &Pipeline) -> Vec<u8> {
     out
 }
 
-/// The whole script: the bus attached, silence, the phrase and the command,
+/// The whole script: the bus attached, the room's sound, the phrase and the command,
 /// the utterance lent and transcribed, the turn sent and answered, its reply
 /// played, then an announcement said and a second taken while it plays.
 /// Each step is named where the run is cut after it.
@@ -61,8 +61,11 @@ fn script() -> Vec<(Option<&'static str>, Step)> {
             }),
         ),
         (
-            Some("in silence before the phrase"),
-            Box::new(|run: &mut Run| run.feed(20 * BLOCK)),
+            Some("in the room before the phrase"),
+            Box::new(|run: &mut Run| {
+                run.room(0, 20 * BLOCK, 100);
+                run.feed(20 * BLOCK);
+            }),
         ),
         (
             Some("between the wake's grant and the utterance's end"),
@@ -192,6 +195,9 @@ fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
     let began = at(&|r| matches!(r.announcements(), Some(announcements::Said::Began { .. })));
     assert!(opened < cuts[1].1.said.len());
     assert!(began < cuts[5].1.said.len());
+    // The room was heard, so the turn's speech resolved against a level.
+    let level = at(&|r| r.level().is_some_and(|(_, l)| l.ambient.is_some()));
+    assert!(cuts[2].1.said.len() <= level && level < cuts[3].1.said.len());
     assert!(
         said[cuts[5].1.said.len()..]
             .iter()
@@ -480,7 +486,7 @@ fn a_restore_under_another_beams_or_cancelled_stream_key_is_refused_naming_the_s
 }
 
 #[test]
-fn a_restore_under_another_capture_key_clock_or_scored_microphone_is_refused_naming_it() {
+fn a_restore_under_another_capture_key_clock_or_microphone_is_refused_naming_it() {
     let bytes = saved_mid_turn(base());
     let mut captured = base();
     captured.front.captured = StreamKey(captured.front.captured.0 + 100);
@@ -491,10 +497,13 @@ fn a_restore_under_another_capture_key_clock_or_scored_microphone_is_refused_nam
     };
     let mut mic = base();
     mic.mic = 0;
+    let mut room_mic = base();
+    room_mic.room_mic = 1;
     for (name, config, layout) in [
         ("capture", captured, Layout::Streams),
         ("clock", clock, Layout::Clock),
         ("mic", mic, Layout::Mic),
+        ("room_mic", room_mic, Layout::RoomMic),
     ] {
         eprintln!("{name}");
         refused_and_as_built(&bytes, config, RestoreError::Layout(layout));
@@ -682,4 +691,44 @@ fn a_restore_under_the_same_layout_and_other_figures_is_taken() {
     }
     assert!(under_new.said.len() > cut.said.len());
     assert_ne!(debug(&under_new.said), debug(&under_saved.said));
+}
+
+/// A saved state whose meter's position the microphones' ring does not hold
+/// is restored, and the next block's showing refuses to meter it.
+#[test]
+fn a_meter_position_the_ring_does_not_hold_is_unmetered_at_the_next_showing() {
+    let mut run = Run::new(Mode::Wake);
+    run.phrase_and_command();
+    run.until(Rec::is_transcribe);
+    let bytes = saved(&run.pipeline);
+    // The meter's position is the last eight bytes before the room stage's
+    // mark.
+    let marks: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, w)| (w == b"rml1").then_some(at))
+        .collect();
+    let [mark] = marks[..] else {
+        panic!("one room mark: {marks:?}");
+    };
+    let frame = u64::MAX / 2;
+    let mut patched = bytes.clone();
+    patched[mark - 8..mark].copy_from_slice(&frame.to_le_bytes());
+    let mut pipeline = Pipeline::new(config(Mode::Wake), spec(), models()).unwrap();
+    pipeline.restore(&patched).unwrap_or_else(|e| panic!("{e}"));
+    let samples = vec![0_u8; BLOCK * 3 * 2];
+    let block = InputBlock::new(spec(), run.next, &samples).unwrap();
+    let got = pipeline.block(&block, &mut |_: turn_pipeline::Said<'_>| {});
+    let Err(PipelineError::Unmetered { frame: at, held }) = got else {
+        panic!("unmetered: {got:?}");
+    };
+    assert_eq!(at, frame);
+    assert!(held.end() < frame, "{held}");
+    assert_eq!(
+        PipelineError::Unmetered { frame: at, held }.to_string(),
+        format!(
+            "the microphones' ring held {held}, not frame {frame}, which the room's meter had to \
+             read"
+        )
+    );
 }

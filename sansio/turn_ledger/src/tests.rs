@@ -114,6 +114,7 @@ fn say(turn: &str, said: u32, what: What) -> Said {
         what,
         interruptible: true,
         db: None,
+        level: None,
     }
 }
 
@@ -186,12 +187,25 @@ impl Bench {
     }
 
     fn dispatch_on(&mut self, start: u64, route: &str, words: &str, now: Duration) {
+        self.dispatch_with(start, route, words, None, now);
+    }
+
+    /// Dispatches as [`Bench::dispatch_on`] does, handing `level`.
+    fn dispatch_with(
+        &mut self,
+        start: u64,
+        route: &str,
+        words: &str,
+        level: Option<Level>,
+        now: Duration,
+    ) {
         self.ledger
             .decided(
                 &heard_on(start, route),
                 dispatch(),
                 Some(words),
                 None,
+                level,
                 now,
                 &mut |s| self.out.push(s),
             )
@@ -251,7 +265,7 @@ impl Bench {
             verdict: Verdict::Decline(Reason::Empty),
         };
         self.ledger
-            .decided(&heard(start), decline, None, None, now, &mut |s| {
+            .decided(&heard(start), decline, None, None, None, now, &mut |s| {
                 self.out.push(s)
             })
             .unwrap();
@@ -457,15 +471,27 @@ fn a_decline_does_nothing_and_a_dispatch_with_no_text_is_refused() {
     let mut out = Vec::new();
     let ledger = &mut bench.ledger;
     ledger
-        .decided(&heard(40_000), decline, None, None, secs(2), &mut |s| {
-            out.push(s)
-        })
+        .decided(
+            &heard(40_000),
+            decline,
+            None,
+            None,
+            None,
+            secs(2),
+            &mut |s| out.push(s),
+        )
         .unwrap();
     for words in [None, Some(""), Some(" \n\t")] {
         assert_eq!(
-            ledger.decided(&heard(40_000), dispatch(), words, None, secs(2), &mut |s| {
-                out.push(s)
-            }),
+            ledger.decided(
+                &heard(40_000),
+                dispatch(),
+                words,
+                None,
+                None,
+                secs(2),
+                &mut |s| out.push(s),
+            ),
             Err(Misuse::NoText)
         );
     }
@@ -1325,6 +1351,7 @@ fn a_say_carries_the_replys_db_as_asked_and_none_otherwise() {
             what,
             interruptible: true,
             db: Some(-40.0),
+            level: None,
         }
     });
     assert_eq!(says_db(&said), vec![Some(-40.0), None, None]);
@@ -1359,6 +1386,7 @@ fn a_dispatch_renders_the_volume_state_given_and_none_without() {
             dispatch(),
             Some("hi"),
             Some(volume_state(-6.0)),
+            None,
             secs(0),
             &mut |s| out.push(s),
         )
@@ -1368,6 +1396,7 @@ fn a_dispatch_renders_the_volume_state_given_and_none_without() {
             &heard(40_000),
             dispatch(),
             Some("again"),
+            None,
             None,
             secs(1),
             &mut |s| out.push(s),
@@ -1400,6 +1429,7 @@ fn a_volume_state_that_is_not_finite_is_refused_and_opens_no_turn() {
                 dispatch(),
                 Some("hi"),
                 Some(volume_state(held_db)),
+                None,
                 secs(0),
                 &mut |s| out.push(s),
             ),
@@ -1409,9 +1439,15 @@ fn a_volume_state_that_is_not_finite_is_refused_and_opens_no_turn() {
     assert!(out.is_empty());
     assert_eq!(ledger.open(), None);
     ledger
-        .decided(&heard(0), dispatch(), Some("hi"), None, secs(0), &mut |s| {
-            out.push(s)
-        })
+        .decided(
+            &heard(0),
+            dispatch(),
+            Some("hi"),
+            None,
+            None,
+            secs(0),
+            &mut |s| out.push(s),
+        )
         .unwrap();
     // Nothing was minted by the refusals.
     assert_eq!(ledger.open(), Some(&token("r7-1")));
@@ -1419,6 +1455,156 @@ fn a_volume_state_that_is_not_finite_is_refused_and_opens_no_turn() {
         Misuse::VolumeNotFinite.to_string(),
         "a volume state holds a number that is not finite"
     );
+}
+
+/// A level with a room heard, a speech level and a mixed survey.
+fn level() -> Level {
+    Level {
+        speech_dbfs: Some(-30.5),
+        ambient: Some(brain_codec::Ambient {
+            dbfs: -71.25,
+            blocks: 100,
+            age_ms: 300,
+            carried: false,
+        }),
+        source: brain_codec::LevelSource::RawMic,
+        room: brain_codec::RoomSurvey {
+            held: 140,
+            playing: 30,
+            addressed: 8,
+            dead: 2,
+        },
+    }
+}
+
+/// The `level` of each `Say` the ledger says, in order.
+fn says_level(said: &[Said]) -> Vec<Option<Level>> {
+    said.iter()
+        .filter_map(|s| match s {
+            Said::Say { level, .. } => Some(*level),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_dispatch_carries_its_level_in_the_body_and_on_every_say_of_the_turn() {
+    let mut bench = Bench::new();
+    bench.dispatch_with(0, ROUTE, "hello", Some(level()), secs(0));
+    let said = bench.said();
+    assert_eq!(
+        dispatched(&said),
+        &body("r7-1", "hello", None).with_level(level()).unwrap()
+    );
+    assert!(
+        dispatched(&said)
+            .render()
+            .ends_with(r#""text":"hello","level":{"speech_dbfs":-30.5,"ambient":{"dbfs":-71.25,"blocks":100,"age_ms":300,"carried":false},"source":"raw_mic","room":{"held":140,"playing":30,"addressed":8,"dead":2}}}"#),
+        "{}",
+        dispatched(&said).render()
+    );
+    bench.reply("<continued/>One.", secs(1));
+    bench.reply("<continued/>Two.", secs(2));
+    // The continuation that never comes asks for a notice.
+    bench.time(secs(30));
+    let said = bench.said();
+    assert!(said.contains(&say("r7-1", 3, What::Notice(Notice::Unfinished)).with_level()));
+    assert_eq!(says_level(&said), vec![Some(level()); 3]);
+}
+
+#[test]
+fn a_dispatch_without_a_level_has_no_level_field_and_says_none() {
+    let mut bench = Bench::new();
+    bench.dispatch(0, "hello", secs(0));
+    let said = bench.said();
+    assert!(!dispatched(&said).render().contains("level"));
+    bench.reply("Hi.", secs(1));
+    assert_eq!(says_level(&bench.said()), vec![None]);
+}
+
+#[test]
+fn a_notice_turn_carries_its_level_on_its_notice() {
+    let mut bench = Bench::new();
+    bench
+        .ledger
+        .decided(
+            &heard(0),
+            notice(),
+            None,
+            None,
+            Some(level()),
+            secs(0),
+            &mut |s| bench.out.push(s),
+        )
+        .unwrap();
+    let said = bench.said();
+    assert!(
+        said.contains(&untranscribed("r7-1", 1).with_level()),
+        "{said:?}"
+    );
+    assert_eq!(says_level(&said), vec![Some(level())]);
+}
+
+#[test]
+fn a_level_that_is_not_finite_is_refused_and_opens_no_turn() {
+    let mut out = Vec::new();
+    let mut ledger = Ledger::new(config(), REFERENCE_HZ).unwrap();
+    let speech = Level {
+        speech_dbfs: Some(f32::NAN),
+        ..level()
+    };
+    let mut room = level();
+    room.ambient.as_mut().unwrap().dbfs = f32::NEG_INFINITY;
+    for level in [speech, room] {
+        let decline = Decision {
+            provenance: Provenance::Wake,
+            verdict: Verdict::Decline(Reason::Empty),
+        };
+        for decision in [dispatch(), notice(), decline] {
+            assert_eq!(
+                ledger.decided(
+                    &heard(0),
+                    decision,
+                    Some("hi"),
+                    Some(volume_state(-6.0)),
+                    Some(level),
+                    secs(0),
+                    &mut |s| out.push(s),
+                ),
+                Err(Misuse::LevelNotFinite)
+            );
+        }
+    }
+    assert!(out.is_empty());
+    assert_eq!(ledger.open(), None);
+    assert_eq!(
+        Misuse::LevelNotFinite.to_string(),
+        "a level holds a number that is not finite"
+    );
+}
+
+impl Said {
+    /// This `Say` with [`level`] as its level.
+    fn with_level(self) -> Said {
+        match self {
+            Said::Say {
+                turn,
+                said,
+                what,
+                interruptible,
+                db,
+                level: _,
+            } => Said::Say {
+                turn,
+                said,
+                what,
+                interruptible,
+                db,
+                level: Some(level()),
+            },
+            other => panic!("not a Say: {other:?}"),
+        }
+    }
 }
 
 // --- interruption ---
@@ -1965,7 +2151,7 @@ impl Bench {
     /// The gate's notice of an utterance heard at `start`, at `now`.
     fn notice(&mut self, start: u64, now: Duration) {
         self.ledger
-            .decided(&heard(start), notice(), None, None, now, &mut |s| {
+            .decided(&heard(start), notice(), None, None, None, now, &mut |s| {
                 self.out.push(s)
             })
             .unwrap();
@@ -2154,7 +2340,7 @@ fn script_step(b: &mut Bench, step: usize) {
             .ledger
             .settled(&settled(0), &mut |s| b.out.push(s))
             .unwrap(),
-        2 => b.dispatch(0, "hello", secs(0)),
+        2 => b.dispatch_with(0, ROUTE, "hello", Some(level()), secs(0)),
         3 => b.reply("<continued/>One.", secs(1)),
         4 => b.voice("r7-1", started(1), secs(1)).unwrap(),
         5 => b.reference(block(0, 256, true)),
@@ -2196,6 +2382,11 @@ fn a_restored_ledger_continues_exactly_as_the_saved_one() {
         script_step(&mut whole, step);
     }
     let all = whole.said();
+    assert_eq!(
+        says_level(&all)[..2],
+        [Some(level()); 2],
+        "the first turn's level rides its says"
+    );
     assert!(all.contains(&listen(
         "r7-2",
         Some(address(REFERENCE, REFERENCE_EPOCH, 1_000, 1_256))
@@ -2232,7 +2423,8 @@ fn a_restored_ledger_continues_exactly_as_the_saved_one() {
 }
 
 /// A wrong mark, bytes that end early, a turn that settled more than it
-/// asked, a running play it never asked and an answer of no kind are each
+/// asked, a running play it never asked, an answer of no kind and a level
+/// that is not finite are each
 /// refused, consume nothing, and leave a ledger that continues as if not
 /// asked.
 #[test]
@@ -2260,6 +2452,12 @@ fn a_refused_restore_changes_nothing() {
     };
     let oversettled = altered(&|turn| turn.settled = 3);
     let unasked = altered(&|turn| turn.running = Some(2));
+    let unmeasured = altered(&|turn| {
+        turn.level = Some(Level {
+            speech_dbfs: Some(f32::NAN),
+            ..level()
+        })
+    });
     // Two answers whose bytes differ only in their tag, which is then set
     // past the last kind.
     let capped = altered(&|turn| turn.phase = Phase::Answered(Answer::Capped));
@@ -2271,7 +2469,7 @@ fn a_refused_restore_changes_nothing() {
     let mut no_answer = capped.clone();
     no_answer[tag_at[0]] = 7;
 
-    let cases: [(&[u8], saved::Refused); 5] = [
+    let cases: [(&[u8], saved::Refused); 6] = [
         (
             &wrong_mark,
             saved::Refused::Mark {
@@ -2293,6 +2491,7 @@ fn a_refused_restore_changes_nothing() {
             },
         ),
         (&no_answer, saved::Refused::Value { what: "answer" }),
+        (&unmeasured, saved::Refused::Value { what: "level" }),
     ];
     let mut bench = reference.clone();
     for (bytes, refused) in cases {

@@ -242,7 +242,9 @@ pub struct Level {
 }
 
 impl Level {
-    fn check(&self) -> Result<(), Invalid> {
+    /// [`Invalid::NonFinite`] when a number in it is not finite: what
+    /// [`Utterance::with_level`] refuses.
+    pub fn check(&self) -> Result<(), Invalid> {
         if let Some(dbfs) = self.speech_dbfs {
             finite("level.speech_dbfs", dbfs)?;
         }

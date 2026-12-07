@@ -133,6 +133,7 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             ev.f64("applied_db")?,
             ev.str("auto")?
         ),
+        "turn_level" => turn_level(ev, rate)?,
         "turn_answered" => turn_answered(ev)?,
         "turn_ended" => {
             let by = match ev.opt_str("superseded_by")? {
@@ -347,6 +348,37 @@ fn span_len(ev: &Ev, rate: Option<u64>) -> Result<String, Miss> {
     let start = ev.u64("start_frame")?;
     let end = ev.u64("end_frame")?;
     Ok(len(end.saturating_sub(start), rate))
+}
+
+/// `turn_level`: the utterance's length, its speech's level, the room's and
+/// how many readings before the speech were set aside and why.
+fn turn_level(ev: &Ev, rate: Option<u64>) -> Result<String, Miss> {
+    let speech = match ev.opt_f64("speech_dbfs")? {
+        Some(dbfs) => format!("speech {dbfs:.1} dBFS"),
+        None => "speech unmeasured".to_owned(),
+    };
+    let room = match ev.opt_object("ambient")? {
+        Some(_) => format!(
+            "room {:.1} dBFS over {} readings, {} ms old{}",
+            ev.f64("ambient.dbfs")?,
+            ev.u64("ambient.blocks")?,
+            ev.u64("ambient.age_ms")?,
+            if ev.bool("ambient.carried")? {
+                ", carried"
+            } else {
+                ""
+            }
+        ),
+        None => "room never heard".to_owned(),
+    };
+    Ok(format!(
+        "level of {}: {speech}, {room}; of {} readings before, {} playing, {} addressed, {} dead",
+        span_len(ev, rate)?,
+        ev.u64("held")?,
+        ev.u64("playing")?,
+        ev.u64("addressed")?,
+        ev.u64("dead")?
+    ))
 }
 
 /// `turn <token>` or `announcement <n>`, whichever the line names.

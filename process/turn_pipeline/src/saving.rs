@@ -8,7 +8,7 @@ use crate::Pipeline;
 use crate::said::{Layout, Part, PipelineError, RestoreError};
 
 /// [`Pipeline`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"tpl1");
+const MARK: u32 = u32::from_le_bytes(*b"tpl2");
 
 impl Pipeline {
     /// Appends the pipeline's whole state to `out`, as `brenn_stage::saved`
@@ -18,13 +18,14 @@ impl Pipeline {
     /// words in the order of its configuration, the routes in their order,
     /// each with whether it has an announcements channel and a contract
     /// channel, the keys of the capture's stream, the cancelled microphones'
-    /// and the beams', the identity of the capture's clock, and the channel
-    /// of the microphone scored alone. Then, in this order: the front end,
-    /// the wake scoring, the policy's claims pending, the listening (the speech
-    /// scorer, capture, the floor and where a window is read), the
-    /// utterances waiting and asked, Barge's floor, the ledger, the
-    /// announcements, the volume state, the link, and the epochs with the
-    /// beams' position. Figures, the models and the table of clocks are
+    /// and the beams', the identity of the capture's clock, the channel of
+    /// the microphone scored alone, and the channel the room's level is read
+    /// from. Then, in this order: the front end, the wake scoring, the
+    /// policy's claims pending, the listening (the speech scorer, capture,
+    /// the floor and where a window is read), the utterances waiting and
+    /// asked, Barge's floor, the ledger, the announcements, the volume state,
+    /// the room's meter with where it reads next, the room stage, the link,
+    /// and the epochs with the beams' position. Figures, the models and the table of clocks are
     /// configuration and are not saved.
     ///
     /// Refuses [`PipelineError::Unusable`] on a pipeline that is, appending
@@ -54,6 +55,7 @@ impl Pipeline {
         }
         put.u32(self.capture_clock().0);
         put.usize(self.scoring.mic());
+        put.usize(self.turn.room_mic);
         // A failure of either leaves the pipeline unusable, so both take a
         // save of a usable one.
         self.front
@@ -70,6 +72,9 @@ impl Pipeline {
         turn.ledger.save(&mut put);
         turn.announcements.save(&mut put);
         turn.volume.save(&mut put);
+        turn.meter.save(&mut put);
+        put.option(turn.metered, Put::u64);
+        turn.room.save(&mut put);
         turn.link.save(&mut put);
         turn.epochs.save(&mut put);
         put.option(turn.shown, Put::span);
@@ -152,6 +157,11 @@ impl Pipeline {
             .restore(&mut take)
             .map_err(part(Part::Announcements))?;
         turn.volume.restore(&mut take).map_err(part(Part::Volume))?;
+        turn.meter.restore(&mut take).map_err(part(Part::Meter))?;
+        turn.metered = take
+            .option("meter's position", |take| take.u64())
+            .map_err(part(Part::Meter))?;
+        turn.room.restore(&mut take).map_err(part(Part::Room))?;
         turn.link.restore(&mut take).map_err(part(Part::Link))?;
         turn.epochs.restore(&mut take).map_err(part(Part::Clocks))?;
         turn.shown = take
@@ -208,6 +218,9 @@ impl Pipeline {
         }
         if take.usize("microphone scored alone").map_err(own)? != self.scoring.mic() {
             return Err(RestoreError::Layout(Layout::Mic));
+        }
+        if take.usize("room's microphone").map_err(own)? != self.turn.room_mic {
+            return Err(RestoreError::Layout(Layout::RoomMic));
         }
         Ok(())
     }

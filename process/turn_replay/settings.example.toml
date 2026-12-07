@@ -212,14 +212,27 @@ voice = "af_heart"
 db = -6
 min_db = -30
 max_db = 6
-# The automatic adjustment the brain may tune. `auto = true` is refused:
-# nothing measures the room's level.
-auto = false
+# The array microphone the room's level is read from: an index below
+# front_end.array_mics. Required. The room's level before each utterance is
+# written as a turn_level line in the turn record, whether auto is on or off.
+room_mic = 0
+# The automatic adjustment, which the brain may switch and tune: each reply
+# plays k_ambient dB louder for every dB the room read before the utterance
+# it answers is above ambient_ref_dbfs (quieter below it), held to
+# auto_min_db to auto_max_db. An announcement answers no utterance and is
+# not adjusted. It acts only as far as ambient_ref_dbfs is this room's.
+auto = true
 # "raw_mic" or "any".
 auto_source = "raw_mic"
 k_ambient = 0.5
-# In -100 to 0.
-ambient_ref_dbfs = -50
+# The level this card's microphone reads in the room in which speech should
+# play at the standing volume, dBFS, in -100 to 0. It is in the scale of the
+# microphone read, so a figure taken on another device does not carry over.
+# -72 is this card's one bench reading: one reSpeaker Flex in one room read
+# about -72 to -73 dBFS at its microphones. To set your own, read the
+# ambient.dbfs of the turn_level lines of a few turns in the room as it
+# usually is.
+ambient_ref_dbfs = -72
 auto_min_db = -6
 auto_max_db = 6
 

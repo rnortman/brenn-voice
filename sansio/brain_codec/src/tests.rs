@@ -832,7 +832,7 @@ fn the_volume_section_states_the_configured_bounds_and_defaults() {
     }
     for rule in [
         "Every utterance also carries a `level` object",
-        "own speech for a follow-up or an interruption",
+        "own speech for a follow-up; null",
         "silent and nobody was addressing it",
         "A standing change takes effect from the message that",
         "earlier messages of the same reply keep the volume they were sent",
@@ -842,6 +842,8 @@ fn the_volume_section_states_the_configured_bounds_and_defaults() {
 }
 
 const LEVEL_PARAGRAPH: &str = "Every utterance also carries a `level` object";
+const ANNOUNCEMENTS: &str = "An announcement answers no utterance: it plays at the standing \
+     volume, and the automatic adjustment does not move it.";
 const NOT_MEASURED: &str =
     "This pod does not measure the room: no utterance carries a `level` object";
 
@@ -877,6 +879,40 @@ fn a_caller_that_carries_levels_has_the_level_paragraph_and_not_the_sentence() {
     let help = help_with_levels(ContractLevels::Carried);
     assert!(help.contains(LEVEL_PARAGRAPH), "{help}");
     assert!(!help.contains(NOT_MEASURED), "{help}");
+}
+
+#[test]
+fn levels_carried_with_announcements_say_an_announcement_is_not_adjusted() {
+    let with = |levels, announcements: Option<&str>| {
+        contract(
+            &ContractChannels {
+                announcements: announcements.map(str::to_owned),
+                ..help_channels()
+            },
+            &ContractTerms {
+                volume: Some(
+                    ContractVolume::new(-24.0, 3.0, true, 0.5, -40.0, -9.0, 6.0, levels).unwrap(),
+                ),
+                ..help_cues()
+            },
+        )
+        .replace('\n', " ")
+    };
+    let carried = with(ContractLevels::Carried, Some("brenn:pod.announce"));
+    let paragraph = carried.find(LEVEL_PARAGRAPH).expect("the level paragraph");
+    let sentence = carried.find(ANNOUNCEMENTS).expect("the sentence");
+    assert!(sentence > paragraph, "{carried}");
+    assert!(
+        carried[paragraph..sentence].ends_with("no longer counts. "),
+        "the sentence ends the level paragraph: {carried}"
+    );
+    for (levels, announcements) in [
+        (ContractLevels::Carried, None),
+        (ContractLevels::Absent, Some("brenn:pod.announce")),
+    ] {
+        let help = with(levels, announcements);
+        assert!(!help.contains(ANNOUNCEMENTS), "{levels:?}: {help}");
+    }
 }
 
 #[test]
@@ -952,7 +988,7 @@ fn announcements_section() -> String {
 }
 
 #[test]
-fn an_announcements_channel_adds_its_section_and_nothing_else() {
+fn an_announcements_channel_adds_its_section_and_the_volume_sentence_and_nothing_else() {
     let without = contract(&help_channels(), &help_cues());
     let with = contract(
         &ContractChannels {
@@ -964,9 +1000,12 @@ fn an_announcements_channel_adds_its_section_and_nothing_else() {
     let section = announcements_section();
     assert!(section.contains("publish it on the channel `brenn:pod.announce`"));
     assert!(section.contains("never on `brenn:pod.speak`"));
-    // The section is the only difference: the rest is the document a route
-    // with no announcements channel gets.
-    assert_eq!(with.replacen(&section, "", 1), without);
+    let sentence = "An announcement answers no utterance: it plays at the standing volume, and the\n\
+                    automatic adjustment does not move it.\n";
+    assert_eq!(
+        with.replacen(&section, "", 1).replacen(sentence, "", 1),
+        without
+    );
     assert!(with.find("# Volume") < with.find("# Announcements"));
 }
 
@@ -1208,6 +1247,32 @@ fn saved_values_read_back_equal() {
     assert_eq!(round_trip(&reply, Reply::save, Reply::restore), reply);
     let empty = read_reply("");
     assert_eq!(round_trip(&empty, Reply::save, Reply::restore), empty);
+    for level in [
+        Level {
+            speech_dbfs: Some(-27.5),
+            ambient: Some(Ambient {
+                dbfs: -58.25,
+                blocks: 100,
+                age_ms: 300,
+                carried: true,
+            }),
+            source: LevelSource::RawMic,
+            room: RoomSurvey {
+                held: 140,
+                playing: 30,
+                addressed: 8,
+                dead: u16::MAX,
+            },
+        },
+        Level {
+            speech_dbfs: None,
+            ambient: None,
+            source: LevelSource::Beam,
+            room: RoomSurvey::default(),
+        },
+    ] {
+        assert_eq!(round_trip(&level, Level::save, Level::restore), level);
+    }
 }
 
 #[test]
@@ -1310,4 +1375,36 @@ fn saved_values_never_read_are_refused_consuming_nothing() {
             what: "reply's marks"
         }
     );
+
+    let as_level = |take: &mut Take<'_>| Level::restore(take).map(drop);
+    let level = |speech: f32, ambient: f32, source: u8, held: u32| {
+        let mut bytes = Vec::new();
+        let mut put = Put::new(&mut bytes);
+        put.option(Some(speech), Put::f32);
+        put.option(Some(ambient), |put, dbfs| {
+            put.f32(dbfs);
+            put.u32(1);
+            put.u32(0);
+            put.bool(false);
+        });
+        put.u8(source);
+        for count in [held, 0, 0, 0] {
+            put.u32(count);
+        }
+        bytes
+    };
+    let good = level(-30.0, -60.0, 0, 1);
+    Level::restore(&mut Take::new(&good)).expect("the good level restores");
+    for bytes in [
+        level(f32::NAN, -60.0, 0, 1),
+        level(-30.0, f32::INFINITY, 0, 1),
+        level(-30.0, -60.0, 2, 1),
+        level(-30.0, -60.0, 0, u32::from(u16::MAX) + 1),
+    ] {
+        assert_eq!(refused(&bytes, &as_level), Refused::Value { what: "level" });
+    }
+    assert!(matches!(
+        refused(&good[..good.len() - 1], &as_level),
+        Refused::Short { .. }
+    ));
 }

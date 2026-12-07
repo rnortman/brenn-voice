@@ -73,6 +73,7 @@ rust_library(
         "//sansio/own_playback",
         "//sansio/reply_playback",
         "//sansio/reply_volume",
+        "//sansio/room_level",
         "//sansio/settings",
         "//sansio/synthesis",
         "//sansio/transcript",

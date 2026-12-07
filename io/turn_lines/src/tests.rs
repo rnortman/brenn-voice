@@ -354,6 +354,7 @@ fn configured() -> PipelineStarted<'static> {
         volume_ambient_ref_dbfs: -50.0,
         volume_auto_min_db: -6.0,
         volume_auto_max_db: 6.0,
+        volume_room_mic: 1,
         notice_unsent: Some("I could not reach the brain."),
         notice_unanswered: None,
         notice_unfinished: None,
@@ -431,6 +432,7 @@ fn the_pipeline_s_start_states_every_figure() {
         "volume_auto": false, "volume_auto_source": "raw_mic",
         "volume_k_ambient": 0.5, "volume_ambient_ref_dbfs": -50.0,
         "volume_auto_min_db": -6.0, "volume_auto_max_db": 6.0,
+        "volume_room_mic": 1,
         "notice_unsent": "I could not reach the brain.",
         "notice_unanswered": null, "notice_unfinished": null,
         "notice_untranscribed": null,
@@ -1298,6 +1300,7 @@ fn a_say_states_its_text_or_notice() {
             what: What::Text(" hi \"you\"\n".to_owned()),
             interruptible: true,
             db: Some(-12.5),
+            level: None,
         }),
         json!({
             "event": "turn_say",
@@ -1322,6 +1325,7 @@ fn a_say_states_its_text_or_notice() {
                 what: What::Notice(notice),
                 interruptible: false,
                 db: None,
+                level: None,
             }),
             json!({
                 "event": "turn_say",
@@ -1420,6 +1424,67 @@ fn volume_config(held_db: f32, auto: bool) -> reply_volume::Config {
             max_db: 6.0,
         },
     }
+}
+
+#[test]
+fn a_level_is_written_under_its_utterances_address_with_and_without_an_ambient() {
+    let utterance = Address {
+        stream: StreamKey(9),
+        epoch: EpochId(5),
+        span: Span::new(32_000, 48_000).unwrap(),
+    };
+    let heard = brain_codec::Level {
+        speech_dbfs: Some(-31.5),
+        ambient: Some(brain_codec::Ambient {
+            dbfs: -62.25,
+            blocks: 100,
+            age_ms: 300,
+            carried: false,
+        }),
+        source: brain_codec::LevelSource::RawMic,
+        room: brain_codec::RoomSurvey {
+            held: 120,
+            playing: 12,
+            addressed: 5,
+            dead: 3,
+        },
+    };
+    let written_level = body(&written(|l| level(l, &utterance, &heard)));
+    assert_eq!(
+        written_level,
+        json!({
+            "event": "turn_level",
+            "stream_key": 9, "epoch_id": "0000000000000005",
+            "start_frame": 32_000, "end_frame": 48_000,
+            "speech_dbfs": -31.5,
+            "ambient": {"dbfs": -62.25, "blocks": 100, "age_ms": 300, "carried": false},
+            "source": "raw_mic",
+            "held": 120, "playing": 12, "addressed": 5, "dead": 3,
+        })
+    );
+    let unheard = brain_codec::Level {
+        speech_dbfs: None,
+        ambient: None,
+        room: brain_codec::RoomSurvey {
+            held: 4,
+            playing: 0,
+            addressed: 0,
+            dead: 4,
+        },
+        ..heard
+    };
+    assert_eq!(
+        body(&written(|l| level(l, &utterance, &unheard))),
+        json!({
+            "event": "turn_level",
+            "stream_key": 9, "epoch_id": "0000000000000005",
+            "start_frame": 32_000, "end_frame": 48_000,
+            "speech_dbfs": null,
+            "ambient": null,
+            "source": "raw_mic",
+            "held": 4, "playing": 0, "addressed": 0, "dead": 4,
+        })
+    );
 }
 
 #[test]

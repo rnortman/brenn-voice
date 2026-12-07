@@ -47,7 +47,7 @@ it is a step towards.
     as the `members` of `//tools/tier:constrained`; today
     `//sansio/audio_input`, `//sansio/audio_output`,
     `//sansio/frame_retention`, `//sansio/own_playback`,
-    `//sansio/speech_probability`, `//sansio/utterance_capture`, `//sansio/wake_arbiter`,
+    `//sansio/room_level`, `//sansio/speech_probability`, `//sansio/utterance_capture`, `//sansio/wake_arbiter`,
     `//sansio/wake_claim`, `//sansio/wake_policy` and
     `//sansio/xvf3800_ctrl`. A member reaches, through `deps`,
     `proc_macro_deps` and `link_deps`, nothing but members and the stage

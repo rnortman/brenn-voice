@@ -232,6 +232,20 @@ fn a_continuation_wait_of_zero_is_refused_naming_its_key() {
 }
 
 #[test]
+fn a_room_microphone_not_in_the_array_is_refused_naming_its_key_and_bound() {
+    let mut last = settings(AMPLE);
+    let mics = last.front.array_mics;
+    last.room_mic = mics - 1;
+    built(&last).unwrap_or_else(|e| panic!("{e}"));
+    let mut past = settings(AMPLE);
+    past.room_mic = mics;
+    assert_eq!(
+        built(&past).err().unwrap(),
+        format!("volume.room_mic {mics} is not below front_end.array_mics {mics}")
+    );
+}
+
+#[test]
 fn a_reference_block_too_long_for_the_wake_policy_is_refused_naming_its_key() {
     let mut long = settings(AMPLE);
     long.front.reference_block_frames = 4_096;
@@ -311,7 +325,8 @@ fn a_gate_figure_out_of_range_and_a_route_s_bad_channel_name_their_keys() {
 #[test]
 fn the_started_line_states_what_the_pipeline_was_built_from() {
     let least = least();
-    let settings = settings(least as usize);
+    let mut settings = settings(least as usize);
+    settings.room_mic = 1;
     let pipeline = built(&settings).unwrap();
     let mut lines = Lines::new("test", Vec::new());
     pipeline_started(
@@ -378,6 +393,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("volume_ambient_ref_dbfs", json!(-50.0)),
         ("volume_auto_min_db", json!(-6.0)),
         ("volume_auto_max_db", json!(6.0)),
+        ("volume_room_mic", json!(1)),
         ("notice_unsent", json!("Not sent.")),
         ("notice_unanswered", Value::Null),
         ("notice_untranscribed", Value::Null),

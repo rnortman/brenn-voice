@@ -1,0 +1,57 @@
+"""The room's level before an utterance: a brenn_stage stage that keeps the
+last minute of level readings of one unprocessed microphone, sets aside the
+device's own playback (from the playback statement) and speech addressed to
+the device, and says the room's level before an utterance and the speech's
+own level.
+
+A sans-I/O library and a member of the constrained tier: its state is fixed
+arrays its caller owns, and it starts no thread, reads no clock and allocates
+nothing after it is made.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "room_level",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/own_playback",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "room_level_test",
+    size = "small",
+    crate = ":room_level",
+)
+
+# Its own binary: the counting global allocator would count the unit tests'
+# allocations too.
+rust_test(
+    name = "no_alloc_test",
+    size = "small",
+    srcs = ["tests/no_alloc.rs"],
+    edition = "2024",
+    deps = [
+        ":room_level",
+        "//sansio/own_playback",
+        "//tools/counting_alloc",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":room_level",
+        ":room_level_test",
+        ":no_alloc_test",
+    ],
+)

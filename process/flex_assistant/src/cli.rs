@@ -123,7 +123,9 @@ pub(crate) mod tests {
         assert_eq!(s.speech.notices.unsent, None);
         assert_eq!(s.speech.notices.untranscribed, None);
         assert_eq!(s.volume.held_db, -6.0);
-        assert!(!s.volume.auto.enabled);
+        assert!(s.volume.auto.enabled);
+        assert_eq!(s.volume.auto.ambient_ref_dbfs, -72.0);
+        assert_eq!(s.room_mic, 0);
         assert_eq!(s.record.limits.file_bytes(), 4_194_304);
         assert_eq!(s.alerts.repeat_after, std::time::Duration::from_secs(900));
     }
@@ -253,6 +255,7 @@ pub(crate) mod tests {
                 "db",
                 "min_db",
                 "max_db",
+                "room_mic",
                 "auto",
                 "auto_source",
                 "k_ambient",

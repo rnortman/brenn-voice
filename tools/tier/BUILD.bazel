@@ -20,6 +20,7 @@ MEMBERS = [
     "//sansio/audio_output",
     "//sansio/frame_retention",
     "//sansio/own_playback",
+    "//sansio/room_level",
     "//sansio/speech_probability",
     "//sansio/utterance_capture",
     "//sansio/wake_arbiter",

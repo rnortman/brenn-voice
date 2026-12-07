@@ -30,6 +30,19 @@
 //! at the next showing; capture gives back the wait the declined utterance
 //! spent. A dispatch and a notice are handed to capture as nothing.
 //!
+//! The room's level is read from one channel of the captured microphones,
+//! [`Config::room_mic`]: at each showing, after the one microphone is
+//! scored, a meter reads that channel in blocks of [`Config::room`]'s
+//! `block_frames` from where it last read to the ring's end and hands each
+//! block to the room stage, `room_level`. The room stage is handed each
+//! reference block after capture, each discontinuity after the ledger, each
+//! grant's claim and each utterance's span as speech addressed to the
+//! device, and a new epoch. For a dispatch or a notice it is asked the
+//! utterance's level before the ledger is told; the level is said as
+//! [`Said::Level`] and handed to the ledger, and every thing the turn asks
+//! to be said resolves its gain against it. A decline asks for no level, and
+//! an announcement resolves against none.
+//!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
 //! holds the stages' states, calls them in a fixed order, routes what each
 //! says to the next, and holds no decision: no threshold, timer or choice of
@@ -74,7 +87,12 @@
 //!   utterance, before it hands a decline to capture, which it does only
 //!   while the utterance's stream's clock is in the epoch the utterance was
 //!   said in, and before it hands a reference block to the wake policy and
-//!   capture: the reference's stream and the beams' share a clock. A block
+//!   capture: the reference's stream and the beams' share a clock. It asks
+//!   it too before it hands the room stage a span of the beams, a grant's
+//!   claim or an utterance, beside the microphones' readings, and before it
+//!   asks the room stage an utterance's level, which it does only while the
+//!   utterance's stream's clock is in the utterance's epoch: an utterance of
+//!   an epoch that ended carries no level. A block
 //!   is handed under the epoch that clock is in; the block cut short at an
 //!   epoch's end comes before the epoch's discontinuity, under the epoch
 //!   that ended.
@@ -90,7 +108,15 @@
 //!   frames do not outlive one. A new epoch is a discontinuity under the old
 //!   epoch, then the new epoch: the scoring is told it as an epoch and every
 //!   other stage as a discontinuity, and the floor, the beams' position and
-//!   the index a [`Stamp`] names start again in the new epoch.
+//!   the index a [`Stamp`] names start again in the new epoch. The room's
+//!   meter reads from the ring's start at an epoch's first showing, from the
+//!   end of a discontinuity after one, and otherwise from where it last
+//!   read; the block a discontinuity cuts short is handed on and not held.
+//!   The room stage keeps its readings across a discontinuity and forgets
+//!   them at a new epoch, all but the last level read, which holds no index.
+//! - An age the room stage says counts frames of the capture's clock at its
+//!   nominal rate; a carried level's age grows by the host's clock, the
+//!   `now` of the transcript that asked for the level.
 //! - Barge is handed grants under the address the arbiter ruled on, and
 //!   nothing else of a clock.
 //! - A transcript, a bus event, a route, a turn's token, an announcement's
@@ -133,13 +159,15 @@
 //!    - the identity of the capture's clock, `front.clock`, by which the
 //!      three tables of epochs are keyed;
 //!    - the channel of the microphone scored alone, [`Config::mic`], of which
-//!      that scorer's state is.
+//!      that scorer's state is;
+//!    - the channel the room's level is read from, [`Config::room_mic`], of
+//!      which the meter's block and the room stage's readings are.
 //! 2. **A length a state is shaped by** is refused by the part that holds the
 //!    state, naming it, as [`RestoreError::Refused`]: the retention, each
 //!    ring's capacity; the microphones', the canceller's partitions' and the
 //!    beams' counts, the beams' angles, and the beams' lag, which the
 //!    microphones' count and spacing fix (a spacing that leaves the lag as it
-//!    was is a figure).
+//!    was is a figure); the room's `block_frames`.
 //! 3. **A figure a saved value must fit** is refused by the part that holds
 //!    the state where the saved value does not fit, and otherwise taken, so
 //!    that one checkpoint may take a configuration another refuses: the
@@ -178,12 +206,14 @@ use audio_input::{Gap, InputBlock, StreamSpec};
 use barge::Barge;
 use brain_codec::{ContractLevels, ContractTerms};
 use brain_link::{Link, Purpose, Routes};
+use brenn_acoustics::activity::{Activity, ActivityConfig};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
 use bus::{CallFailure, End, Event, Subscribed};
 use openwakeword::{
     OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
 };
 use reply_volume::Volume;
+use room_level::Room;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use transcript::{Failure, Transcript};
 use turn_ledger::{Ledger, Voice};
@@ -223,8 +253,8 @@ pub struct Word<'a> {
 ///
 /// **Clocks.** `front.clock` is the capture's clock, and every stream is put
 /// on it. `longest_block` and `saying_frames` are frames of it, and so is
-/// every length in `capture`, `own_playback`'s tail and the ledger's
-/// `quiet_frames`. The ledger's waits are on the host's clock of `now`.
+/// every length in `capture` and `room`, `own_playback`'s tail and the
+/// ledger's `quiet_frames`. The ledger's waits are on the host's clock of `now`.
 /// Gains, levels, thresholds and the mode are on no clock.
 #[derive(Clone, Debug)]
 pub struct Config<'a> {
@@ -257,9 +287,15 @@ pub struct Config<'a> {
     /// The turn ledger's configuration; `continuation_wait` in whole
     /// seconds.
     pub ledger: turn_ledger::Config,
-    /// The volume state at start. The pipeline hands it no level of the
-    /// room, and its contract says that the room is not measured.
+    /// The volume state at start. A turn's speech resolves against the level
+    /// the room stage said of its utterance, an announcement's against none;
+    /// the contract says that every utterance carries a level.
     pub volume: reply_volume::Config,
+    /// The channel of the captured microphones the room's level is read
+    /// from.
+    pub room_mic: usize,
+    /// The room stage's figures.
+    pub room: room_level::Figures,
     /// The brain link's table: its routes, and a channel for every command
     /// word of `words` and for nothing else.
     pub routes: Routes,
@@ -334,7 +370,10 @@ impl Pipeline {
     /// not take; a command word `routes` holds no channel for, and a command
     /// of `routes` that is no command word; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
     /// configuration under which more claims could pend than the policy
-    /// holds; an `own_playback` the rule refuses; a `front.reference_block`
+    /// holds; an `own_playback` the rule refuses; a `room_mic` not below the
+    /// array's microphones; `room` figures the room stage refuses, or whose
+    /// `block_frames` is past what this machine addresses; a
+    /// `front.reference_block`
     /// above the wake scorer's lag plus the beams' lag plus one, under which
     /// the statement could fall behind a claim decided, naming the most; and
     /// a `front.retain_frames` below
@@ -366,12 +405,28 @@ impl Pipeline {
         let ledger =
             Ledger::new(config.ledger.clone(), clock.nominal_hz).map_err(BuildError::Ledger)?;
         let volume = Volume::new(config.volume).map_err(BuildError::Volume)?;
-        // TODO(room-level-for-volume): nothing measures the room's level, so
-        // the contract states that no utterance carries one.
         let contract_volume = config
             .volume
-            .contract(ContractLevels::Absent)
+            .contract(ContractLevels::Carried)
             .map_err(BuildError::Volume)?;
+        let mics = config.front.array.mics();
+        if config.room_mic >= mics {
+            return Err(BuildError::RoomMic {
+                mic: config.room_mic,
+                mics,
+            });
+        }
+        let room = Room::new(config.room, own, clock.nominal_hz).map_err(BuildError::Room)?;
+        let block =
+            usize::try_from(config.room.block_frames).map_err(|_| BuildError::RoomBlock {
+                frames: config.room.block_frames,
+            })?;
+        let meter = Activity::new(ActivityConfig {
+            channel: config.room_mic,
+            block,
+            floor: 0.0,
+        })
+        .expect("a block the room stage took, and a floor of zero");
         let words: Vec<OwnedWord> = config
             .words
             .iter()
@@ -547,6 +602,10 @@ impl Pipeline {
                 shown: None,
                 advance,
                 rate_hz: hz,
+                room,
+                meter,
+                room_mic: config.room_mic,
+                metered: None,
             },
             longest_block: config.longest_block,
             least_retain_frames,

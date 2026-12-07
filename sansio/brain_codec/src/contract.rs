@@ -146,7 +146,7 @@ Motions you may name: {motions}.
     let volume = terms
         .volume
         .as_ref()
-        .map(volume_section)
+        .map(|volume| volume_section(volume, channels.announcements.is_some()))
         .unwrap_or_default();
     let announcements = channels
         .announcements
@@ -191,11 +191,13 @@ off with the wake word. Nothing is sent back about what became of it.
 
 /// The `# Volume` section: the marker, its attributes, the bounds and
 /// defaults, where the live state is reported, and what the `level` object
-/// carries or that there is none.
-fn volume_section(v: &ContractVolume) -> String {
-    let levels = match v.levels {
-        ContractLevels::Carried => LEVEL_CARRIED,
-        ContractLevels::Absent => LEVEL_ABSENT,
+/// carries or that there is none; where it carries one and the caller takes
+/// announcements (`announced`), that an announcement is not adjusted.
+fn volume_section(v: &ContractVolume, announced: bool) -> String {
+    let levels = match (v.levels, announced) {
+        (ContractLevels::Carried, true) => format!("{LEVEL_CARRIED}{LEVEL_ANNOUNCEMENTS}"),
+        (ContractLevels::Carried, false) => LEVEL_CARRIED.to_owned(),
+        (ContractLevels::Absent, _) => LEVEL_ABSENT.to_owned(),
     };
     format!(
         "\
@@ -249,8 +251,8 @@ const LEVEL_CARRIED: &str = "\
 Every utterance also carries a `level` object saying how loudly you were
 addressed and how loud the room was: `speech_dbfs` (how loudly you were
 addressed, in dB below full scale: the wake phrase for an utterance that
-followed one, the utterance's own speech for a follow-up or an interruption;
-null when it could not be measured; it does not drive the volume), `ambient`
+followed one, the utterance's own speech for a follow-up; null when it could
+not be measured; it does not drive the volume), `ambient`
 (`dbfs`: the room's level over up to the last ten seconds in which the pod was
 silent and nobody was addressing it; `blocks`: how many 100 ms readings that
 rests on; `age_ms`: how old the newest of them is; `carried`: true when nothing
@@ -264,6 +266,13 @@ because the microphone was dead; when `ambient` is null, it is why. It is
 absent when no measurement was taken. The automatic adjustment reads
 `ambient`; with `level_source` `raw_mic` it ignores a `beam` reading, and a
 reading five minutes old or more no longer counts.
+";
+
+/// The sentence that ends [`LEVEL_CARRIED`]'s paragraph for a caller that
+/// takes announcements.
+const LEVEL_ANNOUNCEMENTS: &str = "\
+An announcement answers no utterance: it plays at the standing volume, and the
+automatic adjustment does not move it.
 ";
 
 /// The sentence that stands in the volume section in place of

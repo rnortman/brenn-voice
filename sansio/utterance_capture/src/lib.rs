@@ -9,8 +9,8 @@
 //!   frames at a nominal 16 kHz.
 //! - [`Capture`] is the state: no window, or one window with its
 //!   [`Endpointer`]. A window is opened by [`Capture::granted`], for a wake
-//!   request an arbiter granted, or by [`Capture::listen`], for a turn's
-//!   request to listen again, or by [`Capture::declined`], which gives back
+//!   request an arbiter granted, or by [`Capture::listen`], for a request
+//!   to listen after a turn's reply or an announcement, or by [`Capture::declined`], which gives back
 //!   the wait a declined utterance spent. [`Capture::probability`] takes one
 //!   speech probability of the stream and channel the window names, and
 //!   [`Capture::discontinuity`] closes the window. [`Capture::playback`]
@@ -495,7 +495,8 @@ pub struct Heard {
     pub direction: Direction,
 }
 
-/// A turn's request to listen again: the body of a `Message` whose stream is
+/// A request to listen after a turn's reply or an announcement, without the
+/// wake word: the body of a `Message` whose stream is
 /// the stream to listen on and whose span is the frames the request is
 /// about, as its sender states them. Listening begins at the span's end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -905,7 +906,8 @@ impl Capture {
         Ok(())
     }
 
-    /// A turn's request to listen again: a window on the envelope's stream
+    /// A request to listen, a turn's or an announcement's: a window on the
+    /// envelope's stream
     /// from the end of its span for `listen_wait_frames`, saturating. Over a
     /// window a grant opened, first or given back, it opens only where its
     /// deadline is after that window's; otherwise the grant's window stands,

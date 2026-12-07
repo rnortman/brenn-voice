@@ -125,7 +125,9 @@ use crate::record::borrowed;
 /// the replay's pipeline holds, and applies no reading. A recorded play's
 /// end naming an announcement is refused, and ends the replay refused at its
 /// line, unless that announcement is the one the replay's pipeline has in
-/// progress; where taken, it applies no reading. A replay whose pipeline
+/// progress; where taken, it applies its recorded reading to the
+/// announcements, where the wait of an announcement's request to listen
+/// starts. A replay whose pipeline
 /// takes, holds or says announcements otherwise than the run's did, as one
 /// whose route has no announcements channel, or whose turns end or listen
 /// at other moments, therefore ends at the first recorded end of a play

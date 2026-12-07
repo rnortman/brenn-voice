@@ -142,7 +142,7 @@ impl<F: Write> Record<F> {
             Said::Unread { utterance, why } => {
                 turn_lines::utterance_unread(lines, utterance, unread(*why))
             }
-            Said::Unplaced { turn } => turn_lines::unplaced(lines, turn),
+            Said::Unplaced { owner } => turn_lines::unplaced(lines, owner),
             Said::Outside { stamp, input } => {
                 turn_lines::input(lines, &placed(stamp), &owned(*input))
             }

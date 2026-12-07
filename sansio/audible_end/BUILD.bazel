@@ -1,0 +1,37 @@
+"""When the audio of what a holder asked to be said is over on the playback
+reference: the span over which the reference was active, the inactive frames
+counted once everything asked is settled, and the reading at which it was,
+for whoever asked for something to be said.
+
+A sans-I/O library: it reads no frame, no clock and no randomness, calls
+nothing, and its operations allocate nothing. It is not in the constrained
+tier.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "audible_end",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@brenn_acoustics//brenn_stage"],
+)
+
+rust_test(
+    name = "audible_end_test",
+    size = "small",
+    crate = ":audible_end",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":audible_end",
+        ":audible_end_test",
+    ],
+)

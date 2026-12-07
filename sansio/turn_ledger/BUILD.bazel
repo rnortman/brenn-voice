@@ -21,6 +21,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/audible_end",
         "//sansio/brain_codec",
         "//sansio/transcript_gate",
         "//sansio/utterance_capture",

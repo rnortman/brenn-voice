@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use aec_beams_pipeline::{PipelineError as FrontError, Said as FrontSaid};
 use announcements::Owner;
-use brain_codec::TurnRef;
 use brain_link::{Purpose, UnaskedPurpose};
 use brenn_acoustics::activity::ActivityError;
 use brenn_stage::saved::Refused;
@@ -139,10 +138,12 @@ pub enum Said<'a> {
         utterance: Addressed<Utterance>,
         why: Unreadable,
     },
-    /// The ledger's [`turn_ledger::Said::Listen`] of `turn`, said just
-    /// before, opened no window: the stream to listen on has had no frame
-    /// shown in the epoch its clock is in.
-    Unplaced { turn: TurnRef },
+    /// A listen request of `owner`'s, said just before, opened no window:
+    /// the ledger's [`turn_ledger::Said::Listen`] of a turn or the
+    /// announcements' [`announcements::Said::Listen`] of an announcement.
+    /// The stream to listen on has had no frame shown in the epoch its clock
+    /// is in.
+    Unplaced { owner: Owner },
     /// An outside input, as it was taken in, said before anything that
     /// follows from it.
     Outside { stamp: Stamp, input: Input<'a> },
@@ -226,7 +227,7 @@ impl fmt::Debug for Said<'_> {
                 .field("utterance", utterance)
                 .field("why", why)
                 .finish(),
-            Self::Unplaced { turn } => f.debug_struct("Unplaced").field("turn", turn).finish(),
+            Self::Unplaced { owner } => f.debug_struct("Unplaced").field("owner", owner).finish(),
             Self::Outside { stamp, input } => f
                 .debug_struct("Outside")
                 .field("stamp", stamp)
@@ -327,6 +328,9 @@ pub enum BuildError {
     Ledger(turn_ledger::InvalidConfig),
     /// The volume state refused its configuration.
     Volume(reply_volume::InvalidConfig),
+    /// The announcements refused their configuration: with the ledger's
+    /// figures already taken, a bound of zero.
+    Announcements(announcements::InvalidConfig),
     /// `room_mic` is not below the array's `mics` microphones.
     RoomMic { mic: usize, mics: usize },
     /// The room stage refused its figures.
@@ -340,6 +344,12 @@ pub enum BuildError {
     /// A word's route that utterance capture does not take.
     RouteName {
         word: String,
+        error: utterance_capture::RouteError,
+    },
+    /// A route with an announcements channel whose name utterance capture
+    /// does not take: an announcement read on it may ask to listen on it.
+    AnnouncementsRoute {
+        route: String,
         error: utterance_capture::RouteError,
     },
     /// A word's route the link's routes do not hold.
@@ -378,6 +388,7 @@ impl fmt::Display for BuildError {
             Self::Gate(e) => write!(f, "the transcript gate: {e:?}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Volume(e) => write!(f, "the volume state: {e}"),
+            Self::Announcements(e) => write!(f, "the announcements: {e}"),
             Self::RoomMic { mic, mics } => write!(
                 f,
                 "room_mic {mic} is not below the array's {mics} microphones"
@@ -395,6 +406,9 @@ impl fmt::Display for BuildError {
                 write!(f, "listen_gain {gain} is not finite and above zero")
             }
             Self::RouteName { word, error } => write!(f, "word {word:?}: {error}"),
+            Self::AnnouncementsRoute { route, error } => {
+                write!(f, "announcements route {route:?}: {error}")
+            }
             Self::UnknownRoute { word, route } => {
                 write!(
                     f,

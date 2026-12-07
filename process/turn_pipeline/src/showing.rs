@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
-use announcements::{Announcements, Engaged, Owner};
+use announcements::{Announcements, Engaged, Owner, Place};
 use barge::Barge;
-use brain_codec::{Ambient, Level, LevelSource, RoomSurvey, TurnRef, Wake};
+use brain_codec::{Ambient, Level, LevelSource, RoomSurvey, Wake};
 use brain_link::{Action, Link, Outbound};
 use brenn_acoustics::activity::{Activity, Block};
 use brenn_stage::{
@@ -232,9 +232,10 @@ impl Turn {
     }
 
     /// A request the arbiter granted: to Barge, with no prior; then to the
-    /// ledger, then its claim's span to the room stage as speech addressed
-    /// to the device, then to capture, listening on the claim's own stream,
-    /// channel and direction. What Barge says is passed on, and a cut is asked of
+    /// ledger; then the claim's stream, channel and direction to the
+    /// announcements as where a person was last heard; then its claim's span
+    /// to the room stage as speech addressed to the device, then to capture,
+    /// listening on the claim's own stream, channel and direction. What Barge says is passed on, and a cut is asked of
     /// whatever plays as [`Said::Cut`], then handed to the ledger as a turn's
     /// interruption or to the announcements as an announcement's.
     fn granted(&mut self, granted: Sourced<'_>, said: &mut impl Sink) -> Result<(), PipelineError> {
@@ -258,7 +259,7 @@ impl Turn {
                         let mut out = Vec::new();
                         self.announcements
                             .interrupted(announcement, &mut |s| out.push(s));
-                        self.announced(out, said);
+                        self.announced(out, said)?;
                     }
                 }
             }
@@ -272,6 +273,11 @@ impl Turn {
             channel: body.claim.channel,
             direction: body.claim.direction,
         };
+        self.announcements.heard(Place {
+            stream: on.stream,
+            channel: on.channel,
+            direction: on.direction,
+        });
         self.addressed(address.stream, address.span)?;
         self.clocks
             .shared(&[address.stream, on.stream])
@@ -307,8 +313,13 @@ impl Turn {
     /// and is asked again as [`Said::Say`], owned by the announcement, with
     /// the gain the volume state resolved for it; a cut is asked as
     /// [`Said::Cut`]; an interruption and an end go to Barge as the
-    /// announcement's speech over.
-    pub(crate) fn announced(&mut self, out: Vec<announcements::Said>, said: &mut impl Sink) {
+    /// announcement's speech over; a listen request is placed as a turn's is.
+    /// A request forgone is passed on and goes nowhere.
+    pub(crate) fn announced(
+        &mut self,
+        out: Vec<announcements::Said>,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
         for s in out {
             said.emit(Said::Announcements(s.clone()));
             match s {
@@ -337,9 +348,24 @@ impl Turn {
                 | announcements::Said::Ended { announcement, .. } => {
                     self.barge.over(&Owner::Announcement(announcement));
                 }
+                announcements::Said::Listen {
+                    announcement,
+                    route,
+                    place,
+                    after,
+                } => self.place(
+                    Owner::Announcement(announcement),
+                    place.stream,
+                    place.channel,
+                    place.direction,
+                    &route,
+                    after,
+                    said,
+                )?,
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// What capture said: passed on, then an utterance, a withdrawal and a
@@ -437,7 +463,15 @@ impl Turn {
                     direction,
                     route,
                     after,
-                } => self.place(turn, stream, channel, direction, &route, after, said)?,
+                } => self.place(
+                    Owner::Turn(turn),
+                    stream,
+                    channel,
+                    direction,
+                    &route,
+                    after,
+                    said,
+                )?,
                 turn_ledger::Said::Segment { reply, .. } => {
                     if let Some(mark) = reply.volume() {
                         self.volume.mark(mark, &mut |v| said.emit(Said::Volume(v)));
@@ -469,7 +503,7 @@ impl Turn {
                 turn_ledger::Said::Started { .. } => {
                     let mut out = Vec::new();
                     self.announcements.turn_began(&mut |s| out.push(s));
-                    self.announced(out, said);
+                    self.announced(out, said)?;
                 }
                 _ => {}
             }
@@ -549,7 +583,7 @@ impl Turn {
                             let mut out = Vec::new();
                             self.announcements
                                 .taken(&route, reply, &mut |s| out.push(s));
-                            self.announced(out, said);
+                            self.announced(out, said)?;
                         }
                         _ => {}
                     }
@@ -680,17 +714,18 @@ impl Turn {
         Ok(())
     }
 
-    /// A listen request of `turn`'s, placed as the ledger states for glue:
+    /// A listen request of `owner`'s, a turn's as the ledger states it for
+    /// glue or an announcement's as the announcements state it, placed alike:
     /// from `after`'s end where the table says `after`'s stream and `stream`
     /// share a clock, `after`'s epoch is the one that clock is in, and the
     /// beams' ring can still be read from there at the next showing;
     /// otherwise at `stream`'s position, the end of the ring at the last
     /// showing, an empty span there. With no showing in the epoch,
-    /// [`Said::Unplaced`].
+    /// [`Said::Unplaced`] naming `owner`.
     #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
-        turn: TurnRef,
+        owner: Owner,
         stream: StreamKey,
         channel: usize,
         direction: Direction,
@@ -699,7 +734,7 @@ impl Turn {
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
         let Some(shown) = self.shown else {
-            said.emit(Said::Unplaced { turn });
+            said.emit(Said::Unplaced { owner });
             return Ok(());
         };
         let current = self.epoch_of(stream);
@@ -918,10 +953,11 @@ impl<S: Sink> Showing<'_, S> {
     }
 
     /// What the front end said: passed on; a reference block to the ledger,
-    /// the policy, capture and the room stage; a discontinuity, unless the
-    /// end of an epoch, to the scoring for both scored streams, then any to
-    /// the policy, to capture, the floor, the ledger, the meter, whose block
-    /// cut short goes to the room stage, and the room stage. The meter reads
+    /// the announcements, the policy, capture and the room stage; a
+    /// discontinuity, unless the end of an epoch, to the scoring for both
+    /// scored streams, then any to the policy, to capture, the floor, the
+    /// ledger, the announcements, the meter, whose block cut short goes to
+    /// the room stage, and the room stage. The meter reads
     /// next from the discontinuity's end.
     fn front_said(&mut self, s: FrontSaid) -> Result<(), PipelineError> {
         self.said.emit(Said::Front(s));
@@ -969,6 +1005,7 @@ impl<S: Sink> Showing<'_, S> {
                 turn.capture_said(out, &mut **said)?;
                 turn.listening.moved_floor(span.end());
                 turn.ledger.reference_lost();
+                turn.announcements.reference_lost();
                 let Turn { meter, room, .. } = &mut **turn;
                 let mut refused = None;
                 meter.lost(&mut |block| read(room, block, &mut refused));
@@ -982,15 +1019,25 @@ impl<S: Sink> Showing<'_, S> {
         }
     }
 
-    /// One block of the reference to the ledger; then, where the table says
-    /// the block's stream and the beams' share a clock, whether it was
-    /// active to the policy, to capture and to the room stage, under the
-    /// block's stream and span. The block is of the epoch that clock is in: the one cut
-    /// short at an epoch's end is said before the new epoch is stated.
+    /// One block of the reference to the ledger; then under its full address
+    /// to the announcements, with the device as read once what the ledger
+    /// said is routed; then, where the table says the block's stream and the
+    /// beams' share a clock, whether it was active to the policy, to capture
+    /// and to the room stage, under the block's stream and span. The block is
+    /// of the epoch that clock is in: the one cut short at an epoch's end is
+    /// said before the new epoch is stated.
     fn reference(&mut self, block: &Addressed<Block>) -> Result<(), PipelineError> {
         let mut out = Vec::new();
         self.turn.ledger.reference(block, &mut |s| out.push(s));
         self.turn.turn_said(out, &mut *self.said)?;
+        let engaged = self.turn.engaged();
+        let mut out = Vec::new();
+        self.turn
+            .announcements
+            .reference(block.address, block.body.active, engaged, &mut |s| {
+                out.push(s)
+            });
+        self.turn.announced(out, &mut *self.said)?;
         let Address {
             stream,
             epoch,

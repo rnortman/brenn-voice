@@ -177,6 +177,10 @@ audible_wait_ms = 5000
 # in whole seconds above zero; it must exceed the longest a command can take
 # from the wake to its decision.
 interruption_wait_s = 60
+# How long the device listens for speech to begin, without the wake word,
+# after a reply or an announcement that asked it to with <listen/>, in frames
+# of the captured stream, above zero.
+listen_wait_frames = 128000
 
 [own_playback]
 # What the device does with sound heard over its own playback: "wake", the

@@ -136,7 +136,7 @@ impl Rule {
 pub enum Provenance {
     /// A granted address: the wake word.
     Wake,
-    /// A turn's request to listen again.
+    /// A request to listen after a turn's reply or an announcement.
     Listen,
 }
 

@@ -3,8 +3,8 @@
 //! gate, the turn ledger, the announcements, the volume state and the brain
 //! link, called in one fixed order.
 //!
-//! The reference's blocks, the playback statement, go to the ledger, then to
-//! the wake policy and capture, each built with the one own-playback rule
+//! The reference's blocks, the playback statement, go to the ledger and the
+//! announcements, then to the wake policy and capture, each built with the one own-playback rule
 //! made from [`Config::own_playback`]; the pipeline reads nothing of the
 //! mode. An open window is read no further than the statement reaches.
 //!
@@ -18,12 +18,17 @@
 //!
 //! The announcements are handed each announcement the link reads, each
 //! turn's start the ledger says, each cut of Barge's that names an
-//! announcement and each fate of an announcement's play. At a reading of the
-//! host's clock, after what the link and the ledger said at it is routed,
-//! they are offered the device as the pipeline reads it off the other stages
-//! ([`announcements::Engaged`]): whether a window is being read, whether an
-//! utterance waits to be lent or is lent and unanswered, and whether the
-//! ledger has a turn open. The pipeline decides nothing from the three.
+//! announcement, each fate of an announcement's play, the stream, channel
+//! and direction of each grant as where a person was last heard, and each
+//! reference block after the ledger and each discontinuity of it. At a
+//! reading of the host's clock, after what the link and the ledger said at
+//! it is routed, and at each reference block, they are handed the device as
+//! the pipeline reads it off the other stages ([`announcements::Engaged`]):
+//! whether a window is being read, whether an utterance waits to be lent or
+//! is lent and unanswered, and whether the ledger has a turn open. The
+//! pipeline decides nothing from the three. An announcement's listen request
+//! is placed as a turn's is, and one that opens no window is said
+//! [`Said::Unplaced`] naming the announcement.
 //!
 //! A transcript goes to the gate, the gate's decision to the ledger, and a
 //! decline then to capture, with the least frame a window can be read from
@@ -121,7 +126,14 @@
 //!   nothing else of a clock.
 //! - A transcript, a bus event, a route, a turn's token, an announcement's
 //!   number and a phrase are on no clock. The announcements are offered the
-//!   device at readings of the host's clock and handed none.
+//!   device, and told each fate of an announcement's play, with the reading
+//!   of the host's clock the pipeline is handed then. They are handed the
+//!   reference's blocks under their full address, the capture's stream in
+//!   the epoch its clock is in, and each discontinuity the front end says;
+//!   the audible span their listen request carries is placed only where the
+//!   table says its stream shares the beams' clock and its epoch is the one
+//!   that clock is in. A place they are told is a stream's key, a channel
+//!   and a direction, on no clock.
 //! - A saved pipeline ([`Pipeline::save`]) is of the capture's stream in the
 //!   epoch it was last told, and its indices are that clock's; the readings
 //!   inside it, a turn's deadlines and a hold's retry time, are of the
@@ -301,8 +313,11 @@ pub struct Config<'a> {
     pub routes: Routes,
     /// Barge's phrases: one for every word of `words`.
     pub barge: barge::Config,
-    /// How many announcements wait beyond the one in progress.
-    pub announcements: announcements::Config,
+    /// How many announcements wait beyond the one in progress. The
+    /// announcements end a listen request's wait by `ledger`'s
+    /// `quiet_frames` and `audible_wait`, the figures a turn's reply ends
+    /// under.
+    pub announcements_waiting: usize,
 }
 
 /// The models the two scorers run: resources handed in at construction.
@@ -367,7 +382,8 @@ impl Pipeline {
     /// microphones and a `wake_gain` whose factor is not finite and above
     /// zero; a capture clock not at the scorers' 16 kHz; a `listen_gain`
     /// whose factor is not finite and above zero; a word whose route `routes` does not hold or capture does
-    /// not take; a command word `routes` holds no channel for, and a command
+    /// not take; a route of `routes` with an announcements channel whose
+    /// name capture does not take; a command word `routes` holds no channel for, and a command
     /// of `routes` that is no command word; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
     /// configuration under which more claims could pend than the policy
     /// holds; an `own_playback` the rule refuses; a `room_mic` not below the
@@ -404,6 +420,12 @@ impl Pipeline {
         // The reference is the capture's stream, on the capture's clock.
         let ledger =
             Ledger::new(config.ledger.clone(), clock.nominal_hz).map_err(BuildError::Ledger)?;
+        let announcements = announcements::Config::new(
+            config.announcements_waiting,
+            config.ledger.quiet_frames,
+            config.ledger.audible_wait,
+        )
+        .map_err(BuildError::Announcements)?;
         let volume = Volume::new(config.volume).map_err(BuildError::Volume)?;
         let contract_volume = config
             .volume
@@ -494,6 +516,16 @@ impl Pipeline {
                         });
                     }
                 }
+            }
+        }
+        for (route, channels) in config.routes.iter() {
+            if channels.announcements.is_some() {
+                utterance_capture::Route::new(route).map_err(|error| {
+                    BuildError::AnnouncementsRoute {
+                        route: route.to_owned(),
+                        error,
+                    }
+                })?;
             }
         }
         if let Some((word, _)) = config.routes.commands().find(|(command, _)| {
@@ -592,7 +624,7 @@ impl Pipeline {
                 pod: config.ledger.pod.clone(),
                 barge: Barge::new(config.barge),
                 ledger,
-                announcements: Announcements::new(config.announcements),
+                announcements: Announcements::new(announcements),
                 volume,
                 link,
                 clocks,
@@ -902,15 +934,15 @@ impl Pipeline {
                 if let Some(fate) = fate {
                     self.turn
                         .announcements
-                        .voice(*announcement, fate, &mut |s| out.push(s))
+                        .voice(*announcement, fate, now, &mut |s| out.push(s))
                         .map_err(PipelineError::AnnouncementVoice)?;
                 }
                 said.emit(Said::Outside {
                     stamp: self.stamp(now),
                     input: Input::Voice { owner, voice },
                 });
-                self.turn.announced(out, said);
-                Ok(())
+                let done = self.turn.announced(out, said);
+                self.fault(done)
             }
         }
     }
@@ -939,7 +971,7 @@ impl Pipeline {
         let mut offered = Vec::new();
         self.turn
             .announcements
-            .offer(engaged, &mut |s| offered.push(s));
+            .offer(engaged, now, &mut |s| offered.push(s));
         if offered.is_empty() {
             return Ok(());
         }
@@ -949,8 +981,8 @@ impl Pipeline {
                 input: Input::Time,
             });
         }
-        self.turn.announced(offered, said);
-        Ok(())
+        let done = self.turn.announced(offered, said);
+        self.fault(done)
     }
 
     /// Where the capture stream stands, beside `now`.

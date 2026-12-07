@@ -31,15 +31,15 @@
 //! - `publish_asked`: a request to publish: the publish and its purpose.
 //! - `turn_utterance_unread`: a settled utterance not lent, its address and
 //!   body, and `why`: `epoch_ended`, `before_floor` or `not_held`.
-//! - `turn_unplaced`: a turn's listen that opened no window: the turn's
-//!   token.
+//! - `turn_unplaced`: a listen request, a turn's or an announcement's, that
+//!   opened no window: the owner's key, `turn` or `announcement`.
 //! - `barge_cut`, `barge_spared`: what Barge said of a grant over a play's
 //!   owner in progress, by [`barge`].
 //! - `cut_asked`: a request that everything held to be said of an owner go.
 //! - What the turn ledger says, one line for each of its messages, `turn_nudge`
 //!   to `turn_reply_dropped`, by [`ledger`].
 //! - What the announcements stage says, one line for each of its messages,
-//!   `announcement_taken` to `announcement_ended`, by [`announcements`].
+//!   `announcement_taken` to `announcement_forgone`, by [`announcements`].
 //! - What the volume state says of a mark, `turn_volume_set` or
 //!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
 //!   asked to be said, `turn_gain`, by [`gain`].
@@ -467,11 +467,6 @@ struct UnreadLine<'r> {
     why: Unread,
 }
 
-#[derive(Serialize)]
-struct UnplacedLine<'a> {
-    turn: &'a TurnRef,
-}
-
 /// Why a header was not written: a value [`read`] would refuse.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a turn_record_started header with {0}")]
@@ -676,9 +671,16 @@ pub fn utterance_unread<W: Write>(
     );
 }
 
-/// `turn_unplaced`: `turn`'s listen opened no window.
-pub fn unplaced<W: Write>(lines: &mut Lines<W>, turn: &TurnRef) {
-    lines.emit("turn_unplaced", &UnplacedLine { turn });
+/// `turn_unplaced`: a listen request of `owner`'s, a turn's or an
+/// announcement's, opened no window. The line carries the owner's key,
+/// `turn` or `announcement`.
+pub fn unplaced<W: Write>(lines: &mut Lines<W>, owner: &Owner) {
+    lines.emit(
+        "turn_unplaced",
+        &OwnedLine {
+            owner: OwnerLine::of(owner),
+        },
+    );
 }
 
 #[derive(Serialize)]
@@ -950,6 +952,7 @@ pub struct PipelineStarted<'a> {
     pub quiet_frames: u64,
     pub audible_wait_ms: u64,
     pub interruption_wait_s: u64,
+    pub listen_wait_frames: u64,
     /// The mode's name, as `own_playback::Mode::name` writes it.
     pub own_playback: &'a str,
     /// The tail after the device's own playback in frames, a fixed
@@ -1487,6 +1490,29 @@ struct AnnouncementEndedLine {
     how: HowName,
 }
 
+#[derive(Serialize)]
+struct AnnouncementListenLine<'a> {
+    announcement: u64,
+    route: &'a str,
+    stream_key: u32,
+    channel: usize,
+    direction: DirectionLine,
+    after: Option<AddressLine>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ForgoneName {
+    Nowhere,
+    Engaged,
+}
+
+#[derive(Serialize)]
+struct AnnouncementForgoneLine {
+    announcement: u64,
+    why: ForgoneName,
+}
+
 /// What the announcements stage said, as its line. `announcement` is an
 /// announcement's number, counted from 1 in the order the stage took them.
 ///
@@ -1501,10 +1527,17 @@ struct AnnouncementEndedLine {
 /// - `announcement_interrupted`: `announcement`, and `by`: `wake` or `turn`.
 /// - `announcement_ended`: `announcement`, and `how`: `played`, `cut`,
 ///   `lost` or `silent`.
+/// - `announcement_listen`: `announcement`, `route`, the place's
+///   `stream_key`, `channel` and `direction`, and `after`, the audible span's
+///   address as an object, or `null`.
+/// - `announcement_forgone`: `announcement`, and `why`: `nowhere` or
+///   `engaged`.
 ///
-/// On no clock: a number, a route, a text and a mark.
+/// Clocks: `after` is an index span of the playback reference's clock under
+/// its own stream and epoch; everything else is on no clock: a number, a
+/// route, a text, a mark and a place.
 pub fn announcements<W: Write>(lines: &mut Lines<W>, said: &announcements::Said) {
-    use announcements::{DropReason, Said};
+    use announcements::{DropReason, Forgone, Said};
     match said {
         Said::Taken {
             announcement,
@@ -1579,6 +1612,32 @@ pub fn announcements<W: Write>(lines: &mut Lines<W>, said: &announcements::Said)
                     How::Cut => HowName::Cut,
                     How::Lost => HowName::Lost,
                     How::Silent => HowName::Silent,
+                },
+            },
+        ),
+        Said::Listen {
+            announcement,
+            route,
+            place,
+            after,
+        } => lines.emit(
+            "announcement_listen",
+            &AnnouncementListenLine {
+                announcement: announcement.get(),
+                route,
+                stream_key: place.stream.0,
+                channel: place.channel,
+                direction: DirectionLine::from(place.direction),
+                after: after.as_ref().map(AddressLine::of),
+            },
+        ),
+        Said::Forgone { announcement, why } => lines.emit(
+            "announcement_forgone",
+            &AnnouncementForgoneLine {
+                announcement: announcement.get(),
+                why: match why {
+                    Forgone::Nowhere => ForgoneName::Nowhere,
+                    Forgone::Engaged => ForgoneName::Engaged,
                 },
             },
         ),

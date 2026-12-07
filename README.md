@@ -128,8 +128,8 @@ Sixty libraries and eight processes:
   message. Plain data, `no_std` and with no dependency.
 - `//sansio/utterance_capture`, a sans-I/O library and a stage on
   brenn-acoustics' stage protocol: where an utterance starts and ends. A
-  granted address, or a turn's request to listen again, opens a listen
-  window on a stream and channel; speech probabilities of it are endpointed
+  granted address, or a request to listen after a turn's reply or an
+  announcement, opens a listen window on a stream and channel; speech probabilities of it are endpointed
   by the legacy listener's rule, re-expressed in frames, and the stage says
   an utterance as the address of its audio (stream, span, channel) with the
   direction and route that opened the window, withdraws and settles it, holds
@@ -142,8 +142,8 @@ Sixty libraries and eight processes:
   played over it. The turn's decline of an utterance gives back the wait
   it spent, from where its window stopped reading: a wake's wait for a
   command, dated once from the end of its first command, or a listen
-  window, to the deadline it had. A turn's request to listen again opens
-  nothing over a wake's window that waits at least as long, and says so.
+  window, to the deadline it had. A request to listen opens nothing over a
+  wake's window that waits at least as long, and says so.
   The rule is data; its state is plain data
   and it allocates nothing. The rule states how long an utterance's audio must
   stay readable, from its start to its settling, as `Rule::hold_frames`: 1 128
@@ -205,9 +205,16 @@ Sixty libraries and eight processes:
   a turn, with its `<volume/>` mark applied as it comes up. One is in
   progress at a time, across every route. A turn that begins cuts the one in
   progress; a wake's cut, by way of Barge, interrupts it; what became of its
-  play ends it, and nothing cut or lost is said again. It names the owner of
-  a play, a turn or an announcement, for every library that carries one. It
-  reads no clock and no frame, and allocates.
+  play ends it, and nothing cut or lost is said again. An announcement whose
+  body carries `<listen/>`, played whole and not interrupted, asks to listen
+  where its caller last told it a person was heard: it follows the playback
+  reference with `//sansio/audible_end`, by the figures a turn's reply ends
+  under, and once the announcement's audio is over asks capture to listen,
+  with the audible span, unless the device is engaged by then; told of no
+  place, it forgoes the request. It names the owner of a play, a turn or an
+  announcement, for every library that carries one. It is handed readings of
+  the host's clock and blocks of the reference, reads no clock and no frame
+  of its own, and allocates.
 - `//sansio/xvf3800_ctrl`, a sans-I/O library: the control protocol of the
   XVF3800, the chip on the reSpeaker Flex, over any transport, and the read
   of its state: firmware identity, routing and gains, seventeen registers in
@@ -306,6 +313,15 @@ Sixty libraries and eight processes:
   it before that answer, so nothing published before the hold was granted
   is said. It asks its caller for every subscribe and publish and says what
   happened; it holds no decision about a turn or an announcement.
+- `//sansio/audible_end`, a sans-I/O library: when the audio of what a
+  holder asked to be said is over on the playback reference. It keeps the
+  span over which the reference was active, the inactive frames counted once
+  everything the holder asked is settled, and the first reading at which it
+  was, and says the audio is over once that count reaches `quiet_frames` or
+  `audible_wait` has passed since that reading. The holder chooses which
+  blocks are its own, says when it is settled, and decides what follows;
+  the turn ledger holds one for a turn's reply. It reads no frame and no
+  clock, and allocates nothing.
 - `//sansio/turn_ledger`, a sans-I/O library: the one open turn, from the
   utterance that begins it to the end of its reply's audio. It takes grants,
   capture's utterances, the gate's decisions, the brain's replies, what
@@ -518,8 +534,9 @@ Sixty libraries and eight processes:
   one line for each message of the turn ledger, replies and the utterance
   bodies published whole; one line for each message of the announcements
   stage, `announcement_taken`, `announcement_dropped`, `announcement_began`,
-  `announcement_say`, `announcement_cut`, `announcement_interrupted` and
-  `announcement_ended`; every line that names a play's owner names it by
+  `announcement_say`, `announcement_cut`, `announcement_interrupted`,
+  `announcement_ended`, `announcement_listen` and `announcement_forgone`;
+  every line that names a play's owner names it by
   `turn` or by `announcement`, never both; and, for the process's own lines, a file of the
   record deleted to keep its budget, a checkpoint file written, deleted to
   keep its budget or not written, and a live pipeline's whole
@@ -632,7 +649,11 @@ Sixty libraries and eight processes:
   It speaks only when spoken to, except for what the brain publishes on the
   route's announcements channel, where one is set: such an announcement is
   said once nobody is talking to the device or being answered, and is cut
-  by the wake word or by a turn that begins. A reply published for no turn
+  by the wake word or by a turn that begins. A reply, or an announcement,
+  that ends in `<listen/>` keeps the microphone open for
+  `turn.listen_wait_frames` once its audio is over, so the person can answer
+  without the wake word; an announcement's listens where the wake word was
+  last heard, and not before one has been. A reply published for no turn
   pending is dropped and never said; the announcements channel is where
   speech nobody asked for goes. Every `turn_record.checkpoint_every_frames`
   it saves its pipeline's whole state beside the record through
@@ -897,9 +918,14 @@ Sixty libraries and eight processes:
   interruption, or to the announcements stage for an announcement. At each
   reading of the time it offers the announcements stage what it reads off
   the listening, the utterances lent and the ledger, deciding nothing from
-  it; a turn's start goes to the stage too. Every word needs a phrase in Barge's
-  configuration, or the pipeline is refused when built. The reference's
-  blocks go to the ledger, then to the wake policy and capture, both handed
+  it; a turn's start goes to the stage too, and so do each grant's stream,
+  channel and direction, as where a person was last heard. An
+  announcement's listen request is placed as a turn's is, and a listen
+  request of either that opens no window is said unplaced, naming its
+  owner. Every word needs a phrase in Barge's configuration, and a route
+  with an announcements channel a name capture takes, or the pipeline is
+  refused when built. The reference's blocks go to the ledger and the
+  announcements stage, then to the wake policy and capture, both handed
   the one own-playback rule made from its configuration; a window is read
   no further than those blocks reach. It takes the capture's blocks, gaps and epochs, and from outside,
   through one method, a transcript, the bus's events, a subscribe's answer,
@@ -1041,7 +1067,7 @@ The rules of the statement, the same for every section:
 | `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` | `//process/wake_scoring_front_end` |
 | `[transcription]` | `url` `model` | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
-| `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` | `//process/turn_front_end` |
+| `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` | `//process/turn_front_end` |
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) | `//process/turn_front_end` |
 | `[[route]]`, one or more | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
@@ -1070,6 +1096,9 @@ command's decision was 3.98 s, of 31 requests in 23 runs; it was of a
 request with a pause of two seconds between the wake word and the command,
 and the longest of the requests said in one breath was 1.82 s. The
 transcription's share of that time depends on the service.
+`turn.listen_wait_frames`, frames of the captured stream above zero, is how
+long a window opened by a reply's or an announcement's `<listen/>` waits for
+speech to begin.
 A word's `phrase` is what a person says for the word, as text, and holds
 a letter or a digit: a grant of the word over a reply in progress cuts the
 reply, unless the reply's own words have said the phrase.

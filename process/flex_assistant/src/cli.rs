@@ -238,6 +238,7 @@ pub(crate) mod tests {
                 "quiet_frames",
                 "audible_wait_ms",
                 "interruption_wait_s",
+                "listen_wait_frames",
             ],
         ),
         ("[own_playback]", "own_playback", &["mode"]),

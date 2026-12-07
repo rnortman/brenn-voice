@@ -287,6 +287,17 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             ev.u64("announcement")?,
             ev.str("how")?
         ),
+        "announcement_listen" => format!(
+            "announcement {} listens for {} on channel {}",
+            ev.u64("announcement")?,
+            ev.str("route")?,
+            ev.u64("channel")?
+        ),
+        "announcement_forgone" => format!(
+            "announcement {} does not listen: {}",
+            ev.u64("announcement")?,
+            ev.str("why")?
+        ),
         "turn_record_started" => format!(
             "record {} started, epoch {}, detail {}, {} Hz",
             ev.str("record_id")?,

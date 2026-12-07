@@ -11,6 +11,7 @@ use transcript_gate::{Reason, Verdict};
 use turn_front_end::{Run, Settings, Untranscribed, build, pipeline_started};
 use turn_pipeline::Pipeline;
 use turn_script::{CAPTURED, CLOCK, EPOCH, ROUTE, Rec, Taken, models, spec};
+use utterance_capture::Opening;
 use wake_scoring_front_end::MeaningArg;
 
 /// The settings of `turn_script`'s configuration, read out of a statement as
@@ -222,6 +223,38 @@ fn several_words_and_routes_build_and_each_refusal_names_its_table() {
 }
 
 #[test]
+fn an_announcing_route_whose_name_capture_does_not_take_is_refused_naming_its_key() {
+    let mut long = settings(AMPLE);
+    let mut route = long.routes[0].clone();
+    route.name = "r".repeat(65);
+    route.channels.utterances = "brenn:long.utterances".to_owned();
+    route.channels.replies = "brenn:long.replies".to_owned();
+    route.channels.wake = None;
+    route.channels.contract = None;
+    route.channels.announcements = Some("brenn:long.announcements".to_owned());
+    long.routes.push(route);
+    let refused = built(&long).err().unwrap();
+    assert!(refused.starts_with("route[1].name: "), "{refused}");
+}
+
+#[test]
+fn the_turn_s_listen_wait_is_the_length_of_a_window_opened_to_listen() {
+    let mut stated = settings(AMPLE);
+    stated.turn.listen_wait_frames = 64_000;
+    let mut run = turn_script::Run::of(built(&stated).unwrap(), EPOCH, None);
+    run.heard_and_answered("It is noon.<listen/>");
+    let listening = |r: &Rec| match r.capture() {
+        Some(utterance_capture::Said::Opened(m)) if m.body.opening == Opening::Listen => Some(m),
+        _ => None,
+    };
+    if !run.said.iter().any(|r| listening(r).is_some()) {
+        run.until(|r| listening(r).is_some());
+    }
+    let opened = run.said.iter().find_map(listening).unwrap();
+    assert_eq!(opened.span.len(), 64_000);
+}
+
+#[test]
 fn a_continuation_wait_of_zero_is_refused_naming_its_key() {
     let mut zero = settings(AMPLE);
     zero.turn.continuation_wait = Duration::ZERO;
@@ -371,6 +404,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("quiet_frames", json!(1_600)),
         ("audible_wait_ms", json!(5_000)),
         ("interruption_wait_s", json!(30)),
+        ("listen_wait_frames", json!(128_000)),
         ("own_playback", json!("mute")),
         ("own_playback_tail_frames", json!(6_400)),
         (

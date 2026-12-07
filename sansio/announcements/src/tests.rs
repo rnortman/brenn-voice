@@ -1,4 +1,5 @@
 use brain_codec::read_reply;
+use brenn_stage::{EpochId, Span};
 
 use super::*;
 
@@ -10,12 +11,48 @@ const IDLE: Engaged = Engaged {
     turn: false,
 };
 
+/// The figures every stage here is built with.
+const QUIET: u64 = 1_600;
+const WAIT: Duration = Duration::from_secs(2);
+
+/// The reading every call is handed unless a test says otherwise.
+const NOW: Duration = Duration::from_secs(100);
+
+const REFERENCE: StreamKey = StreamKey(7);
+const EPOCH: EpochId = EpochId(3);
+
+const BEAMS: StreamKey = StreamKey(2);
+
+/// Beam `channel` of the beams' stream.
+fn place(channel: usize) -> Place {
+    Place {
+        stream: BEAMS,
+        channel,
+        direction: Direction::FixedBeam {
+            angle: channel as f32 * 0.5,
+        },
+    }
+}
+
 fn id(count: u64) -> Id {
     Id::new(NonZeroU64::new(count).unwrap())
 }
 
 fn stage(most_waiting: usize) -> Announcements {
-    Announcements::new(Config::new(most_waiting).unwrap())
+    Announcements::new(Config::new(most_waiting, QUIET, WAIT).unwrap())
+}
+
+/// The reference's frames `start..end`, in its one epoch.
+fn at(start: u64, end: u64) -> Address {
+    Address {
+        stream: REFERENCE,
+        epoch: EPOCH,
+        span: Span::new(start, end).unwrap(),
+    }
+}
+
+fn reference(stage: &mut Announcements, at: Address, active: bool, engaged: Engaged) -> Vec<Said> {
+    collect(|said| stage.reference(at, active, engaged, &mut |s| said(s)))
 }
 
 /// Everything one call says.
@@ -30,7 +67,11 @@ fn take(stage: &mut Announcements, body: &str) -> Vec<Said> {
 }
 
 fn offer(stage: &mut Announcements, engaged: Engaged) -> Vec<Said> {
-    collect(|said| stage.offer(engaged, &mut |s| said(s)))
+    offer_at(stage, engaged, NOW)
+}
+
+fn offer_at(stage: &mut Announcements, engaged: Engaged, now: Duration) -> Vec<Said> {
+    collect(|said| stage.offer(engaged, now, &mut |s| said(s)))
 }
 
 fn voice(
@@ -39,7 +80,7 @@ fn voice(
     fate: Fate,
 ) -> (Result<(), Misuse>, Vec<Said>) {
     let mut out = Vec::new();
-    let result = stage.voice(announcement, fate, &mut |s| out.push(s));
+    let result = stage.voice(announcement, fate, NOW, &mut |s| out.push(s));
     (result, out)
 }
 
@@ -75,9 +116,19 @@ fn ended(count: u64, how: How) -> Said {
 
 #[test]
 fn config_refuses_a_bound_of_zero() {
-    assert_eq!(Config::new(0), Err(InvalidConfig::NoneWaiting));
-    assert!(Config::new(1).is_ok());
-    assert!(Config::new(PORTED_WAITING).is_ok());
+    assert_eq!(Config::new(0, QUIET, WAIT), Err(InvalidConfig::NoneWaiting));
+    assert!(Config::new(1, QUIET, WAIT).is_ok());
+    assert!(Config::new(PORTED_WAITING, QUIET, WAIT).is_ok());
+}
+
+#[test]
+fn config_refuses_zero_quiet_frames_and_zero_audible_wait() {
+    assert_eq!(Config::new(1, 0, WAIT), Err(InvalidConfig::QuietFrames));
+    assert_eq!(
+        Config::new(1, QUIET, Duration::ZERO),
+        Err(InvalidConfig::AudibleWait)
+    );
+    assert!(Config::new(1, 1, Duration::from_nanos(1)).is_ok());
 }
 
 #[test]
@@ -553,6 +604,7 @@ fn a_restore_refused_changes_nothing() {
     put.mark(ANNOUNCEMENTS_MARK);
     put.u64(1);
     put.usize(0);
+    put.bool(false);
     put.bool(true);
     put.u64(2);
     put.bool(false);
@@ -585,4 +637,381 @@ fn owners_read_back_equal_and_a_count_of_zero_is_refused() {
         })
     );
     assert_eq!(take.left(), zero.len());
+}
+
+const ASKS: &str = "<listen/>Your timer is done. Shall I set another?";
+const ASKS_SPEECH: &str = "Your timer is done. Shall I set another?";
+
+/// A stage told of beam 3, with an announcement that asks to listen in
+/// progress as announcement 1.
+fn asking() -> Announcements {
+    let mut s = stage(PORTED_WAITING);
+    s.heard(place(3));
+    take(&mut s, ASKS);
+    assert_eq!(offer(&mut s, IDLE), vec![began(1), say(1, ASKS_SPEECH)]);
+    s
+}
+
+fn listen(count: u64, place: Place, after: Option<Address>) -> Said {
+    Said::Listen {
+        announcement: id(count),
+        route: ROUTE.to_owned(),
+        place,
+        after,
+    }
+}
+
+fn forgone(count: u64, why: Forgone) -> Said {
+    Said::Forgone {
+        announcement: id(count),
+        why,
+    }
+}
+
+#[test]
+fn a_played_announcement_that_asks_listens_once_the_reference_is_quiet() {
+    let mut s = asking();
+    assert_eq!(reference(&mut s, at(0, 800), true, IDLE), vec![]);
+    assert_eq!(reference(&mut s, at(800, 1_600), true, IDLE), vec![]);
+    let (result, said) = voice(&mut s, id(1), Fate::Played);
+    assert_eq!(result, Ok(()));
+    assert_eq!(said, vec![ended(1, How::Played)]);
+    assert_eq!(s.in_progress(), None);
+    assert_eq!(reference(&mut s, at(1_600, 2_400), false, IDLE), vec![]);
+    // One frame short of the figure.
+    assert_eq!(reference(&mut s, at(2_400, 3_199), false, IDLE), vec![]);
+    assert_eq!(
+        reference(&mut s, at(3_199, 3_200), false, IDLE),
+        vec![listen(1, place(3), Some(at(0, 1_600)))]
+    );
+    // Said once.
+    assert_eq!(reference(&mut s, at(3_200, 6_400), false, IDLE), vec![]);
+    assert_eq!(offer_at(&mut s, IDLE, NOW + WAIT), vec![]);
+}
+
+#[test]
+fn the_span_runs_across_the_fate_and_an_active_block_puts_the_request_off() {
+    let mut s = asking();
+    // Inactive blocks before the fate are not counted, however many.
+    assert_eq!(reference(&mut s, at(0, 2_000), false, IDLE), vec![]);
+    reference(&mut s, at(2_000, 2_400), true, IDLE);
+    voice(&mut s, id(1), Fate::Played).0.unwrap();
+    assert_eq!(reference(&mut s, at(2_400, 3_200), false, IDLE), vec![]);
+    // The last of the announcement's audio, after its fate was told.
+    assert_eq!(reference(&mut s, at(3_200, 3_600), true, IDLE), vec![]);
+    assert_eq!(reference(&mut s, at(3_600, 5_199), false, IDLE), vec![]);
+    assert_eq!(
+        reference(&mut s, at(5_199, 5_200), false, IDLE),
+        vec![listen(1, place(3), Some(at(2_000, 3_600)))]
+    );
+}
+
+#[test]
+fn with_no_active_block_the_request_has_no_after() {
+    let mut s = asking();
+    voice(&mut s, id(1), Fate::Played).0.unwrap();
+    assert_eq!(
+        reference(&mut s, at(0, QUIET), false, IDLE),
+        vec![listen(1, place(3), None)]
+    );
+}
+
+#[test]
+fn the_audible_wait_settles_the_request_at_an_offer_that_brings_nothing_up() {
+    let mut s = asking();
+    take(&mut s, "Next.");
+    voice(&mut s, id(1), Fate::Played).0.unwrap();
+    // While the request waits nothing comes up, the device idle.
+    let before = s.clone();
+    assert_eq!(offer(&mut s, IDLE), vec![]);
+    assert_eq!(
+        offer_at(&mut s, IDLE, NOW + WAIT - Duration::from_nanos(1)),
+        vec![]
+    );
+    assert_eq!(s, before);
+    assert_eq!(
+        offer_at(&mut s, IDLE, NOW + WAIT),
+        vec![listen(1, place(3), None)]
+    );
+    assert_eq!(
+        offer_at(&mut s, IDLE, NOW + WAIT),
+        vec![began(2), say(2, "Next.")]
+    );
+}
+
+#[test]
+fn with_no_place_told_the_request_is_forgone_at_the_fate() {
+    let mut s = stage(PORTED_WAITING);
+    take(&mut s, ASKS);
+    take(&mut s, "Next.");
+    offer(&mut s, IDLE);
+    let (result, said) = voice(&mut s, id(1), Fate::Played);
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        said,
+        vec![ended(1, How::Played), forgone(1, Forgone::Nowhere)]
+    );
+    assert_eq!(reference(&mut s, at(0, QUIET), false, IDLE), vec![]);
+    assert_eq!(offer(&mut s, IDLE), vec![began(2), say(2, "Next.")]);
+}
+
+#[test]
+fn engaged_when_the_audio_is_over_the_request_is_forgone() {
+    for engaged in [
+        Engaged {
+            listening: true,
+            ..IDLE
+        },
+        Engaged {
+            deciding: true,
+            ..IDLE
+        },
+        Engaged { turn: true, ..IDLE },
+    ] {
+        let mut s = asking();
+        voice(&mut s, id(1), Fate::Played).0.unwrap();
+        assert_eq!(
+            reference(&mut s, at(0, QUIET), false, engaged),
+            vec![forgone(1, Forgone::Engaged)],
+            "{engaged:?}"
+        );
+        assert_eq!(reference(&mut s, at(QUIET, 2 * QUIET), false, IDLE), vec![]);
+
+        let mut s = asking();
+        voice(&mut s, id(1), Fate::Played).0.unwrap();
+        assert_eq!(
+            offer_at(&mut s, engaged, NOW + WAIT),
+            vec![forgone(1, Forgone::Engaged)],
+            "{engaged:?}"
+        );
+    }
+}
+
+#[test]
+fn the_request_names_the_place_held_when_it_is_settled() {
+    assert_eq!(stage(PORTED_WAITING).place(), None);
+    let mut s = asking();
+    assert_eq!(s.place(), Some(place(3)));
+    s.heard(place(1));
+    assert_eq!(s.place(), Some(place(1)));
+    voice(&mut s, id(1), Fate::Played).0.unwrap();
+    s.heard(place(4));
+    assert_eq!(s.place(), Some(place(4)));
+    assert_eq!(
+        reference(&mut s, at(0, QUIET), false, IDLE),
+        vec![listen(1, place(4), None)]
+    );
+}
+
+#[test]
+fn a_body_cut_lost_interrupted_or_silent_never_listens() {
+    let quiet_after = |s: &mut Announcements| {
+        let mut out = reference(s, at(0, 2 * QUIET), false, IDLE);
+        out.extend(offer_at(s, IDLE, NOW + 2 * WAIT));
+        out
+    };
+    for fate in [Fate::Cut, Fate::Lost] {
+        let mut s = asking();
+        let (_, said) = voice(&mut s, id(1), fate);
+        assert_eq!(said, vec![ended(1, fate.into())]);
+        assert_eq!(quiet_after(&mut s), vec![], "{fate:?}");
+    }
+
+    let mut s = asking();
+    interrupted(&mut s, id(1));
+    let (_, said) = voice(&mut s, id(1), Fate::Played);
+    assert_eq!(said, vec![ended(1, How::Played)]);
+    assert_eq!(quiet_after(&mut s), vec![]);
+
+    let mut s = asking();
+    turn_began(&mut s);
+    let (_, said) = voice(&mut s, id(1), Fate::Played);
+    assert_eq!(said, vec![ended(1, How::Played)]);
+    assert_eq!(quiet_after(&mut s), vec![]);
+
+    let mut s = stage(PORTED_WAITING);
+    s.heard(place(3));
+    take(&mut s, "<listen/>  ");
+    assert_eq!(offer(&mut s, IDLE), vec![began(1), ended(1, How::Silent)]);
+    assert_eq!(quiet_after(&mut s), vec![]);
+}
+
+#[test]
+fn a_body_without_listen_asks_nothing_whatever_the_reference_shows() {
+    for blocks in [false, true] {
+        let mut s = stage(PORTED_WAITING);
+        s.heard(place(3));
+        take(&mut s, "Dinner is ready.");
+        take(&mut s, "Next.");
+        offer(&mut s, IDLE);
+        if blocks {
+            reference(&mut s, at(0, 800), true, IDLE);
+        }
+        let (_, said) = voice(&mut s, id(1), Fate::Played);
+        assert_eq!(said, vec![ended(1, How::Played)]);
+        if blocks {
+            assert_eq!(reference(&mut s, at(800, 800 + QUIET), false, IDLE), vec![]);
+        }
+        assert_eq!(offer(&mut s, IDLE), vec![began(2), say(2, "Next.")]);
+    }
+}
+
+#[test]
+fn a_lost_reference_starts_the_count_again_and_keeps_the_span() {
+    let mut s = asking();
+    reference(&mut s, at(0, 400), true, IDLE);
+    voice(&mut s, id(1), Fate::Played).0.unwrap();
+    assert_eq!(reference(&mut s, at(400, 1_400), false, IDLE), vec![]);
+    s.reference_lost();
+    assert_eq!(reference(&mut s, at(9_000, 10_599), false, IDLE), vec![]);
+    assert_eq!(
+        reference(&mut s, at(10_599, 10_600), false, IDLE),
+        vec![listen(1, place(3), Some(at(0, 400)))]
+    );
+}
+
+/// [`asking`], with announcement 2 waiting, its audio active over 0..800 and
+/// its fate told: its request waits with 800 inactive frames counted.
+fn in_the_wait() -> Announcements {
+    let mut s = asking();
+    take(&mut s, "Next.");
+    reference(&mut s, at(0, 800), true, IDLE);
+    voice(&mut s, id(1), Fate::Played).0.unwrap();
+    reference(&mut s, at(800, 1_600), false, IDLE);
+    s
+}
+
+fn restored(bytes: &[u8]) -> Announcements {
+    let mut s = stage(PORTED_WAITING);
+    let mut take = saved::Take::new(bytes);
+    s.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    s
+}
+
+#[test]
+fn a_stage_saved_while_a_request_waits_continues_as_the_saved_one() {
+    let run = |s: &mut Announcements| {
+        let mut out = offer(s, IDLE);
+        out.extend(reference(s, at(1_600, 2_399), false, IDLE));
+        out.extend(reference(s, at(2_399, 2_400), false, IDLE));
+        out.extend(offer(s, IDLE));
+        out
+    };
+    let mut original = in_the_wait();
+    let bytes = saved_bytes(&original);
+    let mut copy = restored(&bytes);
+    assert_eq!(copy, original);
+    assert_eq!(saved_bytes(&copy), bytes);
+    let said = run(&mut original);
+    assert_eq!(
+        said,
+        vec![
+            listen(1, place(3), Some(at(0, 800))),
+            began(2),
+            say(2, "Next.")
+        ]
+    );
+    assert_eq!(run(&mut copy), said);
+
+    // In progress, asking, with audio counted, and one waiting that also
+    // asks, on another route.
+    let mut original = asking();
+    collect(|said| original.taken("hall", read_reply(ASKS), &mut |s| said(s)));
+    reference(&mut original, at(0, 800), true, IDLE);
+    let mut copy = restored(&saved_bytes(&original));
+    assert_eq!(copy, original);
+    let run = |s: &mut Announcements| {
+        let (_, mut out) = voice(s, id(1), Fate::Played);
+        out.extend(reference(s, at(800, 800 + QUIET), false, IDLE));
+        out.extend(offer(s, IDLE));
+        out.extend(voice(s, id(2), Fate::Played).1);
+        out.extend(reference(s, at(800 + QUIET, 800 + 2 * QUIET), false, IDLE));
+        out
+    };
+    let said = run(&mut original);
+    assert_eq!(
+        said,
+        vec![
+            ended(1, How::Played),
+            listen(1, place(3), Some(at(0, 800))),
+            began(2),
+            say(2, ASKS_SPEECH),
+            ended(2, How::Played),
+            Said::Listen {
+                announcement: id(2),
+                route: "hall".to_owned(),
+                place: place(3),
+                after: None,
+            },
+        ]
+    );
+    assert_eq!(run(&mut copy), said);
+}
+
+#[test]
+fn the_old_mark_and_a_request_with_no_place_or_beside_one_in_progress_are_refused() {
+    let refused = |bytes: &[u8]| {
+        let mut into = in_the_wait();
+        let before = into.clone();
+        let mut take = saved::Take::new(bytes);
+        let refusal = into.restore(&mut take).unwrap_err();
+        assert_eq!(take.left(), bytes.len());
+        assert_eq!(into, before);
+        refusal
+    };
+
+    let mut old = saved_bytes(&stage(1));
+    old[..4].copy_from_slice(b"ann1");
+    assert!(matches!(refused(&old), saved::Refused::Mark { .. }));
+
+    let mut nowhere = Vec::new();
+    let mut put = saved::Put::new(&mut nowhere);
+    put.mark(ANNOUNCEMENTS_MARK);
+    put.u64(1);
+    put.usize(0);
+    put.bool(false);
+    put.bool(false);
+    put.bool(true);
+    put.u64(1);
+    put.str(ROUTE);
+    AudibleEnd::new().save(&mut put);
+    assert_eq!(
+        refused(&nowhere),
+        saved::Refused::Value {
+            what: "listen request"
+        }
+    );
+
+    let mut beside = Vec::new();
+    let mut put = saved::Put::new(&mut beside);
+    put.mark(ANNOUNCEMENTS_MARK);
+    put.u64(2);
+    put.usize(0);
+    put.bool(true);
+    put.stream(place(3).stream);
+    put.usize(place(3).channel);
+    save_direction(&mut put, place(3).direction);
+    put.bool(true);
+    put.u64(2);
+    put.bool(false);
+    put.bool(true);
+    put.str(ROUTE);
+    AudibleEnd::new().save(&mut put);
+    put.bool(true);
+    put.u64(1);
+    put.str(ROUTE);
+    AudibleEnd::new().save(&mut put);
+    assert_eq!(
+        refused(&beside),
+        saved::Refused::Value {
+            what: "listen request"
+        }
+    );
+
+    let bytes = saved_bytes(&in_the_wait());
+    assert!(matches!(
+        refused(&bytes[..bytes.len() - 1]),
+        saved::Refused::Short { .. }
+    ));
 }

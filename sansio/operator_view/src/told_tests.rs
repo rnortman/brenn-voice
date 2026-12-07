@@ -747,6 +747,19 @@ fn every_told_event_says_its_sentence() {
             "announcement 1 ended cut",
         ),
         (
+            "announcement_listen",
+            json!({"announcement": 1, "route": "hall", "stream_key": 2, "channel": 3,
+                   "direction": {"kind": "fixed_beam", "angle_rad": 0.5}, "after": null}),
+            "announce",
+            "announcement 1 listens for hall on channel 3",
+        ),
+        (
+            "announcement_forgone",
+            json!({"announcement": 1, "why": "nowhere"}),
+            "announce",
+            "announcement 1 does not listen: nowhere",
+        ),
+        (
             "turn_record_started",
             json!({"record_id": RID, "stream_key": 1, "clock_id": 1, "nominal_rate_hz": 16000,
                    "epoch_id": "0123456789abcdef", "epoch_first_seen_wall_us": 1,

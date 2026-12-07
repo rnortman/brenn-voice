@@ -168,7 +168,7 @@ pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
             phrase: PHRASE,
         }])
         .unwrap(),
-        announcements: announcements::Config::new(announcements::PORTED_WAITING).unwrap(),
+        announcements_waiting: announcements::PORTED_WAITING,
     }
 }
 
@@ -288,6 +288,7 @@ continuation_wait_s = 12
 quiet_frames = 1600
 audible_wait_ms = 5000
 interruption_wait_s = 30
+listen_wait_frames = 128000
 
 [own_playback]
 mode = "mute"
@@ -574,7 +575,7 @@ pub enum Rec {
         utterance: Addressed<Utterance>,
         why: Unreadable,
     },
-    Unplaced(TurnRef),
+    Unplaced(Owner),
     Outside {
         stamp: Stamp,
         input: Taken,
@@ -659,7 +660,7 @@ impl Rec {
             Said::Subscribe(hold) => Rec::Subscribe(hold),
             Said::Publish { publish, purpose } => Rec::Publish { publish, purpose },
             Said::Unread { utterance, why } => Rec::Unread { utterance, why },
-            Said::Unplaced { turn } => Rec::Unplaced(turn),
+            Said::Unplaced { owner } => Rec::Unplaced(owner),
             Said::Outside { stamp, input } => Rec::Outside {
                 stamp,
                 input: Taken::of(input),
@@ -1119,6 +1120,71 @@ impl Run {
     pub fn voice_of(&mut self, owner: Owner, voice: Voice) -> &[Rec] {
         self.taken(Taken::Voice { owner, voice })
     }
+
+    /// An announcement of `body` delivered, said at a reading a second on,
+    /// and its play started, sounded on the reference over 3 200 frames and
+    /// played whole: the announcement.
+    pub fn announced_and_played(&mut self, body: &str) -> announcements::Id {
+        self.announce(body);
+        self.now += s(1);
+        self.taken(Taken::Time);
+        let id = self.announcement();
+        self.voice_of(Owner::Announcement(id), started(1));
+        self.sound(3_200);
+        self.feed(3_200);
+        self.voice_of(Owner::Announcement(id), Voice::Played);
+        id
+    }
+
+    /// The phrase and the command heard, until the utterance is lent.
+    pub fn hear_command(&mut self) {
+        self.phrase_and_command();
+        self.until(Rec::is_transcribe);
+    }
+
+    /// [`Run::hear_command`], then transcribed and dispatched: the turn
+    /// started.
+    pub fn dispatch(&mut self) {
+        self.hear_command();
+        self.transcript("what time is it");
+    }
+
+    /// The waiting turn's publish answered, its reply `body` taken after the
+    /// reply marker and its one play started.
+    pub fn answer(&mut self, body: &str) {
+        let turn = self.turn();
+        self.taken(Taken::Published {
+            purpose: Purpose::Utterance {
+                route: ROUTE.to_owned(),
+                turn: turn.clone(),
+            },
+            outcome: Ok(()),
+        });
+        self.taken(Taken::BusEvent(reply(format!(
+            "<reply to=\"{turn}\"/>{body}"
+        ))));
+        self.voice(started(1));
+    }
+
+    /// The bus attached, [`Run::dispatch`], [`Run::answer`] with `body`, the
+    /// reply sounded on the reference over 3 200 frames and played whole,
+    /// until the turn ended.
+    pub fn heard_and_answered(&mut self, body: &str) {
+        self.attached();
+        self.dispatch();
+        self.answer(body);
+        self.sound(3_200);
+        self.feed(3_200);
+        self.voice(Voice::Played);
+        self.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    }
+}
+
+/// A pipeline of `config`, [`Run::heard_and_answered`] with `body`.
+pub fn heard_and_answered(config: Config<'static>, body: &str) -> Run {
+    let mut run = Run::with(config);
+    run.heard_and_answered(body);
+    run
 }
 
 /// The index of the first record from `from` on that is `what`.
@@ -1129,37 +1195,23 @@ pub fn first(said: &[Rec], from: usize, what: impl Fn(&Rec) -> bool) -> usize {
         .unwrap_or_else(|| panic!("not said: {:?}", &said[from..]))
 }
 
-/// The pipeline under `mode` heard the phrase and the command, and lent the
-/// utterance.
+/// The pipeline under `mode`, [`Run::hear_command`]: the utterance lent.
 pub fn lent(mode: Mode) -> Run {
     let mut run = Run::new(mode);
-    run.phrase_and_command();
-    run.until(Rec::is_transcribe);
+    run.hear_command();
     run
 }
 
-/// [`lent`], then transcribed and dispatched: the turn started.
+/// The pipeline under `mode`, [`Run::dispatch`]: the turn started.
 pub fn dispatched(mode: Mode) -> Run {
-    let mut run = lent(mode);
-    run.transcript("what time is it");
+    let mut run = Run::new(mode);
+    run.dispatch();
     run
 }
 
-/// [`dispatched`], sent, answered with `body` after the reply marker, and
-/// its one play started.
+/// [`dispatched`], then [`Run::answer`] with `body`.
 pub fn answered(mode: Mode, body: &str) -> Run {
     let mut run = dispatched(mode);
-    let turn = run.turn();
-    run.taken(Taken::Published {
-        purpose: Purpose::Utterance {
-            route: ROUTE.to_owned(),
-            turn: turn.clone(),
-        },
-        outcome: Ok(()),
-    });
-    run.taken(Taken::BusEvent(reply(format!(
-        "<reply to=\"{turn}\"/>{body}"
-    ))));
-    run.voice(started(1));
+    run.answer(body);
     run
 }

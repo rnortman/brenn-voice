@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use audible_end::AudibleEnd;
 use brain_codec::{Interrupted, Level, TurnRef};
 use brenn_stage::{Addressed, saved};
 use utterance_capture::Utterance;
@@ -115,9 +116,7 @@ impl Turn {
             Some(Awaited(false)) => 1,
             Some(Awaited(true)) => 2,
         });
-        put.option(self.audible, saved::Put::address);
-        put.u64(self.quiet);
-        put.option(self.done_at, saved::Put::duration);
+        self.end.save(put);
     }
 
     fn restore(take: &mut saved::Take<'_>) -> Result<Turn, saved::Refused> {
@@ -164,9 +163,7 @@ impl Turn {
             2 => Some(Awaited(true)),
             _ => return Err(refused("interruption")),
         };
-        let audible = take.option("audible span", saved::Take::address)?;
-        let quiet = take.u64()?;
-        let done_at = take.option("turn done", restore_reading)?;
+        let end = AudibleEnd::restore(take)?;
         Ok(Turn {
             token,
             route,
@@ -179,9 +176,7 @@ impl Turn {
             running,
             progress,
             interrupted,
-            audible,
-            quiet,
-            done_at,
+            end,
         })
     }
 }

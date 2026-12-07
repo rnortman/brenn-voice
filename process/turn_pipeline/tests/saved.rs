@@ -19,7 +19,7 @@ use turn_ledger::Voice;
 use turn_pipeline::{Config, Layout, Models, Part, Pipeline, PipelineError, RestoreError, Word};
 use turn_script::{
     ANNOUNCEMENTS, BLOCK, CLOCK, EPOCH, JARVIS, Mode, REPLIES, ROUTE, Rec, Run, Taken, UTTERANCES,
-    WAKE, config, models, reply, s, spec, started,
+    WAKE, config, heard_and_answered, models, reply, s, spec, started,
 };
 use wake_policy::Meaning;
 
@@ -691,6 +691,99 @@ fn a_restore_under_the_same_layout_and_other_figures_is_taken() {
     }
     assert!(under_new.said.len() > cut.said.len());
     assert_ne!(debug(&under_new.said), debug(&under_saved.said));
+}
+
+/// [`config`] under [`Mode::Wake`] with a quiet of 48 000 frames, so that an
+/// announcement's listen request waits across many blocks.
+fn long_quiet() -> Config<'static> {
+    let mut c = config(Mode::Wake);
+    c.ledger.quiet_frames = 48_000;
+    c
+}
+
+/// A run of [`long_quiet`] whose wake was heard and whose turn ended, then
+/// an announcement that asked to listen played and four blocks fed after
+/// it: the run, its listen request waiting.
+fn listen_waiting() -> Run {
+    let mut run = heard_and_answered(long_quiet(), "It is noon.");
+    run.announced_and_played("The timer is done.<listen/>");
+    run.feed(4 * BLOCK);
+    run
+}
+
+/// Fed until the announcement's window opens, then four blocks more.
+fn until_the_announcement_s_window(run: &mut Run) {
+    run.until(|r| {
+        matches!(
+            r.capture(),
+            Some(utterance_capture::Said::Opened(m))
+                if m.body.opening == utterance_capture::Opening::Listen
+        )
+    });
+    run.feed(4 * BLOCK);
+}
+
+#[test]
+fn a_run_saved_while_an_announcement_s_listen_waits_says_the_same_after_restore() {
+    let mut original = listen_waiting();
+    assert!(
+        !original
+            .said
+            .iter()
+            .any(|r| matches!(r.announcements(), Some(announcements::Said::Listen { .. })))
+    );
+    let cut = Cut {
+        name: "with an announcement's listen waiting",
+        saved: saved(&original.pipeline),
+        said: original.said.clone(),
+        wave: original.wave.clone(),
+        next: original.next,
+        now: original.now,
+        announced: original.announced,
+    };
+    until_the_announcement_s_window(&mut original);
+    let mut resumed = resumed(&cut, long_quiet(), models());
+    assert_eq!(saved(&resumed.pipeline), cut.saved);
+    until_the_announcement_s_window(&mut resumed);
+    let n = cut.said.len();
+    assert!(
+        original.said[n..]
+            .iter()
+            .any(|r| matches!(r.announcements(), Some(announcements::Said::Listen { .. })))
+    );
+    assert_eq!(debug(&resumed.said[n..]), debug(&original.said[n..]));
+    assert_eq!(saved(&resumed.pipeline), saved(&original.pipeline));
+}
+
+#[test]
+fn a_restore_whose_place_is_off_the_beams_is_refused_naming_the_announcements() {
+    let bytes = saved(&listen_waiting().pipeline);
+    // Behind the announcements' mark: the count minted, the count waiting,
+    // none, then the place: its presence, its stream and its channel.
+    let marks: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, w)| (w == b"ann2").then_some(at))
+        .collect();
+    let [mark] = marks[..] else {
+        panic!("one announcements mark: {marks:?}");
+    };
+    let place = mark + 4 + 8 + 8;
+    assert_eq!(bytes[place], 1);
+    assert_eq!(
+        bytes[place + 1..place + 5],
+        turn_script::BEAMS.0.to_le_bytes()
+    );
+    let mut channel = bytes.clone();
+    channel[place + 5..place + 13].copy_from_slice(&99_u64.to_le_bytes());
+    let mut stream = bytes.clone();
+    stream[place + 1..place + 5].copy_from_slice(&turn_script::CAPTURED.0.to_le_bytes());
+    for (name, patched) in [("channel", channel), ("stream", stream)] {
+        eprintln!("{name}");
+        refused_by(&patched, long_quiet(), spec(), Part::Announcements);
+    }
+    let mut taken = Pipeline::new(long_quiet(), spec(), models()).unwrap();
+    taken.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// A saved state whose meter's position the microphones' ring does not hold

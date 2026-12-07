@@ -176,9 +176,13 @@ publish it on the channel `{channel}`, never on `{replies}`. A message published
 on `{replies}` when no turn is pending is dropped and never spoken.
 
 Write an announcement as you write a reply: plain speech. Do not start it with
-`<reply/>`: it answers no utterance. `<volume/>` works in it as in a reply.
-`<continued/>` and `<listen/>` do nothing there: an announcement is one
-message, and the pod does not listen after it.
+`<reply/>`: it answers no utterance. `<volume/>` works in it as in a reply, and
+so does `<listen/>`: once the announcement has been spoken to its end, the pod
+keeps the microphone open so the person can answer without the wake word, and
+what they say arrives as an utterance like any other. It listens where it last
+heard the wake word, so it does not listen before it has heard one, nor when
+someone is already talking to it. `<continued/>` does nothing there: an
+announcement is one message.
 
 The pod speaks an announcement once nobody is talking to it or being answered
 by it, so it may wait. A few may wait; one more beyond those is dropped. One

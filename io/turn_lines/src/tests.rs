@@ -229,10 +229,17 @@ fn an_unread_utterance_states_its_address_its_body_and_why() {
 }
 
 #[test]
-fn an_unplaced_turn_states_its_token() {
+fn an_unplaced_listen_states_its_owner() {
     assert_eq!(
-        body(&written(|l| unplaced(l, &turn("abc-7")))),
+        body(&written(|l| unplaced(l, &Owner::Turn(turn("abc-7"))))),
         json!({"event": "turn_unplaced", "turn": "abc-7"})
+    );
+    assert_eq!(
+        body(&written(|l| unplaced(
+            l,
+            &Owner::Announcement(announcements::Id::new(NonZeroU64::new(3).unwrap()))
+        ))),
+        json!({"event": "turn_unplaced", "announcement": 3})
     );
 }
 
@@ -317,6 +324,7 @@ fn configured() -> PipelineStarted<'static> {
         quiet_frames: 8_000,
         audible_wait_ms: 3_000,
         interruption_wait_s: 30,
+        listen_wait_frames: 160_000,
         own_playback: "mute",
         own_playback_tail_frames: 6_400,
         routes: &[
@@ -408,6 +416,7 @@ fn the_pipeline_s_start_states_every_figure() {
         "room": "kitchen", "response_wait_ms": 8_000,
         "continuation_wait_s": 12, "quiet_frames": 8_000,
         "audible_wait_ms": 3_000, "interruption_wait_s": 30,
+        "listen_wait_frames": 160_000,
         "own_playback": "mute", "own_playback_tail_frames": 6_400,
         "routes": [
             {
@@ -835,7 +844,7 @@ fn another_events_line_reads_as_its_name_alone() {
         read(line).unwrap(),
         Read::Message("front_end_discontinuity".to_owned())
     );
-    let unplaced = written(|l| unplaced(l, &turn("t-1")));
+    let unplaced = written(|l| unplaced(l, &Owner::Turn(turn("t-1"))));
     assert_eq!(
         read(&unplaced).unwrap(),
         Read::Message("turn_unplaced".to_owned())
@@ -1979,6 +1988,49 @@ fn each_announcements_line_states_every_field() {
                 how,
             }),
             json!({"event": "announcement_ended", "announcement": 3, "how": name})
+        );
+    }
+    let listen = |after| Said::Listen {
+        announcement: id,
+        route: "kitchen".to_owned(),
+        place: announcements::Place {
+            stream: StreamKey(2),
+            channel: 4,
+            direction: Direction::FixedBeam { angle: -1.25 },
+        },
+        after,
+    };
+    let fields = |after| {
+        json!({
+            "event": "announcement_listen",
+            "announcement": 3,
+            "route": "kitchen",
+            "stream_key": 2,
+            "channel": 4,
+            "direction": {"kind": "fixed_beam", "angle_rad": -1.25},
+            "after": after,
+        })
+    };
+    assert_eq!(
+        line(listen(Some(address(5, 0x1f, 300, 900)))),
+        fields(json!({
+            "stream_key": 5,
+            "epoch_id": "000000000000001f",
+            "start_frame": 300,
+            "end_frame": 900,
+        }))
+    );
+    assert_eq!(line(listen(None)), fields(Value::Null));
+    for (why, name) in [
+        (announcements::Forgone::Nowhere, "nowhere"),
+        (announcements::Forgone::Engaged, "engaged"),
+    ] {
+        assert_eq!(
+            line(Said::Forgone {
+                announcement: id,
+                why,
+            }),
+            json!({"event": "announcement_forgone", "announcement": 3, "why": name})
         );
     }
 }

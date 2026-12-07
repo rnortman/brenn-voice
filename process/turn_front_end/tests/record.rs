@@ -22,7 +22,9 @@ use serde_json::Value;
 use turn_front_end::Record;
 use turn_lines::{Detail, Read, Started};
 use turn_pipeline::Said;
-use turn_script::{AUDIBLE_WAIT, CAPTURED, CLOCK, EPOCH, NEXT_EPOCH, Rec, Run, Taken, s, spoken};
+use turn_script::{
+    AUDIBLE_WAIT, BEAMS, CAPTURED, CLOCK, EPOCH, NEXT_EPOCH, Rec, Run, Taken, s, spoken,
+};
 use wake_arbiter::{Refusal, Ruling, SourceId, Sourced};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Dropped, Meaning, Reason, WakeRequest};
@@ -108,6 +110,8 @@ fn event(rec: &Rec) -> String {
             announcements::Said::Cut { .. } => "announcement_cut",
             announcements::Said::Interrupted { .. } => "announcement_interrupted",
             announcements::Said::Ended { .. } => "announcement_ended",
+            announcements::Said::Listen { .. } => "announcement_listen",
+            announcements::Said::Forgone { .. } => "announcement_forgone",
         }
         .into(),
         Rec::Level { .. } => "turn_level".into(),
@@ -213,7 +217,7 @@ fn recorded() -> Recorded {
     run.now += AUDIBLE_WAIT;
     let said = run.taken(Taken::Time);
     assert!(
-        matches!(said.last(), Some(Rec::Unplaced(t)) if *t == turn),
+        matches!(said.last(), Some(Rec::Unplaced(Owner::Turn(t))) if *t == turn),
         "{said:?}"
     );
 
@@ -363,8 +367,9 @@ fn each_input_reads_back_as_it_was_taken() {
 /// The messages the scripted run never says: a crossing, a clipping, a
 /// drop, a refusal, a speech clipping, Barge's cut and sparing, and a cut
 /// asked, all at one address of the captured stream in [`EPOCH`]; an
-/// announcement dropped, cut and interrupted; and a granted command and its
-/// failed publish.
+/// announcement dropped, cut, interrupted, listening on a beam, its listen
+/// forgone, and its listen unplaced; and a granted command and its failed
+/// publish.
 fn unreached() -> Vec<Said<'static>> {
     let span = Span::new(14_400, 46_240).unwrap();
     let address = Address {
@@ -468,6 +473,23 @@ fn unreached() -> Vec<Said<'static>> {
             announcement,
             by: announcements::By::Turn,
         }),
+        Said::Announcements(announcements::Said::Listen {
+            announcement,
+            route: "assistant".to_owned(),
+            place: announcements::Place {
+                stream: BEAMS,
+                channel: 2,
+                direction: Direction::FixedBeam { angle: 1.5 },
+            },
+            after: Some(address),
+        }),
+        Said::Announcements(announcements::Said::Forgone {
+            announcement,
+            why: announcements::Forgone::Engaged,
+        }),
+        Said::Unplaced {
+            owner: Owner::Announcement(announcement),
+        },
         Said::Turn(turn_ledger::Said::Command {
             body: brain_codec::Command {
                 pod: "pod".to_owned(),
@@ -509,6 +531,7 @@ fn unreached_lines() -> Vec<Value> {
             Said::Barge(b) => turn_lines::barge(&mut lines, &b),
             Said::Cut { owner } => turn_lines::cut_asked(&mut lines, &owner),
             Said::Announcements(a) => turn_lines::announcements(&mut lines, &a),
+            Said::Unplaced { owner } => turn_lines::unplaced(&mut lines, &owner),
             Said::Turn(t) => turn_lines::ledger(&mut lines, &t),
             Said::Link(l) => brain_lines::emit(&mut lines, &l),
             other => panic!("not one of the unreached: {other:?}"),
@@ -535,6 +558,9 @@ fn the_messages_no_run_says_are_their_lines() {
             "announcement_dropped",
             "announcement_cut",
             "announcement_interrupted",
+            "announcement_listen",
+            "announcement_forgone",
+            "turn_unplaced",
             "turn_command",
             "brenn_command_publish_failed",
         ]
@@ -587,7 +613,7 @@ fn a_record_whose_writer_fails_says_so_and_writes_nothing_more() {
     )
     .unwrap();
     let unplaced = || Said::Unplaced {
-        turn: TurnRef::new("t-1").unwrap(),
+        owner: Owner::Turn(TurnRef::new("t-1").unwrap()),
     };
     record.said(&unplaced());
     assert!(!record.failed());

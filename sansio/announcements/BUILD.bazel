@@ -1,11 +1,14 @@
 """Announcements: speech a brain sends that answers no turn. It takes each
 body read on a route's announcements channel, what the device is doing with a
-person, each turn's start, each wake's cut and each play's fate, and says
-when an announcement is said, what cuts it, and its lifecycle. It also names
-whose a thing asked to be said is, a turn's or an announcement's.
+person, each turn's start, each wake's cut, each play's fate, the playback
+reference and where a person was last heard, and says when an announcement
+is said, what cuts it, its lifecycle, and the request to listen after one
+that asks for it. It also names whose a thing asked to be said is, a turn's
+or an announcement's.
 
 A sans-I/O library and not a brenn_stage stage: it reads no frame, no clock
-and no randomness. It allocates, and is not in the constrained tier.
+and no randomness, and is handed readings of the host's clock. It allocates,
+and is not in the constrained tier.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
@@ -19,7 +22,10 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/audible_end",
         "//sansio/brain_codec",
+        "//sansio/wake_claim",
+        "//sansio/wake_policy",
         "@brenn_acoustics//brenn_stage",
     ],
 )

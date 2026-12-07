@@ -101,6 +101,8 @@ pub fn build(
         })
         .collect();
     let turn = &settings.turn;
+    let mut capture = settings.listening.figures();
+    capture.listen_wait_frames = turn.listen_wait_frames;
     let config = Config {
         front,
         longest_block: run.longest_block,
@@ -110,7 +112,7 @@ pub fn build(
         saying_frames: settings.deciding.saying_frames,
         source: SourceId(settings.deciding.source),
         listen_gain: settings.listening.gain(),
-        capture: settings.listening.figures(),
+        capture,
         own_playback: own_playback_figures(turn.own_playback),
         gate: transcript_gate::Figures {
             notice_failed_wake: settings.speech.notices.untranscribed.is_some(),
@@ -131,8 +133,7 @@ pub fn build(
         room: room_level::Figures::PORTED,
         routes,
         barge,
-        announcements: announcements::Config::new(announcements::PORTED_WAITING)
-            .expect("the ported bound is above zero"),
+        announcements_waiting: announcements::PORTED_WAITING,
     };
     let mut pipeline = Pipeline::new(config, spec, models).map_err(|e| keys.refusal(&e))?;
     if let Some(saved) = run.resume {
@@ -217,6 +218,10 @@ impl Keys<'_> {
                     None => return error.to_string(),
                 }
             }
+            BuildError::AnnouncementsRoute { route, .. } => match self.route(route, 0) {
+                Some(index) => format!("route[{index}].name"),
+                None => return error.to_string(),
+            },
             BuildError::Policy(InvalidPolicy::DuplicateWord { index })
             | BuildError::Scoring(ScoringError::DuplicateWord { index }) => {
                 format!("word[{index}].name")
@@ -390,6 +395,7 @@ pub fn pipeline_started<W: Write>(
             quiet_frames: turn.quiet_frames,
             audible_wait_ms: turn.audible_wait.as_millis() as u64,
             interruption_wait_s: turn.interruption_wait.as_secs(),
+            listen_wait_frames: turn.listen_wait_frames,
             own_playback: turn.own_playback.name(),
             own_playback_tail_frames: own_playback_figures(turn.own_playback).tail_frames,
             routes: &routes,

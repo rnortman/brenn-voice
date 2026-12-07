@@ -28,8 +28,8 @@ use turn_pipeline::{
 use turn_script::{
     AUDIBLE_WAIT, BEAMS, BEFORE, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
     Mode, NEXT_EPOCH, PAUSE, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES,
-    WAKE, answered, config, configured, dispatched, first, least, lent, models, noticing, reply, s,
-    spec, spoken, started, tone_dbfs,
+    WAKE, answered, config, configured, dispatched, first, heard_and_answered, least, lent, models,
+    noticing, reply, s, spec, spoken, started, tone_dbfs,
 };
 use utterance_capture::{Closing, Opened, Opening, Utterance};
 use wake_policy::Meaning;
@@ -1347,7 +1347,7 @@ fn a_listen_request_between_a_new_epoch_and_its_first_block_is_unplaced() {
         turned[1],
         turn_ledger::Said::Listen { after: None, .. }
     ));
-    assert!(matches!(said.last().unwrap(), Rec::Unplaced(t) if *t == turn));
+    assert!(matches!(said.last().unwrap(), Rec::Unplaced(Owner::Turn(t)) if *t == turn));
     assert!(!said.iter().any(|r| r.capture().is_some()));
 }
 
@@ -1604,6 +1604,17 @@ fn each_configuration_new_refuses_names_what_it_refused() {
     let mut c = base();
     c.ledger.quiet_frames = 0;
     expect(c, |e| matches!(e, BuildError::Ledger(_)));
+    let mut c = base();
+    c.ledger.audible_wait = Duration::ZERO;
+    expect(c, |e| matches!(e, BuildError::Ledger(_)));
+    let mut c = base();
+    c.announcements_waiting = 0;
+    expect(c, |e| {
+        matches!(
+            e,
+            BuildError::Announcements(announcements::InvalidConfig::NoneWaiting)
+        )
+    });
     let mut c = base();
     c.front.reference_block = 0;
     expect(c, |e| matches!(e, BuildError::Front(_)));
@@ -3338,4 +3349,280 @@ fn a_fate_for_no_announcement_in_progress_is_refused_and_a_reply_for_no_turn_dro
             ..
         }
     )));
+}
+
+/// The window capture opened, the first from `from` on whose opening is
+/// `listen`'s, a listen request's where true and a grant's where false.
+fn opened_from(said: &[Rec], from: usize, listen: bool) -> Option<Message<Opened>> {
+    said[from..].iter().find_map(|r| match r.capture() {
+        Some(utterance_capture::Said::Opened(m))
+            if (m.body.opening == Opening::Listen) == listen =>
+        {
+            Some(m)
+        }
+        _ => None,
+    })
+}
+
+/// The place of the window `opened`: its stream, channel and direction.
+fn place_of(opened: &Message<Opened>) -> announcements::Place {
+    announcements::Place {
+        stream: opened.stream,
+        channel: opened.body.channel,
+        direction: opened.body.direction,
+    }
+}
+
+/// The first of the announcements' [`announcements::Said::Listen`] from
+/// `from` on, fed for: its index.
+fn announcement_listens(run: &mut Run) -> usize {
+    run.until(|r| matches!(r.announcements(), Some(announcements::Said::Listen { .. })))
+}
+
+#[test]
+fn an_announcement_that_asks_to_listen_opens_a_window_where_the_wake_was_heard() {
+    let mut config = config(Mode::Wake);
+    config.capture.listen_wait_frames = 64_000;
+    let mut run = heard_and_answered(config, "It is noon.<listen/>");
+    // The turn's own window lasts the figure, and closes before the
+    // announcement comes up.
+    run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Closed(_))));
+    let granted = opened_from(&run.said, 0, false).expect("the wake's window");
+    let turn_window = opened_from(&run.said, 0, true).expect("the turn's window");
+    assert_eq!(turn_window.span.len(), 64_000);
+
+    let from = run.said.len();
+    let id = run.announced_and_played("The timer is done. Set another?<listen/>");
+    let listen = announcement_listens(&mut run);
+    let Some(announcements::Said::Listen {
+        announcement,
+        route,
+        place,
+        after,
+    }) = run.said[listen].announcements().cloned()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (announcement, route.as_str(), place),
+        (id, ROUTE, place_of(&granted))
+    );
+    assert_eq!(place.stream, BEAMS);
+    assert!(
+        announced(&run.said[from..listen])
+            .iter()
+            .any(|s| matches!(s, announcements::Said::Ended { how: announcements::How::Played, announcement } if *announcement == id))
+    );
+    let after = after.expect("the announcement was audible");
+    assert_eq!((after.stream, after.epoch), (CAPTURED, EPOCH));
+    let opened = opened_from(&run.said, listen, true).expect("the announcement's window");
+    assert_eq!(place_of(&opened), place);
+    assert_eq!(opened.body.route.as_str(), ROUTE);
+    assert_eq!(opened.span.start(), after.span.end());
+    assert_eq!(opened.span.len(), 64_000);
+
+    // What is said in it is the announcement's route's, a turn with the
+    // listen provenance.
+    run.say(4_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    assert_eq!(run.lent().body.opening, Opening::Listen);
+    assert_eq!(run.lent().body.route.as_str(), ROUTE);
+    run.now += s(1);
+    let said = run.transcript("set another one").to_vec();
+    let gate = said
+        .iter()
+        .find_map(|r| match r {
+            Rec::Gate(d) => Some(d.body),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(gate.provenance, Provenance::Listen);
+    assert!(said.iter().any(|r| matches!(
+        r.turn(),
+        Some(turn_ledger::Said::Started {
+            provenance: Provenance::Listen,
+            ..
+        })
+    )));
+    assert!(said.iter().any(|r| matches!(
+        r,
+        Rec::Publish { publish, purpose: Purpose::Utterance { .. } }
+            if publish.channel == UTTERANCES && publish.text.contains("set another one")
+    )));
+}
+
+#[test]
+fn an_announcement_that_asks_to_listen_before_any_wake_is_forgone_and_opens_no_window() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    let from = run.said.len();
+    let id = run.announced_and_played("Good morning. Anything for today?<listen/>");
+    run.feed(16_000);
+    run.now += AUDIBLE_WAIT;
+    run.taken(Taken::Time);
+    let told = announced(&run.said[from..]);
+    assert!(
+        matches!(
+            &told[told.len() - 2..],
+            [
+                announcements::Said::Ended {
+                    how: announcements::How::Played,
+                    ..
+                },
+                announcements::Said::Forgone {
+                    announcement,
+                    why: announcements::Forgone::Nowhere,
+                },
+            ] if *announcement == id
+        ),
+        "{told:?}"
+    );
+    assert!(opened_from(&run.said, from, true).is_none());
+}
+
+#[test]
+fn a_wake_heard_while_an_announcement_s_listen_waits_keeps_its_window_and_the_request_is_forgone() {
+    // The request waits for 96 000 quiet frames, longer than the phrase and
+    // the command take to be heard after the announcement.
+    let mut config = config(Mode::Wake);
+    config.ledger.quiet_frames = 96_000;
+    let mut run = heard_and_answered(config, "It is noon.");
+    let id = run.announced_and_played("The timer is done.<listen/>");
+    let from = run.said.len();
+    run.phrase_and_command();
+    let forgone =
+        run.until(|r| matches!(r.announcements(), Some(announcements::Said::Forgone { .. })));
+    assert!(matches!(
+        run.said[forgone].announcements(),
+        Some(announcements::Said::Forgone {
+            announcement,
+            why: announcements::Forgone::Engaged,
+        }) if *announcement == id
+    ));
+    let granted = run.said[from..]
+        .iter()
+        .position(|r| {
+            matches!(
+                r.capture(),
+                Some(utterance_capture::Said::Opened(m))
+                    if matches!(m.body.opening, Opening::Grant { .. })
+            )
+        })
+        .expect("the wake's window");
+    assert!(from + granted < forgone);
+    assert!(opened_from(&run.said, from, true).is_none());
+    assert!(
+        !announced(&run.said[from..])
+            .iter()
+            .any(|s| matches!(s, announcements::Said::Listen { .. }))
+    );
+    assert!(matches!(run.lent().body.opening, Opening::Grant { .. }));
+}
+
+#[test]
+fn the_ledger_s_quiet_frames_rule_an_announcement_s_wait_as_a_turn_s() {
+    let mut config = config(Mode::Wake);
+    config.ledger.quiet_frames = 48_000;
+    let mut run = heard_and_answered(config, "It is noon.");
+    let from = run.said.len();
+    run.announced_and_played("The timer is done.<listen/>");
+    let listen = announcement_listens(&mut run);
+    let blocks: Vec<(bool, u64)> = run.said[from..listen]
+        .iter()
+        .filter_map(|r| match r {
+            Rec::Front(FrontSaid::Reference(b)) => Some((b.body.active, b.address.span.len())),
+            _ => None,
+        })
+        .collect();
+    let last_active = blocks.iter().rposition(|(active, _)| *active).unwrap();
+    let quiet = &blocks[last_active + 1..];
+    let counted: u64 = quiet.iter().map(|(_, len)| len).sum();
+    let last = quiet.last().unwrap().1;
+    assert!(counted >= 48_000 && counted - last < 48_000, "{counted}");
+}
+
+#[test]
+fn a_loss_while_an_announcement_s_listen_waits_starts_its_quiet_count_again() {
+    let mut config = config(Mode::Wake);
+    config.ledger.quiet_frames = 48_000;
+    let mut run = heard_and_answered(config, "It is noon.");
+    run.announced_and_played("The timer is done.<listen/>");
+    // Half the figure of quiet reference, then frames lost.
+    run.feed(24_000);
+    assert!(
+        announced(&run.said)
+            .iter()
+            .all(|s| !matches!(s, announcements::Said::Listen { .. }))
+    );
+    run.gap(Some(1_600));
+    let from = run.said.len();
+    let listen = announcement_listens(&mut run);
+    let blocks: Vec<(bool, u64)> = run.said[from..listen]
+        .iter()
+        .filter_map(|r| match r {
+            Rec::Front(FrontSaid::Reference(b)) => Some((b.body.active, b.address.span.len())),
+            _ => None,
+        })
+        .collect();
+    assert!(blocks.iter().all(|(active, _)| !active), "{blocks:?}");
+    let counted: u64 = blocks.iter().map(|(_, len)| len).sum();
+    let last = blocks.last().unwrap().1;
+    assert!(counted >= 48_000 && counted - last < 48_000, "{counted}");
+}
+
+#[test]
+fn an_announcement_s_listen_settled_between_a_new_epoch_and_its_first_block_is_unplaced() {
+    let mut run = heard_and_answered(config(Mode::Wake), "It is noon.");
+    let id = run.announced_and_played("The timer is done.<listen/>");
+    run.epoch(NEXT_EPOCH);
+    run.now += AUDIBLE_WAIT;
+    let said = run.taken(Taken::Time).to_vec();
+    assert!(
+        matches!(
+            &announced(&said)[..],
+            [announcements::Said::Listen {
+                announcement,
+                after: Some(after),
+                ..
+            }] if *announcement == id && after.epoch == EPOCH
+        ),
+        "{said:?}"
+    );
+    assert!(matches!(
+        said.last().unwrap(),
+        Rec::Unplaced(Owner::Announcement(a)) if *a == id
+    ));
+    assert!(!said.iter().any(|r| r.capture().is_some()));
+}
+
+#[test]
+fn an_announcing_route_whose_name_capture_does_not_take_is_refused() {
+    let long = "r".repeat(65);
+    let with = |announcements: bool| {
+        let mut c = config(Mode::Wake);
+        let standard = turn_script::routes()
+            .iter()
+            .map(|(name, channels)| (name.to_owned(), channels.clone()))
+            .collect::<Vec<_>>();
+        let mut table = standard;
+        table.push((
+            long.clone(),
+            RouteChannels {
+                utterances: "brenn:second.utterances".to_owned(),
+                replies: "brenn:second.replies".to_owned(),
+                wake: None,
+                contract: None,
+                announcements: announcements.then(|| "brenn:second.announcements".to_owned()),
+            },
+        ));
+        c.routes = Routes::new(table, Vec::new()).unwrap();
+        c
+    };
+    let refused = refusal(with(true));
+    assert!(
+        matches!(&refused, BuildError::AnnouncementsRoute { route, .. } if *route == long),
+        "{refused:?}"
+    );
+    assert!(!refused.to_string().is_empty());
+    Pipeline::new(with(false), spec(), models()).unwrap_or_else(|e| panic!("{e}"));
 }

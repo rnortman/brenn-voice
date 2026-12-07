@@ -438,6 +438,50 @@ fn an_announcement_behind_a_turn_and_one_cut_by_a_wake_replay_as_recorded() {
 }
 
 #[test]
+fn an_announcement_that_listened_and_was_answered_replays_as_recorded() {
+    let mut live = Live::new(Mode::Wake);
+    let run = &mut live.run;
+    run.now = s(1);
+    run.heard_and_answered("It is noon.");
+    run.announced_and_played("The timer is done. Set another?<listen/>");
+    run.until(|r| matches!(r.announcements(), Some(announcements::Said::Listen { .. })));
+    run.say(4_000, oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    run.now += s(1);
+    run.transcript("set another one");
+    run.taken(published(run));
+    run.now += s(1);
+    run.taken(Taken::BusEnded(End::Closed));
+
+    let files = live.recording();
+    for detail in [Detail::Everything, Detail::Decisions] {
+        let record = live.record(detail);
+        let wrote = parsed(&record);
+        let listened: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "announcement_listen")
+            .collect();
+        assert_eq!(listened.len(), 1, "{detail:?}");
+        let opened: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "listen_opened")
+            .map(|l| &l["opening"])
+            .collect();
+        assert!(opened.contains(&&json!("listen")), "{detail:?}: {opened:?}");
+        let started: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "turn_started")
+            .map(|l| &l["provenance"])
+            .collect();
+        assert_eq!(started, [&json!("wake"), &json!("listen")], "{detail:?}");
+
+        let replay = replayed_lines(&files, record, detail);
+        assert_whole(&replay.end);
+        assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
+    }
+}
+
+#[test]
 fn a_recorded_announcement_fate_the_replay_does_not_hold_ends_the_replay_refused_at_its_line() {
     let mut live = Live::new(Mode::Wake);
     let run = &mut live.run;

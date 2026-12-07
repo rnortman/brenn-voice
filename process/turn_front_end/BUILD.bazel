@@ -116,6 +116,7 @@ alsa_rust_test(
         "//sansio/settings",
         "//sansio/transcript",
         "//sansio/transcript_gate",
+        "//sansio/utterance_capture",
         "//tools/oww_test_data",
         "//tools/turn_script",
         "@brenn_acoustics//brenn_stage",

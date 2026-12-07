@@ -8,7 +8,7 @@ use crate::Pipeline;
 use crate::said::{Layout, Part, PipelineError, RestoreError};
 
 /// [`Pipeline`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"tpl2");
+const MARK: u32 = u32::from_le_bytes(*b"tpl3");
 
 impl Pipeline {
     /// Appends the pipeline's whole state to `out`, as `brenn_stage::saved`
@@ -105,7 +105,9 @@ impl Pipeline {
     /// ([`RestoreError::Layout`]). Every refusal after the layout, a part's
     /// ([`RestoreError::Refused`]) or bytes left over
     /// ([`RestoreError::LeftOver`]), is made part-way and leaves the
-    /// pipeline unusable.
+    /// pipeline unusable. Among the parts' refusals: a saved place a person
+    /// was last heard whose stream is not the beams' or whose channel is at
+    /// or past the beams' count, naming [`Part::Announcements`].
     ///
     /// **Clocks.** Its caller hands it next the capture stream from the
     /// saved index, in the saved epoch, after telling it that epoch, and
@@ -156,6 +158,21 @@ impl Pipeline {
         turn.announcements
             .restore(&mut take)
             .map_err(part(Part::Announcements))?;
+        if let Some(place) = turn.announcements.place() {
+            let what = if place.stream != turn.beams {
+                Some("place's stream")
+            } else if place.channel >= beams {
+                Some("place's channel")
+            } else {
+                None
+            };
+            if let Some(what) = what {
+                return Err(RestoreError::Refused {
+                    part: Part::Announcements,
+                    refused: Refused::Value { what },
+                });
+            }
+        }
         turn.volume.restore(&mut take).map_err(part(Part::Volume))?;
         turn.meter.restore(&mut take).map_err(part(Part::Meter))?;
         turn.metered = take

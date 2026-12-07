@@ -15,8 +15,8 @@
 //! `[speech]` states what is said for a failed wake, so the turn and its
 //! notice cannot disagree.
 //!
-//! **Clocks.** `turn.quiet_frames` is frames of the captured stream's clock;
-//! `turn.response_wait_ms`, `turn.continuation_wait_s`,
+//! **Clocks.** `turn.quiet_frames` and `turn.listen_wait_frames` are frames
+//! of the captured stream's clock; `turn.response_wait_ms`, `turn.continuation_wait_s`,
 //! `turn.audible_wait_ms`, `turn.interruption_wait_s` and
 //! `bus.first_attach_ms` and `alerts.repeat_after_ms` are durations on the
 //! host's monotonic clock; a
@@ -35,10 +35,12 @@ use turn_lines::Detail;
 use wake_scoring_front_end::{DecideArgs, ListenArgs, TranscribeArgs, WakeArgs, WakeConfig};
 
 /// The turn's figures, `[turn]`'s keys with `[own_playback]`'s mode. The
-/// ledger refuses a zero wait or count when the pipeline is built.
+/// ledger refuses a zero wait or count when the pipeline is built; the
+/// reader refuses a zero `listen_wait_frames`.
 ///
-/// **Clocks.** `quiet_frames` is frames of the captured stream's clock; the
-/// four waits are durations on the host's monotonic clock.
+/// **Clocks.** `quiet_frames` and `listen_wait_frames` are frames of the
+/// captured stream's clock; the four waits are durations on the host's
+/// monotonic clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnArgs {
     pub room: String,
@@ -49,6 +51,10 @@ pub struct TurnArgs {
     pub audible_wait: Duration,
     /// Whole seconds.
     pub interruption_wait: Duration,
+    /// How long a window opened by a request to listen, after a reply or an
+    /// announcement that asked for it, waits for speech to begin; above
+    /// zero.
+    pub listen_wait_frames: u64,
     /// What the device does with sound heard over its own playback.
     pub own_playback: own_playback::Mode,
 }
@@ -264,6 +270,7 @@ fn read_turn(turn: &mut Section, own_playback: own_playback::Mode) -> Result<Tur
         quiet_frames: turn.count("quiet_frames")?,
         audible_wait: Duration::from_millis(turn.count("audible_wait_ms")?),
         interruption_wait: Duration::from_secs(turn.count("interruption_wait_s")?),
+        listen_wait_frames: turn.count_above_zero("listen_wait_frames")?,
         own_playback,
     })
 }
@@ -517,6 +524,7 @@ continuation_wait_s = 12
 quiet_frames = 8000
 audible_wait_ms = 3000
 interruption_wait_s = 30
+listen_wait_frames = 128000
 
 [own_playback]
 mode = "wake"
@@ -639,6 +647,7 @@ repeat_after_ms = 900000
                     quiet_frames: 8_000,
                     audible_wait: Duration::from_secs(3),
                     interruption_wait: Duration::from_secs(30),
+                    listen_wait_frames: 128_000,
                     own_playback: own_playback::Mode::Wake,
                 },
                 routes: vec![RouteArgs {
@@ -748,6 +757,18 @@ repeat_after_ms = 900000
                 "interruption_wait_s",
                 "0.5",
                 "turn.interruption_wait_s 0.5 is not a whole number",
+            ),
+            (
+                "[turn]",
+                "listen_wait_frames",
+                "0",
+                "turn.listen_wait_frames 0 is not above zero",
+            ),
+            (
+                "[turn]",
+                "listen_wait_frames",
+                "-1",
+                "turn.listen_wait_frames -1 is not a whole number that fits u64",
             ),
             (
                 "[[word]]",
@@ -1092,6 +1113,7 @@ repeat_after_ms = 900000
                     "quiet_frames",
                     "audible_wait_ms",
                     "interruption_wait_s",
+                    "listen_wait_frames",
                 ],
             ),
             ("[own_playback]", &["mode"]),

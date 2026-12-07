@@ -23,8 +23,9 @@
 //! - What became of each thing asked to be said comes back through
 //!   [`Ledger::voice`]; the playback reference's blocks through
 //!   [`Ledger::reference`]. A turn whose brain's part is over and whose speech
-//!   is all settled ends once the reference has been quiet for
-//!   [`Config::quiet_frames`], or after [`Config::audible_wait`]:
+//!   is all settled ends once its audio is over by `audible_end`'s rule: the
+//!   reference has been quiet for [`Config::quiet_frames`], or
+//!   [`Config::audible_wait`] has passed:
 //!   [`Said::Horizon`], [`Said::Ended`] and, when the reply asked for it and
 //!   all of it played whole, [`Said::Listen`].
 //! - A turn's reply is in progress from the first thing it asks to be said
@@ -65,8 +66,9 @@
 //!   hands the recorded readings, which hold every one kept.
 //! - The reference stream's frames: [`Config::quiet_frames`], the count of
 //!   inactive frames and a turn's audible span are frames of that stream's
-//!   clock in one epoch. The ledger adds the lengths of consecutive blocks;
-//!   a figure in seconds for `quiet_frames` is at that clock's nominal rate.
+//!   clock in one epoch, held by the turn's `AudibleEnd` under that library's
+//!   assumptions, which adds the lengths of consecutive blocks; a figure in
+//!   seconds for `quiet_frames` is at that clock's nominal rate.
 //! - What was heard of a play: frames of the reference stream's clock,
 //!   summed within and across epochs and read at the `reference_hz` handed
 //!   to [`Ledger::new`], that stream's nominal rate and the only rate the
@@ -93,8 +95,9 @@
 //!   statement, in milliseconds, and the ledger neither ages it nor sets it
 //!   beside any reading or index.
 //! - Where frames are missing: a discontinuity of the reference is told with
-//!   [`Ledger::reference_lost`], after which the inactive count starts again,
-//!   `audible_wait` still bounds the turn, and the next active block adds its
+//!   [`Ledger::reference_lost`], which the turn's `AudibleEnd` is told, after
+//!   which the inactive count starts again, `audible_wait` still bounds the
+//!   turn, and the next active block adds its
 //!   own length only to what was heard of whichever play it is counted for; a discontinuity of a stream an
 //!   utterance is on is capture's to say, as a closed window, and the ledger
 //!   holds no index of it.
@@ -103,11 +106,12 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use audible_end::AudibleEnd;
 use brain_codec::{
     Answers, Command, Interrupted, Interruption, Level, Reply, TurnRef, VolumeState,
 };
 use brenn_acoustics::activity::Block;
-use brenn_stage::{Address, Addressed, Span, StreamKey};
+use brenn_stage::{Address, Addressed, StreamKey};
 use transcript_gate::{Decision, Provenance, Verdict};
 use utterance_capture::{Settled, Utterance, Withdrawn};
 use wake_arbiter::Sourced;
@@ -514,14 +518,12 @@ struct Turn {
     /// Whether the turn was interrupted, and whether it still awaited the
     /// brain when it was.
     interrupted: Option<Awaited>,
-    /// The reference span over which the reply has been active.
-    audible: Option<Address>,
-    /// Inactive reference frames since everything asked was last settled.
-    quiet: u64,
-    /// The reading at which the turn was answered with everything it asked
-    /// settled; `None` while it is not. Set once and never cleared: an
-    /// answered turn asks for nothing more.
-    done_at: Option<Duration>,
+    /// When the reply's audio is over: the reference span over which it has
+    /// been active once a play of the turn started, the inactive frames
+    /// counted while the turn is answered with everything it asked settled,
+    /// and the reading at which it first was. An answered turn asks for
+    /// nothing more, so that reading is never cleared.
+    end: AudibleEnd,
 }
 
 /// Whether the brain's part was still awaited.
@@ -560,9 +562,7 @@ impl Turn {
             running: None,
             progress: ReplyState::Unasked,
             interrupted: None,
-            audible: None,
-            quiet: 0,
-            done_at: None,
+            end: AudibleEnd::new(),
         }
     }
 
@@ -1058,48 +1058,39 @@ impl Ledger {
 
     /// One block of the playback reference, under its full address. Every
     /// block handed here is of one stream, in order; glue tells anything else
-    /// with [`Ledger::reference_lost`]. For the open turn: an active block,
-    /// once a play of the turn has started, extends the turn's audible span
-    /// to the block's end, or begins it at the block when there is none or
-    /// the one held is of another stream or epoch, and returns the inactive
-    /// count to zero; before any play of the turn has started an active block
-    /// is nobody's. An active block is also counted as heard of the play
-    /// running or the last to run, and of no other: its own length when it
-    /// is the first counted for that play or of another stream or epoch than
-    /// the last counted for it, else the frames from that one's end to its
-    /// own, so a pause inside one play counts as heard. An inactive block,
-    /// while the turn is answered with everything it asked settled, adds its
-    /// length to the inactive count, and the turn ends when that reaches
+    /// with [`Ledger::reference_lost`]. For the open turn, the block is
+    /// handed to the turn's [`AudibleEnd`], counted as settled while the turn
+    /// is answered with everything it asked settled: an active block extends
+    /// the turn's audible span and returns the inactive count to zero, and an
+    /// inactive block while settled adds to the count, by that library's
+    /// rule. Before any play of the turn has started an active block is
+    /// nobody's and is handed to nothing. An active block is also counted as
+    /// heard of the play running or the last to run, and of no other: its
+    /// own length when it is the first counted for that play or of another
+    /// stream or epoch than the last counted for it, else the frames from
+    /// that one's end to its own, so a pause inside one play counts as heard.
+    /// The turn ends when the inactive count reaches
     /// [`Config::quiet_frames`].
     pub fn reference(&mut self, block: &Addressed<Block>, said: &mut impl FnMut(Said)) {
         let Some(turn) = self.open.as_mut() else {
             return;
         };
         let at = block.address;
-        if block.body.active {
-            if let Some(index) = turn.running {
-                let play = &mut turn.plays[index];
-                play.heard = play.heard.saturating_add(match play.last {
-                    Some(last) if last.stream == at.stream && last.epoch == at.epoch => {
-                        at.span.end().saturating_sub(last.span.end())
-                    }
-                    _ => at.span.len(),
-                });
-                play.last = Some(at);
-            }
-            if turn.started() {
-                turn.audible = Some(match turn.audible {
-                    Some(held) if held.stream == at.stream && held.epoch == at.epoch => Address {
-                        span: Span::new(held.span.start(), held.span.end().max(at.span.end()))
-                            .expect("a span's start is at or before a later end"),
-                        ..held
-                    },
-                    _ => at,
-                });
-                turn.quiet = 0;
-            }
-        } else if turn.done() {
-            turn.quiet = turn.quiet.saturating_add(at.span.len());
+        if block.body.active
+            && let Some(index) = turn.running
+        {
+            let play = &mut turn.plays[index];
+            play.heard = play.heard.saturating_add(match play.last {
+                Some(last) if last.stream == at.stream && last.epoch == at.epoch => {
+                    at.span.end().saturating_sub(last.span.end())
+                }
+                _ => at.span.len(),
+            });
+            play.last = Some(at);
+        }
+        if !block.body.active || turn.started() {
+            let done = turn.done();
+            turn.end.block(at, block.body.active, done);
         }
         self.end_if_due(None, said);
     }
@@ -1109,7 +1100,7 @@ impl Ledger {
     /// was heard. The audible span stands.
     pub fn reference_lost(&mut self) {
         if let Some(turn) = self.open.as_mut() {
-            turn.quiet = 0;
+            turn.end.lost();
             for play in &mut turn.plays {
                 play.last = None;
             }
@@ -1153,10 +1144,8 @@ impl Ledger {
         }
         if let Some(turn) = self.open.as_mut()
             && turn.done()
-            && turn.done_at.is_none()
         {
-            turn.done_at = Some(now);
-            kept = true;
+            kept |= turn.end.settled_at(now);
         }
         if let Some(Turn {
             phase:
@@ -1203,9 +1192,7 @@ impl Ledger {
         if let Some(turn) = self.open.as_mut()
             && turn.done()
         {
-            if turn.done_at.is_none() {
-                turn.done_at = Some(now);
-            }
+            turn.end.settled_at(now);
             turn.reply_over(said);
         }
         self.end_if_due(None, said);
@@ -1296,23 +1283,21 @@ impl Ledger {
     }
 
     /// Ends the open turn when it is answered with everything asked settled
-    /// and no play of it started, or its inactive count has reached
-    /// `quiet_frames`, or, given a reading, `audible_wait` has passed since
-    /// it was so.
+    /// and no play of it started, or its audio is over by its
+    /// [`AudibleEnd`] under `quiet_frames` and `audible_wait`.
     fn end_if_due(&mut self, now: Option<Duration>, said: &mut impl FnMut(Said)) {
         let due = self.open.as_ref().is_some_and(|turn| {
             turn.done()
                 && (!turn.started()
-                    || turn.quiet >= self.config.quiet_frames
-                    || now.zip(turn.done_at).is_some_and(|(now, done_at)| {
-                        now >= done_at.saturating_add(self.config.audible_wait)
-                    }))
+                    || turn
+                        .end
+                        .over(self.config.quiet_frames, self.config.audible_wait, now))
         });
         if !due {
             return;
         }
         let turn = self.open.take().expect("a turn due to end is open");
-        if let Some(audible) = turn.audible {
+        if let Some(audible) = turn.end.span() {
             said(Said::Horizon {
                 turn: turn.token.clone(),
                 audible,
@@ -1334,7 +1319,7 @@ impl Ledger {
                 channel: turn.utterance.body.channel,
                 direction: turn.utterance.body.direction,
                 route: turn.route,
-                after: turn.audible,
+                after: turn.end.span(),
             });
         }
     }

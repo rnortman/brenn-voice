@@ -10,7 +10,8 @@
 //! - [`is_op_all_write`]: the one write this library sends.
 //! - [`bytes`], [`parse_bytes`]: a routing as text and back.
 //! - [`channels`]: what the routing says each capture channel of the reSpeaker
-//!   Flex's six-channel USB image carries.
+//!   Flex's six-channel USB image carries, and the routing worked out from the
+//!   roles given for channels 0 and 1.
 //!
 //! Nothing here sends `SAVE_CONFIGURATION`, `CLEAR_CONFIGURATION` or `REBOOT`:
 //! every write is volatile, and a power cycle returns the board to its stored

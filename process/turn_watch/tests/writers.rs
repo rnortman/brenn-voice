@@ -458,10 +458,9 @@ impl ControlTransport for Chip {
 fn told_unrestored(_: &NotRestored) {}
 
 /// `routing_read` and `routing_written`, then `routing_restore_failed`,
-/// written by a routing applied to a [`Chip`] and put back.
+/// written by a routing settled on a [`Chip`] and put back.
 fn routing_not_restored() -> Vec<u8> {
     const AS_FOUND: OpAll = [8, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3];
-    const REFERENCE: OpAll = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3];
     let roles: Vec<ChannelRole> = "reference,beam1,mic0,mic1,mic2,mic3"
         .split(',')
         .map(|r| r.parse().unwrap())
@@ -471,16 +470,16 @@ fn routing_not_restored() -> Vec<u8> {
         writes: 0,
     };
     written(|l| {
-        let routed = route_lines::apply(
+        let settled = route_lines::settle(
             &mut chip,
             Path::new("/dev/bus/usb/005/005"),
-            &REFERENCE,
             &roles,
             told_unrestored,
             l,
         )
-        .expect("the routing is written");
-        assert!(!route_lines::restore(routed, told_unrestored, l));
+        .expect("the routing is settled");
+        assert!(settled.written());
+        assert!(!route_lines::restore(settled, told_unrestored, l));
     })
 }
 

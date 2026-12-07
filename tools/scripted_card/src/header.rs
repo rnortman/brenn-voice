@@ -8,8 +8,8 @@ use audio_input::ChannelRole;
 use flex_card::{CardArgs, RecordArgs};
 use frame_log::capture_stream::Recording;
 use frame_log::{
-    CutShortWhy, DeviceState, Epoch, RegisterEntry, RegisterReading, RegisterRefusal, Timebase,
-    UsbLocation,
+    CutShortWhy, DeviceControl, DeviceState, Epoch, RegisterEntry, RegisterReading,
+    RegisterRefusal, Timebase, UsbLocation,
 };
 use xvf_device_state::DeviceReading;
 use xvf3800_usb::sysfs::UsbDevice;
@@ -130,7 +130,6 @@ pub fn recording_read_as(
         rate_hz: g.rate_hz,
         format: g.format,
         roles: roles.to_vec(),
-        op_all: None,
         playback_mixer: None,
         record: RecordArgs {
             dir: MEM_DIR.to_owned(),
@@ -163,6 +162,7 @@ pub fn recording_read_as(
         opened,
         &usb,
         reading,
+        DeviceControl { performed: false },
         RECORD_ID.to_owned(),
         Timebase {
             stream_key: STREAM_KEY,

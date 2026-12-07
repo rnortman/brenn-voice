@@ -109,7 +109,6 @@ pub(crate) mod tests {
         let args = read_text(&statement()).unwrap();
         assert_eq!(args.card.card, "no such card");
         assert_eq!(args.card.record.stream_key, 7);
-        assert_eq!(args.card.op_all, None);
         assert_eq!(args.card.playback_mixer, Some(vec![50, 50]));
         assert_eq!(
             args.relay,
@@ -150,13 +149,7 @@ pub(crate) mod tests {
         );
         let text = added(&text, "[[route]]", "wake = \"ephemeral:pod.wake\"");
         let text = added(&text, "[bus]", "ca_file = \"/scratch/ca.pem\"");
-        let text = added(
-            &text,
-            "[card]",
-            "op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]",
-        );
         let args = read_text(&text).unwrap();
-        assert!(args.card.op_all.is_some());
         let s = &args.settings;
         assert_eq!(
             s.speech.notices.unsent.as_deref(),

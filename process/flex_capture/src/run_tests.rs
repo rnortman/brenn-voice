@@ -467,7 +467,6 @@ mod tests {
             rate_hz: 16_000,
             format: SampleFormat::S16Le,
             roles: NULL_FRONT_ROLES.to_vec(),
-            op_all: None,
             playback_mixer: None,
             record: RecordArgs {
                 dir: MEM_DIR.to_owned(),

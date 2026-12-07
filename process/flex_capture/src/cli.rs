@@ -345,17 +345,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn op_all_and_playback_mixer_are_taken_where_stated() {
-        let args = parse_text(&added(
-            &card_only(),
-            "[card]",
-            "op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]",
-        ))
-        .unwrap();
-        assert_eq!(
-            args.card.op_all,
-            Some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3])
-        );
+    fn playback_mixer_is_taken_where_stated() {
         assert_eq!(parse_text(&card_only()).unwrap().card.playback_mixer, None);
         let args = parse_text(&added(&card_only(), "[card]", "playback_mixer = [50, 60]")).unwrap();
         assert_eq!(args.card.playback_mixer, Some(vec![50, 60]));

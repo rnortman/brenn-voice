@@ -1,8 +1,10 @@
 //! The card's and its recording's sections, `[card]` and `[recording]`, read
 //! into [`CardArgs`], and the relay's, `[relay]`, read into [`RelayArgs`].
 //!
-//! Every key is required but `card.op_all` and `card.playback_mixer`; a key
+//! Every key is required but `card.playback_mixer`; a key
 //! the section does not have is refused by the statement, naming its path.
+//! `card.roles` is refused unless channels 0 and 1 each have a role the chip
+//! can be routed to carry there.
 //!
 //! **Clocks.** `card.rate_hz` is the capture clock's nominal rate, the one the
 //! card is asked for. `recording.stream_key` and `recording.clock_id` are
@@ -19,7 +21,7 @@ use block_relay::MIN_QUEUE_BLOCKS;
 use brenn_stage::{ClockId, ClockSpec, StreamKey};
 use frame_log::capture_stream::Limits;
 use wire_frames::wire::POD_ID_MAX_BYTES;
-use xvf_routing::OpAll;
+use xvf_routing::channels;
 
 /// Where and as what a capture is recorded.
 ///
@@ -45,8 +47,8 @@ pub struct RecordArgs {
     pub clock_id: u32,
 }
 
-/// The card to capture from, the stream asked of it, its routing, and where
-/// the capture is recorded.
+/// The card to capture from, the stream asked of it, and where the capture is
+/// recorded. The chip's routing follows from `roles`.
 ///
 /// **Clocks.** `rate_hz` is the capture clock's nominal rate, the one the
 /// card is asked for; the record's identities are as [`RecordArgs`] states.
@@ -60,9 +62,6 @@ pub struct CardArgs {
     /// One role per channel, in interleave order. Its length is the channel count
     /// demanded of the device.
     pub roles: Vec<ChannelRole>,
-    /// The routing to write to the chip's `AUDIO_MGR_OP_ALL` for the capture,
-    /// in the vendor's range; `None` writes nothing.
-    pub op_all: Option<OpAll>,
     /// The figure to write to each of the card's `PCM` playback elements, in
     /// index order, each the element's own integer and not a level in
     /// decibels; `None` reads and writes nothing.
@@ -104,11 +103,12 @@ impl CardArgs {
 }
 
 /// `[card]` and `[recording]`, read. `Err` names the key at fault: `[card]`'s
-/// keys in the order `name`, `rate_hz`, `format`, `roles`, `op_all`,
-/// `playback_mixer`; then `[recording]`'s, `dir`, `budget_bytes`,
+/// keys in the order `name`, `rate_hz`, `format`, `roles`, `playback_mixer`; then `[recording]`'s, `dir`, `budget_bytes`,
 /// `file_bytes`, `pod_id`, `build_commit`, `stream_key`, `clock_id`, then the
 /// file size against the budget, the pod id's length and the commit's
-/// digits; a stream the rate, the format and the roles do not make last.
+/// digits; a stream the rate, the format and the roles do not make; last,
+/// roles the chip cannot carry on channels 0 and 1, fewer than two among
+/// them.
 pub fn read_card(statement: &mut Statement) -> Result<CardArgs, String> {
     let card = statement.section("card", read_card_section)?;
     let record = statement.section("recording", read_recording)?;
@@ -117,7 +117,6 @@ pub fn read_card(statement: &mut Statement) -> Result<CardArgs, String> {
         rate_hz: card.rate_hz,
         format: card.format,
         roles: card.roles,
-        op_all: card.op_all,
         playback_mixer: card.playback_mixer,
         record,
     };
@@ -127,6 +126,7 @@ pub fn read_card(statement: &mut Statement) -> Result<CardArgs, String> {
             format!("card.rate_hz {} card.roles: {e}", args.rate_hz)
         }
     })?;
+    channels::decided_pairs(&args.roles).map_err(|e| format!("card.roles: {e}"))?;
     Ok(args)
 }
 
@@ -171,7 +171,6 @@ struct CardSection {
     rate_hz: u32,
     format: SampleFormat,
     roles: Vec<ChannelRole>,
-    op_all: Option<OpAll>,
     playback_mixer: Option<Vec<i64>>,
 }
 
@@ -193,7 +192,6 @@ fn read_card_section(card: &mut Section) -> Result<CardSection, String> {
         .parse()
         .map_err(|e| format!("{} {}: {e}", card.name("format"), quoted(&format)))?;
     let roles = read_roles(card)?;
-    let op_all = read_op_all(card)?;
     let playback_mixer = card.optional_integers::<i64>("playback_mixer")?;
     if playback_mixer.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!("{} is empty", card.name("playback_mixer")));
@@ -203,7 +201,6 @@ fn read_card_section(card: &mut Section) -> Result<CardSection, String> {
         rate_hz,
         format,
         roles,
-        op_all,
         playback_mixer,
     })
 }
@@ -262,23 +259,6 @@ fn read_roles(card: &mut Section) -> Result<Vec<ChannelRole>, String> {
         .collect()
 }
 
-/// Twelve bytes, a routing in the vendor's range, or `None` when absent.
-fn read_op_all(card: &mut Section) -> Result<Option<OpAll>, String> {
-    let Some(bytes) = card.optional_integers::<u8>("op_all")? else {
-        return Ok(None);
-    };
-    let op_all: OpAll = bytes.as_slice().try_into().map_err(|_| {
-        format!(
-            "{}: {} values; {} are required",
-            card.name("op_all"),
-            bytes.len(),
-            size_of::<OpAll>()
-        )
-    })?;
-    xvf_routing::validate(&op_all).map_err(|e| format!("{}: {e}", card.name("op_all")))?;
-    Ok(Some(op_all))
-}
-
 #[cfg(test)]
 mod tests {
     use statement_text::{added, restated, without};
@@ -293,7 +273,7 @@ mod tests {
 name = "Flex"
 rate_hz = 16000
 format = "s16_le"
-roles = ["beam0", "mic0", "reference"]
+roles = ["reference", "beam1", "mic0"]
 
 [recording]
 dir = "/scratch/rec"
@@ -351,11 +331,10 @@ clock_id = 3
             rate_hz: 16_000,
             format: SampleFormat::S16Le,
             roles: vec![
-                ChannelRole::Beam { index: 0 },
-                ChannelRole::Microphone { index: 0 },
                 ChannelRole::PlaybackReference,
+                ChannelRole::Beam { index: 1 },
+                ChannelRole::Microphone { index: 0 },
             ],
-            op_all: None,
             playback_mixer: None,
             record: RecordArgs {
                 dir: "/scratch/rec".to_owned(),
@@ -373,7 +352,7 @@ clock_id = 3
             "recording = {{ clock_id = 3, stream_key = 7, build_commit = \"{COMMIT}\", \
              pod_id = \"bench\", file_bytes = 8388608, budget_bytes = 41943040, \
              dir = \"/scratch/rec\" }}\n\
-             card.roles = [\"beam0\", \"mic0\", \"reference\"]\n\
+             card.roles = [\"reference\", \"beam1\", \"mic0\"]\n\
              card.format = \"s16_le\"\ncard.rate_hz = 16000\ncard.name = \"Flex\"\n"
         );
         assert_eq!(read(&inline), Ok(want));
@@ -488,71 +467,40 @@ clock_id = 3
                 .unwrap_err()
                 .starts_with("card.rate_hz 16000 card.roles: ")
         );
-        let one = read(&with("roles", r#"["mic0"]"#)).unwrap();
-        assert_eq!(one.roles, vec![ChannelRole::Microphone { index: 0 }]);
-    }
-
-    const REFERENCE_ON_CHANNEL_0: &str = "[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]";
-
-    #[test]
-    fn op_all_is_optional() {
-        assert_eq!(read(FULL).unwrap().op_all, None);
-        let stated = read(&card_with(&format!("op_all = {REFERENCE_ON_CHANNEL_0}"))).unwrap();
-        assert_eq!(stated.op_all, Some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]));
     }
 
     #[test]
-    fn op_all_that_is_not_twelve_bytes_is_refused() {
-        for (value, refusal) in [
-            (
-                "[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1]",
-                "card.op_all: 11 values; 12 are required",
-            ),
-            (
-                "[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3, 0]",
-                "card.op_all: 13 values; 12 are required",
-            ),
-            (
-                "[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 256]",
-                "card.op_all[11] 256 is not a whole number that fits u8",
-            ),
-            (
-                "[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, -1]",
-                "card.op_all[11] -1 is not a whole number that fits u8",
-            ),
-            (
-                "[12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, \"3\"]",
-                "card.op_all[11] \"3\" is not a whole number",
-            ),
-            (
-                "\"12,0,1,0,1,2,7,3,1,1,1,3\"",
-                "card.op_all \"12,0,1,0,1,2,7,3,1,1,1,3\" is not an array of whole numbers",
-            ),
-        ] {
-            assert_eq!(
-                read(&card_with(&format!("op_all = {value}"))).unwrap_err(),
-                refusal,
-                "{value}"
-            );
-        }
+    fn roles_the_chip_cannot_carry_on_channels_0_and_1_are_refused() {
+        assert_eq!(
+            read(&with("roles", r#"["mic0", "beam1", "mic1"]"#)).unwrap_err(),
+            "card.roles: channel 0: AUDIO_MGR_OP_L_PK0 can be routed to carry beam0, beam1 \
+             or reference; the role given is mic0"
+        );
+        assert_eq!(
+            read(&with("roles", r#"["beam0", "beam2"]"#)).unwrap_err(),
+            "card.roles: channel 1: AUDIO_MGR_OP_R_PK0 can be routed to carry beam0, beam1 \
+             or reference; the role given is beam2"
+        );
+        assert_eq!(
+            read(&with("roles", r#"["beam0"]"#)).unwrap_err(),
+            "card.roles: roles were given for 1 channel(s); the routing decides channel 1"
+        );
+        let two = read(&with("roles", r#"["beam1", "beam0"]"#)).unwrap();
+        assert_eq!(
+            two.roles,
+            vec![
+                ChannelRole::Beam { index: 1 },
+                ChannelRole::Beam { index: 0 }
+            ]
+        );
     }
 
     #[test]
-    fn op_all_outside_the_vendor_s_range_is_refused() {
-        for (value, why) in [
-            (
-                "[13, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]",
-                "category 13 is above 12",
-            ),
-            (
-                "[12, 0, 1, 0, 1, 2, 7, 6, 1, 1, 1, 3]",
-                "source 6 is above 5",
-            ),
-        ] {
-            let err = read(&card_with(&format!("op_all = {value}"))).unwrap_err();
-            assert!(err.starts_with("card.op_all: invalid routing: "), "{err}");
-            assert!(err.ends_with(why), "{err}");
-        }
+    fn op_all_is_not_a_key() {
+        assert_eq!(
+            read(&card_with("op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]")).unwrap_err(),
+            "card.op_all is not a key this understands"
+        );
     }
 
     #[test]
@@ -657,7 +605,7 @@ clock_id = 3
     }
 
     #[test]
-    fn each_key_but_the_optional_two_is_required() {
+    fn each_key_but_the_optional_one_is_required() {
         for (section, key) in [
             ("card", "name"),
             ("card", "rate_hz"),

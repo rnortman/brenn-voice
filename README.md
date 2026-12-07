@@ -251,8 +251,9 @@ The libraries and the processes:
   one pass.
 - `//sansio/xvf_routing`, a sans-I/O library: the chip's output routing,
   which decides what the capture channels carry; read, written and read back,
-  put back; and what a routing says each of the Flex's first two capture
-  channels carries.
+  put back; what a routing says each of the Flex's first two capture
+  channels carries; and the routing that puts the roles given for those two
+  channels on them, the other four slots kept as the chip holds them.
 - `//sansio/xvf_state`, a sans-I/O library: the chip's state read under a
   bound, over any transport: no transfer begins once a stop flag is set or a
   two-second budget has passed, and the outcome, read, cut short or failed,
@@ -436,7 +437,8 @@ The libraries and the processes:
   keeps the reason and detail of the `capture_failed` it wrote, for its
   caller to read.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
-  event lines.
+  event lines: read, worked out from the capture's roles and written where
+  the chip holds another, then put back.
 - `//io/playback_lines`, an I/O library: the plays of a queue through a
   playback stream as event lines, each naming its source, a file or speech,
   and placed by the capture's position: each start, underrun and end, each
@@ -605,9 +607,9 @@ The libraries and the processes:
   samples.
 - `//process/flex_capture`, a process: captures every channel of a reSpeaker
   Flex on its six-channel USB image, and reports the stream's gaps, late runs
-  and levels as event lines until told to stop. It reads the chip's routing
-  and checks the channel roles it is given against it; given a routing, it
-  writes it for the capture and puts the earlier one back after. Before the
+  and levels as event lines until told to stop. It routes the chip to the
+  roles it is given for channels 0 and 1, writing only where the chip holds
+  another routing, and puts the earlier routing back after. Before the
   stream starts it reads the chip's state once, within 3.01 s, and states
   what it read, or why it could not, in every file's header and in
   `capture_started`; no outcome of that read stops the capture. It always
@@ -896,7 +898,8 @@ The libraries and the processes:
 - `//process/flex_card`, glue around a device as a library: what every
   process that owns a reSpeaker Flex shares. Today the reader of the
   `[card]` and `[recording]` sections, every key required but the optional
-  routing and playback mixer, into the card's arguments, and of `[relay]`,
+  playback mixer and roles the chip cannot carry on channels 0 and 1
+  refused, into the card's arguments, and of `[relay]`,
   the relay's queue; the recording's header, written under the caller's program name;
   and the capture loop, `run`, which records every block, writes the
   capture's lines, runs a process's step beside the capture on its thread
@@ -904,8 +907,8 @@ The libraries and the processes:
   block relay (`Front`, whose end the capture goes on past or stops at, as
   the process says); and `session`, the whole order from the record's
   directory, the boot identity, the epoch, the card, its playback mixer
-  when given, its playback device when asked for and the chip's routing and
-  state, to the recording's
+  when given, its playback device when asked for, the chip routed to the
+  card's roles where it holds another routing, and its state, to the recording's
   series, the loop and the routing put back, which hands the process the
   epoch, the timebase, the recording's identity and run, the directory, the
   grant and the playback device once the series is open, and runs what the
@@ -1143,7 +1146,7 @@ The rules of the statement, the same for every section:
 
 | Section | Keys | Whose |
 |---|---|---|
-| `[card]` | `name` `rate_hz` `format` (`"s16_le"` or `"s32_le"`) `roles` (one per channel) `playback_mixer` (array of integers) `[op_all]` (twelve integers) | `//process/flex_card` |
+| `[card]` | `name` `rate_hz` `format` (`"s16_le"` or `"s32_le"`) `roles` (one per channel) `playback_mixer` (array of integers) | `//process/flex_card` |
 | `[recording]` | `dir` `budget_bytes` `file_bytes` `pod_id` `build_commit` `stream_key` `clock_id` | `//process/flex_card` |
 | `[relay]` | `queue_blocks` `stall_frames` | `//process/flex_card` |
 | `[front_end]` | `cancelled_stream_key` `beams_stream_key` `canceller_partitions` `canceller_drift` `array_mics` `array_spacing_frames` `beam_angles_deg` (array) `retain_frames` `reference_block_frames` `reference_floor` | `//process/aec_beams_front_end` |
@@ -1407,7 +1410,7 @@ each:
 | Status | When | Restart? |
 |---|---|---|
 | 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean, the routing put back and no thread panicked; or a stop signal while the bus's first attachment was awaited, nothing having been opened | as the supervisor was asked |
-| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); no block was taken for the pipeline for `relay.stall_frames` frames of the capture, because it was blocked or did not keep up, and it was given up (`front_end_failed`, `front_end_stopped` with `stalled`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); a thread panicked (`assistant_stopping`, reason `thread_panicked`); the pipeline's finish failed; the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for | yes |
+| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); no block was taken for the pipeline for `relay.stall_frames` frames of the capture, because it was blocked or did not keep up, and it was given up (`front_end_failed`, `front_end_stopped` with `stalled`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); a thread panicked (`assistant_stopping`, reason `thread_panicked`); the pipeline's finish failed; the chip was not the Flex, its routing could not be opened, read or written, or its packing is on (`routing_refused`); the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for | yes |
 | 2 | a command line or a statement not understood, or a configuration the pipeline or a client refuses, before anything is opened | no: the statement must change |
 | 101 | the main thread panicked, or the alerts' thread did and was found where it is joined at the end, after the capture had stopped | yes; a defect to report |
 | killed by the signal | `SIGINT`, `SIGTERM` or `SIGHUP` before the handlers are installed, while the statement is read and the models loaded; nothing was open | as for 0 |
@@ -1601,9 +1604,11 @@ run there. A run killed before its finish leaves recording, record and
 checkpoint files with no end, which count against their budgets and are
 pruned as any other; a checkpoint's temporary file, deleted at the next
 start; the card's playback mixer, written again at the next start; and the
-chip's routing, which the next run reads as what was there before it, so
-that its own clean exit puts back the killed run's routing and not the
-board's stored one. A power cycle of the board returns that.
+chip's routing the run wrote. The next run with the same roles finds that
+routing as wanted, writes nothing and puts nothing back, so the board keeps
+it until a power cycle; a next run with other roles on channel 0 or 1
+writes its own and at its clean exit puts back the killed run's routing,
+not the board's stored one. A power cycle of the board returns that.
 
 **Alerts across restarts.** The alerts' hold-down is of one run, and
 nothing in the binary limits alerts across runs. A failure that stands, a
@@ -1646,9 +1651,10 @@ write.
 - *What a kill loses,* by the last line written. Before `capture_stopped`:
   the recording, the turn record and the checkpoints are left without
   their ends, and the next start deals with them as **A restart** says.
-  After `capture_stopped` and before the routing's line: the chip keeps the
-  routing the run set, with the consequence **A restart** states. After the
-  routing's line: nothing but an alert not handed off.
+  After `capture_stopped` and before the routing's line, in a run that
+  wrote a routing: the chip keeps the routing the run set, with the
+  consequence **A restart** states. After the routing's line, or in a run
+  that found the routing as wanted: nothing but an alert not handed off.
 - *During the start.* A stop signal before the handlers are installed
   kills the process by the signal. One during the wait for the bus ends the
   wait at once and exits 0. One later in the start is acted on at the first

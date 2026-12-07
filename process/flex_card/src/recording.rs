@@ -16,8 +16,8 @@ use crate::CardArgs;
 /// digits), its frames where `timebase` puts them. The selector is `card.name`
 /// verbatim; the USB id is `usb`'s, and the location and the device state are
 /// the reading's; the layout is the roles by name; the device control is
-/// performed when a routing is written. `Err` is the detail of a card the
-/// header cannot state.
+/// `device_control`, performed when the session wrote a routing. `Err` is the
+/// detail of a card the header cannot state.
 ///
 /// **Clocks.** The frames are on the clock `timebase` names, `recording.clock_id` at
 /// the granted rate, in its epoch; nothing here reads a clock.
@@ -29,6 +29,7 @@ pub fn recording(
     opened: &Opened,
     usb: &UsbDevice,
     reading: DeviceReading,
+    device_control: DeviceControl,
     record_id: String,
     timebase: Timebase,
 ) -> Result<Recording, String> {
@@ -64,9 +65,7 @@ pub fn recording(
             buffer_frames: g.buffer_frames,
         },
         layout: args.roles.iter().map(ChannelRole::to_string).collect(),
-        device_control: DeviceControl {
-            performed: args.op_all.is_some(),
-        },
+        device_control,
         device_state: Some(reading.state),
         timebase,
     })
@@ -106,7 +105,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn args(op_all: bool) -> CardArgs {
+    pub(crate) fn args() -> CardArgs {
         CardArgs {
             card: "Flex".to_owned(),
             rate_hz: 16_000,
@@ -116,7 +115,6 @@ pub(crate) mod tests {
                 ChannelRole::Beam { index: 1 },
                 ChannelRole::Microphone { index: 0 },
             ],
-            op_all: op_all.then_some([12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]),
             playback_mixer: None,
             record: record(),
         }
@@ -184,14 +182,15 @@ pub(crate) mod tests {
         }
     }
 
-    fn of(op_all: bool) -> Recording {
+    fn of(performed: bool) -> Recording {
         recording(
-            &args(op_all),
+            &args(),
             "flex_capture",
             &card(2),
             &opened(),
             &usb(Some("S1")),
             reading(Some(location())),
+            DeviceControl { performed },
             ID.to_owned(),
             timebase(),
         )
@@ -243,7 +242,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn performed_follows_op_all() {
+    fn performed_is_what_the_caller_hands() {
         assert!(of(true).device_control.performed);
         assert!(!of(false).device_control.performed);
     }
@@ -256,12 +255,13 @@ pub(crate) mod tests {
     #[test]
     fn a_reading_with_no_location_states_no_usb_and_keeps_the_usb_id() {
         let r = recording(
-            &args(false),
+            &args(),
             "flex_capture",
             &card(2),
             &opened(),
             &usb(None),
             reading(None),
+            DeviceControl { performed: false },
             ID.to_owned(),
             timebase(),
         )
@@ -274,12 +274,13 @@ pub(crate) mod tests {
     #[test]
     fn a_negative_card_index_is_refused() {
         let err = recording(
-            &args(false),
+            &args(),
             "flex_capture",
             &card(-1),
             &opened(),
             &usb(None),
             reading(None),
+            DeviceControl { performed: false },
             ID.to_owned(),
             timebase(),
         )

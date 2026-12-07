@@ -15,7 +15,7 @@ use brenn_stage::EpochId;
 use capture_lines::{CaptureLines, FailReason};
 use capture_recorder::{DestinationError, RecordDir};
 use event_lines::note;
-use frame_log::{DeviceState, Epoch, Timebase};
+use frame_log::{DeviceControl, DeviceState, Epoch, Timebase};
 use playback_lines::FailReason as PlaybackFail;
 use route_lines::RefuseReason;
 use xvf_routing::NotRestored;
@@ -82,8 +82,8 @@ pub struct Running<B, K, A> {
 /// `playback_mixer_set`, or `playback_failed` with reason `mixer` before the
 /// playback device or the chip is touched; its playback device opened when
 /// `session.playback` asks, one refused being `playback_failed`; the chip's
-/// routing checked, or written as `card.op_all` gives it, `routing_refused`
-/// where either cannot be done; the chip's state
+/// routing read and, where it is not what `card.roles` gives, written,
+/// `routing_refused` where that cannot be done; the chip's state
 /// read once, a read that failed or was cut short told on stderr; the
 /// recording's header assembled and its series opened; then `open`, handed
 /// what the session knows, and [`run`] with what it returns. An `Err` from
@@ -163,35 +163,25 @@ where
         timebase,
         playback,
     };
-    let dev_bus_usb = Path::new(DEV_BUS_USB);
-    let Some(op_all) = &args.op_all else {
-        let mut reader = match xvf3800_usb::open_reader(&device, dev_bus_usb) {
-            Ok(reader) => reader,
-            Err(e) => return refused(lines, RefuseReason::Open, &e),
-        };
-        let node = PathBuf::from(reader.node_path());
-        if route_lines::check(&mut reader, &node, &args.roles, lines.lines()).is_none() {
-            return FAILED;
-        }
-        return captured(held, &mut capture, &mut levels, lines, open);
-    };
-    let mut writer = match xvf_route::open_writer(&device, dev_bus_usb) {
+    let mut writer = match xvf_route::open_writer(&device, Path::new(DEV_BUS_USB)) {
         Ok(writer) => writer,
         Err(e) => return refused(lines, RefuseReason::Open, &e),
     };
     let node = PathBuf::from(writer.node_path());
-    let Some(routed) = route_lines::apply(
+    let Some(settled) = route_lines::settle(
         &mut writer,
         &node,
-        op_all,
         &args.roles,
         session.unrestored,
         lines.lines(),
     ) else {
         return FAILED;
     };
-    let status = captured(held, &mut capture, &mut levels, lines, open);
-    if route_lines::restore(routed, session.unrestored, lines.lines()) {
+    let device_control = DeviceControl {
+        performed: settled.written(),
+    };
+    let status = captured(held, device_control, &mut capture, &mut levels, lines, open);
+    if route_lines::restore(settled, session.unrestored, lines.lines()) {
         status
     } else {
         FAILED
@@ -260,12 +250,13 @@ fn timebase(
 }
 
 /// The capture, recorded in `held`'s directory: the device's state read
-/// once, the recording assembled with it and with `held`'s timebase, its
-/// series opened, each deletion that makes as `capture_pruned`, then
+/// once, the recording assembled with it, `device_control` and `held`'s
+/// timebase, its series opened, each deletion that makes as `capture_pruned`, then
 /// [`begun`]. Returns the exit status; a recording refused is
 /// `capture_failed` and [`FAILED`] before the stream starts.
 fn captured<'s, W, B, K, A, F>(
     held: Held<'_>,
+    device_control: DeviceControl,
     capture: &mut Capture<'s>,
     levels: &mut [ChannelLevel],
     lines: &mut CaptureLines<W>,
@@ -300,6 +291,7 @@ where
         capture.opened(),
         held.device,
         reading,
+        device_control,
         capture_recorder::record_id(),
         held.timebase,
     ) {
@@ -491,14 +483,14 @@ mod tests {
 
     const EPOCH: EpochId = EpochId(0x0123_4567_89ab_cdef);
 
-    /// A capture of `args(false)` on `null`, its series opened in `dir`, told
+    /// A capture of `args()` on `null`, its series opened in `dir`, told
     /// to stop before its loop, through [`begun`] with `open`: the exit
     /// status, the lines, and what `open` was handed.
     fn begun_on_null(
         dir: &Path,
         open: impl FnOnce(Opening<'_>) -> Result<Nothing, String>,
     ) -> (u8, Vec<serde_json::Value>, Seen) {
-        let args = args(false);
+        let args = args();
         let stop = AtomicBool::new(true);
         let mut lines = CaptureLines::new(Lines::new("flex_card", Vec::new()));
         let mut levels = vec![ChannelLevel::default(); args.roles.len()];
@@ -510,6 +502,7 @@ mod tests {
             capture.opened(),
             &usb(Some("S1")),
             reading(Some(location())),
+            DeviceControl { performed: false },
             ID.to_owned(),
             header(),
         )
@@ -599,7 +592,7 @@ mod tests {
 
     #[test]
     fn the_timebase_takes_each_identity_from_its_own_key_and_the_wall_reading() {
-        let record = args(false).record;
+        let record = args().record;
         let first_seen = ClockPair {
             mono_us: 11,
             wall_us: 1_794_000_000_000_000,

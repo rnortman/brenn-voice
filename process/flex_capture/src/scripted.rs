@@ -142,7 +142,6 @@ fn built_front(
         rate_hz,
         format,
         roles: roles.to_vec(),
-        op_all: None,
         playback_mixer: None,
         record: RecordArgs {
             dir: MEM_DIR.to_owned(),

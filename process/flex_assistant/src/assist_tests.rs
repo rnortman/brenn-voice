@@ -56,8 +56,9 @@ const RATE: u32 = 16_000;
 const PERIOD: u32 = 320;
 
 /// The scripted stream's channels, as `card.roles` names them.
-static ROLES: [ChannelRole; 3] = [
+static ROLES: [ChannelRole; 4] = [
     ChannelRole::PlaybackReference,
+    ChannelRole::Beam { index: 1 },
     ChannelRole::Microphone { index: 0 },
     ChannelRole::Microphone { index: 1 },
 ];
@@ -174,7 +175,7 @@ fn wav(sample: i16, frames: usize) -> Vec<u8> {
 
 /// The phrase, then the command [`PAUSE`] frames after it, from 60 degrees,
 /// with [`BEFORE`] and [`AFTER`] around them, in whole periods: interleaved
-/// frames of [`ROLES`], the reference silent. With `word_first`, the
+/// frames of [`ROLES`], the reference and the chip's beam silent. With `word_first`, the
 /// "Alexa" clip from the same angle at [`BEFORE`] and the phrase [`GAP`]
 /// frames after it.
 fn phrase_and_command(word_first: bool) -> Vec<i16> {
@@ -191,6 +192,11 @@ fn phrase_and_command(word_first: bool) -> Vec<i16> {
     clips.extend([(phrase_at, phrase), (at, command)]);
     let frames = (at + command.len() + ACROSS + AFTER).div_ceil(PERIOD as usize) * PERIOD as usize;
     oww_test_data::across_two_mics(&clips, ACROSS, frames)
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[reference, mic0, mic1]| [reference, 0, mic0, mic1])
+        .collect()
 }
 
 /// The turn record's writer: every line to the series and to a copy the
@@ -287,7 +293,11 @@ fn statement(
 ) -> String {
     let mut text = whole(dir.to_str().unwrap(), bus_url, token.to_str().unwrap());
     for (header, key, value) in [
-        ("[card]", "roles", r#"["reference", "mic0", "mic1"]"#),
+        (
+            "[card]",
+            "roles",
+            r#"["reference", "beam1", "mic0", "mic1"]"#,
+        ),
         ("[front_end]", "array_mics", "2"),
         ("[front_end]", "array_spacing_frames", "4"),
         ("[front_end]", "beam_angles_deg", "[60, 120]"),

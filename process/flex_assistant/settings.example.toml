@@ -13,12 +13,10 @@ rate_hz = 16000
 # The sample format: "s16_le" or "s32_le".
 format = "s16_le"
 # One role for each channel the card captures, in channel order: reference,
-# beamN, micN.
+# beamN, micN. Channels 0 and 1 may each be beam0, beam1 or reference: the
+# chip is routed to match for the run, where it holds another routing, and
+# put back after. Channels 2 to 5 are taken as given.
 roles = ["reference", "beam1", "mic0", "mic1", "mic2", "mic3"]
-# Optional: the routing to write to the chip for the capture, twelve
-# whole numbers, a category and a source for each of the six channels.
-# Absent, the chip's routing is left as it is.
-# op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]
 # One figure for each of the card's PCM playback elements, in index order,
 # each the element's own integer and not decibels. The elements are set, and
 # every playback switch of theirs put on, before the playback device opens;

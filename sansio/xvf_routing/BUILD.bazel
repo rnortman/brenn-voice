@@ -1,7 +1,8 @@
 """The XVF3800's output routing register, AUDIO_MGR_OP_ALL, over any control
 transport: the routing validated, read, written and read back, and put back
-when its holder is done; and what the routing says each capture channel of the
-reSpeaker Flex's six-channel USB image carries.
+when its holder is done; what the routing says each capture channel of the
+reSpeaker Flex's six-channel USB image carries; and the routing worked out from
+the roles given for channels 0 and 1.
 
 A sans-I/O library: every transfer goes through the caller's transport. Not
 front-end code: it is the chip's control path, and no front-end library

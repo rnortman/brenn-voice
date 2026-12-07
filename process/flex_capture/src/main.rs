@@ -180,25 +180,29 @@
 //! card is opened.
 //!
 //! The card must be a reSpeaker Flex XVF3800 on its six-channel USB image
-//! (`2886:0022`). The roles are those of the channels as the chip routes them:
-//! as found, `beam0,beam1,mic0,mic1,mic2,mic3`, where `beam0` is the chip's
-//! conference beam and `beam1` its speech-recognition beam, then the four raw
-//! microphones. With `card.op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]` the playback reference
-//! is on channel 0, and the roles are `reference,beam1,mic0,mic1,mic2,mic3`.
+//! (`2886:0022`). The roles choose the chip's routing: channels 0 and 1 may
+//! each be `beam0`, the chip's conference beam, `beam1`, its
+//! speech-recognition beam, or `reference`, the playback reference. As found
+//! the chip gives `beam0,beam1,mic0,mic1,mic2,mic3`, the two beams then the
+//! four raw microphones; `reference,beam1,mic0,mic1,mic2,mic3` has this
+//! process route the reference to channel 0. The roles of channels 2 to 5 are
+//! taken as given.
 //!
 //! The capture's PCM is opened first and held, not started, while the chip is
 //! read: its routing (`AUDIO_MGR_OP_ALL`) and packing (`AUDIO_MGR_OP_PACKED`)
-//! go out as `routing_read`, and the roles of channels 0 and 1 are checked
-//! against the routing, the one read or the one given by `card.op_all`; the roles
-//! of channels 2 to 5 are taken as given. With `card.op_all`, this process writes
-//! to the chip: that one register, volatile, read back (`routing_written`), and
-//! after the capture put back as it was found (`routing_restored` or
-//! `routing_restore_failed`) before the PCM is closed. A process killed
-//! outright puts nothing back; a power cycle returns the board to its stored
-//! routing.
+//! go out as `routing_read`. Packing on is `routing_refused`, and nothing is
+//! written. A role on channel 0 or 1 that the chip cannot be routed to carry
+//! is a statement this process does not understand, refused before anything
+//! is opened.
+//! Only where the chip holds another routing for channels 0 and 1 does this
+//! process write to it: that one register, volatile, with the other four
+//! slots as read, read back (`routing_written`), and after the capture put
+//! back as it was found (`routing_restored` or `routing_restore_failed`)
+//! before the PCM is closed. A process killed outright puts nothing back; a
+//! power cycle returns the board to its stored routing.
 //!
-//! Then, with the PCM still open and not started and the routing checked or
-//! written, the chip's state is read once: seventeen registers, through an
+//! Then, with the PCM still open and not started and the routing as the roles
+//! call for, the chip's state is read once: seventeen registers, through an
 //! opening of the node of its own that cannot write. No transfer begins once
 //! the stop signal has come or two seconds have passed since the first, so
 //! the read ends within 3.01 s. No outcome of it stops the capture: what was
@@ -457,6 +461,12 @@ mod tests {
         let card = card_statement(dir.path(), FOUND_ROLES);
         let statements = [
             restated(&card, "[card]", "roles", "[\"mic0\", \"mic0\"]"),
+            restated(
+                &card,
+                "[card]",
+                "roles",
+                "[\"mic0\", \"beam1\", \"beam0\", \"mic1\", \"mic2\", \"mic3\"]",
+            ),
             added(
                 &restated(
                     &card,
@@ -465,7 +475,7 @@ mod tests {
                     "[\"reference\", \"beam1\", \"mic0\", \"mic1\", \"mic2\", \"mic3\"]",
                 ),
                 "[card]",
-                "op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 9]",
+                "op_all = [12, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]",
             ),
             "not = = toml".to_owned(),
             format!("{card}\n[gate]\nno_speech_max = 0.5\n"),

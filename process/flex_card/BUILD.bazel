@@ -4,7 +4,8 @@ card's arguments, and the relay's section, its queue and its stall bound; the re
 the capture's lines, and runs a process's step beside it and its consumer
 behind it on a block relay; and the session, which opens the record's
 directory and the card, sets the card's playback mixer, opens its playback
-device and the chip's routing in order, hands the process what it needs to
+device, and routes the chip to the card's roles where it holds another
+routing, in order, hands the process what it needs to
 build what runs beside and behind, runs the loop, and puts the routing back.
 
 Glue around a device, as a library: it may name any library under io/, and

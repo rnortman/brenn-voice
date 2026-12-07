@@ -1,14 +1,20 @@
-//! openWakeWord's pinned graphs, from `//sansio/openwakeword_graphs`, and the
-//! test clips: the "Hey Jarvis" phrase, the "What time is it?" command, and
-//! the "Alexa" and "Hey Mycroft" clips of the two other pinned heads, for
-//! tests that score audio.
+//! openWakeWord's pinned graphs, the front from `//sansio/openwakeword_graphs`
+//! and three heads compiled in here, and the test clips: the "Hey Jarvis"
+//! phrase, the "What time is it?" command, and the "Alexa" and "Hey Mycroft"
+//! clips of the two other pinned heads, for tests that score audio.
+//!
+//! A pinned head is named by the name of its release file without the
+//! version: `alexa`, `hey_jarvis`, `hey_mycroft`. [`head_path`] gives one as
+//! a file, for a test whose statement or command line names a head's path.
 //!
 //! **Clocks:** the clips are frames of no stream; their samples are in the
 //! order they were recorded at [`OWW_SAMPLE_RATE_HZ`], and placing them at an
 //! index of a clock is the caller's.
 
+use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use audio_input::{ChannelRole, InputBlock, SampleFormat, StreamSpec};
 use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels};
@@ -16,6 +22,45 @@ use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels};
 const PHRASE_WAV: &[u8] = include_bytes!(env!("WAKE_PHRASE_WAV"));
 const ALEXA_WAV: &[u8] = include_bytes!(env!("ALEXA_WAV"));
 const HEY_MYCROFT_WAV: &[u8] = include_bytes!(env!("HEY_MYCROFT_WAV"));
+
+/// Each pinned head's name, release file name and bytes, in the order of
+/// their names.
+const PINNED: [(&str, &str, &[u8]); 3] = [
+    (
+        "alexa",
+        "alexa_v0.1.onnx",
+        include_bytes!(env!("OWW_ALEXA")),
+    ),
+    (
+        "hey_jarvis",
+        "hey_jarvis_v0.1.onnx",
+        include_bytes!(env!("OWW_HEY_JARVIS")),
+    ),
+    (
+        "hey_mycroft",
+        "hey_mycroft_v0.1.onnx",
+        include_bytes!(env!("OWW_HEY_MYCROFT")),
+    ),
+];
+
+/// The names of the pinned heads, in the order of their names.
+pub const HEADS: [&str; 3] = [PINNED[0].0, PINNED[1].0, PINNED[2].0];
+
+/// The pinned head called `name`: its release file name and bytes. Panics on
+/// a name that is no pinned head.
+fn pinned(name: &str) -> (&'static str, &'static [u8]) {
+    PINNED
+        .iter()
+        .find(|(pinned, _, _)| *pinned == name)
+        .map(|&(_, file, bytes)| (file, bytes))
+        .unwrap_or_else(|| panic!("{name:?} is no pinned head; the pinned heads are {HEADS:?}"))
+}
+
+/// The bytes of the pinned head called `name`. Panics on a name that is no
+/// pinned head.
+fn head(name: &str) -> &'static [u8] {
+    pinned(name).1
+}
 
 /// The pinned graphs, loaded: one wake head, `hey_jarvis`.
 pub fn models() -> OwwModels {
@@ -25,20 +70,54 @@ pub fn models() -> OwwModels {
 /// The pinned front and the pinned heads named in `heads`, in that order.
 /// Panics on a name that is no pinned head.
 pub fn models_of(heads: &[&str]) -> OwwModels {
-    openwakeword_graphs::models(heads)
-        .unwrap_or_else(|e| panic!("load the pinned openWakeWord graphs: {e}"))
-}
-
-/// The pinned front with the embedding graph loaded as the one wake head:
-/// loading takes it, as a wake head's shape is not checked at load, and the
-/// first chunk the head runs on fails inference.
-pub fn models_with_a_broken_wake_head() -> OwwModels {
+    let bytes: Vec<&[u8]> = heads.iter().map(|&name| head(name)).collect();
     OwwModels::from_bytes(&OwwGraphs {
         melspectrogram: openwakeword_graphs::MELSPECTROGRAM,
         embedding: openwakeword_graphs::EMBEDDING,
-        wake_heads: &[openwakeword_graphs::EMBEDDING],
+        wake_heads: &bytes,
     })
-    .expect("load the pinned graphs with the embedding graph as the wake head")
+    .unwrap_or_else(|e| panic!("load the pinned openWakeWord graphs: {e}"))
+}
+
+/// The pinned front with one wake head that takes the window and answers one
+/// value that is never a number, `oww_test_graphs::A_HEAD_ANSWERING_NO_NUMBER`:
+/// the models load, run the five warm-up chunks, and every score fails with
+/// `OwwError::NonFiniteScore`.
+pub fn models_failing_at_the_first_score() -> OwwModels {
+    OwwModels::from_bytes(&OwwGraphs {
+        melspectrogram: openwakeword_graphs::MELSPECTROGRAM,
+        embedding: openwakeword_graphs::EMBEDDING,
+        wake_heads: &[oww_test_graphs::A_HEAD_ANSWERING_NO_NUMBER],
+    })
+    .expect("load the pinned front with a head answering no number")
+}
+
+/// The pinned head called `name` as a file, under its release file's name,
+/// in a directory this test binary makes once and keeps until it exits. The
+/// file is written the first time it is asked for, and every call gives the
+/// same path, good for the whole of any test and from any thread. No test
+/// writes to that directory: a test that needs a file to replace or break
+/// makes its own. Panics on a name that is no pinned head.
+pub fn head_path(name: &str) -> PathBuf {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    static WRITTEN: OnceLock<Mutex<HashMap<&'static str, PathBuf>>> = OnceLock::new();
+    let (file, bytes) = pinned(name);
+    let dir = DIR.get_or_init(|| {
+        tempfile::tempdir().unwrap_or_else(|e| panic!("make a directory for the heads: {e}"))
+    });
+    let mut written = WRITTEN
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    written
+        .entry(file)
+        .or_insert_with(|| {
+            let path = dir.path().join(file);
+            std::fs::write(&path, bytes)
+                .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+            path
+        })
+        .clone()
 }
 
 const COMMAND_WAV: &[u8] = include_bytes!(env!("COMMAND_PHRASE_WAV"));
@@ -233,6 +312,48 @@ mod tests {
     fn the_graphs_load() {
         assert_eq!(models().heads(), 1);
         assert_eq!(models_of(&["alexa", "hey_mycroft"]).heads(), 2);
+        assert_eq!(models_failing_at_the_first_score().heads(), 1);
+    }
+
+    #[test]
+    fn each_name_gives_its_own_head() {
+        let bytes: Vec<_> = HEADS.iter().map(|&name| head(name)).collect();
+        for (i, a) in bytes.iter().enumerate() {
+            for b in &bytes[i + 1..] {
+                assert_ne!(a, b);
+            }
+            assert_ne!(*a, openwakeword_graphs::MELSPECTROGRAM);
+            assert_ne!(*a, openwakeword_graphs::EMBEDDING);
+        }
+        assert_eq!(head("alexa").len(), 854_246);
+        assert_eq!(head("hey_mycroft").len(), 857_691);
+    }
+
+    #[test]
+    fn a_head_s_path_is_a_file_of_its_bytes_and_the_same_on_every_call() {
+        for (name, file, bytes) in PINNED {
+            let path = head_path(name);
+            assert_eq!(path.file_name().unwrap(), file);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}");
+            assert_eq!(head_path(name), path, "{name} asked again");
+        }
+        assert_eq!(
+            head_path("alexa").parent(),
+            head_path("hey_mycroft").parent(),
+            "one directory"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is no pinned head")]
+    fn a_path_for_a_name_that_is_no_pinned_head_panics() {
+        head_path("timer");
+    }
+
+    #[test]
+    #[should_panic(expected = "is no pinned head")]
+    fn models_of_a_name_that_is_no_pinned_head_panics() {
+        models_of(&["hey_jarvis", "Hey Jarvis"]);
     }
 
     #[test]

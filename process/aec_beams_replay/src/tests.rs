@@ -717,9 +717,9 @@ fn the_example_statement_is_read_and_replays() {
     let dir = written(&series_a());
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
-    let statement = cli::tests::EXAMPLE;
+    let statement = cli::tests::example();
     let r = run_args(
-        &command(statement, &lines_out, &[&dir.path()]).line,
+        &command(&statement, &lines_out, &[&dir.path()]).line,
         &lines_out,
     );
     assert_eq!(r.code, 0, "{}", r.err);

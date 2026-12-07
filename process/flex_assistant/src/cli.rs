@@ -77,10 +77,21 @@ pub(crate) mod tests {
     /// The example statement, as committed beside the process.
     pub(crate) const EXAMPLE: &str = include_str!("../settings.example.toml");
 
-    /// [`EXAMPLE`] recording into `record_dir`, attaching to `bus_url` with
+    /// [`EXAMPLE`] with its word's head the pinned `hey_jarvis` as a file.
+    pub(crate) fn example() -> String {
+        let head = oww_test_data::head_path("hey_jarvis");
+        restated(
+            EXAMPLE,
+            "[[word]]",
+            "model",
+            &quoted(head.to_str().unwrap()),
+        )
+    }
+
+    /// [`example`] recording into `record_dir`, attaching to `bus_url` with
     /// the token in `token_file`.
     pub(crate) fn whole(record_dir: &str, bus_url: &str, token_file: &str) -> String {
-        let text = restated(EXAMPLE, "[recording]", "dir", &quoted(record_dir));
+        let text = restated(&example(), "[recording]", "dir", &quoted(record_dir));
         let text = restated(&text, "[bus]", "url", &quoted(bus_url));
         restated(&text, "[bus]", "token_file", &quoted(token_file))
     }

@@ -20,9 +20,11 @@ statement read through //io/settings_file, every section of which is a
 library's: the card's, the recording's and the relay's
 //process/flex_card's, the front end's //process/aec_beams_front_end's, the
 wake scoring's //process/wake_scoring_front_end's, and the turn's nine
-//process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's five
-pinned graphs, through //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's
-README.md): the built binary carries them. It links ONNX Runtime, so it
+//process/turn_front_end's. settings.example.toml is a whole statement. It embeds openWakeWord's front,
+its two graphs, through //io/wake_head_files and //sansio/openwakeword_graphs,
+which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the
+built binary carries them. Each word's head is read, through
+//io/wake_head_files, from the file the word's model names. It links ONNX Runtime, so it
 starts only where libonnxruntime.so.1 is found by a run path into its
 runfiles and a C++ runtime is installed. It carries no run-time library and loads the
 libasound and the C++ runtime of the machine it runs on, and the machine's
@@ -72,6 +74,7 @@ rust_binary(
         "//io/state_series",
         "//io/stop_signal",
         "//io/turn_lines",
+        "//io/wake_head_files",
         "//process/aec_beams_front_end",
         "//process/flex_card",
         "//process/turn_front_end",
@@ -83,8 +86,6 @@ rust_binary(
         "//sansio/flag_words",
         "//sansio/frame_log",
         "//sansio/openai_transcription",
-        "//sansio/openwakeword",
-        "//sansio/openwakeword_graphs",
         "//sansio/settings",
         "//sansio/silero_vad",
         "//sansio/synthesis",
@@ -113,6 +114,7 @@ alsa_rust_test(
         "//tools/loopback_bus",
         "//tools/loopback_http",
         "//tools/oww_test_data",
+        "//tools/oww_test_graphs",
         "//tools/recorded_series",
         "//tools/scripted_card",
         "//tools/statement_text",

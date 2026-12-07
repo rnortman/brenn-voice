@@ -8,7 +8,7 @@ use std::time::Instant;
 use statement_text::{Written, cut, restated, without, written};
 
 use super::*;
-use crate::cli::tests::{EXAMPLE, whole};
+use crate::cli::tests::{example, whole};
 
 /// A record directory and a token file only its owner can read.
 struct Dirs {
@@ -83,7 +83,6 @@ fn run_stopping(args: &[OsString], stop: fn() -> &'static AtomicBool) -> (u8, Ve
         args,
         &mut out,
         Path::new(PROC),
-        openwakeword_graphs::models,
         &AtomicBool::new(false),
         stop,
     );
@@ -96,9 +95,27 @@ fn run_with(args: &[OsString]) -> (u8, Vec<u8>) {
     run_stopping(args, never_stopped)
 }
 
-/// The scorers' models for `args`' words, from the pinned graphs.
+/// The files of `args`' words' heads, read.
+pub(crate) fn pinned_heads(args: &Args) -> Heads {
+    read_heads(&args.settings.wake.words).unwrap()
+}
+
+/// The scorers' models for `args`' words, each word's head read from the
+/// file its `model` names.
 pub(crate) fn pinned_models(args: &Args) -> Models {
-    models(openwakeword_graphs::models, &args.settings.wake.words).unwrap()
+    models(&pinned_heads(args)).unwrap()
+}
+
+/// The reason the process gives for the heads of `args`' words, which fail
+/// to read or to load.
+fn head_failure(args: &Args) -> String {
+    match read_heads(&args.settings.wake.words) {
+        Err(why) => why,
+        Ok(heads) => match models(&heads) {
+            Err(why) => why,
+            Ok(_) => panic!("the heads loaded"),
+        },
+    }
 }
 
 #[test]
@@ -117,6 +134,8 @@ fn a_command_line_or_a_statement_it_does_not_understand_exits_2_before_anything_
             "1\nretane_frames = 1",
         ),
         without(&statement, "[card]", "playback_mixer"),
+        without(&statement, "[[word]]", "model"),
+        restated(&statement, "[[word]]", "model", "\"\""),
     ];
     // Each section missing in turn.
     for header in [
@@ -164,44 +183,48 @@ fn a_command_line_or_a_statement_it_does_not_understand_exits_2_before_anything_
     assert!(!dialled(&listener));
 }
 
-/// A second `[[word]]`, an address on the statement's route, named `name`.
-fn second_word(name: &str) -> String {
+/// A second `[[word]]`, an address on the statement's route, named `name`
+/// and scored by the head in the file `model`.
+fn second_word(name: &str, model: &Path) -> String {
     format!(
-        "\n[[word]]\nname = \"{name}\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
-         level_floor_db = \"none\"\nmeaning = \"address\"\nroute = \"brain\"\n"
+        "\n[[word]]\nname = \"{name}\"\nmodel = {}\nphrase = \"alexa\"\n\
+         threshold = 0.5\nlevel_floor_db = \"none\"\nmeaning = \"address\"\n\
+         route = \"brain\"\n",
+        settings::quoted(model.to_str().unwrap())
     )
 }
 
 #[test]
-fn a_word_naming_no_pinned_head_exits_2_naming_its_key_before_the_bus_is_dialled() {
-    let dirs = Dirs::new();
-    let (listener, url) = unanswered_bus();
-    let statement = format!("{}{}", dirs.statement(&url), second_word("hey_alexa"));
-    let line = written(&statement);
-    let (status, out) = run_with(&line.line);
-    assert_eq!(status, USAGE_ERROR);
-    assert!(out.is_empty());
-    assert!(dirs.untouched());
-    assert!(!dialled(&listener));
+fn a_word_whose_head_cannot_be_read_or_is_refused_exits_1_naming_its_key_before_the_bus_is_dialled()
+{
+    let heads = tempfile::tempdir().unwrap();
+    let missing = heads.path().join("no such head.onnx");
+    let wrong = heads.path().join("identity.onnx");
+    std::fs::write(&wrong, oww_test_graphs::IDENTITY_OVER_A_WINDOW).unwrap();
+    for head in [&missing, &wrong] {
+        let dirs = Dirs::new();
+        let (listener, url) = unanswered_bus();
+        let statement = format!("{}{}", dirs.statement(&url), second_word("alexa", head));
+        let line = written(&statement);
+        let (status, out) = run_with(&line.line);
+        assert_eq!(status, flex_card::FAILED, "{head:?}");
+        assert!(out.is_empty(), "{head:?}");
+        assert!(dirs.untouched(), "{head:?}");
+        assert!(!dialled(&listener), "{head:?}");
 
-    let args = cli::parse(&line.line).unwrap();
-    let Err(Unloaded::Usage(why)) = models(openwakeword_graphs::models, &args.settings.wake.words)
-    else {
-        panic!("a name that is no pinned head was not a usage error");
-    };
-    assert!(why.starts_with("word[1].name: "), "{why}");
-    for name in openwakeword_graphs::HEADS {
-        assert!(why.contains(name), "{why}");
+        let why = head_failure(&cli::parse(&line.line).unwrap());
+        assert!(why.starts_with("word[1].model: "), "{why}");
+        assert!(why.contains(head.to_str().unwrap()), "{why}");
     }
 }
 
 #[test]
-fn each_word_is_scored_by_the_head_its_name_names() {
+fn each_word_is_scored_by_the_head_its_model_names() {
     let dirs = Dirs::new();
     let statement = format!(
         "{}{}",
         dirs.statement("ws://127.0.0.1:9/bus"),
-        second_word("alexa")
+        second_word("alexa", &oww_test_data::head_path("alexa"))
     );
     let line = written(&statement);
     let args = cli::parse(&line.line).unwrap();
@@ -214,23 +237,16 @@ fn each_word_is_scored_by_the_head_its_name_names() {
 fn graphs_that_will_not_load_exit_1_before_the_bus_is_dialled() {
     let dirs = Dirs::new();
     let (listener, url) = unanswered_bus();
-    let line = dirs.line(&url);
-    let mut out = Vec::new();
-    let status = main_with(
-        &line.line,
-        &mut out,
-        Path::new(PROC),
-        |_| {
-            OwwModels::from_bytes(&openwakeword::OwwGraphs {
-                melspectrogram: b"not a graph",
-                embedding: openwakeword_graphs::EMBEDDING,
-                wake_heads: &[openwakeword_graphs::EMBEDDING],
-            })
-            .map_err(GraphsError::Load)
-        },
-        &AtomicBool::new(false),
-        never_stopped,
+    let heads = tempfile::tempdir().unwrap();
+    let head = heads.path().join("head.onnx");
+    std::fs::write(&head, "not a graph").unwrap();
+    let statement = restated(
+        &dirs.statement(&url),
+        "[[word]]",
+        "model",
+        &settings::quoted(head.to_str().unwrap()),
     );
+    let (status, out) = run_with(&written(&statement).line);
     assert_eq!(status, flex_card::FAILED);
     assert!(out.is_empty());
     assert!(dirs.untouched());
@@ -269,7 +285,7 @@ fn the_whole_statement_s_configuration_is_one_the_pipeline_takes() {
 
 #[test]
 fn the_example_statement_is_read_and_its_configuration_is_one_the_pipeline_takes() {
-    let line = written(EXAMPLE);
+    let line = written(&example());
     let args = cli::parse(&line.line).unwrap();
     check(&args, pinned_models(&args)).unwrap();
     assert_eq!(args.card.record.dir, "recordings");
@@ -339,7 +355,7 @@ fn checkpoints_a_budget_cannot_hold_exit_2_naming_their_keys_before_the_bus_is_d
 
 #[test]
 fn the_example_s_checkpoints_lie_well_inside_its_recording_and_its_budget_holds_them() {
-    let args = cli::parse(&written(EXAMPLE).line).unwrap();
+    let args = cli::parse(&written(&example()).line).unwrap();
     let record = &args.settings.record;
     let limits = &args.card.record.limits;
     let frame_bytes = args.card.spec().frame_bytes() as u64;

@@ -104,8 +104,9 @@
 //! with the end `stalled`), after the bus attachment
 //! ended for good (`assistant_stopping`, reason `bus_ended`), after a
 //! thread panicked (`assistant_stopping`, reason `thread_panicked`), after a
-//! finish that failed, when the routing was not put back, when the graphs
-//! would not load, and when the bus would not attach in time; each of these
+//! finish that failed, when the routing was not put back, when a word's head
+//! cannot be read or is refused or the graphs would not load, and when the
+//! bus would not attach in time; each of these
 //! once the session has begun stops the capture and ends its recording. 2
 //! for a command line or a statement it does not understand, a
 //! configuration the pipeline or a client refuses, a
@@ -117,11 +118,14 @@
 //! alerts' thread, found where it is joined at the end, after the capture
 //! has stopped.
 //!
-//! The binary embeds openWakeWord's five pinned graphs through
+//! The binary embeds openWakeWord's front, its two graphs, through
 //! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
 //! `//sansio/openwakeword`'s `README.md`), and scores each `[[word]]` with
-//! the front and the pinned head its `name` names; a name that is no pinned
-//! head is a usage error naming `word[<i>].name` and the pinned heads. It links ONNX
+//! the front and the head in the file its `model` names, read and checked
+//! straight after the statement is read, before anything is opened; a head
+//! that cannot be read or is refused is exit 1, naming `word[<i>].model`
+//! and the path. The `turn_pipeline_started` line states each head's path
+//! and the SHA-256 of its file as read. It links ONNX
 //! Runtime, so it starts only where `libonnxruntime.so.1` is found by a run
 //! path into its runfiles and a C++ runtime is installed. The README's
 //! "Running it unattended" states what to copy for it to start elsewhere.
@@ -166,8 +170,6 @@ use http_synthesiser::{HttpSynthesiser, Params as SynthParams};
 use http_transcriber::{Budgets as HttpBudgets, HttpTranscriber, Params as TranscribeParams};
 use line_series::{LineSeries, Name};
 use openai_transcription::Hints;
-use openwakeword::OwwModels;
-use openwakeword_graphs::GraphsError;
 use playback_lines::Device;
 use silero_vad::SileroModel;
 use state_series::StateSeries;
@@ -179,15 +181,13 @@ use turn_front_end::{
 };
 use turn_lines::{RECORD_KIND, Started, Stopping};
 use turn_pipeline::Models;
-use wake_scoring_front_end::WordArgs;
+use wake_head_files::Heads;
+use wake_scoring_front_end::{WordArgs, model_key, model_paths};
 use xvf_routing::NotRestored;
 
 use cli::Args;
 
 const PROGRAM: &str = "flex_assistant";
-
-/// Loads openWakeWord's front and the heads named, head `i` the `i`th name.
-type LoadHeads = fn(&[&str]) -> Result<OwwModels, GraphsError>;
 
 /// Exit status for a command line or a statement not understood or a
 /// configuration refused.
@@ -219,22 +219,20 @@ fn main() -> ExitCode {
         &args,
         std::io::stdout(),
         Path::new(PROC),
-        openwakeword_graphs::models,
         panicked,
         stop_signal::install,
     ))
 }
 
 /// The whole process: `args` without the program name, event lines on `out`,
-/// the host's boot identity read under `proc_root`, the words' heads loaded
-/// by `load`, `panicked` raised once a thread of the process panics, and
+/// the host's boot identity read under `proc_root`, `panicked` raised once a
+/// thread of the process panics, and
 /// `stop` the stop flag, called once the statement is checked and before the
 /// bus is attached. Returns the exit status.
 fn main_with<W: Write>(
     args: &[OsString],
     out: W,
     proc_root: &Path,
-    load: LoadHeads,
     panicked: &AtomicBool,
     stop: fn() -> &'static AtomicBool,
 ) -> u8 {
@@ -242,10 +240,16 @@ fn main_with<W: Write>(
         Ok(args) => args,
         Err(why) => return usage_error(&why),
     };
-    let checked = match models(load, &args.settings.wake.words) {
+    let heads = match read_heads(&args.settings.wake.words) {
+        Ok(heads) => heads,
+        Err(why) => {
+            note(PROGRAM, format_args!("{why}"));
+            return flex_card::FAILED;
+        }
+    };
+    let checked = match models(&heads) {
         Ok(models) => models,
-        Err(Unloaded::Usage(why)) => return usage_error(&why),
-        Err(Unloaded::Failed(why)) => {
+        Err(why) => {
             note(PROGRAM, format_args!("{why}"));
             return flex_card::FAILED;
         }
@@ -305,8 +309,7 @@ fn main_with<W: Write>(
                 .playback
                 .ok_or("the card's playback device was not opened")?;
             let device = Device::from(playback.opened());
-            let models =
-                models(load, &args.settings.wake.words).map_err(|unloaded| unloaded.why())?;
+            let models = models(&heads)?;
             let record = open_record(
                 opening.dir,
                 opening.run,
@@ -330,6 +333,7 @@ fn main_with<W: Write>(
                 &args,
                 &facts,
                 models,
+                heads.sha256(),
                 clients,
                 Arc::clone(&attachment),
                 playback,
@@ -448,37 +452,20 @@ fn usage_error(why: &str) -> u8 {
     USAGE_ERROR
 }
 
-/// Why the scorers' models were not loaded.
-#[derive(Debug)]
-enum Unloaded {
-    /// A word's name is no pinned head: a usage error's text.
-    Usage(String),
-    /// A graph would not load.
-    Failed(String),
+/// The files of `words`' heads read, head `i` the file word `i`'s `model`
+/// names. `Err` names the word's key and the path.
+fn read_heads(words: &[WordArgs]) -> Result<Heads, String> {
+    wake_head_files::read(&model_paths(words)).map_err(|e| e.keyed(model_key))
 }
 
-impl Unloaded {
-    fn why(self) -> String {
-        match self {
-            Unloaded::Usage(why) | Unloaded::Failed(why) => why,
-        }
-    }
-}
-
-/// The two scorers' models: openWakeWord's front and, for word `i` of
-/// `words`, the head its `name` names, loaded by `load`; Silero's own.
-fn models(load: LoadHeads, words: &[WordArgs]) -> Result<Models, Unloaded> {
-    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
-    let wake = load(&names).map_err(|e| match e {
-        GraphsError::UnknownHead { index, .. } => {
-            Unloaded::Usage(format!("word[{index}].name: {e}"))
-        }
-        GraphsError::Load(_) => Unloaded::Failed(e.to_string()),
-    })?;
+/// The two scorers' models: openWakeWord's front and `heads`, loaded and
+/// checked; Silero's own. `Err` is the reason, naming the word's key where
+/// a head is refused.
+fn models(heads: &Heads) -> Result<Models, String> {
     Ok(Models {
-        wake,
+        wake: heads.models().map_err(|e| e.keyed(model_key))?,
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
-            .map_err(|e| Unloaded::Failed(format!("loading the speech scorer's graph: {e}")))?,
+            .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
     })
 }
 
@@ -662,7 +649,8 @@ type Wired<'p, O, F, N> = Running<Assisting<'p, O>, Live<F, N>, Announcement>;
 /// capture and beside it. The notices are loaded for the stream `device`
 /// names first, so a failed wake's clip that cannot be read or is not
 /// frames for it refuses the start. The pipeline `args` configure is built on
-/// `models` under the run's tag, the first [`TAG_CHARS`] of `record_id`;
+/// `models` under the run's tag, the first [`TAG_CHARS`] of `record_id`,
+/// and [`Announcement`] states `model_sha256`, each word's head's digest;
 /// the workers are served over `clients` and `attachment`; the record is
 /// started on `record` with its header, then the pipeline told `epoch`,
 /// by [`Live::start`]. Behind the capture: the [`Live`], the relay's queue,
@@ -683,6 +671,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
     args: &Args,
     facts: &Facts<'_>,
     models: Models,
+    model_sha256: &[String],
     clients: Clients,
     attachment: Arc<Attachment>,
     out: O,
@@ -711,6 +700,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
     )?;
     let announcement = Announcement {
         settings: settings.clone(),
+        model_sha256: model_sha256.to_vec(),
         captured: card.stream_key(),
         clock: card.clock(),
         pod: card.record.pod_id.clone(),
@@ -795,6 +785,8 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
 /// clock.
 struct Announcement {
     settings: Settings,
+    /// The SHA-256 of each word's head as read, in word order.
+    model_sha256: Vec<String>,
     captured: StreamKey,
     clock: ClockSpec,
     pod: String,
@@ -808,6 +800,7 @@ impl Announce for Announcement {
         turn_front_end::pipeline_started(
             lines,
             &self.settings,
+            &self.model_sha256,
             self.captured,
             self.clock,
             &Run {

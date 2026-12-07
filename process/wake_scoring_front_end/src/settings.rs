@@ -3,8 +3,9 @@
 //! [`WakeConfig`], and `[transcription]`, read by [`read_transcribing`] into
 //! [`TranscribeArgs`].
 //!
-//! A word's table holds every property of the word: its `name` and
-//! `threshold`, which the scoring takes; its `meaning`, `route`, `channel`
+//! A word's table holds every property of the word: its `name`, its
+//! `model`, the path of the head it is scored by, and its `threshold`, which
+//! the scoring takes; its `meaning`, `route`, `channel`
 //! and `level_floor_db`, which the deciding takes; and its `phrase`, which a
 //! turn takes and this package reads as a string. A command's `channel` is
 //! likewise read as a string this package does not use. Each is read and
@@ -25,6 +26,8 @@
 //! `listening.command_wait_frames` are frames of the captured stream's
 //! clock; a gain, a threshold, a level floor, a microphone, a source, a URL
 //! and a name are on no clock.
+
+use std::path::Path;
 
 use ::settings::{Section, Statement, quoted};
 use aec_beams_front_end::holds_user_information;
@@ -49,9 +52,12 @@ pub struct WakeArgs {
 /// turn refuse what they cannot take when they are built.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WordArgs {
-    /// Not empty. The process that loads the models takes it as the name of
-    /// the head the word is scored by.
+    /// Not empty. The word's name on every line it is stated on.
     pub name: String,
+    /// Not empty: the path of the word's head, an ONNX file, as stated. A
+    /// relative path is relative to the process's working directory. Nothing
+    /// here opens it.
+    pub model: String,
     /// Inside (0, 1). On no clock.
     pub threshold: f32,
     pub meaning: MeaningArg,
@@ -305,13 +311,30 @@ pub fn read_transcribing(
     })
 }
 
-/// One `[[word]]`: `name`, not empty; `threshold`, inside (0, 1); `meaning`
+/// The paths of `words`' heads, as stated and unopened: path `i` is word
+/// `i`'s `model`.
+pub fn model_paths(words: &[WordArgs]) -> Vec<&Path> {
+    words.iter().map(|word| Path::new(&word.model)).collect()
+}
+
+/// The key of the `model` of the word at `index` in the order stated,
+/// `word[<index>].model`, as every refusal of this reader names it.
+pub fn model_key(index: usize) -> String {
+    format!("word[{index}].model")
+}
+
+/// One `[[word]]`: `name`, not empty; `model`, not empty; `threshold`,
+/// inside (0, 1); `meaning`
 /// with `route` or `channel`; `level_floor_db`, `"none"` or decibels whose
 /// floor is finite; `phrase`, a string.
 fn read_word(word: &mut Section) -> Result<WordArgs, String> {
     let name = word.text("name")?;
     if name.is_empty() {
         return Err(format!("{} is empty", word.name("name")));
+    }
+    let model = word.text("model")?;
+    if model.is_empty() {
+        return Err(format!("{} is empty", word.name("model")));
     }
     let threshold = checked_threshold(word.finite("threshold")?, &word.name("threshold"))?;
     let meaning = read_meaning(word)?;
@@ -321,6 +344,7 @@ fn read_word(word: &mut Section) -> Result<WordArgs, String> {
         .transpose()?;
     Ok(WordArgs {
         name,
+        model,
         threshold,
         meaning,
         level_floor_db,
@@ -389,6 +413,7 @@ mic = 0
 
 [[word]]
 name = "hey_jarvis"
+model = "heads/hey_jarvis_v0.1.onnx"
 phrase = "hey jarvis"
 threshold = 0.5
 meaning = "address"
@@ -458,6 +483,7 @@ model = "Systran/faster-whisper-small"
                 scoring: WakeArgs {
                     words: vec![WordArgs {
                         name: "hey_jarvis".to_owned(),
+                        model: "heads/hey_jarvis_v0.1.onnx".to_owned(),
                         threshold: 0.5,
                         meaning: MeaningArg::Address("assistant".to_owned()),
                         level_floor_db: Some(-55.0),
@@ -537,6 +563,8 @@ model = "Systran/faster-whisper-small"
     fn a_value_it_cannot_read_is_refused() {
         for (header, key, value, why) in [
             ("[[word]]", "name", "\"\"", "word[0].name is empty"),
+            ("[[word]]", "model", "\"\"", "word[0].model is empty"),
+            ("[[word]]", "model", "7", "word[0].model 7 is not a string"),
             (
                 "[[word]]",
                 "threshold",
@@ -828,11 +856,29 @@ model = "Systran/faster-whisper-small"
     }
 
     #[test]
+    fn each_word_s_model_is_its_path_and_named_by_its_key() {
+        let named = restated(word_table(), "[[word]]", "name", "\"alexa\"");
+        let second = restated(&named, "[[word]]", "model", "\"/heads/alexa.onnx\"");
+        let two = config(&and_words(&[second]));
+        let words = &two.scoring.words;
+        assert_eq!(
+            model_paths(words),
+            [Path::new(&words[0].model), Path::new("/heads/alexa.onnx")]
+        );
+        let empty = restated(&named, "[[word]]", "model", "\"\"");
+        assert_eq!(
+            wake(&and_words(&[empty])).unwrap_err(),
+            format!("{} is empty", model_key(1))
+        );
+    }
+
+    #[test]
     fn each_key_is_required() {
         for (header, key) in [
             ("[wake]", "gain_db"),
             ("[wake]", "mic"),
             ("[[word]]", "name"),
+            ("[[word]]", "model"),
             ("[[word]]", "phrase"),
             ("[[word]]", "threshold"),
             ("[[word]]", "meaning"),

@@ -2,10 +2,11 @@
 time is it?" test command and the "Alexa" and "Hey Mycroft" clips, for tests.
 
 Test-only: a test outside //sansio/openwakeword that scores audio takes its
-models and its clips here in place of a loader of its own. The graphs come
-from //sansio/openwakeword_graphs and the clips are embedded in the library. //sansio/openwakeword's own tests
-cannot: a crate's unit tests do not share types with a library built on that
-crate.
+models, its heads' files and its clips here in place of a loader of its own.
+The front comes from //sansio/openwakeword_graphs; the three pinned heads,
+from //sansio/openwakeword's filegroups, and the clips are embedded in the
+library. //sansio/openwakeword's own tests cannot: a crate's unit tests do not
+share types with a library built on that crate.
 
 The graphs are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md):
 a test binary built on this library carries them. Every test that links it is
@@ -20,6 +21,9 @@ rust_library(
     testonly = True,
     srcs = ["src/lib.rs"],
     compile_data = [
+        "//sansio/openwakeword:alexa",
+        "//sansio/openwakeword:hey_jarvis",
+        "//sansio/openwakeword:hey_mycroft",
         "//sansio/openwakeword:testdata/alexa.wav",
         "//sansio/openwakeword:testdata/hey-mycroft.wav",
         "//sansio/silero_vad:testdata/command-phrase.wav",
@@ -30,6 +34,9 @@ rust_library(
         "ALEXA_WAV": "$(execpath //sansio/openwakeword:testdata/alexa.wav)",
         "COMMAND_PHRASE_WAV": "$(execpath //sansio/silero_vad:testdata/command-phrase.wav)",
         "HEY_MYCROFT_WAV": "$(execpath //sansio/openwakeword:testdata/hey-mycroft.wav)",
+        "OWW_ALEXA": "$(execpath //sansio/openwakeword:alexa)",
+        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
+        "OWW_HEY_MYCROFT": "$(execpath //sansio/openwakeword:hey_mycroft)",
         "WAKE_PHRASE_WAV": "$(execpath //sansio/silero_vad:testdata/wake-phrase.wav)",
     },
     visibility = ["//visibility:public"],
@@ -37,7 +44,9 @@ rust_library(
         "//sansio/audio_input",
         "//sansio/openwakeword",
         "//sansio/openwakeword_graphs",
+        "//tools/oww_test_graphs",
         "@brenn_voice_crates//:hound",
+        "@brenn_voice_crates//:tempfile",
     ],
 )
 

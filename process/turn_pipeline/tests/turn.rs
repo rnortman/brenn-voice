@@ -1847,7 +1847,7 @@ fn refusals_change_nothing_and_say_nothing() {
 #[test]
 fn a_scorer_s_failure_leaves_the_pipeline_unusable_and_every_call_refuses() {
     let models = Models {
-        wake: oww_test_data::models_with_a_broken_wake_head(),
+        wake: oww_test_data::models_failing_at_the_first_score(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH).unwrap(),
     };
     let mut run = Run::built(config(Mode::Wake), models);

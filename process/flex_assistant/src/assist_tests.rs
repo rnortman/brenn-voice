@@ -49,7 +49,7 @@ use statement_text::{added, restated, written};
 
 use super::*;
 use crate::cli::tests::whole;
-use crate::main_tests::pinned_models;
+use crate::main_tests::{pinned_heads, pinned_models};
 
 /// The capture's rate, and one period at it, in frames.
 const RATE: u32 = 16_000;
@@ -474,9 +474,11 @@ fn run_over(
                 &format!("announcements = {}", quoted(ANNOUNCEMENTS)),
             ),
             Ending::Commanded => format!(
-                "{text}\n[[word]]\nname = {}\nphrase = \"alexa\"\nthreshold = 0.5\n\
-                 level_floor_db = \"none\"\nmeaning = \"command\"\nchannel = {}\n",
+                "{text}\n[[word]]\nname = {}\nmodel = {}\nphrase = \"alexa\"\n\
+                 threshold = 0.5\nlevel_floor_db = \"none\"\nmeaning = \"command\"\n\
+                 channel = {}\n",
                 quoted(COMMAND_WORD),
+                quoted(oww_test_data::head_path(COMMAND_WORD).to_str().unwrap()),
                 quoted(COMMANDS)
             ),
             _ => text,
@@ -584,6 +586,7 @@ fn run_over(
         &args,
         &facts,
         pinned_models(&args),
+        pinned_heads(&args).sha256(),
         clients,
         Arc::clone(&attachment),
         out.clone(),
@@ -842,6 +845,17 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
     let started = of(&ran.out, "turn_pipeline_started")[0];
     assert_eq!(started["turn_tag"], &RECORD_ID[..TAG_CHARS], "{started}");
     assert_eq!(started["front_end_queue_blocks"], 64, "{started}");
+    let word = &started["words"][0];
+    assert_eq!(
+        word["model"],
+        oww_test_data::head_path("hey_jarvis").to_str().unwrap(),
+        "{started}"
+    );
+    // The pinned head's SHA-256, as `//sansio/openwakeword`'s README states it.
+    assert_eq!(
+        word["model_sha256"], "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb",
+        "{started}"
+    );
     let stopped = of(&ran.out, "front_end_stopped");
     assert_eq!(stopped.len(), 1, "{:#?}", ran.out);
     assert_eq!(stopped[0]["end"], "stopped", "{}", stopped[0]);
@@ -1549,6 +1563,7 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
             record_id: RECORD_ID,
         },
         pinned_models(&args),
+        pinned_heads(&args).sha256(),
         Clients::new(&args).unwrap(),
         attachment,
         SharedOut::default(),

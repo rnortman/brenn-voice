@@ -57,12 +57,14 @@
 //! `[transcription]`'s and `[speech]`'s URLs, models and voice; the notices'
 //! texts, of which only whether a failed wake's notice is stated reaches the
 //! pipeline; `[bus]`; `[alerts]`; `turn_record.budget_bytes` and
-//! `file_bytes`. No file the statement names is opened: not the bus's token,
-//! not a certificate, not a notice's clip.
+//! `file_bytes`. No file the statement names is opened but the words'
+//! heads: not the bus's token, not a certificate, not a notice's clip.
 //!
 //! **In order.** The command line and the statement are read. The models are
-//! loaded: openWakeWord's front and, for each `[[word]]` in order, the
-//! pinned head its `name` names, and Silero's graph. The recording is
+//! loaded: openWakeWord's front and, for each `[[word]]` in order, the head
+//! in the file its `model` names, read and checked, and Silero's graph. The
+//! recording does not state which heads the run scored with: a replay
+//! scores with the heads its statement names. The recording is
 //! selected in the directory and walked. Its turn record is selected: the
 //! files of kind `turn` of the recording's run and `record_id`, from the
 //! first present, none missing between two present. Where the replay may
@@ -105,13 +107,14 @@
 //! **Exit status.** 0 when the replay reached the recording's end, the last
 //! file's tail is `ended`, `unterminated` or `torn`, and every line of both
 //! writers was written. 2, with the usage line, for a command line or a
-//! statement this does not understand, a word whose `name` is no pinned
-//! head (naming `word[<i>].name`), a pipeline the statement configures
+//! statement this does not understand, a pipeline the statement configures
 //! that the recorded stream refuses, and one that does not take the chosen
 //! checkpoint's state; 2, with the reason and no usage line,
 //! for a selection of the recording not understood (several runs and no
 //! `--run`, no such run), as `aec_beams_replay` answers it. 1, with the
-//! reason on stderr, for graphs that will not load, a directory that cannot
+//! reason on stderr, for a word's head that cannot be read or is refused
+//! (naming `word[<i>].model` and the path), graphs that will not load, a
+//! directory that cannot
 //! be listed, a file that will not open, a turn record that cannot be
 //! selected (none of the run and recording, as for a `flex_capture`
 //! recording, a file missing between two present), nothing to start at (the
@@ -125,9 +128,10 @@
 //! that is not whole (`refused`, `series_refused`, `read_failed`, a corrupt
 //! tail, a failed write).
 //!
-//! The binary embeds openWakeWord's five pinned graphs through
+//! The binary embeds openWakeWord's front, its two graphs, through
 //! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
-//! `//sansio/openwakeword`'s `README.md`).
+//! `//sansio/openwakeword`'s `README.md`), and reads each word's head from
+//! the file its `model` names through `//io/wake_head_files`.
 //!
 //! **Clocks.** One replay is one recording and one turn record: one stream
 //! on one clock in one epoch, as both headers state them. Every fact of the
@@ -147,12 +151,11 @@ use std::process::ExitCode;
 use aec_beams_front_end::replay::ReplayEnd;
 use event_lines::Lines;
 use frame_log_file::RecordingWalk;
-use openwakeword_graphs::GraphsError;
 use silero_vad::SileroModel;
 use turn_front_end::Run;
 use turn_lines::Checkpoint;
 use turn_pipeline::Models;
-use wake_scoring_front_end::WordArgs;
+use wake_scoring_front_end::{WordArgs, model_key, model_paths};
 
 const PROGRAM: &str = "turn_replay";
 /// The names the two writers of lines give in a note of a failed write.
@@ -169,28 +172,18 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Why the models were not loaded.
-enum Unloaded {
-    /// A word names no pinned head: a usage error's text.
-    Usage(String),
-    /// A graph would not load.
-    Failed(String),
-}
-
 /// The two scorers' models: openWakeWord's front and, for word `i` of
-/// `words`, the pinned head its `name` names; Silero's own.
-fn models(words: &[WordArgs]) -> Result<Models, Unloaded> {
-    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
-    let wake = openwakeword_graphs::models(&names).map_err(|e| match e {
-        GraphsError::UnknownHead { index, .. } => {
-            Unloaded::Usage(format!("word[{index}].name: {e}"))
-        }
-        GraphsError::Load(_) => Unloaded::Failed(e.to_string()),
-    })?;
+/// `words`, the head in the file its `model` names, read and checked;
+/// Silero's own. `Err` is the reason, naming the word's key and the path
+/// where a head cannot be read or is refused.
+fn models(words: &[WordArgs]) -> Result<Models, String> {
+    let wake = wake_head_files::read(&model_paths(words))
+        .and_then(|heads| heads.models())
+        .map_err(|e| e.keyed(model_key))?;
     Ok(Models {
         wake,
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
-            .map_err(|e| Unloaded::Failed(format!("loading the speech scorer's graph: {e}")))?,
+            .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
     })
 }
 
@@ -243,11 +236,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
     };
     let models = match models(&args.settings.wake.words) {
         Ok(models) => models,
-        Err(Unloaded::Usage(why)) => {
-            let _ = writeln!(err, "{PROGRAM}: {why}\n{}", cli::usage());
-            return EXIT_USAGE;
-        }
-        Err(Unloaded::Failed(why)) => {
+        Err(why) => {
             let _ = writeln!(err, "{PROGRAM}: {why}");
             return EXIT_FAILED;
         }

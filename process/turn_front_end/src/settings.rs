@@ -520,6 +520,7 @@ mic = 0
 
 [[word]]
 name = "hey_jarvis"
+model = "heads/hey_jarvis_v0.1.onnx"
 phrase = "hey jarvis"
 threshold = 0.5
 meaning = "address"
@@ -643,6 +644,7 @@ repeat_after_ms = 900000
                 wake: WakeArgs {
                     words: vec![WordArgs {
                         name: "hey_jarvis".to_owned(),
+                        model: "heads/hey_jarvis_v0.1.onnx".to_owned(),
                         threshold: 0.5,
                         meaning: MeaningArg::Address("assistant".to_owned()),
                         level_floor_db: None,
@@ -926,11 +928,12 @@ repeat_after_ms = 900000
 
     #[test]
     fn one_word_or_more_is_read_and_each_phrase_holds_a_word() {
-        let address = "[[word]]\nname = \"alexa\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
-                       meaning = \"address\"\nroute = \"radio\"\nlevel_floor_db = \"none\"\n";
-        let command = "[[word]]\nname = \"hey_mycroft\"\nphrase = \"hey mycroft\"\n\
-                       threshold = 0.5\nmeaning = \"command\"\nchannel = \"pod.lights_off\"\n\
-                       level_floor_db = \"none\"\n";
+        let address = "[[word]]\nname = \"alexa\"\nmodel = \"heads/alexa_v0.1.onnx\"\n\
+                       phrase = \"alexa\"\nthreshold = 0.5\nmeaning = \"address\"\n\
+                       route = \"radio\"\nlevel_floor_db = \"none\"\n";
+        let command = "[[word]]\nname = \"hey_mycroft\"\nmodel = \"heads/alexa_v0.1.onnx\"\n\
+                       phrase = \"hey mycroft\"\nthreshold = 0.5\nmeaning = \"command\"\n\
+                       channel = \"pod.lights_off\"\nlevel_floor_db = \"none\"\n";
         let three = settings(&format!("{WHOLE}\n{address}\n{command}")).unwrap();
         let words = &three.wake.words;
         assert_eq!(
@@ -943,6 +946,7 @@ repeat_after_ms = 900000
             MeaningArg::Command("pod.lights_off".to_owned())
         );
         assert_eq!(words[2].phrase, "hey mycroft");
+        assert_eq!(words[2].model, "heads/alexa_v0.1.onnx");
         let mute = command.replace("\"hey mycroft\"", "\"?\"");
         assert_eq!(
             settings(&format!("{WHOLE}\n{address}\n{mute}")).unwrap_err(),

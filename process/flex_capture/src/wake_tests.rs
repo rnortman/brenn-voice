@@ -113,6 +113,7 @@ fn wake_args() -> WakeArgs {
     WakeArgs {
         words: vec![WordArgs {
             name: "hey_jarvis".to_owned(),
+            model: "hey_jarvis_v0.1.onnx".to_owned(),
             threshold: 0.5,
             meaning: MeaningArg::Address("assistant".to_owned()),
             level_floor_db: None,
@@ -530,7 +531,7 @@ fn with_the_listening_a_live_run_and_its_replay_write_the_same_lines() {
     assert_eq!(compared(&replayed(&held_up)), lines);
 }
 
-/// Periods of the broken head's run: enough for the wake head to run on its
+/// Periods of the failing head's run: enough for the wake head to run on its
 /// first chunk and some after.
 const BROKEN_PERIODS: usize = 250;
 /// openWakeWord's chunk, and the chunks after a start that are scored
@@ -552,7 +553,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
         dir.path(),
         &wave,
         script,
-        oww_test_data::models_with_a_broken_wake_head(),
+        oww_test_data::models_failing_at_the_first_score(),
         WakeConfig {
             scoring: wake_args(),
             deciding: None,
@@ -566,7 +567,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
     let failed = of(&live.out, "front_end_failed");
     assert_eq!(failed.len(), 1, "{:?}", live.out);
     let detail = failed[0]["detail"].as_str().unwrap();
-    // The broken head fails on the first chunk it runs on, the first after
+    // The failing head fails on the first chunk it runs on, the first after
     // the warm-up, which ends at `WAKE_READINESS_SAMPLES`. The captured
     // microphone's chunk completes before the beams', which the stages
     // delay, so the microphone's fails first.

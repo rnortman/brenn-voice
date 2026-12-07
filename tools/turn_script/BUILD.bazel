@@ -35,6 +35,7 @@ rust_library(
         "//sansio/own_playback",
         "//sansio/reply_volume",
         "//sansio/room_level",
+        "//sansio/settings",
         "//sansio/silero_vad",
         "//sansio/speech_probability",
         "//sansio/transcript",

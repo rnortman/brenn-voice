@@ -2,20 +2,22 @@
 //! frame log and print every score.
 //!
 //! ```text
-//! wake_score --log <PATH> --channel <NAME> --word <NAME> --threshold <T> [--gain-db <DB>]
+//! wake_score --log <PATH> --channel <NAME> --head <FILE> --threshold <T> [--gain-db <DB>]
 //! ```
 //!
 //! The recording must be at the scorer's 16 kHz, in 16-bit samples, with its
-//! channels named; `--channel` picks one by name. `--word` names the pinned
-//! head the channel is scored by, one of `openwakeword_graphs::HEADS`, and
-//! has no default: a threshold is tuned for one head. `--threshold`, inside
+//! channels named; `--channel` picks one by name. `--head` names the
+//! file of the openWakeWord wake head the channel is scored by, and has no
+//! default: a threshold is tuned for one head. The file is read and loaded,
+//! and the head's shape checked, before the recording is opened. `--threshold`, inside
 //! (0, 1), is handed to the scorer's fire step on every chunk. `--gain-db`
 //! multiplies every sample by `10^(dB/20)` before it is scored, rounded to
 //! nearest and saturated to the 16-bit range; it is a measurement's knob, and
 //! absent the samples are scored as recorded. A `--gain-db` whose factor is
 //! not finite and above zero is refused. The process embeds openWakeWord's
-//! five pinned graphs through `//sansio/openwakeword_graphs` and scores with
-//! the front and the head `--word` names.
+//! front, its two graphs, through `//sansio/openwakeword_graphs`, reads the
+//! head through `//io/wake_head_files`, and scores with the front and that
+//! head.
 //!
 //! The recording's header must state its `timebase`: the scored channel is
 //! keyed with the recorded stream's key, and its frames keep the recording's
@@ -50,10 +52,10 @@
 //!
 //! Exit status 0 when the run reached the log's tail and printed its last
 //! line, whatever the tail's verdict; 1, with the reason on stderr, for a
-//! recording the scorer cannot take, a channel the recording does not name, a
+//! head that cannot be read or that the scorer refuses, the reason naming
+//! its path, a recording the scorer cannot take, a channel the recording does not name, a
 //! recording whose header states no `timebase`, or a failed read, write or
-//! inference; 2 for a command line this does not understand, a `--word` that
-//! names no pinned head included.
+//! inference; 2 for a command line this does not understand.
 //!
 //! A loss of known length and a loss of unknown length (a break of the
 //! recorded clock) each reset the scorer: to it each is a discontinuity. One
@@ -107,6 +109,9 @@ fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
 
 /// Walk the log, scoring the channel asked for, and print the lines.
 fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
+    let models = wake_head_files::read(&[args.head.as_path()])
+        .and_then(|heads| heads.models())
+        .map_err(|e| e.to_string())?;
     let reader = frame_log_file::open(&args.log)
         .map_err(|e| format!("opening {}: {e}", args.log.display()))?;
     let mut walk = frame_log::walk(reader);
@@ -165,8 +170,6 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
             .id_bits()
             .expect("the reader refuses a header whose epoch is not 16 hex digits"),
     );
-    // The command line refused a word that is no pinned head.
-    let models = openwakeword_graphs::models(&[&args.word]).map_err(|e| e.to_string())?;
     let stream = OwwStream::new(models.heads());
     let mut scorer = Scorer {
         models,
@@ -725,8 +728,8 @@ mod tests {
     /// Every line of the run scoring `hey_jarvis`, asserting it exited 0,
     /// began with a `stream` line and ended with a summary.
     fn all_lines_of(log: &Path, extra: &[&str]) -> Vec<Value> {
-        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
-            vec![&"--log", &log, &"--word", &"hey_jarvis"];
+        let head = oww_test_data::head_path("hey_jarvis");
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"--log", &log, &"--head", &head];
         for a in extra {
             args.push(a);
         }
@@ -1187,19 +1190,21 @@ mod tests {
         assert_eq!(summary["max_score_end_frame"], Value::Null);
     }
 
-    /// `--word` selects the head that scores: `alexa` scores the same chunks
-    /// as `hey_jarvis` on the phrase, with other scores, and does not fire.
+    /// `--head` selects the head that scores: `alexa`'s file scores the same
+    /// chunks as `hey_jarvis`' on the phrase, with other scores, and does not
+    /// fire.
     #[test]
-    fn the_word_selects_its_head() {
+    fn the_head_file_selects_its_head() {
         let (_dir, log) = whole();
-        let run = |word: &str| {
+        let run = |name: &str| {
+            let head = oww_test_data::head_path(name);
             let ran = wake_score(&[
                 &"--log",
                 &log,
                 &"--channel",
                 &"reference",
-                &"--word",
-                &word,
+                &"--head",
+                &head,
                 &"--threshold",
                 &"0.5",
             ]);
@@ -1240,13 +1245,18 @@ mod tests {
 
     /// Refused with exit 1, nothing on stdout; the reason on stderr.
     fn refused(log: &Path, channel: &str) -> String {
+        refused_with_head(log, channel, &oww_test_data::head_path("hey_jarvis"))
+    }
+
+    /// As `refused`, scoring with the head in `head`.
+    fn refused_with_head(log: &Path, channel: &str, head: &Path) -> String {
         let ran = wake_score(&[
             &"--log",
             &log,
             &"--channel",
             &channel,
-            &"--word",
-            &"hey_jarvis",
+            &"--head",
+            &head,
             &"--threshold",
             &"0.5",
         ]);
@@ -1264,6 +1274,31 @@ mod tests {
             err,
             "wake_score: the recording has no channel \"beam0\"; it has reference, mic0\n"
         );
+    }
+
+    /// A head whose file does not exist, or that is not of the shape
+    /// scored, is exit 1 with nothing on stdout, the reason naming the path;
+    /// the recording is not opened, so one that does not exist says nothing.
+    #[test]
+    fn a_head_that_cannot_be_read_or_is_refused_exits_1_naming_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("absent.framelog");
+        let missing = dir.path().join("missing.onnx");
+        let err = refused_with_head(&log, "reference", &missing);
+        assert!(
+            err.starts_with(&format!("wake_score: {}: ", missing.display())),
+            "{err}"
+        );
+
+        let wrong = dir.path().join("identity.onnx");
+        fs::write(&wrong, oww_test_graphs::IDENTITY_OVER_A_WINDOW).unwrap();
+        let err = refused_with_head(&log, "reference", &wrong);
+        assert!(
+            err.starts_with(&format!("wake_score: {}: ", wrong.display())),
+            "{err}"
+        );
+        assert!(err.contains("1536 values"), "{err}");
+        assert!(!err.contains("absent.framelog"), "{err}");
     }
 
     /// One period of silence in a recording at `rate_hz` in `format`.
@@ -1545,16 +1580,16 @@ mod tests {
     fn a_command_line_it_does_not_understand_exits_2() {
         for line in [
             "",
-            "--log a --channel mic0 --word hey_jarvis",
+            "--log a --channel mic0 --head h",
             "--log a --channel mic0 --threshold 0.5",
-            "--log a --channel mic0 --word hey_reachy --threshold 0.5",
-            "--log a --log b --channel mic0 --word hey_jarvis --threshold 0.5",
-            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --verbose",
-            "--log a --channel mic0 --word hey_jarvis --threshold 1.5",
-            "--log a --channel mic0 --word hey_jarvis --threshold half",
-            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --gain-db inf",
-            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --gain-db 7000",
-            "--log a --channel mic0 --word hey_jarvis --threshold 0.5 --gain-db -7000",
+            "--log a --channel mic0 --word hey_jarvis --threshold 0.5",
+            "--log a --log b --channel mic0 --head h --threshold 0.5",
+            "--log a --channel mic0 --head h --threshold 0.5 --verbose",
+            "--log a --channel mic0 --head h --threshold 1.5",
+            "--log a --channel mic0 --head h --threshold half",
+            "--log a --channel mic0 --head h --threshold 0.5 --gain-db inf",
+            "--log a --channel mic0 --head h --threshold 0.5 --gain-db 7000",
+            "--log a --channel mic0 --head h --threshold 0.5 --gain-db -7000",
         ] {
             let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             let args: Vec<&dyn AsRef<std::ffi::OsStr>> = words
@@ -1618,6 +1653,7 @@ mod tests {
         let wake = wake_scoring_front_end::WakeArgs {
             words: vec![wake_scoring_front_end::WordArgs {
                 name: "hey_jarvis".to_owned(),
+                model: "hey_jarvis_v0.1.onnx".to_owned(),
                 threshold: 0.5,
                 meaning: wake_scoring_front_end::MeaningArg::Address("assistant".to_owned()),
                 level_floor_db: None,
@@ -1626,7 +1662,7 @@ mod tests {
             gain_db: gain_db.parse().unwrap(),
             mic: 0,
         };
-        let models = openwakeword_graphs::models(&["hey_jarvis"]).unwrap();
+        let models = oww_test_data::models_of(&["hey_jarvis"]);
         let written = recorded_series::Shared::default();
         let front_lines = event_lines::Lines::new("front", written.clone());
         let mut out = event_lines::Lines::new("out", Vec::new());

@@ -244,8 +244,14 @@ pub fn models() -> Models {
 
 /// A settings statement of [`configured`] under [`Mode::Mute`], the
 /// retention at `retain_frames`: every section a turn pipeline's process
-/// reads, its services on the loopback address at ports nothing answers.
+/// reads, its services on the loopback address at ports nothing answers, its
+/// word's head the pinned `hey_jarvis` as a file.
 pub fn statement(retain_frames: usize) -> String {
+    let model = settings::quoted(
+        oww_test_data::head_path("hey_jarvis")
+            .to_str()
+            .expect("the head's path is UTF-8"),
+    );
     format!(
         r#"
 [front_end]
@@ -266,6 +272,7 @@ mic = 1
 
 [[word]]
 name = "hey_jarvis"
+model = {model}
 phrase = "hey jarvis"
 threshold = 0.5
 meaning = "address"

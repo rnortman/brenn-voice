@@ -13,7 +13,7 @@ use brenn_stage::{ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey}
 use event_lines::Lines;
 use front_end_lines::Detail;
 use openwakeword::{OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES};
-use oww_test_data::{models, models_with_a_broken_wake_head};
+use oww_test_data::{models, models_failing_at_the_first_score};
 use recorded_series::Shared;
 use serde_json::Value;
 use transcript::{Audio, Confidence, Failure, FailureKind, Transcriber, Transcript};
@@ -153,10 +153,12 @@ fn wake() -> WakeArgs {
     }
 }
 
-/// A word of `name` at threshold 0.5 meaning `meaning`, with no floor.
+/// A word of `name` at threshold 0.5 meaning `meaning`, with no floor, its
+/// head stated as a release file's name. Nothing here reads it.
 fn word(name: &str, meaning: MeaningArg) -> WordArgs {
     WordArgs {
         name: name.to_owned(),
+        model: format!("{name}_v0.1.onnx"),
         threshold: 0.5,
         meaning,
         level_floor_db: None,
@@ -532,7 +534,7 @@ fn a_scoring_failure_ends_the_call_and_every_call_after() {
     let mut consumer = build_at(
         &front(retain),
         &wake(),
-        models_with_a_broken_wake_head(),
+        models_failing_at_the_first_score(),
         16_000,
     )
     .unwrap_or_else(|e| panic!("{e}"))
@@ -540,7 +542,7 @@ fn a_scoring_failure_ends_the_call_and_every_call_after() {
 
     let mut first = 0;
     let (error, before) = loop {
-        assert!(first < 160_000, "the broken wake head fails");
+        assert!(first < 160_000, "the failing wake head fails");
         let before = out.lines().len();
         let bytes = pcm(first, longest);
         if let Err(error) = consumer.handed(block(first, &bytes)) {

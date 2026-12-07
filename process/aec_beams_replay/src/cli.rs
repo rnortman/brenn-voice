@@ -136,6 +136,17 @@ pub(crate) mod tests {
     /// The example statement, as committed beside the process.
     pub(crate) const EXAMPLE: &str = include_str!("../settings.example.toml");
 
+    /// [`EXAMPLE`] with its word's head the pinned `hey_jarvis` as a file.
+    pub(crate) fn example() -> String {
+        let head = oww_test_data::head_path("hey_jarvis");
+        restated(
+            EXAMPLE,
+            "[[word]]",
+            "model",
+            &quoted(head.to_str().unwrap()),
+        )
+    }
+
     /// The example's `[front_end]` and `[front_end_lines]` alone, the lines
     /// to `/scratch/replay.jsonl`.
     fn front_only() -> String {
@@ -277,6 +288,7 @@ pub(crate) mod tests {
             WakeArgs {
                 words: vec![WordArgs {
                     name: "hey_jarvis".to_owned(),
+                    model: "models/hey_jarvis_v0.1.onnx".to_owned(),
                     threshold: 0.5,
                     meaning: MeaningArg::Address("assistant".to_owned()),
                     level_floor_db: None,

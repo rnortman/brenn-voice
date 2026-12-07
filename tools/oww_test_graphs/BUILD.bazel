@@ -1,0 +1,23 @@
+"""Hand-made ONNX graphs that stand in a wake head's place, for tests of a
+head that is not a good one.
+
+Test-only, and depends on nothing, so //sansio/openwakeword's own unit tests
+and //tools/oww_test_data can both take them. Its graphs are loaded by the
+tests of those two.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+
+rust_library(
+    name = "oww_test_graphs",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [":oww_test_graphs"],
+)

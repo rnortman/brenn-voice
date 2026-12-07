@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use brenn_stage::{Pieces, Planar};
+use oww_test_graphs::{A_HEAD_ANSWERING_NO_NUMBER, IDENTITY_OVER_A_WINDOW};
 
 use super::*;
 
@@ -1536,10 +1537,11 @@ fn refused_spans_change_nothing() {
     assert_eq!(a, b, "as the clone taken before the refusals does");
 }
 
-/// Models whose wake head is the embedding graph: they load, seed and run the
-/// five warm-up chunks, and fail in the wake head on the first chunk scored.
+/// Models whose one wake head answers no number: they load, seed and run the
+/// five warm-up chunks, and fail with `NonFiniteScore` on the first chunk
+/// scored.
 fn models_failing_at_the_first_score() -> OwwModels {
-    models_of(&[graph_bytes().embedding.as_slice()])
+    models_of(&[A_HEAD_ANSWERING_NO_NUMBER])
 }
 
 /// Score `span` of `source`, returning the call's result and every message
@@ -1577,7 +1579,7 @@ fn an_inference_failure_stops_the_stream_until_reset() {
         span(start, start + 7 * chunk),
     );
     match result {
-        Err(OwwError::Inference(detail)) => assert!(detail.starts_with("wake[0]"), "{detail}"),
+        Err(OwwError::NonFiniteScore { head: 0 }) => {}
         other => panic!("the wake head fails on the first chunk scored: {other:?}"),
     }
     assert_eq!(
@@ -1681,7 +1683,7 @@ fn refusals_come_in_the_documented_order() {
     let mut failing = models_failing_at_the_first_score();
     let mut stopped = Fed::new(0);
     match stopped.push(&mut failing, &audio[..7 * CHUNK]) {
-        Err(OwwError::Inference(_)) => {}
+        Err(OwwError::NonFiniteScore { head: 0 }) => {}
         other => panic!("the wake head fails: {other:?}"),
     }
     let stereo = Planar::new(KEY, 7 * CHUNK as u64, &two).unwrap();
@@ -1695,7 +1697,7 @@ fn refusals_come_in_the_documented_order() {
     both.push(&mut failing, &audio[..WARMUP_CHUNKS as usize * CHUNK + 100])
         .unwrap();
     match both.flush(&mut failing) {
-        Err(OwwError::Inference(_)) => {}
+        Err(OwwError::NonFiniteScore { head: 0 }) => {}
         other => panic!("the padded chunk fails in the wake head: {other:?}"),
     }
     match both.flush(&mut failing) {
@@ -1845,31 +1847,6 @@ fn a_stream_anchored_the_context_before_a_chunk_scores_it_as_an_earlier_one() {
         "the later stream's first score still reads its start"
     );
 }
-
-/// An ONNX graph of one `Identity` node over a float `[1, 16, 96]` input:
-/// it takes a head's window and answers 1 536 values where one score is read.
-/// Its text form:
-///
-/// ```text
-/// ir_version: 8
-/// opset_import { version: 13 }
-/// graph {
-///   name: "identity"
-///   node { input: "x" output: "y" op_type: "Identity" }
-///   input { name: "x" type { tensor_type { elem_type: 1
-///     shape { dim { dim_value: 1 } dim { dim_value: 16 } dim { dim_value: 96 } } } } }
-///   output { name: "y" type { tensor_type { elem_type: 1
-///     shape { dim { dim_value: 1 } dim { dim_value: 16 } dim { dim_value: 96 } } } } }
-/// }
-/// ```
-const IDENTITY_OVER_A_WINDOW: &[u8] = &[
-    0x08, 0x08, 0x3a, 0x4e, 0x0a, 0x10, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x08, 0x49, 0x64,
-    0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x12, 0x08, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79,
-    0x5a, 0x17, 0x0a, 0x01, 0x78, 0x12, 0x12, 0x0a, 0x10, 0x08, 0x01, 0x12, 0x0c, 0x0a, 0x02, 0x08,
-    0x01, 0x0a, 0x02, 0x08, 0x10, 0x0a, 0x02, 0x08, 0x60, 0x62, 0x17, 0x0a, 0x01, 0x79, 0x12, 0x12,
-    0x0a, 0x10, 0x08, 0x01, 0x12, 0x0c, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x10, 0x0a, 0x02,
-    0x08, 0x60, 0x42, 0x02, 0x10, 0x0d,
-];
 
 /// Every message of scoring `pcm` from frame 0 through a fresh stream made
 /// for the models' head count, and the call's result.
@@ -2061,7 +2038,7 @@ fn models_of_another_head_count_are_refused_and_change_nothing() {
     }
 
     // Failed outranks the head count.
-    let mut failing = models_of(&[hey_jarvis(), graph_bytes().embedding.as_slice()]);
+    let mut failing = models_of(&[hey_jarvis(), A_HEAD_ANSWERING_NO_NUMBER]);
     let mut stopped = OwwStream::new(2);
     let seven = span(0, 7 * CHUNK as u64);
     assert!(score_into(&mut stopped, &mut failing, &source, seven).is_err());
@@ -2093,16 +2070,16 @@ fn models_of_another_head_count_are_refused_and_change_nothing() {
     );
 }
 
-/// The embedding graph as the second of two heads: the models load, the
-/// warm-up chunks say both heads' messages, and the first chunk scored fails
-/// tagged `wake[1]`, says nothing for either head and stops the stream.
+/// A head answering no number as the second of two heads: the models load,
+/// the warm-up chunks say both heads' messages, and the first chunk scored
+/// fails naming head 1, says nothing for either head and stops the stream.
 #[test]
 fn a_second_head_that_fails_says_nothing_for_either_and_stops_the_stream() {
-    let mut models = models_of(&[hey_jarvis(), graph_bytes().embedding.as_slice()]);
+    let mut models = models_of(&[hey_jarvis(), A_HEAD_ANSWERING_NO_NUMBER]);
     let audio = seeded_noise(41, 8 * CHUNK);
     let (result, messages) = score_all(&mut models, &audio);
     match result {
-        Err(OwwError::Inference(detail)) => assert!(detail.starts_with("wake[1]"), "{detail}"),
+        Err(OwwError::NonFiniteScore { head: 1 }) => {}
         other => panic!("the second head fails at the first score: {other:?}"),
     }
     assert_eq!(
@@ -2119,22 +2096,90 @@ fn a_second_head_that_fails_says_nothing_for_either_and_stops_the_stream() {
     );
 }
 
-/// A head that takes the window and answers with more than one value fails at
-/// the first chunk scored, tagged with its index, and is not read at its first
-/// value.
+/// What loading `heads` behind the pinned front refuses with; panics if the
+/// models load.
+fn refusal_of(heads: &[&[u8]]) -> OwwError {
+    match OwwModels::from_bytes(&graphs_with(heads)) {
+        Ok(_) => panic!("the models loaded"),
+        Err(e) => e,
+    }
+}
+
+/// A head that takes the window and answers with more than one value is
+/// refused at load, naming its index and the count it answered, and is never
+/// read at its first value.
 #[test]
-fn a_head_answering_more_than_one_value_fails_at_the_first_score() {
-    let mut models = models_of(&[hey_jarvis(), IDENTITY_OVER_A_WINDOW]);
-    let audio = seeded_noise(42, 7 * CHUNK);
-    let (result, messages) = score_all(&mut models, &audio);
-    match result {
-        Err(OwwError::Inference(detail)) => {
-            assert!(detail.starts_with("wake[1]"), "{detail}");
+fn a_head_answering_more_than_one_value_is_refused_at_load() {
+    match refusal_of(&[hey_jarvis(), IDENTITY_OVER_A_WINDOW]) {
+        OwwError::HeadShape { head: 1, detail } => {
             assert!(detail.contains("1536 values"), "{detail}");
         }
         other => panic!("a head of 1 536 values: {other:?}"),
     }
-    assert_eq!(messages.len(), 2 * WARMUP_CHUNKS as usize);
+}
+
+/// A graph that does not take a `[1, 16, 96]` window, the embedding graph,
+/// is refused at load as a head, as the only head and as the second of two,
+/// and the error names its index and the shape scored.
+#[test]
+fn a_head_that_does_not_take_the_window_is_refused_at_load() {
+    let embedding = graph_bytes().embedding.as_slice();
+    for (heads, index) in [
+        (vec![embedding], 0),
+        (vec![hey_jarvis(), embedding], 1),
+        (vec![embedding, hey_jarvis()], 0),
+    ] {
+        let refused = refusal_of(&heads);
+        let said = refused.to_string();
+        match refused {
+            OwwError::HeadShape { head, detail } => {
+                assert_eq!(head, index);
+                assert!(!detail.is_empty());
+            }
+            other => panic!("the embedding graph as head {index}: {other:?}"),
+        }
+        assert!(said.contains("[1, 16, 96]"), "{said}");
+    }
+}
+
+/// The check of the heads comes after every graph is loaded: bytes that are
+/// no graph are still `Load` naming their graph, before any head is run, and
+/// no head is still `NoHeads`.
+#[test]
+fn the_head_check_keeps_the_order_of_load_errors() {
+    let embedding = graph_bytes().embedding.as_slice();
+    match refusal_of(&[embedding, &b"not a graph"[..]]) {
+        OwwError::Load {
+            graph: OwwGraph::WakeHead { index: 1 },
+            ..
+        } => {}
+        other => panic!("a head of no graph behind a head of another shape: {other:?}"),
+    }
+    let graphs = graph_bytes();
+    match OwwModels::from_bytes(&OwwGraphs {
+        melspectrogram: &graphs.melspectrogram,
+        embedding: b"not a graph",
+        wake_heads: &[embedding],
+    }) {
+        Err(OwwError::Load {
+            graph: OwwGraph::Embedding,
+            ..
+        }) => {}
+        Err(other) => panic!("an embedding of no graph: {other:?}"),
+        Ok(_) => panic!("an embedding of no graph loaded"),
+    }
+    assert!(matches!(refusal_of(&[]), OwwError::NoHeads));
+}
+
+/// A head answering one value that is never a number is a head's shape: it
+/// loads, and every score of it fails as `NonFiniteScore`.
+#[test]
+fn a_head_answering_no_number_loads_and_fails_at_its_first_score() {
+    let mut models = models_of(&[A_HEAD_ANSWERING_NO_NUMBER]);
+    let audio = seeded_noise(42, 7 * CHUNK);
+    let (result, messages) = score_all(&mut models, &audio);
+    assert!(matches!(result, Err(OwwError::NonFiniteScore { head: 0 })));
+    assert_eq!(messages.len(), WARMUP_CHUNKS as usize);
 }
 
 /// The bytes of `stream`'s save.

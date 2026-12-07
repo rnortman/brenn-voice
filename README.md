@@ -81,14 +81,12 @@ Sixty libraries and eight processes:
   span; as a separate step given a threshold, a score
   becomes a fire, which states where the word ends and the span of audio the
   firing score read. The graphs are fetched, not bundled.
-- `//sansio/openwakeword_graphs`, a sans-I/O library: the graphs of
-  openWakeWord's release this repository pins, embedded once, the front's
-  two and the wake heads `alexa`, `hey_jarvis` and `hey_mycroft` by name,
-  and the models of the front and the heads named, in the order named. A
-  name that is no pinned head is refused with its place in the list. A
-  binary that depends on it carries the graphs and their CC BY-NC-SA 4.0
-  licence; a dependant that brings its own graphs depends on
-  `//sansio/openwakeword` alone.
+- `//sansio/openwakeword_graphs`, a sans-I/O library: openWakeWord's front,
+  the mel-spectrogram and embedding graphs of the release this repository
+  pins, compiled in. It holds no wake head: a head is a file a setting
+  names, read through `//io/wake_head_files`. A binary that depends on it
+  carries the two graphs and their CC BY-NC-SA 4.0 licence; a dependant
+  that brings its own front depends on `//sansio/openwakeword` alone.
 - `//sansio/wake_claim`, a sans-I/O library: a wake claim, one scorer's
   statement that a word was heard on one channel of a stream, with its score,
   the channel's level over the claim's span, where the channel listens and
@@ -531,6 +529,12 @@ Sixty libraries and eight processes:
 - `//io/settings_file`, an I/O library: a settings statement read from a
   file whole, as UTF-8, and parsed by `//sansio/settings`; every refusal
   names the path.
+- `//io/wake_head_files`, an I/O library: openWakeWord wake heads read from
+  files, each whole and once, with each file's SHA-256, and the models of
+  the front's two graphs from `//sansio/openwakeword_graphs` and those
+  heads, loaded as often as asked from the bytes read. A file that cannot be
+  read, and a head the scorer refuses at load, its bytes no graph or the
+  graph not a head's shape, is refused naming the head's index and path.
 - `//io/bus_attachment`, an I/O library: an attachment to brenn's bus as a
   remote, over brenn's blocking client, with TLS on rustls. It holds the
   attachment up and reconnects, subscribes and unsubscribes, publishes text,
@@ -636,8 +640,9 @@ Sixty libraries and eight processes:
   A front end that fails, stalls at the stop or is given up leaves the
   capture and its record running and makes the exit status 1. Given `[wake]` and one `[[word]]` or more too, together and only with
   the front end's sections, it scores every beam and microphone `wake.mic` for
-  each word, by the pinned head the word's `name` names (any other name exits
-  2, naming `word[<i>].name`), through `//process/wake_scoring_front_end`, on the front end's
+  each word, by the head in the file the word's `model` names (a head that
+  cannot be read or is refused exits 1 before anything is touched, naming
+  `word[<i>].model` and the path), through `//process/wake_scoring_front_end`, on the front end's
   thread: `wake_scoring_started` follows `front_end_started` on stdout, and
   `wake_score`, `wake_claim`, `wake_crossing`, `wake_clipped` and
   `wake_reset` go to the lines file among the front end's lines, at the point
@@ -669,8 +674,8 @@ Sixty libraries and eight processes:
   says. It reads no `[transcription]`. Its own flags, `--play`,
   `--play-at`, `--say`, `--say-url`, `--say-model`, `--say-voice` and
   `--say-at`, stay on its command line; `process/flex_capture/settings.example.toml`
-  is a whole statement, commented key by key. The binary embeds openWakeWord's five pinned graphs through
-  `//sansio/openwakeword_graphs` and links ONNX
+  is a whole statement, commented key by key. The binary embeds openWakeWord's front, its two graphs, through
+  `//sansio/openwakeword_graphs`, reads each word's head through `//io/wake_head_files`, and links ONNX
   Runtime, so it starts only where `libonnxruntime.so.1` is found through
   its runfiles and a C++ runtime is installed, with or without the wake
   sections. Its account
@@ -709,15 +714,16 @@ Sixty libraries and eight processes:
   the attachment through `//io/alert_bus`, as `//sansio/alert_policy`
   decides, under `[alerts]`. It
   and `flex_capture` cannot hold the card together. It embeds openWakeWord's
-  graphs and links ONNX Runtime, as `flex_capture` does.
+  front, reads each word's head from the file its `model` names, and links
+  ONNX Runtime, as `flex_capture` does.
 - `//process/frame_log_summary`, a process: prints what one frame log holds
   as one JSON line, or with `--recording [--run <N>] <dir | log...>` what one
   recording holds, read across its files.
 - `//process/wake_score`, a process: runs `//sansio/openwakeword` over one
   named channel of a recorded 16 kHz, 16-bit frame log, optionally at a gain,
-  scored by the one pinned head its required `--word <NAME>` names
-  (`alexa`, `hey_jarvis` or `hey_mycroft`; any other name, or none, exits 2),
-  and prints as event lines every score, every fire at the threshold it is
+  scored by the wake head in the file its required `--head <FILE>` names
+  (none exits 2; a file that cannot be read, or a head the scorer refuses at
+  load, exits 1 naming the path, before the recording is opened), and prints as event lines every score, every fire at the threshold it is
   given, every restart of the scorer at a loss or a jump, and a summary, each
   position a frame index of the recording. Its first line, `stream`, states
   the recorded stream's key, clock, nominal rate, epoch and host boot and the
@@ -726,8 +732,9 @@ Sixty libraries and eight processes:
   threshold and gain are read by the checks the wake sections' reader
   makes, so a gain
   whose factor is not finite and above zero is refused, and its samples are
-  gained by `//sansio/audio_input`. It embeds the five pinned openWakeWord
-  graphs through `//sansio/openwakeword_graphs`.
+  gained by `//sansio/audio_input`. It embeds openWakeWord's front, its
+  two graphs, through `//sansio/openwakeword_graphs`, and reads the head
+  through `//io/wake_head_files`.
 - `//process/aec_beams_replay`, a process: replays a recording
   `flex_capture` made through the front end, given a statement with
   `--settings <FILE>`, `[--run <N>]` and the recording as
@@ -760,8 +767,9 @@ Sixty libraries and eight processes:
   live run on its discontinuity lines, and on its reference lines from that
   discontinuity. With `[wake]` and one `[[word]]` or more of
   `//process/wake_scoring_front_end`, given together, it scores every beam
-  and one captured microphone for each word, by the pinned head the word's
-  `name` names (any other name exits 2, naming `word[<i>].name`): `wake_scoring_started`
+  and one captured microphone for each word, by the head in the file the
+  word's `model` names (a head that cannot be read or is refused exits 1,
+  naming `word[<i>].model` and the path): `wake_scoring_started`
   follows `front_end_started` on stdout, and the wake lines go among the
   front end's, each `front_end_discontinuity` followed by one `wake_reset`
   per scored stream. A beam's fire is a `wake_claim`, the microphone's a
@@ -816,8 +824,10 @@ Sixty libraries and eight processes:
   checkpoint. A run with neither its start nor a usable checkpoint is
   refused, exit 1, as is a record that disagrees with its recording and a
   `--record-out` that exists; a statement the checkpoint's state does not
-  take is exit 2. It embeds the five pinned openWakeWord graphs
-  and links ONNX Runtime.
+  take is exit 2. A word's head that cannot be read or is refused is exit
+  1, naming `word[<i>].model` and the path, before the recording is read.
+  It embeds openWakeWord's front, its two graphs, reads each word's head
+  from the file its `model` names, and links ONNX Runtime.
 - `//process/turn_watch`, a process: shows a person what
   `flex_assistant` is doing, or did, from its event lines, through
   `//sansio/operator_view`: its stdout, read from standard input through
@@ -909,8 +919,9 @@ Sixty libraries and eight processes:
   that runs the wake scoring behind the front end shares. The reader of the
   wake sections: `[wake]`, `gain_db` and `mic` (the microphone the
   single-microphone detector scores), and one `[[word]]` or more, `name`
-  (not empty; the process that loads the models takes it as the name of
-  the head the word is scored by, and the reader names no graph), `phrase`, `threshold`,
+  (not empty; the word's name on every line), `model` (not empty; the path
+  of the word's head, which the process that loads the models reads, and
+  the reader opens no file), `phrase`, `threshold`,
   `meaning` (`"address"` with a `route` that is not empty, or `"command"`
   with a `channel` that is not empty) and `level_floor_db` (`"none"`, or the decibels against full scale
   of the mean square below which a claim is dropped), given together; the
@@ -1116,7 +1127,7 @@ The rules of the statement, the same for every section:
 | `[relay]` | `queue_blocks` `stall_frames` | `//process/flex_card` |
 | `[front_end]` | `cancelled_stream_key` `beams_stream_key` `canceller_partitions` `canceller_drift` `array_mics` `array_spacing_frames` `beam_angles_deg` (array) `retain_frames` `reference_block_frames` `reference_floor` | `//process/aec_beams_front_end` |
 | `[wake]` | `gain_db` `mic` | `//process/wake_scoring_front_end` |
-| `[[word]]`, one or more | `name` (`"alexa"`, `"hey_jarvis"` or `"hey_mycroft"`) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
+| `[[word]]`, one or more | `name` `model` (a head's file) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
 | `[deciding]` | `saying_frames` `source` | `//process/wake_scoring_front_end` |
 | `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` | `//process/wake_scoring_front_end` |
 | `[transcription]` | `url` `model` | `//process/wake_scoring_front_end` |
@@ -1132,8 +1143,12 @@ The rules of the statement, the same for every section:
 
 Bracketed keys are optional. The form states words and routes as arrays of
 tables, and a run takes one or more of each: none is refused. Each word is
-scored by the pinned head its `name` names, any other name being refused
-at start, and no two words share a name. A word whose `meaning` is
+scored by the head in the file its `model` names, an openWakeWord head in
+ONNX that takes a window of 16 embeddings and answers one score; the file
+is read once and checked at start, before anything is opened, and a head
+that cannot be read or is refused ends the process, exit 1, naming
+`word[<i>].model` and the path. Two words may name one file. No two words
+share a name. A word whose `meaning` is
 `"address"` names in `route` the `name` of one `[[route]]`, and two words
 may name one route; a word whose `meaning` is `"command"` names in
 `channel` the bus channel its grant is published on, which no route names.
@@ -1434,7 +1449,14 @@ A recorded run is replayed with
 several. The statement is the run's with `[card]`, `[recording]` and
 `[relay]` deleted; under it the replay's record, at `--record-out`, is the
 run's turn record line for line, and under a changed one it is what the
-changed pipeline would have said, from where the two part.
+changed pipeline would have said, from where the two part. A replay scores
+with the heads its statement's words name. The recording does not state
+which heads the run scored with: the run's `turn_pipeline_started` line,
+on the process's output and not in the recording, states each word's
+`model`, the path as stated, and `model_sha256`, the SHA-256 of the file as
+the run read it, so a head handed to a replay is checked against the run's
+with `sha256sum` for as long as that output is kept beside the recording
+(tracked as `recording-does-not-state-wake-head-digests`).
 
 A replay starts at the run's start or at a checkpoint the run took: a
 `turn_checkpoint` line in the record and the `.turn.state` file it names.
@@ -1519,13 +1541,17 @@ whatever version, where the binary is built against the pinned version
 alone. That the copy finds its own was checked against one build; it rests
 on Bazel's layout of the runfiles and is checked again when the toolchain
 or the rules move. The machine supplies libasound, a C++ runtime, glibc,
-and its trust store unless `bus.ca_file` is stated. The models are inside
-the executable.
+and its trust store unless `bus.ca_file` is stated. openWakeWord's front
+and Silero's graph are inside the executable; each word's head is a file
+its `model` names, which the host holds. The three heads the tests pin are
+the files of openWakeWord's v0.5.1 release, and
+`bazel cquery --output=files //sansio/openwakeword:hey_jarvis` prints where
+a checkout fetched one, to be copied.
 
 **What its account needs.** The card's ALSA device nodes; the Flex's usbfs
 node, `/dev/bus/usb/<bus>/<address>`, read-write, whose address changes at
 each plug; `recording.dir`, writable and searchable; the settings file;
-the token file, readable by the account with no group or world bit set
+each word's head's file, readable; the token file, readable by the account with no group or world bit set
 (the check is of the file's mode alone, not its owner);
 `/proc/sys/kernel/random/boot_id`. No root and no capability. Outbound
 connections to the bus, the transcription service and the speech service.

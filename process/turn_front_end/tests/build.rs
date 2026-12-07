@@ -115,6 +115,11 @@ fn a_word_whose_route_is_not_the_route_named_is_refused() {
     );
 }
 
+/// The pinned head `name`'s file's path, as a statement's `model` states it.
+fn head_file(name: &str) -> String {
+    oww_test_data::head_path(name).to_str().unwrap().to_owned()
+}
+
 /// [`settings`] with a second route, `radio`, a second address, `alexa`, to
 /// it, and a command, `hey_mycroft`, on `brenn:pod.lights_off`.
 fn several(retain_frames: usize) -> Settings {
@@ -127,10 +132,12 @@ fn several(retain_frames: usize) -> Settings {
     several.routes.push(radio);
     let mut alexa = several.wake.words[0].clone();
     alexa.name = "alexa".to_owned();
+    alexa.model = head_file("alexa");
     alexa.phrase = "alexa".to_owned();
     alexa.meaning = MeaningArg::Address("radio".to_owned());
     let mut mycroft = alexa.clone();
     mycroft.name = "hey_mycroft".to_owned();
+    mycroft.model = head_file("hey_mycroft");
     mycroft.phrase = "hey mycroft".to_owned();
     mycroft.meaning = MeaningArg::Command("brenn:pod.lights_off".to_owned());
     several.wake.words.extend([alexa, mycroft]);
@@ -411,9 +418,11 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
     settings.room_mic = 1;
     let pipeline = built(&settings).unwrap();
     let mut lines = Lines::new("test", Vec::new());
+    let jarvis_sha256 = "a".repeat(64);
     pipeline_started(
         &mut lines,
         &settings,
+        std::slice::from_ref(&jarvis_sha256),
         CAPTURED,
         CLOCK,
         &RUN,
@@ -438,7 +447,10 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         (
             "words",
             json!([{
-                "name": "hey_jarvis", "threshold": 0.5, "meaning": "address",
+                "name": "hey_jarvis",
+                "model": oww_test_data::head_path("hey_jarvis").to_str().unwrap(),
+                "model_sha256": jarvis_sha256,
+                "threshold": 0.5, "meaning": "address",
                 "route": "assistant", "channel": null, "level_floor_db": null,
                 "phrase": "hey jarvis",
             }]),
@@ -499,7 +511,10 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
 
     let several = several(least as usize);
     let mut lines = Lines::new("test", Vec::new());
-    pipeline_started(&mut lines, &several, CAPTURED, CLOCK, &RUN, least, 48);
+    let digests = ["a", "b", "c"].map(|d| d.repeat(64));
+    pipeline_started(
+        &mut lines, &several, &digests, CAPTURED, CLOCK, &RUN, least, 48,
+    );
     let out = String::from_utf8(lines.into_inner()).unwrap();
     let line: Value = serde_json::from_str(out.trim_end()).unwrap();
     let words: Vec<(&str, &str, &Value, &Value)> = line["words"]
@@ -528,6 +543,24 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
             ),
         ]
     );
+    let heads: Vec<(&str, &str)> = line["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            (
+                w["model"].as_str().unwrap(),
+                w["model_sha256"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let paths = ["hey_jarvis", "alexa", "hey_mycroft"].map(oww_test_data::head_path);
+    let expected: Vec<(&str, &str)> = paths
+        .iter()
+        .zip(&digests)
+        .map(|(path, digest)| (path.to_str().unwrap(), digest.as_str()))
+        .collect();
+    assert_eq!(heads, expected);
     let routes: Vec<&str> = line["routes"]
         .as_array()
         .unwrap()
@@ -554,7 +587,17 @@ fn the_started_line_states_a_failed_wake_s_text_or_clip() {
         let mut settings = settings(least() as usize);
         settings.speech.notices.untranscribed = Some(said);
         let mut lines = Lines::new("test", Vec::new());
-        pipeline_started(&mut lines, &settings, CAPTURED, CLOCK, &RUN, least(), 48);
+        let digest = "a".repeat(64);
+        pipeline_started(
+            &mut lines,
+            &settings,
+            std::slice::from_ref(&digest),
+            CAPTURED,
+            CLOCK,
+            &RUN,
+            least(),
+            48,
+        );
         let out = String::from_utf8(lines.into_inner()).unwrap();
         let line: Value = serde_json::from_str(out.trim_end()).unwrap();
         assert_eq!(line["notice_untranscribed"], text, "{line}");

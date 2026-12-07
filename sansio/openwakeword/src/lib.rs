@@ -15,6 +15,12 @@
 //! ([`OwwStream::arm`]), given a head and a threshold on every call. The
 //! library opens no file, device or socket.
 //!
+//! **Loading.** Every graph is loaded into a session, the front's two are run
+//! to seed the cold embedding history, and then every head is run once on
+//! that history: a head that does not take a `[1, 16, 96]` window and answer
+//! one value is refused there ([`OwwError::HeadShape`]), so models that load
+//! hold no head of another shape.
+//!
 //! Two pieces, split so one set of loaded graphs serves any number of streams
 //! while the rolling windows stay per stream:
 //!
@@ -333,11 +339,23 @@ pub enum OwwError {
     /// [`OwwGraphs::wake_heads`] was empty: models score one head or more.
     #[error("no openWakeWord wake head was given; one or more is needed")]
     NoHeads,
-    /// Inference failed, or an output had an unexpected shape, including a
-    /// head that answers with other than one value. Tagged with the stage
-    /// (`mel`, `embedding`, `wake[<index>]`) that produced it.
+    /// Inference failed, or an output had an unexpected shape. Tagged with the
+    /// stage (`mel`, `embedding`, `wake[<index>]`) that produced it. A head
+    /// that does not take the window or answers with other than one value is
+    /// refused at load as [`OwwError::HeadShape`]; scoring with loaded models
+    /// fails in a head only on a runtime failure or a graph whose output
+    /// depends on its input's values.
     #[error("openWakeWord inference failed: {0}")]
     Inference(String),
+    /// A wake head does not take a window of 16 embeddings of 96 values and
+    /// answer one score. Found when the models are loaded, by running the head
+    /// once on the cold history; `detail` is ONNX Runtime's refusal of the
+    /// window, or what the head answered.
+    #[error(
+        "openWakeWord wake head {head} is not a head of the shape scored, \
+         a [1, 16, 96] window in and one score out: {detail}"
+    )]
+    HeadShape { head: usize, detail: String },
     /// A wake head produced a non-finite (e.g. NaN) score, reported as an
     /// error rather than left to compare false against a threshold.
     #[error("openWakeWord wake head {head} produced a non-finite score")]
@@ -445,16 +463,21 @@ impl OwwModels {
     /// (a mel or embedding graph of the wrong shape) is [`OwwError::Inference`]:
     /// a stream is never left un-seeded.
     ///
-    /// A head's shape is not checked here and no head is run: a head that
-    /// loads and does not take a `[1, 16, 96]` window and answer one value
-    /// fails inference at the first chunk it scores.
+    /// Last, every head is run once, in index order, on the cold history, a
+    /// real `[1, 16, 96]` window, as scoring runs it: a head that does not
+    /// take the window, or whose first output is not one `f32` value, is
+    /// [`OwwError::HeadShape`] naming the first such head, and no models are
+    /// returned. The value is not judged: a head that answers one value that
+    /// is not finite loads, and fails at its first score with
+    /// [`OwwError::NonFiniteScore`]. The run changes nothing a later score
+    /// reads.
     pub fn from_bytes(graphs: &OwwGraphs<'_>) -> Result<OwwModels, OwwError> {
         if graphs.wake_heads.is_empty() {
             return Err(OwwError::NoHeads);
         }
         let mut mel = load_session(graphs.melspectrogram, OwwGraph::Melspectrogram)?;
         let mut embedding = load_session(graphs.embedding, OwwGraph::Embedding)?;
-        let wakes = graphs
+        let mut wakes = graphs
             .wake_heads
             .iter()
             .enumerate()
@@ -463,6 +486,7 @@ impl OwwModels {
         // Seeded before the struct exists, so there is no moment at which
         // `cold_history` holds the placeholder the seeding replaces.
         let cold_history = compute_cold_history(&mut mel, &mut embedding)?;
+        check_head_shapes(&mut wakes, &cold_history)?;
         Ok(OwwModels {
             mel,
             embedding,
@@ -624,36 +648,59 @@ impl OwwModels {
         head: usize,
         emb_window: &VecDeque<[f32; EMB_DIM]>,
     ) -> Result<f32, OwwError> {
-        let stage = || format!("wake[{head}]");
-        let mut flat = Vec::with_capacity(WAKE_WINDOW * EMB_DIM);
-        for emb in emb_window {
-            flat.extend_from_slice(emb);
-        }
-        let tensor = Tensor::from_array((vec![1_i64, WAKE_WINDOW as i64, EMB_DIM as i64], flat))
-            .map_err(|e| inference(&stage(), e))?;
-        let outputs = self.wakes[head]
-            .run(ort::inputs![tensor])
-            .map_err(|e| inference(&stage(), e))?;
-        if outputs.len() == 0 {
-            return Err(inference(&stage(), "model produced no outputs"));
-        }
-        let (_shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| inference(&stage(), e))?;
-        let &[score] = data else {
-            return Err(inference(
-                &stage(),
-                format!(
-                    "model produced {} values where one score is read",
-                    data.len()
-                ),
-            ));
-        };
+        let score = run_head_session(&mut self.wakes[head], emb_window)
+            .map_err(|e| inference(&format!("wake[{head}]"), e))?;
         if !score.is_finite() {
             return Err(OwwError::NonFiniteScore { head });
         }
         Ok(score)
     }
+}
+
+/// One head's pass over one session: a window of [`WAKE_WINDOW`] embeddings,
+/// as a `[1, 16, 96]` tensor, → the one value of the head's first output,
+/// unjudged. Fails with the runtime's reason, or with the count of values
+/// when the first output is not exactly one `f32`.
+fn run_head_session<'a>(
+    session: &mut Session,
+    emb_window: impl IntoIterator<Item = &'a [f32; EMB_DIM]>,
+) -> Result<f32, String> {
+    let mut flat = Vec::with_capacity(WAKE_WINDOW * EMB_DIM);
+    for emb in emb_window {
+        flat.extend_from_slice(emb);
+    }
+    let tensor = Tensor::from_array((vec![1_i64, WAKE_WINDOW as i64, EMB_DIM as i64], flat))
+        .map_err(|e| e.to_string())?;
+    let outputs = session
+        .run(ort::inputs![tensor])
+        .map_err(|e| e.to_string())?;
+    if outputs.len() == 0 {
+        return Err("model produced no outputs".to_owned());
+    }
+    let (_shape, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| e.to_string())?;
+    let &[score] = data else {
+        return Err(format!(
+            "model produced {} values where one score is read",
+            data.len()
+        ));
+    };
+    Ok(score)
+}
+
+/// Run every head once on `cold_history`, in index order, refusing the first
+/// that does not take the window or does not answer one `f32` value as
+/// [`OwwError::HeadShape`]. The value is not judged.
+fn check_head_shapes(
+    wakes: &mut [Session],
+    cold_history: &[[f32; EMB_DIM]; WAKE_WINDOW],
+) -> Result<(), OwwError> {
+    for (head, session) in wakes.iter_mut().enumerate() {
+        run_head_session(session, cold_history)
+            .map_err(|detail| OwwError::HeadShape { head, detail })?;
+    }
+    Ok(())
 }
 
 /// One stream's rolling openWakeWord state. Drive it with

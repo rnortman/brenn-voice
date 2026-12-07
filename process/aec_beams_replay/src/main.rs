@@ -36,10 +36,11 @@
 //! `front_end_lines.out` is opened for appending and created if absent, as
 //! `flex_capture` opens it: a comparison with a live run uses a fresh file.
 //!
-//! The binary embeds openWakeWord's five pinned graphs through
+//! The binary embeds openWakeWord's front, its two graphs, through
 //! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
 //! `//sansio/openwakeword`'s `README.md`), and scores each `[[word]]` with
-//! the front and the pinned head its `name` names.
+//! the front and the head in the file its `model` names, read and checked
+//! through `//io/wake_head_files` before any recording is opened.
 //!
 //! **Wake lines.** With the wake sections, `wake_scoring_started` follows
 //! `front_end_started` on stdout, and `front_end_lines.out` carries
@@ -144,14 +145,14 @@
 //! written. 1, with the reason on stderr, for a recording refused at start
 //! (files absent between, no `timebase`, channels that are not roles), a
 //! file that would not open, a lines file that will not open or stops taking
-//! writes, graphs that will not load, and a replay that stopped short
+//! writes, a word's head that cannot be read or is refused (naming
+//! `word[<i>].model` and the path), graphs that will not load, and a replay that stopped short
 //! (`refused`, a wake scoring failure among them, `series_refused`,
 //! `read_failed`) or reached a corrupt record. A failed write is noted on
 //! stderr as `aec_beams_replay: stdout: …` or
 //! `aec_beams_replay: front_end_lines.out: …`, naming the writer whose
 //! lines stop there. 2 for a command line, a statement or a
-//! selection of files this does not understand, for a word whose `name` is
-//! no pinned head (naming `word[<i>].name` and the pinned heads), for a transcriber
+//! selection of files this does not understand, for a transcriber
 //! `[transcription]` does not build, for a front end the
 //! pipeline refuses over the recorded stream, and for a wake configuration
 //! the scoring or the policy refuses over it. A transcription that failed is
@@ -178,14 +179,16 @@ use event_lines::Lines;
 use http_transcriber::{Budgets, HttpTranscriber, Params};
 use openai_transcription::Hints;
 use openwakeword::OwwModels;
-use openwakeword_graphs::GraphsError;
-use wake_scoring_front_end::{Transcribing, WordArgs};
+use wake_scoring_front_end::{Transcribing, WordArgs, model_key, model_paths};
 
-/// openWakeWord's front and, for word `i` of `words`, the pinned head its
-/// `name` names: loaded only with the wake sections.
-fn wake_models(words: &[WordArgs]) -> Result<OwwModels, GraphsError> {
-    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
-    openwakeword_graphs::models(&names)
+/// openWakeWord's front and, for word `i` of `words`, the head in the file
+/// its `model` names, read and checked: loaded only with the wake sections.
+/// `Err` is the reason, naming the word's key and the path where a head
+/// cannot be read or is refused.
+fn wake_models(words: &[WordArgs]) -> Result<OwwModels, String> {
+    wake_head_files::read(&model_paths(words))
+        .and_then(|heads| heads.models())
+        .map_err(|e| e.keyed(model_key))
 }
 
 const PROGRAM: &str = "aec_beams_replay";
@@ -236,12 +239,8 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         None => None,
         Some(wake) => match wake_models(&wake.scoring.words) {
             Ok(models) => Some((wake, models)),
-            Err(e @ GraphsError::UnknownHead { index, .. }) => {
-                let _ = writeln!(err, "{PROGRAM}: word[{index}].name: {e}\n{}", cli::usage());
-                return EXIT_USAGE;
-            }
-            Err(e) => {
-                let _ = writeln!(err, "{PROGRAM}: {e}");
+            Err(why) => {
+                let _ = writeln!(err, "{PROGRAM}: {why}");
                 return EXIT_FAILED;
             }
         },

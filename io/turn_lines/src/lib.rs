@@ -1121,10 +1121,18 @@ pub struct PipelineStarted<'a> {
 
 /// One `[[word]]` as `turn_pipeline_started` states it: every key under its
 /// own name, `route` and `channel` each `null` where the word's meaning
-/// takes none. A threshold, a floor and a name are on no clock.
+/// takes none, and `model_sha256` beside `model`. A threshold, a floor, a
+/// name, a path and a digest are on no clock.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StartedWord<'a> {
     pub name: &'a str,
+    /// The path of the word's head, as stated.
+    pub model: &'a str,
+    /// The SHA-256 of the head's file as the run read it, 64 lowercase hex
+    /// digits.
+    // TODO(recording-does-not-state-wake-head-digests): this line is written
+    // beside the record, and the recording states no head's digest.
+    pub model_sha256: &'a str,
     pub threshold: f32,
     /// `command` or `address`.
     pub meaning: &'a str,

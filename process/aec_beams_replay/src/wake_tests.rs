@@ -8,7 +8,8 @@
 //! the test binds on the loopback address.
 //!
 //! Every statement here is the example's, `settings.example.toml`, with
-//! sections cut and the retention restated: two microphones four frames
+//! its word's head the pinned `hey_jarvis` as a file, sections cut and the
+//! retention restated: two microphones four frames
 //! apart, beams at 60 and 120 degrees, `summary` lines; the word an address,
 //! a saying of 6 400 frames, no floor, source 1, the scored microphone 0; no
 //! listening gain, a tail of 8 000 frames and a wait of 128 000, so the
@@ -24,7 +25,7 @@ use statement_text::{cut, restated};
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
 use wire_frames::wide::LossCause;
 
-use crate::cli::tests::EXAMPLE;
+use crate::cli::tests::example;
 use crate::tests::{Files, Ran, command, replay_given, reproducible, run_args, written};
 
 use super::*;
@@ -34,12 +35,12 @@ use super::*;
 const BEAMS: u64 = 9;
 const CAPTURED: u64 = STREAM_KEY as u64;
 
-/// [`EXAMPLE`] with each section of `cut_out` left out and
+/// [`example`] with each section of `cut_out` left out and
 /// `front_end.retain_frames` restated.
 fn statement(cut_out: &[&str], retain_frames: u32) -> String {
     let text = cut_out
         .iter()
-        .fold(EXAMPLE.to_owned(), |text, header| cut(&text, header));
+        .fold(example(), |text, header| cut(&text, header));
     restated(
         &text,
         "[front_end]",
@@ -486,41 +487,54 @@ fn the_opening_lines_state_the_front_end_then_the_scoring() {
     assert_eq!(started["streams"][1]["stream_key"], CAPTURED);
 }
 
-/// A second `[[word]]` named `name`: a command on `pod.command`.
-fn second_word(name: &str) -> String {
+/// A second `[[word]]` named `name`, scored by the head in the file
+/// `model`: a command on `pod.command`.
+fn second_word(name: &str, model: &std::path::Path) -> String {
     format!(
-        "\n[[word]]\nname = \"{name}\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
-         meaning = \"command\"\nchannel = \"pod.command\"\nlevel_floor_db = \"none\"\n"
+        "\n[[word]]\nname = \"{name}\"\nmodel = {}\nphrase = \"alexa\"\n\
+         threshold = 0.5\nmeaning = \"command\"\nchannel = \"pod.command\"\n\
+         level_floor_db = \"none\"\n",
+        quoted(model.to_str().unwrap())
     )
 }
 
 #[test]
-fn a_word_naming_no_pinned_head_is_a_usage_error_naming_its_key() {
+fn a_word_whose_head_cannot_be_read_or_is_refused_is_exit_1_naming_its_key() {
+    let dir = written(&script(&[]));
+    let heads = tempfile::tempdir().unwrap();
+    let missing = heads.path().join("no such head.onnx");
+    let wrong = heads.path().join("identity.onnx");
+    std::fs::write(&wrong, oww_test_graphs::IDENTITY_OVER_A_WINDOW).unwrap();
+    for head in [&missing, &wrong] {
+        let text = format!(
+            "{}{}",
+            given_statement(Given::Wake),
+            second_word("alexa", head)
+        );
+        let r = replay_given(&text, &[&dir.path()]);
+        assert_eq!(r.code, 1, "{}", r.err);
+        assert!(r.out.is_empty());
+        assert!(r.front.is_none());
+        assert!(
+            r.err.starts_with(&format!(
+                "aec_beams_replay: word[1].model: {}: ",
+                head.display()
+            )),
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains(&cli::usage()), "{}", r.err);
+    }
+}
+
+#[test]
+fn each_word_is_scored_by_the_head_its_model_names() {
     let dir = written(&script(&[]));
     let text = format!(
         "{}{}",
         given_statement(Given::Wake),
-        second_word("hey_alexa")
+        second_word("alexa", &oww_test_data::head_path("alexa"))
     );
-    let r = replay_given(&text, &[&dir.path()]);
-    assert_eq!(r.code, 2, "{}", r.err);
-    assert!(r.out.is_empty());
-    assert!(r.front.is_none());
-    assert!(
-        r.err.starts_with("aec_beams_replay: word[1].name: "),
-        "{}",
-        r.err
-    );
-    for name in openwakeword_graphs::HEADS {
-        assert!(r.err.contains(name), "{}", r.err);
-    }
-    assert!(r.err.ends_with(&format!("{}\n", cli::usage())), "{}", r.err);
-}
-
-#[test]
-fn each_word_is_scored_by_the_head_its_name_names() {
-    let dir = written(&script(&[]));
-    let text = format!("{}{}", given_statement(Given::Wake), second_word("alexa"));
     let r = replay_given(&text, &[&dir.path()]);
     assert_eq!(r.code, 0, "{}", r.err);
     let started = r.out_of("wake_scoring_started")[0];

@@ -307,13 +307,17 @@ impl Keys<'_> {
 /// captured stream's key and clock, `run`'s three, `least_retain_frames`,
 /// the least retention of the pipeline built from them, and `queue_blocks`,
 /// the length in blocks of the queue the pipeline is handed blocks through.
+/// `model_sha256` holds the SHA-256 of each word's head as read, one per
+/// word in word order; another count is the caller's bug and panics.
 /// The token file's path is written and never the token. The three URLs are
 /// written as `settings` holds them: [`Settings::read`] refuses one whose
 /// authority holds user information, and nothing here checks a `settings`
 /// built otherwise.
+#[allow(clippy::too_many_arguments)]
 pub fn pipeline_started<W: Write>(
     lines: &mut Lines<W>,
     settings: &Settings,
+    model_sha256: &[String],
     captured: StreamKey,
     clock: ClockSpec,
     run: &Run<'_>,
@@ -336,16 +340,24 @@ pub fn pipeline_started<W: Write>(
         record,
         alerts,
     } = settings;
+    assert_eq!(
+        model_sha256.len(),
+        wake.words.len(),
+        "one head's digest for each word"
+    );
     let words: Vec<StartedWord<'_>> = wake
         .words
         .iter()
-        .map(|w| {
+        .zip(model_sha256)
+        .map(|(w, sha256)| {
             let (meaning, route, channel) = match &w.meaning {
                 MeaningArg::Command(channel) => ("command", None, Some(channel.as_str())),
                 MeaningArg::Address(route) => ("address", Some(route.as_str()), None),
             };
             StartedWord {
                 name: &w.name,
+                model: &w.model,
+                model_sha256: sha256,
                 threshold: w.threshold,
                 meaning,
                 route,

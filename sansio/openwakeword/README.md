@@ -14,8 +14,12 @@ against the digest below; `BUILD.bazel` here offers them as the filegroups
 `:melspectrogram`, `:embedding_model`, `:alexa`, `:hey_jarvis`, `:hey_mycroft`
 and `:models` (all five). Bazel fetches them only when a target that needs
 them is built, so a dependant that links the library and brings its own
-graphs fetches nothing. `//sansio/openwakeword_graphs` embeds the five once,
-with each head by name, for a binary that scores with them.
+graphs fetches nothing. `//sansio/openwakeword_graphs` embeds the front's
+two, `melspectrogram.onnx` and `embedding_model.onnx`, for a binary that
+scores with them; no binary embeds a head. A process reads each head from
+the file its settings name, and the three heads here serve the tests:
+`bazel cquery --output=files //sansio/openwakeword:hey_jarvis` prints where
+the fetched file is, which is how a checkout gets a head to copy.
 
 - Source: https://github.com/dscripka/openWakeWord, release `v0.5.1`, download
   base `https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/`.
@@ -28,7 +32,8 @@ with each head by name, for a binary that scores with them.
 - A binary that embeds them carries them: handing such a binary to someone
   else is redistributing the graphs under their licence. Every binary that
   depends on `//sansio/openwakeword_graphs`, `//process/wake_score` among
-  them, is such a binary.
+  them, carries the front's two. A head a process reads from a file is
+  under whatever licence it came with.
 - Wake phrases: `alexa_v0.1.onnx` detects "Alexa", `hey_jarvis_v0.1.onnx`
   "Hey Jarvis" and `hey_mycroft_v0.1.onnx` "Hey Mycroft".
   `melspectrogram.onnx` and `embedding_model.onnx` are phrase-independent and
@@ -54,6 +59,11 @@ with each head by name, for a binary that scores with them.
   `hey_mycroft_v0.1.onnx`: input f32 `[1, 16, 96]`, a window of 16
   embeddings; output read as one sigmoid score. Every head runs on the same
   window, so a head scores the same whichever heads are loaded beside it.
+  Each head is checked when the models are loaded, by running it once on the
+  cold embedding history: one that does not take the `[1, 16, 96]` window,
+  or whose first output is not one `f32` value, is refused there and never
+  scores. A head that answers one value that is not finite loads, and fails
+  at its first score.
 
 The recipe for the score tables the tests pin, and the provenance of the
 "Alexa" and "Hey Mycroft" test clips, are in `testdata/README.md`.

@@ -106,12 +106,13 @@
 //! does not reach back as far as the listening reads, and a read that finds
 //! its frames gone fails the front end.
 //!
-//! The binary embeds openWakeWord's five pinned graphs through
+//! The binary embeds openWakeWord's front, its two graphs, through
 //! `//sansio/openwakeword_graphs`, which are under CC BY-NC-SA 4.0 (see
 //! `//sansio/openwakeword`'s `README.md`), and loads the front and, for each
-//! `[[word]]`, the pinned head its `name` names, only with the wake sections,
-//! before the directory is checked; a name that is no pinned head is a usage
-//! error naming `word[<i>].name` and the pinned heads. It links ONNX Runtime either way, so it starts only
+//! `[[word]]`, the head in the file its `model` names, read and checked
+//! through `//io/wake_head_files`, only with the wake sections, before the
+//! directory is checked; a head that cannot be read or is refused is exit 1,
+//! naming `word[<i>].model` and the path. It links ONNX Runtime either way, so it starts only
 //! where `libonnxruntime.so.1` is found by a run path into its runfiles and
 //! a C++ runtime is installed.
 //!
@@ -256,36 +257,25 @@ use event_lines::{Lines, note};
 use flex_card::{Running, Session};
 use http_synthesiser::{Budgets, HttpSynthesiser, Params as SynthParams};
 use openwakeword::OwwModels;
-use openwakeword_graphs::GraphsError;
 use play::{Plays, Schedule};
 use playback_lines::FailReason as PlaybackFail;
-use wake_scoring_front_end::WordArgs;
+use wake_scoring_front_end::{WordArgs, model_key, model_paths};
 use xvf_routing::NotRestored;
 
 const PROGRAM: &str = "flex_capture";
-
-/// Loads openWakeWord's front and the heads named, head `i` the `i`th name:
-/// called only with the wake sections.
-type LoadHeads = fn(&[&str]) -> Result<OwwModels, GraphsError>;
 
 /// Exit status for a command line not understood.
 const USAGE_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    ExitCode::from(main_with(
-        &args,
-        std::io::stdout(),
-        Path::new(PROC),
-        openwakeword_graphs::models,
-    ))
+    ExitCode::from(main_with(&args, std::io::stdout(), Path::new(PROC)))
 }
 
 /// The whole process: `args` without the program name, event lines on `out`,
-/// the host's boot identity read under `proc_root`, and the words' heads
-/// loaded by `load` when the wake sections are stated. Returns the exit
+/// and the host's boot identity read under `proc_root`. Returns the exit
 /// status.
-fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHeads) -> u8 {
+fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     let args = match cli::parse(args) {
         Ok(args) => args,
         Err(why) => {
@@ -298,11 +288,11 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
         Some(f) => {
             let wake = match &f.wake {
                 None => None,
-                Some(wake) => match wake_models(load, &wake.scoring.words) {
+                Some(wake) => match wake_models(&wake.scoring.words) {
                     Ok(models) => Some((wake, models)),
-                    Err((status, why)) => {
+                    Err(why) => {
                         note(PROGRAM, format_args!("{why}"));
-                        return status;
+                        return flex_card::FAILED;
                     }
                 },
             };
@@ -383,20 +373,13 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path, load: LoadHe
     })
 }
 
-/// openWakeWord's front and, for word `i` of `words`, the head its `name`
-/// names, loaded by `load`. `Err` is the exit status and its reason:
-/// [`USAGE_ERROR`] with the usage for a name that is no pinned head, naming
-/// `word[i].name` and the pinned heads; [`flex_card::FAILED`] for graphs
-/// that will not load.
-fn wake_models(load: LoadHeads, words: &[WordArgs]) -> Result<OwwModels, (u8, String)> {
-    let names: Vec<&str> = words.iter().map(|word| word.name.as_str()).collect();
-    load(&names).map_err(|e| match e {
-        GraphsError::UnknownHead { index, .. } => (
-            USAGE_ERROR,
-            format!("word[{index}].name: {e}\n{}", cli::usage()),
-        ),
-        GraphsError::Load(_) => (flex_card::FAILED, e.to_string()),
-    })
+/// openWakeWord's front and, for word `i` of `words`, the head in the file
+/// its `model` names, read and checked. `Err` is the reason, naming the
+/// word's key and the path where a head cannot be read or is refused.
+fn wake_models(words: &[WordArgs]) -> Result<OwwModels, String> {
+    wake_head_files::read(&model_paths(words))
+        .and_then(|heads| heads.models())
+        .map_err(|e| e.keyed(model_key))
 }
 
 /// `playback_failed` for a file or a text refused before the capture
@@ -455,7 +438,7 @@ mod tests {
     /// back.
     fn ran(args: &[OsString], proc_root: &Path) -> (u8, Vec<serde_json::Value>) {
         let mut written = Vec::new();
-        let status = main_with(args, &mut written, proc_root, openwakeword_graphs::models);
+        let status = main_with(args, &mut written, proc_root);
         let lines = std::str::from_utf8(&written)
             .unwrap()
             .lines()
@@ -499,7 +482,7 @@ mod tests {
         for args in unstated.iter().chain(stated.iter().map(|w| &w.line)) {
             let mut out = Vec::new();
             assert_eq!(
-                main_with(args, &mut out, Path::new(PROC), openwakeword_graphs::models),
+                main_with(args, &mut out, Path::new(PROC)),
                 USAGE_ERROR,
                 "{args:?}"
             );
@@ -543,12 +526,7 @@ mod tests {
             let written = written(text);
             let mut out = Vec::new();
             assert_eq!(
-                main_with(
-                    &written.line,
-                    &mut out,
-                    Path::new(PROC),
-                    openwakeword_graphs::models
-                ),
+                main_with(&written.line, &mut out, Path::new(PROC)),
                 USAGE_ERROR,
                 "{text}"
             );
@@ -912,12 +890,7 @@ mod tests {
             let written = written(&fronted(dir.path(), roles, key, value));
             let mut out = Vec::new();
             assert_eq!(
-                main_with(
-                    &written.line,
-                    &mut out,
-                    Path::new(PROC),
-                    openwakeword_graphs::models
-                ),
+                main_with(&written.line, &mut out, Path::new(PROC)),
                 USAGE_ERROR,
                 "{why}"
             );
@@ -955,13 +928,15 @@ mod tests {
         );
     }
 
-    /// `[wake]` and its word: the word, threshold 0.5, 0 dB, microphone
-    /// `mic`, a command on `pod.command`.
+    /// `[wake]` and its word: the word, its head the pinned `hey_jarvis` as a
+    /// file, threshold 0.5, 0 dB, microphone `mic`, a command on
+    /// `pod.command`.
     fn wake_sections(mic: &str) -> String {
         format!(
             "\n[wake]\ngain_db = 0\nmic = {mic}\n\n[[word]]\nname = \"hey_jarvis\"\n\
-             phrase = \"hey jarvis\"\nthreshold = 0.5\nmeaning = \"command\"\n\
-             channel = \"pod.command\"\nlevel_floor_db = \"none\"\n"
+             model = {}\nphrase = \"hey jarvis\"\nthreshold = 0.5\nmeaning = \"command\"\n\
+             channel = \"pod.command\"\nlevel_floor_db = \"none\"\n",
+            quoted(oww_test_data::head_path("hey_jarvis").to_str().unwrap())
         )
     }
 
@@ -979,12 +954,7 @@ mod tests {
         let written = written(text);
         let mut out = Vec::new();
         assert_eq!(
-            main_with(
-                &written.line,
-                &mut out,
-                Path::new(PROC),
-                openwakeword_graphs::models
-            ),
+            main_with(&written.line, &mut out, Path::new(PROC)),
             USAGE_ERROR,
             "{why}"
         );
@@ -1020,6 +990,7 @@ mod tests {
             ("[wake]", "gain_db", "wake.gain_db"),
             ("[wake]", "mic", "wake.mic"),
             ("[[word]]", "name", "word[0].name"),
+            ("[[word]]", "model", "word[0].model"),
             ("[[word]]", "threshold", "word[0].threshold"),
         ] {
             let fewer = without(&format!("{plain}{wake}"), header, key);
@@ -1069,84 +1040,88 @@ mod tests {
     #[test]
     fn graphs_that_will_not_load_exit_1_before_anything_is_touched() {
         let dir = tempfile::tempdir().unwrap();
-        let text = format!(
-            "{}{}",
-            fronted(dir.path(), REFERENCE_ROLES, "", ""),
-            wake_sections("0")
+        let heads = tempfile::tempdir().unwrap();
+        let head = heads.path().join("head.onnx");
+        std::fs::write(&head, "not a graph").unwrap();
+        let text = restated(
+            &format!(
+                "{}{}",
+                fronted(dir.path(), REFERENCE_ROLES, "", ""),
+                wake_sections("0")
+            ),
+            "[[word]]",
+            "model",
+            &quoted(head.to_str().unwrap()),
         );
         let stated = written(&text);
         let mut out = Vec::new();
-        let status = main_with(&stated.line, &mut out, Path::new(PROC), |_| {
-            OwwModels::from_bytes(&openwakeword::OwwGraphs {
-                melspectrogram: b"not a graph",
-                embedding: openwakeword_graphs::EMBEDDING,
-                wake_heads: &[openwakeword_graphs::EMBEDDING],
-            })
-            .map_err(GraphsError::Load)
-        });
+        let status = main_with(&stated.line, &mut out, Path::new(PROC));
         assert_eq!(status, flex_card::FAILED);
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
-    /// A second `[[word]]` named `name`: a command on `pod.command`.
-    fn second_word(name: &str) -> String {
+    /// A second `[[word]]` named `name`, scored by the head in the file
+    /// `model`: a command on `pod.command`.
+    fn second_word(name: &str, model: &Path) -> String {
         format!(
-            "\n[[word]]\nname = \"{name}\"\nphrase = \"alexa\"\nthreshold = 0.5\n\
-             meaning = \"command\"\nchannel = \"pod.command\"\nlevel_floor_db = \"none\"\n"
+            "\n[[word]]\nname = \"{name}\"\nmodel = {}\nphrase = \"alexa\"\n\
+             threshold = 0.5\nmeaning = \"command\"\nchannel = \"pod.command\"\n\
+             level_floor_db = \"none\"\n",
+            quoted(model.to_str().unwrap())
         )
     }
 
     #[test]
-    fn a_word_naming_no_pinned_head_exits_2_naming_its_key_before_anything_is_touched() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = format!(
-            "{}{}{}",
-            fronted(dir.path(), REFERENCE_ROLES, "", ""),
-            wake_sections("0"),
-            second_word("hey_alexa")
-        );
-        let stated = written(&text);
-        let mut out = Vec::new();
-        assert_eq!(
-            main_with(
-                &stated.line,
-                &mut out,
-                Path::new(PROC),
-                openwakeword_graphs::models
-            ),
-            USAGE_ERROR
-        );
-        assert!(out.is_empty(), "{out:?}");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    fn a_word_whose_head_cannot_be_read_or_is_refused_exits_1_naming_its_key_before_anything_is_touched()
+     {
+        let heads = tempfile::tempdir().unwrap();
+        let missing = heads.path().join("no such head.onnx");
+        let wrong = heads.path().join("identity.onnx");
+        std::fs::write(&wrong, oww_test_graphs::IDENTITY_OVER_A_WINDOW).unwrap();
+        for head in [&missing, &wrong] {
+            let dir = tempfile::tempdir().unwrap();
+            let text = format!(
+                "{}{}{}",
+                fronted(dir.path(), REFERENCE_ROLES, "", ""),
+                wake_sections("0"),
+                second_word("alexa", head)
+            );
+            let stated = written(&text);
+            let mut out = Vec::new();
+            assert_eq!(
+                main_with(&stated.line, &mut out, Path::new(PROC)),
+                flex_card::FAILED,
+                "{head:?}"
+            );
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
-        let args = cli::parse(&stated.line).unwrap();
-        let words = &args.front.unwrap().wake.unwrap().scoring.words;
-        let Err((status, why)) = wake_models(openwakeword_graphs::models, words) else {
-            panic!("a name that is no pinned head loaded");
-        };
-        assert_eq!(status, USAGE_ERROR);
-        assert!(why.starts_with("word[1].name: "), "{why}");
-        for name in openwakeword_graphs::HEADS {
-            assert!(why.contains(name), "{why}");
+            let args = cli::parse(&stated.line).unwrap();
+            let words = &args.front.unwrap().wake.unwrap().scoring.words;
+            let Err(why) = wake_models(words) else {
+                panic!("{head:?} loaded");
+            };
+            assert!(why.starts_with("word[1].model: "), "{why}");
+            assert!(why.contains(head.to_str().unwrap()), "{why}");
         }
     }
 
     #[test]
-    fn each_word_is_scored_by_the_head_its_name_names() {
+    fn each_word_is_scored_by_the_head_its_model_names() {
         let dir = tempfile::tempdir().unwrap();
         let least = (WAKE_LAGS + PERIOD_16K).to_string();
         let text = format!(
             "{}{}{}",
             fronted(dir.path(), REFERENCE_ROLES, "retain_frames", &least),
             wake_sections("0"),
-            second_word("alexa")
+            second_word("alexa", &oww_test_data::head_path("alexa"))
         );
         let stated = written(&text);
         let args = cli::parse(&stated.line).unwrap();
         let front = args.front.as_ref().unwrap();
         let wake = front.wake.as_ref().unwrap();
-        let models = wake_models(openwakeword_graphs::models, &wake.scoring.words).unwrap();
+        let models = wake_models(&wake.scoring.words).unwrap();
         assert_eq!(models.heads(), 2);
         if let Err(why) = front::build(&args.card, &front.args, Some((wake, models))) {
             panic!("{why}");

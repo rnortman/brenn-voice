@@ -19,10 +19,11 @@ transcript gate's decision, its lines among the rest.
 A process: it wires //io/frame_log_file's selection and walk of a recording
 to //process/aec_beams_front_end's replay, and to
 //process/wake_scoring_front_end's consumer with the wake sections, and owns
-the command line. It embeds openWakeWord's five pinned graphs, through
-//sansio/openwakeword_graphs, which are under
+the command line. It embeds openWakeWord's front, its two graphs, through
+//io/wake_head_files and //sansio/openwakeword_graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
-carries them. Started with `bazel run //process/aec_beams_replay -- <args>`
+carries them. Each word's head is read, through //io/wake_head_files, from
+the file the word's model names. Started with `bazel run //process/aec_beams_replay -- <args>`
 or from bazel-bin.
 """
 
@@ -45,12 +46,12 @@ rust_binary(
         "//io/front_end_lines",
         "//io/http_transcriber",
         "//io/settings_file",
+        "//io/wake_head_files",
         "//process/aec_beams_front_end",
         "//process/wake_scoring_front_end",
         "//sansio/flag_words",
         "//sansio/openai_transcription",
         "//sansio/openwakeword",
-        "//sansio/openwakeword_graphs",
         "//sansio/settings",
     ],
 )
@@ -66,6 +67,7 @@ onnxruntime_rust_test(
         "//sansio/wire_frames",
         "//tools/loopback_http",
         "//tools/oww_test_data",
+        "//tools/oww_test_graphs",
         "//tools/recorded_series",
         "//tools/statement_text",
         "@brenn_voice_crates//:serde_json",

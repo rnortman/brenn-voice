@@ -432,16 +432,29 @@ fn a_command_line_not_understood_is_exit_2_with_the_usage_line() {
 }
 
 #[test]
-fn a_word_naming_no_pinned_head_is_exit_2_naming_it() {
+fn a_word_whose_head_cannot_be_read_or_is_refused_is_exit_1_naming_it() {
     let dir = tempfile::tempdir().unwrap();
     short_run(dir.path(), 2, &[]);
-    let text = restated(&statement(), "[[word]]", "name", &quoted("no_such_head"));
-    let record_out = dir.path().join("out.jsonl");
-    let exit = replay_in(&text, dir.path(), &record_out, &[]);
-    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
-    assert!(exit.err.contains("word[0].name: "), "{}", exit.err);
-    assert!(exit.shows_usage(), "{}", exit.err);
-    assert!(!record_out.exists());
+    let heads = tempfile::tempdir().unwrap();
+    let missing = heads.path().join("no such head.onnx");
+    let wrong = heads.path().join("identity.onnx");
+    std::fs::write(&wrong, oww_test_graphs::IDENTITY_OVER_A_WINDOW).unwrap();
+    for head in [&missing, &wrong] {
+        let path = head.to_str().unwrap();
+        let text = restated(&statement(), "[[word]]", "model", &quoted(path));
+        let record_out = dir.path().join("out.jsonl");
+        let exit = replay_in(&text, dir.path(), &record_out, &[]);
+        assert_eq!(exit.code, EXIT_FAILED, "{}", exit.err);
+        assert!(
+            exit.err
+                .starts_with(&format!("{PROGRAM}: word[0].model: {path}: ")),
+            "{}",
+            exit.err
+        );
+        assert!(!exit.shows_usage(), "{}", exit.err);
+        assert!(exit.out.is_empty());
+        assert!(!record_out.exists());
+    }
 }
 
 #[test]

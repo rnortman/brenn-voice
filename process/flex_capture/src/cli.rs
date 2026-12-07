@@ -700,6 +700,7 @@ pub(crate) mod tests {
             WakeArgs {
                 words: vec![WordArgs {
                     name: "hey_jarvis".to_owned(),
+                    model: "models/hey_jarvis_v0.1.onnx".to_owned(),
                     threshold: 0.5,
                     meaning: MeaningArg::Address("assistant".to_owned()),
                     level_floor_db: None,

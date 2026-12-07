@@ -290,6 +290,8 @@ fn configured() -> PipelineStarted<'static> {
         words: &[
             StartedWord {
                 name: "hey_jarvis",
+                model: "heads/hey_jarvis_v0.1.onnx",
+                model_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 threshold: 0.5,
                 meaning: "address",
                 route: Some("assistant"),
@@ -299,6 +301,8 @@ fn configured() -> PipelineStarted<'static> {
             },
             StartedWord {
                 name: "hey_mycroft",
+                model: "/srv/heads/hey_mycroft_v0.1.onnx",
+                model_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 threshold: 0.25,
                 meaning: "command",
                 route: None,
@@ -397,12 +401,16 @@ fn the_pipeline_s_start_states_every_figure() {
     let wake = json!({
         "words": [
             {
-                "name": "hey_jarvis", "threshold": 0.5, "meaning": "address",
+                "name": "hey_jarvis", "model": "heads/hey_jarvis_v0.1.onnx",
+                "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "threshold": 0.5, "meaning": "address",
                 "route": "assistant", "channel": null, "level_floor_db": null,
                 "phrase": "hey jarvis",
             },
             {
-                "name": "hey_mycroft", "threshold": 0.25, "meaning": "command",
+                "name": "hey_mycroft", "model": "/srv/heads/hey_mycroft_v0.1.onnx",
+                "model_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "threshold": 0.25, "meaning": "command",
                 "route": null, "channel": "pod.lights_off", "level_floor_db": -55.0,
                 "phrase": "hey mycroft",
             },

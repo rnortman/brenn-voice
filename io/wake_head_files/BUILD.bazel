@@ -1,0 +1,51 @@
+"""openWakeWord wake heads read from files, and the models of the front and
+those heads.
+
+An I/O library: it reads each head's file whole, once, keeps its SHA-256, and
+loads the front's two compiled-in graphs from //sansio/openwakeword_graphs and
+the heads behind them through //sansio/openwakeword, which checks each head's
+shape at load. Every refusal of one head names its index and path.
+
+It links ONNX Runtime through the scorer, so its tests are
+onnxruntime_rust_tests. A binary built on it carries the front's two graphs
+and their licence, CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md).
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
+load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+
+rust_library(
+    name = "wake_head_files",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/openwakeword",
+        "//sansio/openwakeword_graphs",
+        "@brenn_voice_crates//:sha2",
+    ],
+)
+
+onnxruntime_rust_test(
+    name = "wake_head_files_test",
+    size = "small",
+    crate = ":wake_head_files",
+    deps = [
+        "//tools/oww_test_data",
+        "//tools/oww_test_graphs",
+        "@brenn_acoustics//brenn_stage",
+        "@brenn_voice_crates//:tempfile",
+    ],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_head_files",
+        ":wake_head_files_test",
+    ],
+)

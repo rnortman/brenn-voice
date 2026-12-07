@@ -1,45 +1,34 @@
-"""openWakeWord's five pinned graphs, embedded once: the front's two and the
-wake heads by name.
+"""openWakeWord's front, compiled in: the mel-spectrogram and embedding
+graphs every openWakeWord wake head runs behind. No wake head is here.
 
-A binary that depends on this library carries the graphs, which are under
-CC BY-NC-SA 4.0 and not this repository's licence (see
+A binary that depends on this library carries the two graphs, which are
+under CC BY-NC-SA 4.0 and not this repository's licence (see
 //sansio/openwakeword's README.md): handing it to someone else is
 redistributing them under that licence. A dependant that brings its own
-graphs depends on //sansio/openwakeword and not on this.
-
-Every test that links it is an onnxruntime_rust_test.
+front depends on //sansio/openwakeword and not on this.
 """
 
-load("@rules_rust//rust:defs.bzl", "rust_library", "rustfmt_test")
-load("//third_party/onnxruntime:defs.bzl", "onnxruntime_rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
 
 rust_library(
     name = "openwakeword_graphs",
     srcs = ["src/lib.rs"],
     compile_data = [
-        "//sansio/openwakeword:alexa",
         "//sansio/openwakeword:embedding_model",
-        "//sansio/openwakeword:hey_jarvis",
-        "//sansio/openwakeword:hey_mycroft",
         "//sansio/openwakeword:melspectrogram",
     ],
     edition = "2024",
     rustc_env = {
-        "OWW_ALEXA": "$(execpath //sansio/openwakeword:alexa)",
         "OWW_EMBEDDING_MODEL": "$(execpath //sansio/openwakeword:embedding_model)",
-        "OWW_HEY_JARVIS": "$(execpath //sansio/openwakeword:hey_jarvis)",
-        "OWW_HEY_MYCROFT": "$(execpath //sansio/openwakeword:hey_mycroft)",
         "OWW_MELSPECTROGRAM": "$(execpath //sansio/openwakeword:melspectrogram)",
     },
     visibility = ["//visibility:public"],
-    deps = ["//sansio/openwakeword"],
 )
 
-onnxruntime_rust_test(
+rust_test(
     name = "openwakeword_graphs_test",
     size = "small",
     crate = ":openwakeword_graphs",
-    deps = ["@brenn_acoustics//brenn_stage"],
 )
 
 rustfmt_test(

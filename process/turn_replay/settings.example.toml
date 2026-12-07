@@ -62,10 +62,14 @@ gain_db = 0
 mic = 0
 
 [[word]]
-# One table or more, each a word scored. The name of the pinned head the
-# word is scored by, written on every wake line: "alexa", "hey_jarvis" or
-# "hey_mycroft". No two words share a name.
+# One table or more, each a word scored. The word's name, written on every
+# wake line. No two words share a name.
 name = "hey_jarvis"
+# The path of the head the word is scored by, an openWakeWord head in ONNX
+# that takes a window of 16 embeddings and answers one score; relative to the
+# working directory. It is read and checked at start. Two words may name one
+# file.
+model = "models/hey_jarvis_v0.1.onnx"
 # What a person says for the word, as text, holding a letter or a digit: a
 # grant of the word over a reply in progress cuts the reply, unless the
 # reply's own words have said the phrase.
@@ -83,6 +87,7 @@ level_floor_db = "none"
 # A second address, to a route of its own:
 # [[word]]
 # name = "hey_mycroft"
+# model = "models/hey_mycroft_v0.1.onnx"
 # phrase = "hey mycroft"
 # threshold = 0.5
 # meaning = "address"
@@ -93,6 +98,7 @@ level_floor_db = "none"
 # which no route names and which the bus server lets this device publish on.
 # [[word]]
 # name = "alexa"
+# model = "models/alexa_v0.1.onnx"
 # phrase = "alexa"
 # threshold = 0.5
 # meaning = "command"

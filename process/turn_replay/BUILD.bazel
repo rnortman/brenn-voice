@@ -14,9 +14,11 @@ A process: it wires //io/frame_log_file's selection and walk of a recording
 and //io/line_series' selection of its turn record, with //io/state_series'
 listing and reading of its checkpoints, to //process/turn_front_end's choice
 of a start and its replay, and owns the command line. It embeds
-openWakeWord's five pinned graphs, through //sansio/openwakeword_graphs,
-which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the
-built binary carries them. It links ONNX Runtime, and //io/alsa_pcm through
+openWakeWord's front, its two graphs, through //io/wake_head_files and
+//sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
+//sansio/openwakeword's README.md): the built binary carries them. Each
+word's head is read, through //io/wake_head_files, from the file the word's
+model names. It links ONNX Runtime, and //io/alsa_pcm through
 //process/turn_front_end, so it starts only where libonnxruntime.so.1 is
 found through its runfiles and a C++ runtime is installed, and loads the
 libasound of the machine it runs on. Started with
@@ -43,12 +45,12 @@ rust_binary(
         "//io/settings_file",
         "//io/state_series",
         "//io/turn_lines",
+        "//io/wake_head_files",
         "//process/aec_beams_front_end",
         "//process/turn_front_end",
         "//process/turn_pipeline",
         "//process/wake_scoring_front_end",
         "//sansio/flag_words",
-        "//sansio/openwakeword_graphs",
         "//sansio/settings",
         "//sansio/silero_vad",
     ],
@@ -72,6 +74,7 @@ alsa_rust_test(
         "//sansio/frame_log",
         "//sansio/turn_ledger",
         "//tools/oww_test_data",
+        "//tools/oww_test_graphs",
         "//tools/recorded_series",
         "//tools/statement_text",
         "//tools/turn_script",

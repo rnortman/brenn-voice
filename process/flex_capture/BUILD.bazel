@@ -28,17 +28,18 @@ A process: it wires //io/alsa_pcm, //io/capture_lines, //io/stop_signal,
 //sansio/xvf_routing, //sansio/audio_output, //sansio/wav_frames,
 //sansio/synthesis, //sansio/reply_playback, //io/http_synthesiser,
 //io/playback_lines, //io/block_relay, //process/aec_beams_front_end,
-//process/wake_scoring_front_end, //sansio/openwakeword and
-//io/front_end_lines together, its session on the card (the order of
+//process/wake_scoring_front_end, //sansio/openwakeword, //io/wake_head_files
+and //io/front_end_lines together, its session on the card (the order of
 opening the record's directory, the card, its playback device and the
 chip's routing, the capture loop, the recording header) and card sections
 //process/flex_card's, and owns the command line and the statement, but for the front
 end's sections, which are //process/aec_beams_front_end's, the wake
 sections, which are //process/wake_scoring_front_end's, and what the log's
-header states. It embeds openWakeWord's five pinned graphs, through
-//sansio/openwakeword_graphs, which are under
+header states. It embeds openWakeWord's front, its two graphs, through
+//io/wake_head_files and //sansio/openwakeword_graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
-carries them. It links ONNX Runtime, so it starts only where
+carries them. Each word's head is read, through //io/wake_head_files, from
+the file the word's model names. It links ONNX Runtime, so it starts only where
 libonnxruntime.so.1 is found by a run path into its runfiles and a C++
 runtime is installed, with or without the wake sections. It carries no run-time library
 and loads the libasound and the C++ runtime of the machine it runs on.
@@ -82,13 +83,13 @@ rust_binary(
         "//io/playback_lines",
         "//io/settings_file",
         "//io/stop_signal",
+        "//io/wake_head_files",
         "//process/aec_beams_front_end",
         "//process/flex_card",
         "//process/wake_scoring_front_end",
         "//sansio/audio_output",
         "//sansio/flag_words",
         "//sansio/openwakeword",
-        "//sansio/openwakeword_graphs",
         "//sansio/reply_playback",
         "//sansio/settings",
         "//sansio/synthesis",
@@ -114,6 +115,7 @@ alsa_rust_test(
         "//sansio/frame_log",
         "//tools/loopback_http",
         "//tools/oww_test_data",
+        "//tools/oww_test_graphs",
         "//tools/recorded_series",
         "//tools/scripted_card",
         "//tools/statement_text",

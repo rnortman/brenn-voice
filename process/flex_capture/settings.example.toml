@@ -100,10 +100,14 @@ gain_db = 6
 mic = 1
 
 [[word]]
-# One table or more, each a word scored. The name of the pinned head the
-# word is scored by, written on every wake line: "alexa", "hey_jarvis" or
-# "hey_mycroft". No two words share a name.
+# One table or more, each a word scored. The word's name, written on every
+# wake line. No two words share a name.
 name = "hey_jarvis"
+# The path of the head the word is scored by, an openWakeWord head in ONNX
+# that takes a window of 16 embeddings and answers one score; relative to the
+# working directory. It is read and checked at start. Two words may name one
+# file.
+model = "models/hey_jarvis_v0.1.onnx"
 # What a person says for the word, as text. A capture reads it and does not
 # use it.
 phrase = "hey jarvis"
@@ -122,6 +126,7 @@ level_floor_db = "none"
 # A second address and a command:
 # [[word]]
 # name = "hey_mycroft"
+# model = "models/hey_mycroft_v0.1.onnx"
 # phrase = "hey mycroft"
 # threshold = 0.5
 # meaning = "address"
@@ -130,6 +135,7 @@ level_floor_db = "none"
 #
 # [[word]]
 # name = "alexa"
+# model = "models/alexa_v0.1.onnx"
 # phrase = "alexa"
 # threshold = 0.5
 # meaning = "command"

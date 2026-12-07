@@ -1,5 +1,5 @@
-"""wake_score runs the openWakeWord scorer, with the pinned head its --word
-names, over one channel of a recorded frame log and prints every score, every
+"""wake_score runs the openWakeWord scorer, with the wake head in the file its
+--head names, over one channel of a recorded frame log and prints every score, every
 fire and every reset as event lines on stdout.
 
 A process and glue on brenn-acoustics' brenn_stage protocol: it wires
@@ -9,9 +9,10 @@ reading its threshold and gain through //process/wake_scoring_front_end's
 parses, whose checks its sections' readers make too. It retains one buffer of
 the chosen channel's samples, holds the scorer's state, calls the scorer over
 each audio step's span and prints its messages.
-It embeds openWakeWord's five pinned graphs through
+It embeds openWakeWord's front, its two graphs, through
 //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
-//sansio/openwakeword's README.md): the built binary carries them. Started
+//sansio/openwakeword's README.md): the built binary carries them. It reads
+the head through //io/wake_head_files. Started
 with `bazel run //process/wake_score -- <args>` or from bazel-bin.
 """
 
@@ -29,11 +30,11 @@ rust_binary(
     deps = [
         "//io/event_lines",
         "//io/frame_log_file",
+        "//io/wake_head_files",
         "//process/wake_scoring_front_end",
         "//sansio/audio_input",
         "//sansio/frame_log",
         "//sansio/openwakeword",
-        "//sansio/openwakeword_graphs",
         "//sansio/wire_frames",
         "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:serde",
@@ -53,6 +54,8 @@ onnxruntime_rust_test(
         "//io/capture_recorder",
         "//io/front_end_lines",
         "//process/aec_beams_front_end",
+        "//tools/oww_test_data",
+        "//tools/oww_test_graphs",
         "//tools/recorded_series",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:tempfile",

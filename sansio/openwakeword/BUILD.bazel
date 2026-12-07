@@ -106,6 +106,7 @@ onnxruntime_rust_test(
         "WAKE_PHRASE_WAV": "$(rootpath //sansio/silero_vad:testdata/wake-phrase.wav)",
     },
     deps = [
+        "//tools/oww_test_graphs",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:sha2",
     ],

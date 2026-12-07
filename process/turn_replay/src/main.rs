@@ -181,7 +181,7 @@ fn models(words: &[WordArgs]) -> Result<Models, String> {
         .and_then(|heads| heads.models())
         .map_err(|e| e.keyed(model_key))?;
     Ok(Models {
-        wake,
+        wake: wake.into(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
             .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
     })

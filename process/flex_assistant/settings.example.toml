@@ -99,8 +99,8 @@ mic = 0
 # wake line. No two words share a name.
 name = "hey_jarvis"
 # The path of the head the word is scored by, an openWakeWord head in ONNX
-# that takes a window of 16 embeddings and answers one score; relative to the
-# working directory. It is read and checked at start. Two words may name one
+# that takes a window of 1 to 41 embeddings, the count its graph declares, and
+# answers one score; relative to the working directory. It is read and checked at start. Two words may name one
 # file.
 model = "models/hey_jarvis_v0.1.onnx"
 # What a person says for the word, as text, holding a letter or a digit: a

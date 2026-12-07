@@ -1847,7 +1847,7 @@ fn refusals_change_nothing_and_say_nothing() {
 #[test]
 fn a_scorer_s_failure_leaves_the_pipeline_unusable_and_every_call_refuses() {
     let models = Models {
-        wake: oww_test_data::models_failing_at_the_first_score(),
+        wake: oww_test_data::models_failing_at_the_first_score().into(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH).unwrap(),
     };
     let mut run = Run::built(config(Mode::Wake), models);
@@ -1943,6 +1943,50 @@ fn the_least_retention_is_the_sum_of_its_parts_and_one_frame_less_is_refused() {
         BuildError::Retention { retain_frames, least: named }
             if retain_frames as u64 == least - 1 && named == least
     ));
+}
+
+/// With a head of 22 beside the pinned head of 16, the least retention is
+/// 7 680 frames more than with the head of 16 alone, the heads' reach back
+/// being the longer head's, and one frame less is refused.
+#[test]
+fn a_head_of_22_raises_the_least_retention_by_7_680_frames() {
+    static TWO: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: "of_22",
+            ..JARVIS
+        },
+    ];
+    let mut c = config(Mode::Wake);
+    let sixteen = Pipeline::new(c.clone(), spec(), models())
+        .unwrap()
+        .least_retain_frames();
+    c.words = &TWO;
+    c.barge = barge::Config::new(&[
+        barge::Phrase {
+            word: JARVIS.name,
+            phrase: turn_script::PHRASE,
+        },
+        barge::Phrase {
+            word: "of_22",
+            phrase: "of twenty two",
+        },
+    ])
+    .unwrap();
+    let with_22 = || Models {
+        wake: oww_test_data::models_beside_a_head_of_22().into(),
+        ..models()
+    };
+    let least = sixteen + 7_680;
+    let mut short = c.clone();
+    short.front.retain_frames = least as usize - 1;
+    assert!(matches!(
+        Pipeline::new(short, spec(), with_22()).err(),
+        Some(BuildError::Retention { least: named, .. }) if named == least
+    ));
+    c.front.retain_frames = least as usize;
+    let built = Pipeline::new(c, spec(), with_22()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(built.least_retain_frames(), least);
 }
 
 #[test]
@@ -2123,7 +2167,7 @@ fn claims_pending_are_counted_for_every_word() {
         c
     };
     let two_models = || Models {
-        wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]),
+        wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]).into(),
         ..models()
     };
     Pipeline::new(two_words(config(Mode::Wake)), spec(), two_models())
@@ -2134,8 +2178,7 @@ fn claims_pending_are_counted_for_every_word() {
     let mut c = config(Mode::Wake);
     let front = aec_beams_pipeline::Pipeline::new(c.front, spec()).unwrap();
     let advance = c.longest_block + front.canceller_timing().lag + front.beams_timing().lag;
-    c.saying_frames =
-        20 * openwakeword::REFRACTORY_SAMPLES - openwakeword::OWW_TIMING.lag - advance;
+    c.saying_frames = 20 * openwakeword::REFRACTORY_SAMPLES - 1_279 - advance;
     c.front.retain_frames = least(&c) as usize;
     Pipeline::new(c.clone(), spec(), models()).unwrap_or_else(|e| panic!("{e}"));
     let got = Pipeline::new(two_words(c), spec(), two_models())
@@ -2205,7 +2248,7 @@ fn a_granted_command_is_published_and_opens_no_window_and_an_address_after_it_op
     ])
     .unwrap();
     let models = Models {
-        wake: oww_test_data::models_of(&[JARVIS.name, ALEXA]),
+        wake: oww_test_data::models_of(&[JARVIS.name, ALEXA]).into(),
         ..models()
     };
     let mut run = Run::built(c, models);
@@ -2310,7 +2353,7 @@ fn jarvis_and_alexa(words: &'static [Word<'static>; 2], routes: Routes) -> Run {
     ])
     .unwrap();
     let models = Models {
-        wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]),
+        wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]).into(),
         ..models()
     };
     Run::built(c, models)

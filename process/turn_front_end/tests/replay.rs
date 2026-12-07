@@ -640,7 +640,7 @@ fn commanding() -> (turn_pipeline::Config<'static>, turn_pipeline::Models) {
     ])
     .unwrap();
     let models = turn_pipeline::Models {
-        wake: oww_test_data::models_of(&[turn_script::JARVIS.name, COMMAND_WORD]),
+        wake: oww_test_data::models_of(&[turn_script::JARVIS.name, COMMAND_WORD]).into(),
         ..turn_script::models()
     };
     (config, models)

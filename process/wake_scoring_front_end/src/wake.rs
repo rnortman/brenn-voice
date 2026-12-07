@@ -9,11 +9,10 @@ use aec_beams_front_end::{Follow, FrontArgs, FrontEnd};
 use aec_beams_pipeline::{PipelineError, Rings, Said as FrontSaid};
 use audio_input::StreamSpec;
 use block_relay::{Consumer, Handed};
-use brenn_stage::{Addressed, ClockSpec, EpochId, FrameSource, Message, StreamKey};
+use brenn_stage::{Addressed, ClockSpec, EpochId, FrameSource, Message, StreamKey, Timing};
 use event_lines::Lines;
-use openwakeword::{
-    ChunkScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
-};
+use openwakeword::{ChunkScore, OWW_SAMPLE_RATE_HZ, REFRACTORY_SAMPLES};
+use openwakeword_embeddings::EMBEDDING_TIMING;
 use silero_vad::{GRAPH, SILERO_SAMPLE_RATE, SILERO_TIMING, SileroError, SileroModel};
 use transcript::Transcriber;
 use utterance_capture::{CaptureError, Route, Rule};
@@ -21,7 +20,7 @@ use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
 use wake_policy::{Meaning, Pending, Policy, PolicyError, Said as PolicySaid, WordPolicy};
 use wake_scoring_pipeline::{
-    Clipped, Config, Crossing, Reset, Said, Scored, Scoring, ScoringError, Word,
+    Clipped, Config, Crossing, Models, Reset, Said, Scored, Scoring, ScoringError, Word,
 };
 
 use crate::listen::{Listening, Transcribe};
@@ -172,7 +171,7 @@ impl std::error::Error for WakeError {}
 pub fn build(
     front: &FrontArgs,
     wake: &WakeConfig,
-    models: OwwModels,
+    models: Models,
     captured: StreamKey,
     clock: ClockSpec,
     spec: StreamSpec<'_>,
@@ -222,19 +221,20 @@ pub fn build(
     let front_built = aec_beams_front_end::build(front, captured, clock, spec)?;
     let lags = front_built.lags();
     let retain_frames = front.pipeline.retain_frames as u64;
-    let reach = reach(deciding.as_ref(), listen.as_ref());
+    let heard = models.heads.heard_frames();
+    let reach = reach(deciding.as_ref(), listen.as_ref(), heard);
     if retain_frames <= lags.saturating_add(reach) {
         return Err(match &listen {
             None => format!(
                 "front_end.retain_frames {retain_frames} takes no block with [wake]: it must be \
-                 at least the stages' lags ({lags} frames) plus WAKE_HEARD_SAMPLES \
-                 ({WAKE_HEARD_SAMPLES}) plus the frames of the longest block handed"
+                 at least the stages' lags ({lags} frames) plus the wake heads' reach back \
+                 ({heard} frames) plus the frames of the longest block handed"
             ),
             Some(_) => format!(
                 "front_end.retain_frames {retain_frames} takes no block with [listening]: it \
                  must be at least the stages' lags ({lags} frames) plus the listening's reach \
-                 back ({reach} frames: deciding.saying_frames, the wake scorer's lag, \
-                 WAKE_HEARD_SAMPLES, wake_back_frames and the speech scorer's context) plus \
+                 back ({reach} frames: deciding.saying_frames, the wake scorer's lag, the \
+                 wake heads' reach back, wake_back_frames and the speech scorer's context) plus \
                  the frames of the longest block handed"
             ),
         });
@@ -318,23 +318,23 @@ fn scoring_refusal(error: &ScoringError) -> String {
 /// How far behind a showing's ring end a read reaches, in frames of the
 /// captured stream's clock, less the stages' lags and the block's length.
 ///
-/// The wake scoring's: [`WAKE_HEARD_SAMPLES`], a claim's span back from a
-/// chunk's end. With the listening, an opening reads from the claim's
+/// The wake scoring's: `heard`, the loaded heads' greatest reach back, a
+/// claim's span back from a chunk's end. With the listening, an opening reads from the claim's
 /// `wake_end` less the rule's `wake_back_frames` less the speech scorer's
 /// context, at a showing as late as the saying's window, the wake scorer's
 /// lag and one block after the saying's first claim ended; and `wake_end`
-/// is no earlier than its claim's span's start, at most
-/// [`WAKE_HEARD_SAMPLES`] before its end. Conservative by the frames
-/// between a claim's span's start and its `wake_end`.
-fn reach(deciding: Option<&DecideArgs>, listen: Option<&Listen>) -> u64 {
+/// is no earlier than its claim's span's start, at most `heard` before its
+/// end. Conservative by the frames between a claim's span's start and its
+/// `wake_end`.
+fn reach(deciding: Option<&DecideArgs>, listen: Option<&Listen>, heard: u64) -> u64 {
     match (deciding, listen) {
         (Some(deciding), Some(listen)) => deciding
             .saying_frames
-            .saturating_add(OWW_TIMING.lag)
-            .saturating_add(WAKE_HEARD_SAMPLES)
+            .saturating_add(EMBEDDING_TIMING.lag)
+            .saturating_add(heard)
             .saturating_add(listen.rule.figures().wake_back_frames)
             .saturating_add(SILERO_TIMING.context),
-        _ => WAKE_HEARD_SAMPLES,
+        _ => heard,
     }
 }
 
@@ -512,7 +512,7 @@ pub struct Built {
 impl Built {
     /// The longest block the consumer will take, in frames of the captured
     /// stream's clock: `front_end.retain_frames` less the stages' lags less the
-    /// reach back: [`WAKE_HEARD_SAMPLES`], and with the listening the
+    /// reach back: the wake heads' reach back, and with the listening the
     /// saying's window, the wake scorer's lag, `wake_back_frames` and the
     /// speech scorer's context besides.
     pub fn longest_block(&self) -> u64 {
@@ -573,6 +573,9 @@ impl Built {
                 )
             }),
         });
+        let windows = (0..wake.words.len())
+            .map(|word| scoring.window(word))
+            .collect();
         WakeFrontEnd {
             front,
             announcement: Announcement {
@@ -586,6 +589,9 @@ impl Built {
                 mics,
                 clock: clock.id,
                 epoch,
+                windows,
+                timing: scoring.timing(),
+                heard_frames: scoring.heard_frames(),
             },
             scoring,
             deciding,
@@ -618,6 +624,12 @@ pub struct Announcement {
     mics: StreamKey,
     clock: brenn_stage::ClockId,
     epoch: EpochId,
+    /// Each word's head's window, in word order.
+    windows: Box<[usize]>,
+    /// The scoring's timing and reach back, frames of a scored stream's
+    /// clock.
+    timing: Timing,
+    heard_frames: u64,
 }
 
 impl Announcement {
@@ -634,9 +646,11 @@ impl Announcement {
             .wake
             .words
             .iter()
-            .map(|w| wake_lines::Word {
+            .enumerate()
+            .map(|(i, w)| wake_lines::Word {
                 name: &w.name,
                 threshold: w.threshold,
+                window: self.windows[i],
             })
             .collect();
         let streams = [
@@ -663,8 +677,8 @@ impl Announcement {
                 words: &words,
                 gain_db: self.wake.gain_db,
                 rate_hz: OWW_SAMPLE_RATE_HZ,
-                timing: OWW_TIMING,
-                heard_frames: WAKE_HEARD_SAMPLES,
+                timing: self.timing,
+                heard_frames: self.heard_frames,
                 streams: &streams,
             },
         );
@@ -728,7 +742,7 @@ impl Deciding {
 /// A block longer than the retention lets the scoring read whole is refused
 /// before anything changes: between two showings of the rings a ring's end
 /// advances by at most the block's length plus the stages' lags, and a
-/// claim's span reaches [`WAKE_HEARD_SAMPLES`] back from a chunk's end, so
+/// claim's span reaches the wake heads' reach back from a chunk's end, so
 /// a block of at most `front_end.retain_frames` less both keeps every claim's span
 /// held. With the listening the reach back is longer ([`Built::longest_block`]).
 ///
@@ -1188,6 +1202,8 @@ pub fn said_line<F: Write>(lines: &mut Lines<F>, said: Said<'_>) {
 #[cfg(test)]
 mod tests {
     use brenn_stage::{Address, Span};
+    use openwakeword::heard_frames;
+    use openwakeword_embeddings::CHUNK_FRAMES;
     use recorded_series::Shared;
     use serde_json::Value;
     use wake_claim::WakeClaim;
@@ -1196,13 +1212,14 @@ mod tests {
 
     const EPOCH: EpochId = EpochId(7);
 
-    /// A claim of `word` on beam `channel`, its span ending at 31 840.
+    /// A claim of `word` on beam `channel`: the reach back of a head of
+    /// sixteen embeddings from frame 0, its chunk the last of it.
     fn claim(word: &str, channel: usize) -> Said<'_> {
         Said::Claim(Addressed {
             address: Address {
                 stream: StreamKey(9),
                 epoch: EPOCH,
-                span: Span::new(0, WAKE_HEARD_SAMPLES).unwrap(),
+                span: Span::new(0, heard_frames(16)).unwrap(),
             },
             body: WakeClaim {
                 word,
@@ -1210,7 +1227,7 @@ mod tests {
                 score: 0.9,
                 level: 1e-4,
                 direction: Direction::FixedBeam { angle: 0.0 },
-                wake_end: WAKE_HEARD_SAMPLES - 1_280,
+                wake_end: heard_frames(16) - CHUNK_FRAMES,
             },
         })
     }

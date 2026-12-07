@@ -12,20 +12,24 @@ use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
 use event_lines::Lines;
 use front_end_lines::Detail;
-use openwakeword::{OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES};
+use openwakeword::{REFRACTORY_SAMPLES, heard_frames};
+use openwakeword_embeddings::EMBEDDING_TIMING;
 use oww_test_data::{models, models_failing_at_the_first_score};
 use recorded_series::Shared;
 use serde_json::Value;
 use transcript::{Audio, Confidence, Failure, FailureKind, Transcriber, Transcript};
 use wake_claim::{Direction, WakeClaim};
 use wake_policy::{Meaning, WakeRequest};
-use wake_scoring_pipeline::ScoringError;
+use wake_scoring_pipeline::{Models, ScoringError};
 
 use crate::listen::{Listening, Transcribe};
 use crate::{
     Built, DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, Transcribing, WakeArgs, WakeConfig,
     WakeError, WakeFrontEnd, WordArgs, build, gain_factor,
 };
+
+/// The reach back of the pinned heads, each of a window of sixteen.
+const HEARD: u64 = heard_frames(16);
 
 const ROLES: [ChannelRole; 3] = [
     ChannelRole::PlaybackReference,
@@ -50,7 +54,7 @@ fn spec(hz: u32) -> StreamSpec<'static> {
 fn build_at(
     front: &FrontArgs,
     wake: &WakeArgs,
-    models: OwwModels,
+    models: impl Into<Models>,
     hz: u32,
 ) -> Result<Built, String> {
     let wake = WakeConfig {
@@ -58,19 +62,27 @@ fn build_at(
         deciding: None,
         listening: None,
     };
-    build(front, &wake, models, CAPTURED, clock(hz), spec(hz), None)
+    build(
+        front,
+        &wake,
+        models.into(),
+        CAPTURED,
+        clock(hz),
+        spec(hz),
+        None,
+    )
 }
 
 /// [`build`] at 16 kHz with `deciding`.
 fn build_deciding(
     front: &FrontArgs,
     deciding: &Decided,
-    models: OwwModels,
+    models: impl Into<Models>,
 ) -> Result<Built, String> {
     build(
         front,
         &deciding.config(None),
-        models,
+        models.into(),
         CAPTURED,
         clock(16_000),
         spec(16_000),
@@ -238,7 +250,7 @@ fn a_recording_at_another_rate_is_refused() {
 #[test]
 fn a_retention_that_takes_no_block_is_refused_naming_both_terms() {
     let lags = lags();
-    let least = lags + WAKE_HEARD_SAMPLES;
+    let least = lags + HEARD;
     for retain in [16_000, least as usize] {
         let refused = build_at(&front(retain), &wake(), models(), 16_000)
             .err()
@@ -247,14 +259,70 @@ fn a_retention_that_takes_no_block_is_refused_naming_both_terms() {
             refused,
             format!(
                 "front_end.retain_frames {retain} takes no block with [wake]: it must be at \
-                 least the stages' lags ({lags} frames) plus WAKE_HEARD_SAMPLES (31840) plus \
-                 the frames of the longest block handed"
+                 least the stages' lags ({lags} frames) plus the wake heads' \
+                 reach back (31840 frames) plus the frames of the longest block handed"
             )
         );
     }
     let out = Shared::default();
     built(least as usize + 1, out.clone());
     assert!(out.lines().is_empty());
+}
+
+/// With a head of 22 beside a pinned head of 16, the least retention is
+/// 7 680 frames more than with heads of 16 alone, and the refusal states the
+/// longer reach back.
+#[test]
+fn a_head_of_22_raises_the_least_retention_by_7_680_frames() {
+    let lags = lags();
+    let mut two = wake();
+    two.words.push(word("of_22", address("assistant")));
+    let least = lags + heard_frames(22);
+    assert_eq!(least, lags + HEARD + 7_680);
+    for retain in [lags + HEARD + 1, least] {
+        let refused = build_at(
+            &front(retain as usize),
+            &two,
+            oww_test_data::models_beside_a_head_of_22(),
+            16_000,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            refused,
+            format!(
+                "front_end.retain_frames {retain} takes no block with [wake]: it must be at \
+                 least the stages' lags ({lags} frames) plus the wake heads' \
+                 reach back (39520 frames) plus the frames of the longest block handed"
+            )
+        );
+    }
+    let built = build_at(
+        &front(least as usize + 1),
+        &two,
+        oww_test_data::models_beside_a_head_of_22(),
+        16_000,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(built.longest_block(), 1);
+    assert_eq!(built.least_retain_frames(320), least + 320);
+
+    let out = Shared::default();
+    built
+        .start(EPOCH, Lines::new("test", Shared::default()))
+        .started(&mut Lines::new("test", out.clone()));
+    let started = &out.lines()[1];
+    assert_eq!(started["event"], "wake_scoring_started");
+    assert_eq!(
+        started["words"],
+        serde_json::json!([
+            { "word": "hey_jarvis", "threshold": 0.5, "window": 16 },
+            { "word": "of_22", "threshold": 0.5, "window": 22 },
+        ])
+    );
+    assert_eq!(started["scorer"]["heard_frames"], 39_520);
+    assert_eq!(started["scorer"]["lag_frames"], 1_279);
+    assert_eq!(started["scorer"]["context_frames"], 12_800 + 21 * 1_280);
 }
 
 #[test]
@@ -268,7 +336,7 @@ fn a_front_end_the_pipeline_refuses_is_its_usage_text() {
 #[test]
 fn a_block_over_the_bound_is_refused_before_anything_changes() {
     let longest = 640;
-    let retain = (lags() + WAKE_HEARD_SAMPLES) as usize + longest;
+    let retain = (lags() + HEARD) as usize + longest;
     let out = Shared::default();
     let mut consumer = built(retain, out.clone());
 
@@ -380,10 +448,10 @@ fn the_opening_lines_are_the_front_end_s_then_the_scoring_s() {
     assert_eq!(started["event"], "wake_scoring_started");
     assert_eq!(
         started["words"],
-        serde_json::json!([{ "word": "hey_jarvis", "threshold": 0.5 }])
+        serde_json::json!([{ "word": "hey_jarvis", "threshold": 0.5, "window": 16 }])
     );
     assert_eq!(started["gain_db"], 0.0);
-    assert_eq!(started["scorer"]["heard_frames"], WAKE_HEARD_SAMPLES);
+    assert_eq!(started["scorer"]["heard_frames"], HEARD);
     let streams = started["streams"].as_array().unwrap();
     assert_eq!(streams.len(), 2);
     assert_eq!(streams[0]["stream_key"], 9);
@@ -434,9 +502,9 @@ fn several_words_are_scored_decided_and_stated_and_a_name_twice_is_refused() {
     assert_eq!(
         opening[1]["words"],
         serde_json::json!([
-            { "word": "hey_jarvis", "threshold": 0.5 },
-            { "word": "alexa", "threshold": 0.6 },
-            { "word": "hey_mycroft", "threshold": 0.5 },
+            { "word": "hey_jarvis", "threshold": 0.5, "window": 16 },
+            { "word": "alexa", "threshold": 0.6, "window": 16 },
+            { "word": "hey_mycroft", "threshold": 0.5, "window": 16 },
         ])
     );
     assert_eq!(opening[2]["event"], "wake_deciding_started");
@@ -499,23 +567,17 @@ fn the_announcement_states_a_queue_where_one_is_given() {
 fn the_longest_block_is_the_retention_less_the_lags_and_the_heard_frames() {
     for retain in [64_000usize, 40_000] {
         let built = build_at(&front(retain), &wake(), models(), 16_000).unwrap();
-        assert_eq!(
-            built.longest_block(),
-            retain as u64 - lags() - WAKE_HEARD_SAMPLES
-        );
+        assert_eq!(built.longest_block(), retain as u64 - lags() - HEARD);
         // The least retention for the longest block is the retention given.
         assert_eq!(
             built.least_retain_frames(built.longest_block()),
             retain as u64
         );
-        assert_eq!(
-            built.least_retain_frames(320),
-            lags() + WAKE_HEARD_SAMPLES + 320
-        );
+        assert_eq!(built.least_retain_frames(320), lags() + HEARD + 320);
     }
     // The consumer takes a block of exactly that length.
     let longest = 640;
-    let retain = (lags() + WAKE_HEARD_SAMPLES) as usize + longest;
+    let retain = (lags() + HEARD) as usize + longest;
     let built = build_at(&front(retain), &wake(), models(), 16_000).unwrap();
     assert_eq!(built.longest_block(), longest as u64);
     let mut consumer = built.start(EPOCH, Lines::new("test", Shared::default()));
@@ -529,7 +591,7 @@ fn the_longest_block_is_the_retention_less_the_lags_and_the_heard_frames() {
 #[test]
 fn a_scoring_failure_ends_the_call_and_every_call_after() {
     let longest = 640;
-    let retain = (lags() + WAKE_HEARD_SAMPLES) as usize + longest;
+    let retain = (lags() + HEARD) as usize + longest;
     let out = Shared::default();
     let mut consumer = build_at(
         &front(retain),
@@ -858,8 +920,8 @@ fn a_deciding_that_could_leave_more_claims_pending_than_the_policy_holds_is_refu
     // Two beams, each claiming at most once a refractory; between two
     // showings the beams' ring's end advances by at most the retention less
     // the heard frames.
-    let advance = 64_000 - WAKE_HEARD_SAMPLES;
-    let most = 32 * REFRACTORY_SAMPLES - advance - OWW_TIMING.lag;
+    let advance = 64_000 - HEARD;
+    let most = 32 * REFRACTORY_SAMPLES - advance - EMBEDDING_TIMING.lag;
     let mut at = deciding(None);
     at.saying_frames = most;
     assert!(build_deciding(&front(64_000), &at, models()).is_ok());
@@ -923,7 +985,7 @@ fn build_transcribing(
     build(
         front,
         &config,
-        models,
+        models.into(),
         CAPTURED,
         clock(16_000),
         spec(16_000),
@@ -934,8 +996,8 @@ fn build_transcribing(
 /// How far the listening of [`listening`] behind [`deciding`] reads back.
 fn listen_reach() -> u64 {
     deciding(None).saying_frames
-        + OWW_TIMING.lag
-        + WAKE_HEARD_SAMPLES
+        + EMBEDDING_TIMING.lag
+        + HEARD
         + utterance_capture::Figures::PORTED.wake_back_frames
         + silero_vad::SILERO_TIMING.context
 }
@@ -946,7 +1008,8 @@ fn the_pending_bound_with_the_listening_advances_by_the_block_it_leaves() {
     // listening's reach back, so the claims pending at once end within a
     // stretch of the saying, the scorer's lag and that advance.
     let decide = deciding(None);
-    let retain = 32 * REFRACTORY_SAMPLES + listen_reach() - decide.saying_frames - OWW_TIMING.lag;
+    let retain =
+        32 * REFRACTORY_SAMPLES + listen_reach() - decide.saying_frames - EMBEDDING_TIMING.lag;
     assert!(build_listening(&front(retain as usize), Some(&decide), &listening(128_000)).is_ok());
     let refused = build_listening(
         &front(retain as usize + 1),
@@ -1053,9 +1116,9 @@ fn a_saying_no_retention_holds_is_the_retention_s_refusal() {
         format!(
             "front_end.retain_frames 160000 takes no block with [listening]: it must be at \
              least the stages' lags ({} frames) plus the listening's reach back ({} \
-             frames: deciding.saying_frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
-             wake_back_frames and the speech scorer's context) plus the frames of the longest \
-             block handed",
+             frames: deciding.saying_frames, the wake scorer's lag, the wake \
+             heads' reach back, wake_back_frames and the speech scorer's context) plus the \
+             frames of the longest block handed",
             lags(),
             u64::MAX
         )
@@ -1079,9 +1142,9 @@ fn a_retention_that_takes_no_block_with_the_listening_is_refused_naming_its_reac
         format!(
             "front_end.retain_frames {least} takes no block with [listening]: it must be at \
              least the stages' lags ({lags} frames) plus the listening's reach back ({reach} \
-             frames: deciding.saying_frames, the wake scorer's lag, WAKE_HEARD_SAMPLES, \
-             wake_back_frames and the speech scorer's context) plus the frames of the longest \
-             block handed"
+             frames: deciding.saying_frames, the wake scorer's lag, the wake \
+             heads' reach back, wake_back_frames and the speech scorer's context) plus the \
+             frames of the longest block handed"
         )
     );
     let built = build_listening(

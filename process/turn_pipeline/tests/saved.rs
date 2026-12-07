@@ -324,19 +324,32 @@ fn a_restore_whose_request_is_off_the_beams_or_of_an_earlier_layout_is_refused()
     patched[stream..stream + 4].copy_from_slice(&turn_script::CAPTURED.0.to_le_bytes());
     refused_by(&patched, base(), spec(), Part::Requests);
 
-    let mut earlier = bytes.clone();
-    earlier[..4].copy_from_slice(b"tpl4");
-    let mut offered = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();
-    assert!(
-        matches!(
-            offered.restore(&earlier),
-            Err(RestoreError::Refused {
-                part: Part::Pipeline,
-                ..
-            })
-        ),
-        "a state of the earlier mark"
-    );
+    // A checkpoint of the build before the wake heads' windows were saved,
+    // under its mark, is refused at the mark, and the pipeline is unchanged:
+    // it saves what a fresh one saves and still takes this build's state.
+    let saved_of = |pipeline: &Pipeline| {
+        let mut out = Vec::new();
+        pipeline.save(&mut out).unwrap();
+        out
+    };
+    let fresh = saved_of(&Pipeline::new(base(), spec(), models_for(base().words)).unwrap());
+    for mark in [b"tpl4", b"tpl5"] {
+        let mut earlier = bytes.clone();
+        earlier[..4].copy_from_slice(mark);
+        let mut offered = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();
+        assert!(
+            matches!(
+                offered.restore(&earlier),
+                Err(RestoreError::Refused {
+                    part: Part::Pipeline,
+                    ..
+                })
+            ),
+            "a state of the earlier mark {mark:?}"
+        );
+        assert_eq!(saved_of(&offered), fresh, "unchanged by {mark:?}");
+        offered.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    }
     let mut taken = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();
     taken.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));
 }
@@ -482,7 +495,7 @@ fn laid_out(
 fn models_for(words: &[Word<'_>]) -> Models {
     let heads: Vec<&str> = words.iter().map(|w| w.name).collect();
     Models {
-        wake: oww_test_data::models_of(&heads),
+        wake: oww_test_data::models_of(&heads).into(),
         ..models()
     }
 }

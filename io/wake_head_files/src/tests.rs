@@ -2,6 +2,7 @@ use std::path::Path;
 
 use brenn_stage::{FrameSource, Planar, StreamKey};
 use openwakeword::{ChunkScore, OwwStream};
+use openwakeword_embeddings::EmbeddingStream;
 use oww_test_data::{HEADS, head_path};
 
 use super::*;
@@ -32,19 +33,24 @@ fn read_pinned(names: &[&str]) -> Heads {
 
 /// The bits of every score each head of `models` gives three seconds of a
 /// deterministic tone, by head.
-fn first_scores(models: &mut OwwModels) -> Vec<Vec<u32>> {
+fn first_scores((front, heads): &mut (OwwFront, OwwHeads)) -> Vec<Vec<u32>> {
     let pcm: Vec<i16> = (0..48_000)
         .map(|i| ((i as f32 * 0.07).sin() * 3_000.0) as i16)
         .collect();
     let channels = [pcm.as_slice()];
     let source = Planar::new(StreamKey(1), 0, &channels).unwrap();
-    let mut stream = OwwStream::new(models.heads());
-    let mut out = Vec::new();
-    let mut sink = |m| out.push(m);
-    stream
-        .score(models, &source, source.held(), &mut sink)
+    let mut embeddings = Vec::new();
+    EmbeddingStream::new()
+        .embed(front, &source, source.held(), &mut |m| embeddings.push(m))
         .unwrap();
-    let mut per_head = vec![Vec::new(); models.heads()];
+    let mut stream = OwwStream::new(heads);
+    let mut out = Vec::new();
+    for embedding in &embeddings {
+        stream
+            .score(heads, embedding, &mut |m| out.push(m))
+            .unwrap();
+    }
+    let mut per_head = vec![Vec::new(); heads.heads()];
     for m in out {
         if let ChunkScore::Score(s) = m.body.score {
             per_head[m.body.head].push(s.to_bits());
@@ -57,10 +63,11 @@ fn first_scores(models: &mut OwwModels) -> Vec<Vec<u32>> {
 #[test]
 fn every_pinned_head_loads() {
     for name in HEADS {
-        let models = read_pinned(&[name]).models().unwrap();
-        assert_eq!(models.heads(), 1, "{name}");
+        let (_, heads) = read_pinned(&[name]).models().unwrap();
+        assert_eq!(heads.heads(), 1, "{name}");
+        assert_eq!(heads.window(0), 16, "{name}");
     }
-    assert_eq!(read_pinned(&HEADS).models().unwrap().heads(), HEADS.len());
+    assert_eq!(read_pinned(&HEADS).models().unwrap().1.heads(), HEADS.len());
 }
 
 /// The models' heads are in the order of the paths: each order gives each
@@ -92,7 +99,7 @@ fn no_head_is_the_scorer_s_refusal() {
     let Err(refused) = heads.models() else {
         panic!("models of no head loaded");
     };
-    assert!(matches!(refused, LoadError::Models(OwwError::NoHeads)));
+    assert!(matches!(refused, LoadError::Heads(OwwError::NoHeads)));
     assert_eq!(refused.index(), None);
     assert_eq!(
         refused.keyed(|_| panic!("no head's key is asked for")),
@@ -176,11 +183,7 @@ fn a_file_that_is_no_graph_is_read_and_refused_at_load() {
         LoadError::Head {
             index: 1,
             path,
-            source:
-                OwwError::Load {
-                    graph: OwwGraph::WakeHead { index: 1 },
-                    ..
-                },
+            source: OwwError::Load { head: 1, .. },
         } => assert_eq!(path, &html),
         other => panic!("{other:?}"),
     }
@@ -210,7 +213,40 @@ fn a_file_of_another_shape_is_refused_at_load() {
     assert_eq!(refused.index(), Some(0));
     let said = refused.to_string();
     assert!(said.contains(&identity.display().to_string()), "{said}");
-    assert!(said.contains("[1, 16, 96]"), "{said}");
+    assert!(said.contains("[1, W, 96]"), "{said}");
+}
+
+/// A head of a window of 22 read from a file loads, its window read from its
+/// graph, and one of 42 is refused naming its path and the window it declares.
+#[test]
+fn a_head_of_22_read_from_a_file_loads_and_one_of_42_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let of_22 = dir.path().join("of_22.onnx");
+    let of_42 = dir.path().join("of_42.onnx");
+    std::fs::write(&of_22, oww_test_graphs::A_HEAD_OF_22).unwrap();
+    std::fs::write(&of_42, oww_test_graphs::A_HEAD_OF_42).unwrap();
+    let jarvis = head_path("hey_jarvis");
+    let (_, heads) = read(&[&jarvis, &of_22]).unwrap().models().unwrap();
+    assert_eq!((heads.window(0), heads.window(1)), (16, 22));
+    assert_eq!(heads.look_back(), 22);
+
+    let Err(refused) = read(&[&jarvis, &of_42]).unwrap().models() else {
+        panic!("a head of 42 loaded");
+    };
+    assert!(matches!(
+        refused,
+        LoadError::Head {
+            index: 1,
+            source: OwwError::HeadShape { head: 1, .. },
+            ..
+        }
+    ));
+    let said = refused.keyed(|index| format!("word[{index}].model"));
+    assert!(
+        said.starts_with(&format!("word[1].model: {}: ", of_42.display())),
+        "{said}"
+    );
+    assert!(said.contains("42 embeddings"), "{said}");
 }
 
 /// `models` called twice gives two sets that score alike, and a file replaced

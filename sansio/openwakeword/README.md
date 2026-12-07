@@ -1,12 +1,16 @@
 # openWakeWord graphs
 
-`//sansio/openwakeword` runs openWakeWord's chain: raw audio → mel
-spectrogram → embedding → a wake score from each head. It is a stage on
-brenn-acoustics' `brenn_stage` protocol: it reads a span of a one-channel
-stream through a `FrameSource` and emits a message per 1280-sample chunk and
-head, warm-up or score, stamped with the stream and the chunk's span. The
-library is given the graphs as bytes and names no wake phrase; this file is
-about the graphs this repository pins.
+openWakeWord's chain, raw audio → mel spectrogram → embedding → a wake score
+from each head, is two stages on brenn-acoustics' `brenn_stage` protocol.
+`//sansio/openwakeword_embeddings` is the front: it reads a span of a
+one-channel stream through a `FrameSource` and emits one embedding per
+1280-sample chunk, stamped with the stream and the chunk's span.
+`//sansio/openwakeword` is the heads: it is handed those embeddings one
+message per chunk and emits a message per chunk and head, warm-up or score,
+with the same stamp. A scorer for a head of another kind can take the same
+embeddings without the front running twice. Both libraries are given the
+graphs as bytes and name no wake phrase; this file is about the graphs this
+repository pins, and both take them from this package.
 
 **None of the five files is committed to this repository.** `MODULE.bazel`
 declares each as a repository Bazel fetches from upstream's release and checks
@@ -55,15 +59,23 @@ the fetched file is, which is how a checkout gets a head to copy.
   `(n - 640) / 160 + 1` frames for `n >= 640`, none below.
 - `embedding_model.onnx`: input f32 `[1, 76, 32, 1]`, a window of 76 mel
   frames; output read as one 96-dimensional embedding.
-- Each wake head, here `alexa_v0.1.onnx`, `hey_jarvis_v0.1.onnx` and
-  `hey_mycroft_v0.1.onnx`: input f32 `[1, 16, 96]`, a window of 16
-  embeddings; output read as one sigmoid score. Every head runs on the same
-  window, so a head scores the same whichever heads are loaded beside it.
-  Each head is checked when the models are loaded, by running it once on the
-  cold embedding history: one that does not take the `[1, 16, 96]` window,
-  or whose first output is not one `f32` value, is refused there and never
-  scores. A head that answers one value that is not finite loads, and fails
-  at its first score.
+- Loading the front runs both graphs over a fixed noise clip of four
+  seconds and keeps its 41 embeddings, the cold seed: a history of
+  embeddings starts from them at a start or a reset, as upstream's does.
+- Each wake head: input f32 `[1, W, 96]`, a window of `W` embeddings, the
+  count its graph declares, from 1 to 41; output read as one sigmoid score.
+  The three here, `alexa_v0.1.onnx`, `hey_jarvis_v0.1.onnx` and
+  `hey_mycroft_v0.1.onnx`, take 16. The heads' stream keeps a ring of as
+  many embeddings as the longest head loaded takes and hands each head the
+  most recent `W`, so a head scores the same whichever heads are loaded
+  beside it, and a fire reads back `(W - 1) × 1280 + 12 640` frames, 31 840
+  for a head of 16. Each head is checked when the heads are loaded: one
+  whose graph declares other than one input, an input that is not a
+  three-dimensional `f32` tensor of 96 values per embedding, or a window
+  that is left open, zero or over 41, is refused there, and so is one that
+  then refuses its window of the cold seed or whose first output is not one
+  `f32` value. A head that answers one value that is not finite loads, and
+  fails at its first score.
 
 The recipe for the score tables the tests pin, and the provenance of the
 "Alexa" and "Hey Mycroft" test clips, are in `testdata/README.md`.

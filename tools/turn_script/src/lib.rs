@@ -21,7 +21,8 @@ use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_acoustics::array::LineArray;
 use brenn_stage::{Address, Addressed, ClockId, ClockSpec, EpochId, Span, StreamKey};
 use bus::{Body, CallFailure, Delivery, End, Event, Facts, Hold, Publish, Subscribed};
-use openwakeword::{OWW_TIMING, WAKE_HEARD_SAMPLES};
+use openwakeword::heard_frames;
+use openwakeword_embeddings::EMBEDDING_TIMING;
 pub use own_playback::Mode;
 use own_playback::PORTED_TAIL_FRAMES;
 use recorded_series::Capture;
@@ -207,8 +208,8 @@ pub fn least(config: &Config<'_>) -> u64 {
     let front = aec_beams_pipeline::Pipeline::new(config.front, spec()).unwrap();
     let rule = utterance_capture::Rule::new(config.capture, None).unwrap();
     let wake = config.saying_frames
-        + OWW_TIMING.lag
-        + WAKE_HEARD_SAMPLES
+        + EMBEDDING_TIMING.lag
+        + heard_frames(16)
         + config.capture.wake_back_frames;
     let barge = config.speech.sustain.frames + SILERO_CHUNK as u64 + config.capture.preroll_frames;
     front.canceller_timing().lag
@@ -237,7 +238,7 @@ pub fn noticing(mode: Mode) -> Config<'static> {
 
 pub fn models() -> Models {
     Models {
-        wake: oww_test_data::models(),
+        wake: oww_test_data::models().into(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH).unwrap(),
     }
 }

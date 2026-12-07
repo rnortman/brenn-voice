@@ -3,7 +3,7 @@ those heads.
 
 An I/O library: it reads each head's file whole, once, keeps its SHA-256, and
 loads the front's two compiled-in graphs from //sansio/openwakeword_graphs and
-the heads behind them through //sansio/openwakeword, which checks each head's
+the heads over its seed through //sansio/openwakeword, which checks each head's
 shape at load. Every refusal of one head names its index and path.
 
 It links ONNX Runtime through the scorer, so its tests are
@@ -24,6 +24,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//sansio/openwakeword",
+        "//sansio/openwakeword_embeddings",
         "//sansio/openwakeword_graphs",
         "@brenn_voice_crates//:sha2",
     ],

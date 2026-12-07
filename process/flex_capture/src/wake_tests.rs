@@ -35,11 +35,12 @@ use aec_beams_front_end::replay::{EndKind, REPRODUCIBLE_EVENTS, ReplayEnd, repla
 use aec_beams_front_end::{FrontArgs, LinesArgs, PipelineArgs};
 use event_lines::Lines;
 use front_end_lines::Detail;
-use openwakeword::{OwwModels, WAKE_READINESS_SAMPLES};
+use openwakeword::WAKE_READINESS_SAMPLES;
 use recorded_series::{of, parsed};
 use serde_json::Value;
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
 use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WakeConfig, WordArgs};
+use wake_scoring_pipeline::Models;
 use wire_frames::wide::StreamEndReason;
 
 use crate::front::{Behind, Front};
@@ -189,7 +190,7 @@ fn live(
     dir: &Path,
     samples: &[i16],
     script: Vec<Turn>,
-    models: OwwModels,
+    models: Models,
     config: WakeConfig,
     queue_blocks: usize,
     pace: &Pace,
@@ -236,7 +237,7 @@ fn replayed(live: &Live) -> Vec<Value> {
         wake_scoring_front_end::build(
             &front,
             &live.config,
-            oww_test_data::models(),
+            oww_test_data::models().into(),
             recorded.captured,
             recorded.clock,
             recorded.spec,
@@ -288,7 +289,7 @@ fn whole_run(dir: &Path, wave: &[i16], listening: Option<ListenArgs>) -> Live {
         dir,
         wave,
         script,
-        oww_test_data::models(),
+        oww_test_data::models().into(),
         deciding_config(listening),
         n + 1,
         &pace,
@@ -426,7 +427,7 @@ fn held_up_run(dir: &Path, listening: Option<ListenArgs>) -> Live {
         dir,
         &samples,
         script,
-        oww_test_data::models(),
+        oww_test_data::models().into(),
         deciding_config(listening),
         QUEUED as usize,
         &pace,
@@ -553,7 +554,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
         dir.path(),
         &wave,
         script,
-        oww_test_data::models_failing_at_the_first_score(),
+        oww_test_data::models_failing_at_the_first_score().into(),
         WakeConfig {
             scoring: wake_args(),
             deciding: None,

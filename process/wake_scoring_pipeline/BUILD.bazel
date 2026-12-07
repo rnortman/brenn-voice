@@ -21,6 +21,7 @@ rust_library(
     deps = [
         "//sansio/audio_input",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_embeddings",
         "//sansio/wake_claim",
         "@brenn_acoustics",
         "@brenn_acoustics//brenn_stage",
@@ -37,6 +38,7 @@ onnxruntime_rust_test(
         ":wake_scoring_pipeline",
         "//sansio/audio_input",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_embeddings",
         "//sansio/wake_claim",
         "//tools/oww_test_data",
         "@brenn_acoustics",

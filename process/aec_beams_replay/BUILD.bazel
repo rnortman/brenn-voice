@@ -49,9 +49,9 @@ rust_binary(
         "//io/wake_head_files",
         "//process/aec_beams_front_end",
         "//process/wake_scoring_front_end",
+        "//process/wake_scoring_pipeline",
         "//sansio/flag_words",
         "//sansio/openai_transcription",
-        "//sansio/openwakeword",
         "//sansio/settings",
     ],
 )

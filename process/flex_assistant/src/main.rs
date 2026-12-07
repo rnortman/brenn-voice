@@ -463,7 +463,7 @@ fn read_heads(words: &[WordArgs]) -> Result<Heads, String> {
 /// a head is refused.
 fn models(heads: &Heads) -> Result<Models, String> {
     Ok(Models {
-        wake: heads.models().map_err(|e| e.keyed(model_key))?,
+        wake: heads.models().map_err(|e| e.keyed(model_key))?.into(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
             .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
     })

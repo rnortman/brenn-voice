@@ -4,9 +4,11 @@
 //! The bytes are those of openWakeWord's v0.5.1 release that this
 //! repository pins by digest, read at compile time. A binary that depends on
 //! this library carries them, and with them their licence, CC BY-NC-SA 4.0,
-//! which is not this repository's (see `//sansio/openwakeword`'s README). A
-//! dependant that brings its own front depends on `//sansio/openwakeword`
-//! alone. No wake head is here: a head is bytes its caller brings.
+//! which is not this repository's (see `//sansio/openwakeword`'s README).
+//! `//sansio/openwakeword_embeddings` loads the front from bytes; a dependant
+//! that brings its own graphs of the front depends on it and on
+//! `//sansio/openwakeword` alone. No wake head is here: a head is bytes its
+//! caller brings.
 //!
 //! **Clocks:** nothing here passes frames, indices or time.
 

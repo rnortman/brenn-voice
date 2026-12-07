@@ -5,14 +5,18 @@ use std::num::NonZeroU32;
 
 use audio_input::{ConvertError, f32_to_s16};
 use brenn_acoustics::level::mean_square;
+use brenn_stage::saved::{Put, Refused, Take};
 use brenn_stage::{
     Addressed, ClockError, ClockId, ClockSpec, EpochId, FrameSource, Message, Planar, Span,
     StreamKey,
 };
-use openwakeword::{HeadScore, OwwStream};
-use oww_test_data::{alexa_s16, models, models_of, phrase_f32};
+use openwakeword::{HeadScore, OwwError, OwwStream};
+use openwakeword_embeddings::EmbeddingStream;
+use oww_test_data::{alexa_s16, models, models_beside_a_head_of_22, models_of, phrase_f32};
 use wake_claim::Direction;
-use wake_scoring_pipeline::{Config, Said, Scoring, ScoringError, Word, channel_to_s16};
+use wake_scoring_pipeline::{
+    ChannelError, ChannelScorer, Config, Models, Said, Scoring, ScoringError, Word, channel_to_s16,
+};
 
 const WORD: &str = "hey_jarvis";
 const THRESHOLD: f32 = 0.5;
@@ -103,16 +107,16 @@ const TWO_WORDS: [Word<'static>; 2] = [
     },
 ];
 
-fn two_word_models() -> openwakeword::OwwModels {
-    models_of(&[WORD, ALEXA])
+fn two_word_models() -> Models {
+    models_of(&[WORD, ALEXA]).into()
 }
 
 fn scoring(gain: f64) -> Scoring {
-    scoring_of(&WORDS, models(), gain)
+    scoring_of(&WORDS, models().into(), gain)
 }
 
 /// A scoring of `words` on `models`, its clock's epoch stated.
-fn scoring_of(words: &[Word<'_>], models: openwakeword::OwwModels, gain: f64) -> Scoring {
+fn scoring_of(words: &[Word<'_>], models: Models, gain: f64) -> Scoring {
     let mut scoring = Scoring::new(config(words, gain), models).expect("build");
     scoring
         .epoch_began(CLOCK.id, EPOCH, &mut |_: Said<'_>| panic!("nothing said"))
@@ -127,7 +131,7 @@ const ALEXA: &str = "alexa";
 /// static, so it can be kept.
 fn own(said: Said<'_>) -> Said<'static> {
     let word = |w: &str| {
-        *[WORD, ALEXA]
+        *[WORD, ALEXA, OF_22]
             .iter()
             .find(|&&known| known == w)
             .unwrap_or_else(|| panic!("an unknown word {w:?}"))
@@ -536,7 +540,7 @@ fn each_channel_scores_alone_and_beams_claim() {
     show(&mut scoring, BEAMS, &beams, 0, FRAMES as u64, &mut said).unwrap();
     show(&mut scoring, MICS, &mics, 0, FRAMES as u64, &mut said).unwrap();
 
-    let mut models = models();
+    let (mut front, mut heads) = models();
     for (stream, channel) in SCORED {
         let signal = match stream {
             BEAMS => &beams[channel],
@@ -546,10 +550,19 @@ fn each_channel_scores_alone_and_beams_claim() {
         f32_to_s16(signal, 1.0, &mut samples).unwrap();
         let one = [samples.as_slice()];
         let source = Planar::new(stream, 0, &one).unwrap();
-        let mut alone = Vec::new();
-        OwwStream::new(1)
-            .score(&mut models, &source, source.held(), &mut |m| alone.push(m))
+        let mut embeddings = Vec::new();
+        EmbeddingStream::new()
+            .embed(&mut front, &source, source.held(), &mut |m| {
+                embeddings.push(m)
+            })
             .unwrap();
+        let mut alone = Vec::new();
+        let mut heads_stream = OwwStream::new(&heads);
+        for embedding in &embeddings {
+            heads_stream
+                .score(&mut heads, embedding, &mut |m| alone.push(m))
+                .unwrap();
+        }
         let scored: Vec<Message<HeadScore>> = said
             .iter()
             .filter_map(|s| match s {
@@ -588,7 +601,7 @@ fn each_channel_scores_alone_and_beams_claim() {
         assert_eq!(body.direction, DIRECTIONS[body.channel]);
         assert!(body.score > THRESHOLD);
         let heard = claim.address.span;
-        assert_eq!(heard.len(), openwakeword::WAKE_HEARD_SAMPLES);
+        assert_eq!(heard.len(), openwakeword::heard_frames(16));
         assert!(heard.start() < body.wake_end && body.wake_end < heard.end());
         assert_eq!(
             body.level.to_bits(),
@@ -950,7 +963,7 @@ fn a_claim_span_not_held_is_refused() {
 #[test]
 fn calls_refuse_what_they_cannot_place() {
     let mics = mic_signals();
-    let mut unstated = Scoring::new(config(&WORDS, 1.0), models()).unwrap();
+    let mut unstated = Scoring::new(config(&WORDS, 1.0), models().into()).unwrap();
     let mut said = Vec::new();
     assert!(matches!(
         show(&mut unstated, MICS, &mics, 0, 100, &mut said),
@@ -974,7 +987,15 @@ fn calls_refuse_what_they_cannot_place() {
         Err(ScoringError::UnknownStream { .. })
     ));
     assert!(said.is_empty());
-    assert_eq!(scoring.timing(), openwakeword::OWW_TIMING);
+    assert_eq!(
+        scoring.timing(),
+        brenn_stage::Timing {
+            lag: 1_279,
+            context: 32_000
+        }
+    );
+    assert_eq!(scoring.heard_frames(), 31_840);
+    assert_eq!(scoring.window(0), 16);
 }
 
 /// Each refusal of `new`.
@@ -996,10 +1017,14 @@ fn new_refuses_what_it_cannot_score() {
         id: ClockId(8),
         nominal_hz: NonZeroU32::new(48_000).unwrap(),
     };
-    let refused = |config: Config<'_>| Scoring::new(config, models()).err().expect("refused");
+    let refused = |config: Config<'_>| {
+        Scoring::new(config, models().into())
+            .err()
+            .expect("refused")
+    };
     assert!(matches!(refused(config(&[], 1.0)), ScoringError::NoWords));
     assert!(matches!(
-        Scoring::new(config(&twice, 1.0), models_of(&[WORD, WORD])).err(),
+        Scoring::new(config(&twice, 1.0), models_of(&[WORD, WORD]).into()).err(),
         Some(ScoringError::DuplicateWord { index: 1 })
     ));
     assert!(matches!(
@@ -1007,7 +1032,7 @@ fn new_refuses_what_it_cannot_score() {
         ScoringError::Heads { words: 2, heads: 1 }
     ));
     assert!(matches!(
-        Scoring::new(config(&WORDS, 1.0), models_of(&[WORD, ALEXA])).err(),
+        Scoring::new(config(&WORDS, 1.0), models_of(&[WORD, ALEXA]).into()).err(),
         Some(ScoringError::Heads { words: 1, heads: 2 })
     ));
     assert!(matches!(
@@ -1056,6 +1081,223 @@ fn new_refuses_what_it_cannot_score() {
     }
 }
 
+/// The second word of the tests with a head of 22, scored by
+/// `oww_test_graphs::A_HEAD_OF_22`, whose score is the sum of the oldest
+/// embedding of its window.
+const OF_22: &str = "of_22";
+
+/// `hey_jarvis` and then [`OF_22`] armed at `threshold`, scored by
+/// `models_beside_a_head_of_22`.
+fn words_with_22(threshold: f32) -> [Word<'static>; 2] {
+    [
+        WORDS[0],
+        Word {
+            name: OF_22,
+            threshold,
+        },
+    ]
+}
+
+/// A scoring of [`words_with_22`] at `threshold`, its epoch stated.
+fn scoring_with_22(threshold: f32) -> Scoring {
+    scoring_of(
+        &words_with_22(threshold),
+        models_beside_a_head_of_22().into(),
+        1.0,
+    )
+}
+
+/// A threshold [`OF_22`] crosses on the beams: the median of its scores of
+/// every beam over the whole of [`beam_signals`].
+fn a_threshold_the_head_of_22_crosses() -> f32 {
+    let mut scoring = scoring_with_22(f32::NAN);
+    let mut said = Vec::new();
+    show(
+        &mut scoring,
+        BEAMS,
+        &beam_signals(),
+        0,
+        FRAMES as u64,
+        &mut said,
+    )
+    .unwrap();
+    let mut scores: Vec<f32> = said
+        .iter()
+        .filter_map(|s| match s {
+            Said::Score(m) if m.body.word == OF_22 => match m.body.score {
+                openwakeword::ChunkScore::Score(score) => Some(score),
+                openwakeword::ChunkScore::Warmup => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(!scores.is_empty());
+    assert!(
+        !said
+            .iter()
+            .any(|s| matches!(s, Said::Claim(m) if m.body.word == OF_22)),
+        "NaN never fires"
+    );
+    scores.sort_by(f32::total_cmp);
+    scores[scores.len() / 2]
+}
+
+/// With a head of 22 beside a pinned head of 16, the timing and the reach
+/// back are the head of 22's, and each word states its own window.
+#[test]
+fn the_figures_are_those_of_the_longest_head() {
+    let scoring = scoring_with_22(THRESHOLD);
+    assert_eq!(
+        scoring.timing(),
+        brenn_stage::Timing {
+            lag: 1_279,
+            context: 12_800 + 21 * 1_280
+        }
+    );
+    assert_eq!(scoring.heard_frames(), 39_520);
+    assert_eq!(scoring.heard_frames(), openwakeword::heard_frames(22));
+    assert_eq!((scoring.window(0), scoring.window(1)), (16, 22));
+}
+
+/// A claim of each word is addressed to the span its own head read, its
+/// reach back from the chunk's end clipped at the anchor: 39 520 frames for
+/// the head of 22 and 31 840 for the head of 16 beside it, and the level is
+/// read over that span.
+#[test]
+fn a_claim_s_span_is_the_firing_head_s_reach() {
+    let threshold = a_threshold_the_head_of_22_crosses();
+    let beams = beam_signals();
+    let mut scoring = scoring_with_22(threshold);
+    let mut said = Vec::new();
+    show(&mut scoring, BEAMS, &beams, 0, FRAMES as u64, &mut said).unwrap();
+    let slices: Vec<&[f32]> = beams.iter().map(|s| s.as_slice()).collect();
+    let source = Planar::new(BEAMS, 0, &slices).unwrap();
+    let mut reaches = Vec::new();
+    for s in &said {
+        let Said::Claim(m) = s else { continue };
+        let reach = match m.body.word {
+            OF_22 => openwakeword::heard_frames(22),
+            _ => openwakeword::heard_frames(16),
+        };
+        let heard = m.address.span;
+        assert_eq!(heard.start(), heard.end().saturating_sub(reach), "{m:?}");
+        assert_eq!(heard.end() % 1_280, 0, "a chunk's end");
+        assert_eq!(
+            m.body.level.to_bits(),
+            mean_square(&source, m.body.channel, heard)
+                .unwrap()
+                .to_bits()
+        );
+        reaches.push((m.body.word, heard.len()));
+    }
+    assert!(reaches.contains(&(OF_22, 39_520)), "{reaches:?}");
+    assert!(reaches.contains(&(WORD, 31_840)), "{reaches:?}");
+}
+
+/// With the head of 22 beside a pinned head, the same frames cut into calls
+/// three ways, several chunks to a call, one, and ragged, say the same of
+/// each channel taken alone.
+#[test]
+fn the_cut_changes_nothing_said_of_one_channel_with_a_head_of_22() {
+    let threshold = a_threshold_the_head_of_22_crosses();
+    let beams = beam_signals();
+    let run = |ends: &[u64]| {
+        run_cut_of(
+            ends,
+            scoring_of(
+                &words_with_22(threshold),
+                models_beside_a_head_of_22().into(),
+                1.0,
+            ),
+            &beams,
+        )
+    };
+    let whole = run(&[BREAK_AT, LOSS.0, FRAMES as u64]);
+    let by_chunk = run(&cut_every(1_280));
+    let ragged = run(&cut_every(997));
+
+    for (stream, channel) in SCORED {
+        let view = channel_view(&whole, stream, channel);
+        for word in [WORD, OF_22] {
+            assert!(
+                view.iter()
+                    .any(|s| matches!(s, Said::Score(m) if m.body.word == word))
+            );
+        }
+        assert_eq!(view, channel_view(&by_chunk, stream, channel));
+        assert_eq!(view, channel_view(&ragged, stream, channel));
+    }
+    assert!(
+        whole
+            .iter()
+            .any(|s| matches!(s, Said::Claim(m) if m.body.word == OF_22)),
+        "the head of 22 claims"
+    );
+}
+
+/// The saved bytes of `scoring`.
+fn saved(scoring: &Scoring) -> Vec<u8> {
+    let mut out = Vec::new();
+    scoring.save(&mut Put::new(&mut out)).unwrap();
+    out
+}
+
+/// With a head of 22, glue restored from what another saved part-way
+/// continues exactly as that one; glue built on heads of other windows
+/// refuses the bytes at the windows and is unusable after.
+#[test]
+fn a_restore_continues_exactly_and_one_under_other_windows_is_refused() {
+    const CUT: u64 = 40_960;
+    let threshold = a_threshold_the_head_of_22_crosses();
+    let beams = beam_signals();
+    let mics = mic_signals();
+    let mut original = scoring_with_22(threshold);
+    let mut said = Vec::new();
+    show(&mut original, BEAMS, &beams, 0, CUT + 500, &mut said).unwrap();
+    show(&mut original, MICS, &mics, 0, CUT, &mut said).unwrap();
+    let bytes = saved(&original);
+
+    let mut restored = Scoring::new(
+        config(&words_with_22(threshold), 1.0),
+        models_beside_a_head_of_22().into(),
+    )
+    .unwrap();
+    let mut take = Take::new(&bytes);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved(&restored), bytes);
+
+    // The sources hold every frame from the first, so that a claim's span
+    // after the cut is held.
+    let rest = |scoring: &mut Scoring| {
+        let mut said = Vec::new();
+        show(scoring, BEAMS, &beams, 0, FRAMES as u64, &mut said).unwrap();
+        show(scoring, MICS, &mics, 0, FRAMES as u64, &mut said).unwrap();
+        said
+    };
+    let expected = rest(&mut original);
+    assert!(
+        expected
+            .iter()
+            .any(|s| matches!(s, Said::Score(m) if m.body.word == OF_22))
+    );
+    assert_eq!(rest(&mut restored), expected);
+
+    let mut sixteens = Scoring::new(config(&TWO_WORDS, 1.0), two_word_models()).unwrap();
+    let refused = sixteens.restore(&mut Take::new(&bytes));
+    assert!(
+        matches!(
+            refused,
+            Err(ScoringError::Restore(Refused::Value { what: "window" }))
+        ),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        sixteens.restore(&mut Take::new(&bytes)),
+        Err(ScoringError::Unusable)
+    ));
+}
+
 /// The source type is any `FrameSource<f32>`, behind a reference or not.
 #[test]
 fn a_dyn_source_is_scored() {
@@ -1069,4 +1311,140 @@ fn a_dyn_source_is_scored() {
         .score(source, &mut |s: Said<'_>| said.push(own(s)))
         .unwrap();
     assert_eq!(said.len(), 1);
+}
+
+/// What `scorer` says of `spans` of `source`, in order.
+fn channel_said(
+    scorer: &mut ChannelScorer,
+    models: &mut Models,
+    source: &impl FrameSource<i16>,
+    spans: &[Span],
+) -> Vec<Message<HeadScore>> {
+    let mut said = Vec::new();
+    for &span in spans {
+        scorer
+            .score(models, source, span, &mut |m| said.push(m))
+            .unwrap();
+    }
+    said
+}
+
+/// A `ChannelScorer` handed one channel in ragged spans says what the front
+/// and the heads driven directly say over the whole of it; after a reset it
+/// says that again from the start; one restored from what it saved part-way
+/// continues exactly as it; and one made for heads of other windows refuses
+/// those bytes and changes nothing, its `Take` included.
+#[test]
+fn a_channel_scorer_drives_the_front_and_the_heads_together() {
+    const CUT: u64 = 40_960;
+    let mut models: Models = models().into();
+    let mut samples = vec![0_i16; FRAMES];
+    f32_to_s16(&with_phrase(1.0), 1.0, &mut samples).unwrap();
+    let one = [samples.as_slice()];
+    let source = Planar::new(BEAMS, 0, &one).unwrap();
+
+    let mut embeddings = Vec::new();
+    EmbeddingStream::new()
+        .embed(&mut models.front, &source, source.held(), &mut |m| {
+            embeddings.push(m)
+        })
+        .unwrap();
+    let mut alone = Vec::new();
+    let mut heads = OwwStream::new(&models.heads);
+    for embedding in &embeddings {
+        heads
+            .score(&mut models.heads, embedding, &mut |m| alone.push(m))
+            .unwrap();
+    }
+    assert!(!alone.is_empty());
+
+    let ragged = [span(0, 5_000), span(5_000, CUT), span(CUT, FRAMES as u64)];
+    let mut scorer = ChannelScorer::new(&models);
+    assert_eq!(
+        channel_said(&mut scorer, &mut models, &source, &ragged),
+        alone
+    );
+    scorer.reset();
+    assert_eq!(
+        channel_said(&mut scorer, &mut models, &source, &[source.held()]),
+        alone
+    );
+
+    let mut original = ChannelScorer::new(&models);
+    channel_said(&mut original, &mut models, &source, &ragged[..2]);
+    let mut bytes = Vec::new();
+    original.save(&mut Put::new(&mut bytes));
+    let mut restored = ChannelScorer::new(&models);
+    let mut take = Take::new(&bytes);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    let rest = [ragged[2]];
+    let expected = channel_said(&mut original, &mut models, &source, &rest);
+    assert!(!expected.is_empty());
+    assert_eq!(
+        channel_said(&mut restored, &mut models, &source, &rest),
+        expected
+    );
+
+    let mut with_22: Models = models_beside_a_head_of_22().into();
+    let mut refusing = ChannelScorer::new(&with_22);
+    let mut take = Take::new(&bytes);
+    assert!(refusing.restore(&mut take).is_err());
+    let mut fresh = ChannelScorer::new(&with_22);
+    let whole = [source.held()];
+    assert_eq!(
+        channel_said(&mut refusing, &mut with_22, &source, &whole),
+        channel_said(&mut fresh, &mut with_22, &source, &whole)
+    );
+    let mut unchanged = ChannelScorer::new(&models);
+    unchanged.restore(&mut take).unwrap();
+    take.finish().unwrap();
+}
+
+/// A `ChannelScorer` handed heads of other windows refuses the span before
+/// the front reads it, on its first call and mid-stream alike: handed the
+/// heads it was made for, it then says over the same spans what one never
+/// refused says.
+#[test]
+fn a_channel_scorer_refuses_heads_of_other_windows_before_the_front_runs() {
+    const CUT: u64 = 40_960;
+    let mut models: Models = models().into();
+    let mut with_22: Models = models_beside_a_head_of_22().into();
+    let mut samples = vec![0_i16; FRAMES];
+    f32_to_s16(&with_phrase(1.0), 1.0, &mut samples).unwrap();
+    let one = [samples.as_slice()];
+    let source = Planar::new(BEAMS, 0, &one).unwrap();
+    let spans = [span(0, CUT), span(CUT, FRAMES as u64)];
+    let expected = channel_said(
+        &mut ChannelScorer::new(&models),
+        &mut models,
+        &source,
+        &spans,
+    );
+    assert!(!expected.is_empty());
+
+    for refused_at in 0..spans.len() {
+        let mut scorer = ChannelScorer::new(&models);
+        let mut said = channel_said(&mut scorer, &mut models, &source, &spans[..refused_at]);
+        let refused = scorer
+            .score(&mut with_22, &source, spans[refused_at], &mut |m| {
+                said.push(m)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                ChannelError::Heads(OwwError::Heads { stream, heads })
+                    if **stream == [16] && **heads == [16, 22]
+            ),
+            "refused at span {refused_at}: {refused:?}"
+        );
+        said.extend(channel_said(
+            &mut scorer,
+            &mut models,
+            &source,
+            &spans[refused_at..],
+        ));
+        assert_eq!(said, expected, "refused at span {refused_at}");
+    }
 }

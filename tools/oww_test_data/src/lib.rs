@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use audio_input::{ChannelRole, InputBlock, SampleFormat, StreamSpec};
-use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwGraphs, OwwModels};
+use openwakeword::{OWW_SAMPLE_RATE_HZ, OwwHeads};
+use openwakeword_embeddings::{FrontGraphs, OwwFront};
 
 const PHRASE_WAV: &[u8] = include_bytes!(env!("WAKE_PHRASE_WAV"));
 const ALEXA_WAV: &[u8] = include_bytes!(env!("ALEXA_WAV"));
@@ -62,34 +63,44 @@ fn head(name: &str) -> &'static [u8] {
     pinned(name).1
 }
 
-/// The pinned graphs, loaded: one wake head, `hey_jarvis`.
-pub fn models() -> OwwModels {
+/// The pinned front and one wake head, `hey_jarvis`, loaded over its seed.
+pub fn models() -> (OwwFront, OwwHeads) {
     models_of(&["hey_jarvis"])
 }
 
-/// The pinned front and the pinned heads named in `heads`, in that order.
-/// Panics on a name that is no pinned head.
-pub fn models_of(heads: &[&str]) -> OwwModels {
+/// The pinned front and the pinned heads named in `heads`, in that order,
+/// loaded over the front's seed. Panics on a name that is no pinned head.
+pub fn models_of(heads: &[&str]) -> (OwwFront, OwwHeads) {
     let bytes: Vec<&[u8]> = heads.iter().map(|&name| head(name)).collect();
-    OwwModels::from_bytes(&OwwGraphs {
-        melspectrogram: openwakeword_graphs::MELSPECTROGRAM,
-        embedding: openwakeword_graphs::EMBEDDING,
-        wake_heads: &bytes,
-    })
-    .unwrap_or_else(|e| panic!("load the pinned openWakeWord graphs: {e}"))
+    over_the_pinned_front(&bytes)
+}
+
+/// The pinned front with two wake heads over its seed: `hey_jarvis`, of a
+/// window of 16, and then `oww_test_graphs::A_HEAD_OF_22`, of a window of 22,
+/// whose score is the sum of the oldest embedding of its window.
+pub fn models_beside_a_head_of_22() -> (OwwFront, OwwHeads) {
+    over_the_pinned_front(&[head("hey_jarvis"), oww_test_graphs::A_HEAD_OF_22])
 }
 
 /// The pinned front with one wake head that takes the window and answers one
 /// value that is never a number, `oww_test_graphs::A_HEAD_ANSWERING_NO_NUMBER`:
-/// the models load, run the five warm-up chunks, and every score fails with
+/// they load, run the five warm-up chunks, and every score fails with
 /// `OwwError::NonFiniteScore`.
-pub fn models_failing_at_the_first_score() -> OwwModels {
-    OwwModels::from_bytes(&OwwGraphs {
+pub fn models_failing_at_the_first_score() -> (OwwFront, OwwHeads) {
+    over_the_pinned_front(&[oww_test_graphs::A_HEAD_ANSWERING_NO_NUMBER])
+}
+
+/// The pinned front and `heads` loaded over its seed. Panics on a front or a
+/// head that does not load.
+fn over_the_pinned_front(heads: &[&[u8]]) -> (OwwFront, OwwHeads) {
+    let front = OwwFront::from_bytes(&FrontGraphs {
         melspectrogram: openwakeword_graphs::MELSPECTROGRAM,
         embedding: openwakeword_graphs::EMBEDDING,
-        wake_heads: &[oww_test_graphs::A_HEAD_ANSWERING_NO_NUMBER],
     })
-    .expect("load the pinned front with a head answering no number")
+    .unwrap_or_else(|e| panic!("load the pinned openWakeWord front: {e}"));
+    let heads = OwwHeads::from_bytes(heads, front.seed())
+        .unwrap_or_else(|e| panic!("load the openWakeWord wake heads: {e}"));
+    (front, heads)
 }
 
 /// The pinned head called `name` as a file, under its release file's name,
@@ -310,9 +321,9 @@ mod tests {
 
     #[test]
     fn the_graphs_load() {
-        assert_eq!(models().heads(), 1);
-        assert_eq!(models_of(&["alexa", "hey_mycroft"]).heads(), 2);
-        assert_eq!(models_failing_at_the_first_score().heads(), 1);
+        assert_eq!(models().1.heads(), 1);
+        assert_eq!(models_of(&["alexa", "hey_mycroft"]).1.heads(), 2);
+        assert_eq!(models_failing_at_the_first_score().1.heads(), 1);
     }
 
     #[test]

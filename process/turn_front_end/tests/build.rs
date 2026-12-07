@@ -147,7 +147,7 @@ fn several(retain_frames: usize) -> Settings {
 /// [`build`] on the models of the three pinned heads.
 fn built_three(settings: &Settings) -> Result<Pipeline, String> {
     let models = turn_pipeline::Models {
-        wake: oww_test_data::models_of(&["hey_jarvis", "alexa", "hey_mycroft"]),
+        wake: oww_test_data::models_of(&["hey_jarvis", "alexa", "hey_mycroft"]).into(),
         ..models()
     };
     build(settings, CAPTURED, CLOCK, spec(), models, &RUN)

@@ -268,9 +268,7 @@ use brain_link::{Link, Purpose, Routes};
 use brenn_acoustics::activity::{Activity, ActivityConfig};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
 use bus::{CallFailure, End, Event, Subscribed};
-use openwakeword::{
-    OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwModels, REFRACTORY_SAMPLES, WAKE_HEARD_SAMPLES,
-};
+use openwakeword::{OWW_SAMPLE_RATE_HZ, REFRACTORY_SAMPLES};
 use reply_volume::Volume;
 use room_level::Room;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
@@ -373,7 +371,7 @@ pub struct Config<'a> {
 
 /// The models the two scorers run: resources handed in at construction.
 pub struct Models {
-    pub wake: OwwModels,
+    pub wake: wake_scoring_pipeline::Models,
     pub speech: SileroModel,
 }
 
@@ -644,8 +642,8 @@ impl Pipeline {
         }
         let wake_reach = config
             .saying_frames
-            .saturating_add(OWW_TIMING.lag)
-            .saturating_add(WAKE_HEARD_SAMPLES)
+            .saturating_add(scoring.timing().lag)
+            .saturating_add(scoring.heard_frames())
             .saturating_add(rule.figures().wake_back_frames)
             .saturating_add(SILERO_TIMING.context);
         let speech_reach = sustain
@@ -734,7 +732,7 @@ impl Pipeline {
     /// The least `front.retain_frames` it was built to take, frames of the
     /// capture's clock: the front end's lags, plus `longest_block`, plus the
     /// greater reach back of a window a grant opens (`saying_frames`, the
-    /// wake scorer's lag, `WAKE_HEARD_SAMPLES`, `wake_back_frames` and the
+    /// wake scorer's lag, the wake heads' reach back, `wake_back_frames` and the
     /// speech scorer's context) and of one speech that cut a reply opens
     /// (`speech.sustain.frames`, one speech chunk, `preroll_frames` and the
     /// speech scorer's context), plus `Rule::hold_frames(SILERO_CHUNK)`,

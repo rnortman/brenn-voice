@@ -1,22 +1,23 @@
-//! openWakeWord wake heads read from files, and the models of the front's two
-//! compiled-in graphs and those heads.
+//! openWakeWord wake heads read from files, and the front of the two
+//! compiled-in graphs with those heads loaded over its seed.
 //!
 //! Two steps: [`read`] reads every head's file whole, once, and [`Heads`]
 //! holds the bytes read and each file's SHA-256; [`Heads::models`] loads the
-//! front from `//sansio/openwakeword_graphs` and the heads behind it, as often
+//! front from `//sansio/openwakeword_graphs` and the heads over its seed, as often
 //! as it is called, every call from the same bytes. So models built twice in
 //! one run are of the same heads, and a head's digest is of the bytes that
 //! score. A file that changes after `read` changes nothing here.
 //!
-//! The scorer checks each head's shape when the models are loaded, and every
-//! refusal of one head names the head's index and path.
+//! The heads check each head's shape, and read its window, when they are
+//! loaded, and every refusal of one head names the head's index and path.
 //!
 //! **Clocks:** nothing here passes frames, indices or time.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use openwakeword::{OwwError, OwwGraph, OwwGraphs, OwwModels};
+use openwakeword::{OwwError, OwwHeads};
+use openwakeword_embeddings::{EmbeddingError, FrontGraphs, OwwFront};
 use sha2::{Digest, Sha256};
 
 /// The heads' files, read: head `i` is the file `paths[i]` named.
@@ -52,36 +53,35 @@ pub fn read(paths: &[&Path]) -> Result<Heads, LoadError> {
 }
 
 impl Heads {
-    /// The front's two graphs, compiled in, and one head per file, in order,
-    /// loaded and checked by `OwwModels::from_bytes`. May be called more than
-    /// once; every call loads the bytes [`read`] read.
+    /// The front of the two graphs compiled in, and one head per file, in
+    /// order, loaded and checked by `OwwHeads::from_bytes` over the front's
+    /// seed, so the heads are always handed the front they were built over.
+    /// May be called more than once; every call loads the bytes [`read`]
+    /// read.
     ///
-    /// A head the scorer refuses, its bytes no graph or the graph not a
-    /// head's shape, is [`LoadError::Head`] with that head's index and path;
-    /// every other refusal, no head given among them, is
-    /// [`LoadError::Models`].
-    pub fn models(&self) -> Result<OwwModels, LoadError> {
-        let heads: Vec<&[u8]> = self.bytes.iter().map(Vec::as_slice).collect();
-        OwwModels::from_bytes(&OwwGraphs {
+    /// A front that does not load is [`LoadError::Front`]. A head the heads
+    /// refuse, its bytes no graph or the graph not a head's shape, is
+    /// [`LoadError::Head`] with that head's index and path; every other
+    /// refusal, no head given among them, is [`LoadError::Heads`].
+    pub fn models(&self) -> Result<(OwwFront, OwwHeads), LoadError> {
+        let front = OwwFront::from_bytes(&FrontGraphs {
             melspectrogram: openwakeword_graphs::MELSPECTROGRAM,
             embedding: openwakeword_graphs::EMBEDDING,
-            wake_heads: &heads,
         })
-        .map_err(|source| {
+        .map_err(LoadError::Front)?;
+        let heads: Vec<&[u8]> = self.bytes.iter().map(Vec::as_slice).collect();
+        let heads = OwwHeads::from_bytes(&heads, front.seed()).map_err(|source| {
             let index = match &source {
-                OwwError::Load {
-                    graph: OwwGraph::WakeHead { index },
-                    ..
-                } => *index,
-                OwwError::HeadShape { head, .. } => *head,
-                _ => return LoadError::Models(source),
+                OwwError::Load { head, .. } | OwwError::HeadShape { head, .. } => *head,
+                _ => return LoadError::Heads(source),
             };
             LoadError::Head {
                 index,
                 path: self.paths[index].clone(),
                 source,
             }
-        })
+        })?;
+        Ok((front, heads))
     }
 
     /// For head `i`, the SHA-256 of its file's bytes as read: 64 lowercase
@@ -105,32 +105,34 @@ pub enum LoadError {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// The scorer refused head `index`: its bytes are no graph, or the graph
+    /// The heads refused head `index`: its bytes are no graph, or the graph
     /// is not a head's shape.
     Head {
         index: usize,
         path: PathBuf,
         source: OwwError,
     },
-    /// The scorer's refusal that is no one head's: no head given, or the
-    /// front.
-    Models(OwwError),
+    /// The compiled-in front did not load.
+    Front(EmbeddingError),
+    /// The heads' refusal that is no one head's: no head given.
+    Heads(OwwError),
 }
 
 impl LoadError {
     /// The index of the head refused, for [`LoadError::Read`] and
-    /// [`LoadError::Head`]; `None` for [`LoadError::Models`].
+    /// [`LoadError::Head`]; `None` for [`LoadError::Front`] and
+    /// [`LoadError::Heads`].
     pub fn index(&self) -> Option<usize> {
         match self {
             Self::Read { index, .. } | Self::Head { index, .. } => Some(*index),
-            Self::Models(_) => None,
+            Self::Front(_) | Self::Heads(_) => None,
         }
     }
 
     /// The error's text behind the key of the head refused:
     /// `<key(index)>: <path>: <reason>` for [`LoadError::Read`] and
-    /// [`LoadError::Head`]; [`LoadError::Models`]' text alone, which is no
-    /// one head's.
+    /// [`LoadError::Head`]; the text alone of the others, which are no one
+    /// head's.
     pub fn keyed(&self, key: impl FnOnce(usize) -> String) -> String {
         match self.index() {
             Some(index) => format!("{}: {self}", key(index)),
@@ -140,14 +142,15 @@ impl LoadError {
 }
 
 /// [`LoadError::Read`] and [`LoadError::Head`] display as the path and the
-/// reason, and do not state the index; [`LoadError::Models`] as the scorer's
-/// text.
+/// reason, and do not state the index; [`LoadError::Front`] and
+/// [`LoadError::Heads`] as the library's text.
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read { path, source, .. } => write!(f, "{}: {source}", path.display()),
             Self::Head { path, source, .. } => write!(f, "{}: {source}", path.display()),
-            Self::Models(source) => write!(f, "{source}"),
+            Self::Front(source) => write!(f, "{source}"),
+            Self::Heads(source) => write!(f, "{source}"),
         }
     }
 }
@@ -156,7 +159,8 @@ impl std::error::Error for LoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Read { source, .. } => Some(source),
-            Self::Head { source, .. } | Self::Models(source) => Some(source),
+            Self::Head { source, .. } | Self::Heads(source) => Some(source),
+            Self::Front(source) => Some(source),
         }
     }
 }

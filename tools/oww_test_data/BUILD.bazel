@@ -43,6 +43,7 @@ rust_library(
     deps = [
         "//sansio/audio_input",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_embeddings",
         "//sansio/openwakeword_graphs",
         "//tools/oww_test_graphs",
         "@brenn_voice_crates//:hound",

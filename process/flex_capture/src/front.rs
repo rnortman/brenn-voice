@@ -14,8 +14,8 @@ use aec_beams_front_end::{FrontArgs, FrontEnd};
 use block_relay::{Consumer, Handed};
 use brenn_stage::EpochId;
 use event_lines::Lines;
-use openwakeword::OwwModels;
 use wake_scoring_front_end::{WakeConfig, WakeError, WakeFrontEnd};
+use wake_scoring_pipeline::Models;
 
 use flex_card::{Announce, CardArgs, OnEnd, RelayArgs};
 
@@ -39,7 +39,7 @@ pub enum Built {
 pub fn build(
     args: &CardArgs,
     front: &FrontArgs,
-    wake: Option<(&WakeConfig, OwwModels)>,
+    wake: Option<(&WakeConfig, Models)>,
 ) -> Result<Built, String> {
     let clock = args.clock();
     let captured = args.stream_key();

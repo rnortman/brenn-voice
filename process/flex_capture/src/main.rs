@@ -68,8 +68,8 @@
 //! `front_end_time` then includes the scorers, which run once per 1280-frame
 //! chunk. A scorer too slow for the capture loses blocks to the front end as
 //! any slow front end does. The scoring takes only a stream at 16 kHz, and
-//! `front_end.retain_frames` must be at least the stages' lags plus
-//! `WAKE_HEARD_SAMPLES` (31 840) plus one 20 ms period, the longest block a
+//! `front_end.retain_frames` must be at least the stages' lags plus the
+//! wake heads' reach back (31 840 frames for heads of sixteen) plus one 20 ms period, the longest block a
 //! capture hands; a configuration it refuses is a usage error, and a
 //! block too long for the retention, or a scoring failure, fails the front
 //! end.
@@ -256,10 +256,10 @@ use capture_lines::{CaptureLines, FailReason};
 use event_lines::{Lines, note};
 use flex_card::{Running, Session};
 use http_synthesiser::{Budgets, HttpSynthesiser, Params as SynthParams};
-use openwakeword::OwwModels;
 use play::{Plays, Schedule};
 use playback_lines::FailReason as PlaybackFail;
 use wake_scoring_front_end::{WordArgs, model_key, model_paths};
+use wake_scoring_pipeline::Models;
 use xvf_routing::NotRestored;
 
 const PROGRAM: &str = "flex_capture";
@@ -376,9 +376,10 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
 /// openWakeWord's front and, for word `i` of `words`, the head in the file
 /// its `model` names, read and checked. `Err` is the reason, naming the
 /// word's key and the path where a head cannot be read or is refused.
-fn wake_models(words: &[WordArgs]) -> Result<OwwModels, String> {
+fn wake_models(words: &[WordArgs]) -> Result<Models, String> {
     wake_head_files::read(&model_paths(words))
         .and_then(|heads| heads.models())
+        .map(Models::from)
         .map_err(|e| e.keyed(model_key))
 }
 
@@ -412,7 +413,10 @@ mod tests {
     fn the_example_statement_is_read_and_its_front_end_and_wake_build() {
         let args = cli::parse(&written(cli::tests::EXAMPLE).line).unwrap();
         let front = args.front.as_ref().unwrap();
-        let wake = front.wake.as_ref().map(|w| (w, oww_test_data::models()));
+        let wake = front
+            .wake
+            .as_ref()
+            .map(|w| (w, oww_test_data::models().into()));
         assert!(front::build(&args.card, &front.args, wake).is_ok());
     }
 
@@ -941,8 +945,9 @@ mod tests {
     }
 
     /// The stages' lags of [`fronted`] over [`REFERENCE_ROLES`] at
-    /// 16 kHz, plus `WAKE_HEARD_SAMPLES`: frames of the capture's clock.
-    const WAKE_LAGS: u64 = 274 + openwakeword::WAKE_HEARD_SAMPLES;
+    /// 16 kHz, plus the reach back of the pinned heads, of a window of
+    /// sixteen: frames of the capture's clock.
+    const WAKE_LAGS: u64 = 274 + openwakeword::heard_frames(16);
 
     /// A 16 kHz period, in frames.
     const PERIOD_16K: u64 = 320;
@@ -964,7 +969,7 @@ mod tests {
             Err(refusal) => refusal,
             Ok(a) => {
                 let f = a.front.as_ref().unwrap();
-                let wake = f.wake.as_ref().map(|w| (w, oww_test_data::models()));
+                let wake = f.wake.as_ref().map(|w| (w, oww_test_data::models().into()));
                 match front::build(&a.card, &f.args, wake) {
                     Err(refusal) => refusal,
                     Ok(_) => panic!("{why}: the front end was built"),
@@ -1122,7 +1127,7 @@ mod tests {
         let front = args.front.as_ref().unwrap();
         let wake = front.wake.as_ref().unwrap();
         let models = wake_models(&wake.scoring.words).unwrap();
-        assert_eq!(models.heads(), 2);
+        assert_eq!(models.heads.heads(), 2);
         if let Err(why) = front::build(&args.card, &front.args, Some((wake, models))) {
             panic!("{why}");
         }

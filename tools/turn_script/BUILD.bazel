@@ -32,6 +32,7 @@ rust_library(
         "//sansio/brain_link",
         "//sansio/bus",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_embeddings",
         "//sansio/own_playback",
         "//sansio/reply_volume",
         "//sansio/room_level",

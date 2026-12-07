@@ -9,7 +9,7 @@
 //! a [`Failure`], or the transcript gate's [`Decision`], under its address.
 //!
 //! - `wake_scoring_started`: the scoring's configuration, every word scored
-//!   with its threshold, once.
+//!   with its threshold and its head's window, once.
 //! - `wake_score`: one chunk of one channel for one word, its score or
 //!   `null` for a warm-up chunk. A run of several words writes one per word
 //!   for each chunk of each channel.
@@ -185,11 +185,13 @@ pub const TRANSCRIPT_EVENTS: [&str; 4] = [
     "transcript_gate",
 ];
 
-/// A word scored and its threshold, as `wake_scoring_started` states it.
+/// A word scored, its threshold, and its head's window, the embeddings it
+/// reads, as `wake_scoring_started` states it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Word<'a> {
     pub name: &'a str,
     pub threshold: f32,
+    pub window: usize,
 }
 
 /// What a scored stream is, as `wake_scoring_started` states it.
@@ -260,6 +262,7 @@ pub struct Reset;
 struct WordLine<'a> {
     word: &'a str,
     threshold: f32,
+    window: usize,
 }
 
 #[derive(Serialize)]
@@ -518,6 +521,7 @@ pub fn started<W: Write>(lines: &mut Lines<W>, s: &Started<'_>) {
                 .map(|w| WordLine {
                     word: w.name,
                     threshold: w.threshold,
+                    window: w.window,
                 })
                 .collect(),
             gain_db: s.gain_db,
@@ -1352,6 +1356,7 @@ mod tests {
         let words = [Word {
             name: "hey_jarvis",
             threshold: 0.5,
+            window: 16,
         }];
         let streams = [
             Stream {
@@ -1384,7 +1389,7 @@ mod tests {
             one(|l| started(l, &s)),
             json!({
                 "event": "wake_scoring_started",
-                "words": [{ "word": "hey_jarvis", "threshold": 0.5 }],
+                "words": [{ "word": "hey_jarvis", "threshold": 0.5, "window": 16 }],
                 "gain_db": 20.0,
                 "scorer": {
                     "rate_hz": 16_000,

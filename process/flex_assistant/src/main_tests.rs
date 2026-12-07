@@ -229,7 +229,7 @@ fn each_word_is_scored_by_the_head_its_model_names() {
     let line = written(&statement);
     let args = cli::parse(&line.line).unwrap();
     let models = pinned_models(&args);
-    assert_eq!(models.wake.heads(), 2);
+    assert_eq!(models.wake.heads.heads(), 2);
     check(&args, models).unwrap();
 }
 

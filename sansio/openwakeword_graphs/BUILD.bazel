@@ -4,8 +4,9 @@ graphs every openWakeWord wake head runs behind. No wake head is here.
 A binary that depends on this library carries the two graphs, which are
 under CC BY-NC-SA 4.0 and not this repository's licence (see
 //sansio/openwakeword's README.md): handing it to someone else is
-redistributing them under that licence. A dependant that brings its own
-front depends on //sansio/openwakeword and not on this.
+redistributing them under that licence. //sansio/openwakeword_embeddings
+loads the front from bytes; a dependant that brings its own graphs of the
+front depends on it and on //sansio/openwakeword and not on this.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")

@@ -12,7 +12,6 @@ use audio_input::{ChannelLevel, ChannelRole, SampleFormat};
 use block_relay::Consumer;
 use capture_lines::CaptureLines;
 use capture_recorder::SeriesDir;
-use openwakeword::OwwModels;
 use playback_lines::Source;
 use reply_playback::{Clip, Gain};
 use scripted_card::{
@@ -20,6 +19,7 @@ use scripted_card::{
     Scripted, unreached,
 };
 use wake_scoring_front_end::WakeConfig;
+use wake_scoring_pipeline::Models;
 
 use flex_card::{CardArgs, Record, RecordArgs, run};
 
@@ -109,7 +109,7 @@ pub fn wake_front_over(
     rate_hz: u32,
     front: FrontArgs,
     wake: WakeConfig,
-    models: OwwModels,
+    models: Models,
     queue_blocks: usize,
     lines: SharedBuf,
 ) -> Front<Behind<SharedBuf>> {
@@ -133,7 +133,7 @@ fn built_front(
     rate_hz: u32,
     format: SampleFormat,
     front: FrontArgs,
-    wake: Option<(WakeConfig, OwwModels)>,
+    wake: Option<(WakeConfig, Models)>,
     queue_blocks: usize,
     lines: SharedBuf,
 ) -> Front<Behind<SharedBuf>> {

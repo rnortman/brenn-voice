@@ -72,8 +72,9 @@ use brenn_stage::{
     ClockId, ClockSpec, EpochId, FrameSource, Message, Planar, StreamClocks, StreamKey,
 };
 use frame_log::{AudioStep, Step, Walk};
-use openwakeword::{ChunkScore, HeadScore, OWW_SAMPLE_RATE_HZ, OwwModels, OwwStream};
+use openwakeword::{ChunkScore, HeadScore, OWW_SAMPLE_RATE_HZ};
 use serde::Serialize;
+use wake_scoring_pipeline::{ChannelScorer, Models};
 use wire_frames::wide::LossCause;
 use wire_frames::wire::{ChannelSource, Codec, Hello};
 
@@ -109,9 +110,10 @@ fn run(args: &[OsString], out: &mut impl Write, err: &mut impl Write) -> u8 {
 
 /// Walk the log, scoring the channel asked for, and print the lines.
 fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
-    let models = wake_head_files::read(&[args.head.as_path()])
+    let models: Models = wake_head_files::read(&[args.head.as_path()])
         .and_then(|heads| heads.models())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .into();
     let reader = frame_log_file::open(&args.log)
         .map_err(|e| format!("opening {}: {e}", args.log.display()))?;
     let mut walk = frame_log::walk(reader);
@@ -170,8 +172,8 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
             .id_bits()
             .expect("the reader refuses a header whose epoch is not 16 hex digits"),
     );
-    let stream = OwwStream::new(models.heads());
     let mut scorer = Scorer {
+        scorer: ChannelScorer::new(&models),
         models,
         threshold: args.threshold,
         gain: args.gain_db.map(wake_scoring_front_end::gain_factor),
@@ -179,7 +181,6 @@ fn score(args: &cli::Args, out: impl Write) -> Result<(), String> {
         channels,
         channel,
         key,
-        stream,
         next_frame: None,
         samples: Vec::new(),
         messages: Vec::new(),
@@ -319,7 +320,8 @@ struct WarmupRun {
 /// log and the scorer. It owns the one buffer of samples the pipeline retains,
 /// holds the scorer's state and prints the scorer's messages.
 struct Scorer<W: Write> {
-    models: OwwModels,
+    /// The front and the head run on its embeddings.
+    models: Models,
     threshold: f32,
     /// The factor every sample is multiplied by; `None` leaves them as
     /// recorded.
@@ -332,8 +334,9 @@ struct Scorer<W: Write> {
     /// The recorded stream's key, which the scored channel's frames carry:
     /// they are one channel of that stream, optionally scaled.
     key: StreamKey,
-    /// The scorer's state; the first span after a start or a reset anchors it.
-    stream: OwwStream,
+    /// The front's state and the head's; the first span after a start or a
+    /// reset anchors both.
+    scorer: ChannelScorer,
     /// The frame the stream expects next; `None` before the first audio or
     /// loss.
     next_frame: Option<u64>,
@@ -395,7 +398,7 @@ impl<W: Write> Scorer<W> {
     fn reset(&mut self, reset: Reset) -> Result<(), String> {
         self.print_warmup()?;
         self.line("reset", &reset)?;
-        self.stream.reset();
+        self.scorer.reset();
         self.next_frame = Some(reset.resume_frame);
         Ok(())
     }
@@ -434,9 +437,8 @@ impl<W: Write> Scorer<W> {
         self.next_frame = Some(span.end());
         self.messages.clear();
         let messages = &mut self.messages;
-        let mut sink = |m: Message<HeadScore>| messages.push(m);
-        self.stream
-            .score(&mut self.models, &source, span, &mut sink)
+        self.scorer
+            .score(&mut self.models, &source, span, &mut |m| messages.push(m))
             .map_err(|e| format!("scoring: {e}"))?;
         let messages = std::mem::take(&mut self.messages);
         let printed = messages.iter().try_for_each(|m| self.message(m));
@@ -477,7 +479,7 @@ impl<W: Write> Scorer<W> {
             self.max = Some((score, end));
         }
         if let Some(fire) = self
-            .stream
+            .scorer
             .arm(message.body.head, message.span, score, self.threshold)
         {
             self.fires += 1;
@@ -1678,7 +1680,7 @@ mod tests {
                         deciding: None,
                         listening: None,
                     },
-                    models,
+                    models.into(),
                     recorded.captured,
                     recorded.clock,
                     recorded.spec,

@@ -87,6 +87,7 @@ rust_binary(
         "//process/aec_beams_front_end",
         "//process/flex_card",
         "//process/wake_scoring_front_end",
+        "//process/wake_scoring_pipeline",
         "//sansio/audio_output",
         "//sansio/flag_words",
         "//sansio/openwakeword",

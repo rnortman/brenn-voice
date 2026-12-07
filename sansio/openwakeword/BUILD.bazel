@@ -1,9 +1,12 @@
-"""openWakeWord: a wake score per 1280-sample chunk of 16 kHz audio.
+"""openWakeWord's wake heads: a score per head for every embedding of the front.
 
 A sans-I/O library and a stage on brenn-acoustics' brenn_stage protocol: it is
-given its graphs as bytes, the front's two and one wake head or more, and audio as a span of a stream, and opens
-nothing. It needs a model runtime, ONNX Runtime, so it is
-not front-end code and no front-end library depends on it.
+given its wake heads as bytes, one or more, and the embeddings of
+//sansio/openwakeword_embeddings as messages, and opens nothing. Each head reads
+a window of the most recent embeddings, as many as its graph declares. It needs
+a model runtime, ONNX Runtime, so it is not front-end code and no front-end
+library depends on it. The package also holds openWakeWord's five pinned
+graphs, the front's two among them.
 
 Every library that depends on ort lists //third_party/onnxruntime in its
 link_deps, and every test that links it is an onnxruntime_rust_test.
@@ -30,6 +33,7 @@ rust_library(
     link_deps = ["//third_party/onnxruntime"],
     visibility = ["//visibility:public"],
     deps = [
+        "//sansio/openwakeword_embeddings",
         "@brenn_acoustics//brenn_stage",
         "@brenn_voice_crates//:ort",
         "@brenn_voice_crates//:thiserror",

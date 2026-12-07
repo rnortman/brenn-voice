@@ -21,7 +21,7 @@ them together on a particular platform.
 
 ## Status
 
-Sixty libraries and eight processes:
+The libraries and the processes:
 
 - `//sansio/audio_input`, a sans-I/O library: the input block, which is what
   an I/O library hands a sans-I/O one. A block borrows a source's own samples
@@ -73,20 +73,35 @@ Sixty libraries and eight processes:
   the chunk's span. The model is bundled, and embedded as `GRAPH`. Its
   timing, `SILERO_TIMING`, states a context of five chunks and the state it
   is for.
-- `//sansio/openwakeword`, a sans-I/O library: the openWakeWord wake-word
-  chain on ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is
-  given its graphs as bytes, the front's two and one wake head or more, and
-  a span of a one-channel stream of samples, and emits a message per
-  1280-sample chunk and head, warm-up or score, stamped with the chunk's
-  span; as a separate step given a threshold, a score
-  becomes a fire, which states where the word ends and the span of audio the
-  firing score read. The graphs are fetched, not bundled.
+- `//sansio/openwakeword_embeddings`, a sans-I/O library: openWakeWord's
+  front on ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is
+  given the front's two graphs as bytes, the mel-spectrogram and embedding
+  graphs, and a span of a one-channel stream of samples, and emits one
+  96-value embedding per 1280-sample chunk, stamped with the chunk's span.
+  Loading the front computes the cold seed, the 41 embeddings of a fixed
+  noise clip that a history of embeddings starts from. It allocates on every
+  chunk and is not front-end code.
+- `//sansio/openwakeword`, a sans-I/O library: openWakeWord's wake heads on
+  ONNX Runtime, a stage on brenn-acoustics' stage protocol. It is given one
+  wake head or more as bytes, with the seed of the front whose embeddings it
+  will be handed, and the front's embeddings one message per chunk, and
+  emits a message per chunk and head, warm-up or score, stamped with the
+  chunk's span. Each head takes the window of embeddings its graph declares,
+  1 to 41; the stream keeps a ring of as many as the longest head loaded
+  takes and hands each head the most recent of them it takes, so a head
+  scores the same whatever is loaded beside it. As a separate step given a
+  threshold, a score becomes a fire, which states where the word ends and
+  the span of audio the firing score read, which is the head's own reach
+  back. A scorer for a head of another kind takes the same embeddings, and
+  the front runs once whatever stands behind it. The graphs are fetched, not
+  bundled.
 - `//sansio/openwakeword_graphs`, a sans-I/O library: openWakeWord's front,
   the mel-spectrogram and embedding graphs of the release this repository
   pins, compiled in. It holds no wake head: a head is a file a setting
   names, read through `//io/wake_head_files`. A binary that depends on it
   carries the two graphs and their CC BY-NC-SA 4.0 licence; a dependant
-  that brings its own front depends on `//sansio/openwakeword` alone.
+  that brings its own graphs of the front depends on
+  `//sansio/openwakeword_embeddings` and `//sansio/openwakeword` alone.
 - `//sansio/wake_claim`, a sans-I/O library: a wake claim, one scorer's
   statement that a word was heard on one channel of a stream, with its score,
   the channel's level over the claim's span, where the channel listens and
@@ -530,9 +545,9 @@ Sixty libraries and eight processes:
   file whole, as UTF-8, and parsed by `//sansio/settings`; every refusal
   names the path.
 - `//io/wake_head_files`, an I/O library: openWakeWord wake heads read from
-  files, each whole and once, with each file's SHA-256, and the models of
-  the front's two graphs from `//sansio/openwakeword_graphs` and those
-  heads, loaded as often as asked from the bytes read. A file that cannot be
+  files, each whole and once, with each file's SHA-256, and the front of
+  the two graphs from `//sansio/openwakeword_graphs` with those heads built
+  over its seed, loaded as often as asked from the bytes read. A file that cannot be
   read, and a head the scorer refuses at load, its bytes no graph or the
   graph not a head's shape, is refused naming the head's index and path.
 - `//io/bus_attachment`, an I/O library: an attachment to brenn's bus as a
@@ -719,8 +734,9 @@ Sixty libraries and eight processes:
 - `//process/frame_log_summary`, a process: prints what one frame log holds
   as one JSON line, or with `--recording [--run <N>] <dir | log...>` what one
   recording holds, read across its files.
-- `//process/wake_score`, a process: runs `//sansio/openwakeword` over one
-  named channel of a recorded 16 kHz, 16-bit frame log, optionally at a gain,
+- `//process/wake_score`, a process: runs `//sansio/openwakeword_embeddings`
+  and `//sansio/openwakeword`, through `//process/wake_scoring_pipeline`'s
+  `ChannelScorer`, over one named channel of a recorded 16 kHz, 16-bit frame log, optionally at a gain,
   scored by the wake head in the file its required `--head <FILE>` names
   (none exits 2; a file that cannot be read, or a head the scorer refuses at
   load, exits 1 naming the path, before the recording is opened), and prints as event lines every score, every fire at the threshold it is
@@ -794,7 +810,8 @@ Sixty libraries and eight processes:
   `utterance_unread`. `flex_capture` does not take `[transcription]`.
   The front end's lines are the
   same with the wake sections and without. A scoring replay needs `front_end.retain_frames` at least the stages'
-  lags plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest
+  lags plus the wake heads' reach back (31 840 frames for a head of 16
+  embeddings, 1 280 more for each embedding more) plus the frames of the longest
   block handed, since a claim's level is read from the beams' ring over the
   claim's span. It embeds the three openWakeWord graphs and links ONNX
   Runtime, with the wake sections or without: it starts only where
@@ -864,9 +881,12 @@ Sixty libraries and eight processes:
   of microphones, the single-microphone detector, on one set of loaded
   graphs, shown the streams through any `FrameSource<f32>` and converted to
   16 bits at a gain. It scores one word or more, word `i` by head `i` of the
-  graphs, each armed at its own threshold, over one front per channel; a
-  word named twice, or a count of heads unlike the count of words, is
-  refused. Every chunk's score of each word, every saturation, every reset at a
+  graphs, each armed at its own threshold, over one front and one ring of
+  the heads' embeddings per channel, the front's embeddings handed to the
+  heads one chunk at a time by a `ChannelScorer`, public for a caller that
+  scores one channel without the claims; a word named twice, or a count of heads unlike
+  the count of words, is refused. Its timing and its reach back are figures
+  of the heads loaded. Every chunk's score of each word, every saturation, every reset at a
   discontinuity or a new epoch, a `//sansio/wake_claim` claim for each fire
   on a beam (with the beam's direction and its level over the audio the
   score read) and a crossing for each fire on the microphone, which never
@@ -947,8 +967,9 @@ Sixty libraries and eight processes:
   `//sansio/wake_arbiter`'s arbiter for that one source, writing each thing
   either says as its line; a claim the policy refuses fails the consumer as
   a scoring failure does. With the wake sections, `front_end.retain_frames` must be at least
-  the stages' lags plus WAKE_HEARD_SAMPLES (31840) plus the frames of the
-  longest block handed; a retention that takes no block is refused when it
+  the stages' lags plus the wake heads' reach back (31 840 frames for a head
+  of 16 embeddings, 1 280 more for each embedding more) plus the frames of
+  the longest block handed; a retention that takes no block is refused when it
   is built, and a block too long for the retention when it is handed.
   `[transcription]`, `url` and `model`, only with `[listening]`, has its
   reader here; given a `//sansio/transcript` transcriber its caller built,
@@ -1144,7 +1165,8 @@ The rules of the statement, the same for every section:
 Bracketed keys are optional. The form states words and routes as arrays of
 tables, and a run takes one or more of each: none is refused. Each word is
 scored by the head in the file its `model` names, an openWakeWord head in
-ONNX that takes a window of 16 embeddings and answers one score; the file
+ONNX that takes a window of 1 to 41 embeddings, the count its graph
+declares, and answers one score; the file
 is read once and checked at start, before anything is opened, and a head
 that cannot be read or is refused ends the process, exit 1, naming
 `word[<i>].model` and the path. Two words may name one file. No two words
@@ -1750,7 +1772,8 @@ model is under its own licence, `sansio/silero_vad/model/LICENSE`.
 
 The three openWakeWord graphs are fetched from upstream's release by checksum
 and are not redistributed here. They are under CC BY-NC-SA 4.0, and whoever
-runs `//sansio/openwakeword` with them, or builds `//process/wake_score`,
+runs `//sansio/openwakeword_embeddings` or `//sansio/openwakeword` with
+them, or builds `//process/wake_score`,
 which embeds them, takes on that licence's terms; details in
 `sansio/openwakeword/README.md`.
 

@@ -79,7 +79,7 @@
 //! nothing more is said of it. `front_end_lines.detail` governs observation
 //! lines only; wake lines are always written. A claim's level is read from
 //! the beams' ring, so `front_end.retain_frames` must be at least the stages' lags
-//! plus `WAKE_HEARD_SAMPLES` (31 840) plus the frames of the longest block
+//! plus the wake heads' reach back (31 840 frames for heads of sixteen) plus the frames of the longest block
 //! handed: a retention that takes no block is refused as a usage error, and
 //! a block too long for the retention ends the replay as refused. The
 //! front end's lines do not depend on the retention or on the wake sections.
@@ -178,16 +178,17 @@ use aec_beams_front_end::replay::{ReplayEnd, replay, replay_with};
 use event_lines::Lines;
 use http_transcriber::{Budgets, HttpTranscriber, Params};
 use openai_transcription::Hints;
-use openwakeword::OwwModels;
 use wake_scoring_front_end::{Transcribing, WordArgs, model_key, model_paths};
+use wake_scoring_pipeline::Models;
 
 /// openWakeWord's front and, for word `i` of `words`, the head in the file
 /// its `model` names, read and checked: loaded only with the wake sections.
 /// `Err` is the reason, naming the word's key and the path where a head
 /// cannot be read or is refused.
-fn wake_models(words: &[WordArgs]) -> Result<OwwModels, String> {
+fn wake_models(words: &[WordArgs]) -> Result<Models, String> {
     wake_head_files::read(&model_paths(words))
         .and_then(|heads| heads.models())
+        .map(Models::from)
         .map_err(|e| e.keyed(model_key))
 }
 

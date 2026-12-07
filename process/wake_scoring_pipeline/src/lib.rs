@@ -8,7 +8,8 @@
 //! each word's threshold is given to [`OwwStream::arm`], the level is
 //! [`mean_square`]'s, and the gain is applied by [`f32_to_s16`]. One word or
 //! more are scored on every scored channel, word `i` by the models' head `i`,
-//! over one shared front per channel. Every beam that fires claims, under the
+//! over one front per channel: the channel's embeddings are computed once and
+//! handed to its heads. Every beam that fires claims, under the
 //! word that fired; nothing picks among beams or among words. The
 //! single-microphone detector is scored and logged, and never claims.
 //!
@@ -16,10 +17,13 @@
 //! with [`Scoring::score`], and is told of what the sources do not show with
 //! [`Scoring::discontinuity`] and [`Scoring::epoch_began`]. Each channel's new
 //! frames are converted to 16 bits at the gain into a buffer the glue owns,
-//! and read from there by the scorer.
+//! and read from there by the channel's [`ChannelScorer`], which hands the
+//! front's embeddings to the heads one at a time, in order.
+//! [`ChannelScorer`] is the per-channel driver on its own, for a caller that
+//! scores one channel without the claims.
 //!
-//! **Allocation.** It allocates: the scorer does on every chunk, and the
-//! glue's two buffers grow to the longest span read. It is in no tier and has
+//! **Allocation.** It allocates: the front and the heads do on every chunk,
+//! and the glue's buffers grow to the longest span read. It is in no tier and has
 //! no no-allocation test.
 //!
 //! Its state can be saved to bytes with [`Scoring::save`] and restored with
@@ -66,7 +70,7 @@
 //! a break with [`Scoring::discontinuity`], the end of an epoch with
 //! [`Scoring::epoch_began`]. No index crosses from one stream to another. A
 //! threshold, a gain, a score and a level are on no clock; the scorer's
-//! [`OWW_TIMING`] is in frames of the scored stream's clock.
+//! [`Scoring::timing`] is in frames of the scored stream's clock.
 
 use audio_input::{ConvertError, f32_to_s16};
 use brenn_acoustics::level::{LevelError, mean_square};
@@ -76,8 +80,10 @@ use brenn_stage::{
     MessageSink, Planar, Span, SpanError, StreamClocks, StreamKey, Timing, chunks,
 };
 use openwakeword::{
-    ChunkScore, HeadScore, OWW_SAMPLE_RATE_HZ, OWW_TIMING, OwwError, OwwModels, OwwStream,
-    WakeDetected,
+    ChunkScore, HeadScore, OWW_SAMPLE_RATE_HZ, OwwError, OwwHeads, OwwStream, WakeDetected,
+};
+use openwakeword_embeddings::{
+    EMBEDDING_TIMING, Embedding, EmbeddingError, EmbeddingStream, OwwFront,
 };
 use wake_claim::{Direction, WakeClaim};
 
@@ -117,6 +123,156 @@ pub fn channel_to_s16(
         at += piece.len();
     }
     Ok(saturated)
+}
+
+/// The models the glue scores with: the front, and the heads loaded over its
+/// seed, `OwwHeads::from_bytes` handed `front.seed()`. The glue does not check
+/// that pairing and cannot: heads over another front's seed score, for their
+/// look-back after every start or discontinuity, windows that mix the two
+/// fronts' embeddings. `//io/wake_head_files` and `//tools/oww_test_data`
+/// each build their heads over the seed of the front they return with them.
+pub struct Models {
+    /// The front, run once per chunk of a scored channel.
+    pub front: OwwFront,
+    /// The heads, run on the front's embeddings.
+    pub heads: OwwHeads,
+}
+
+impl From<(OwwFront, OwwHeads)> for Models {
+    fn from((front, heads): (OwwFront, OwwHeads)) -> Models {
+        Models { front, heads }
+    }
+}
+
+/// What failed in a [`ChannelScorer::score`]: the front or the heads.
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelError {
+    /// The front refused the span or failed.
+    #[error(transparent)]
+    Embeddings(EmbeddingError),
+    /// The heads refused an embedding or failed.
+    #[error(transparent)]
+    Heads(OwwError),
+}
+
+/// One scored channel: the front's state and the heads' state, driven
+/// together. Each call embeds a span and hands every embedding, in order, to
+/// the heads; [`ChannelScorer::reset`], [`ChannelScorer::save`] and
+/// [`ChannelScorer::restore`] take both states together, so the two are
+/// always anchored at the same frame, which [`Scoring::timing`]'s sum of the
+/// two contexts assumes. The front's embeddings of a call are collected in a
+/// buffer it owns, which grows to the most chunks one call completes.
+///
+/// **Clocks.** One channel of one stream, on that stream's clock in one
+/// epoch. The spans of consecutive calls are consecutive frames of that
+/// epoch: the front refuses a span that does not start where the last one
+/// ended, and a loss, a break or a new epoch is the caller's to state with
+/// [`ChannelScorer::reset`] before the next span. Every message is stamped
+/// with the source's stream and its chunk's span and names no epoch; the
+/// chunk handed to [`ChannelScorer::arm`] and what it returns are frames of
+/// the same clock.
+#[derive(Clone)]
+pub struct ChannelScorer {
+    embeddings: EmbeddingStream,
+    heads: OwwStream,
+    /// The front's embeddings of one call, reused.
+    scratch: Vec<Message<Embedding>>,
+}
+
+impl ChannelScorer {
+    /// Fresh states for `models`' front and heads, anchored by the first
+    /// span they are handed.
+    pub fn new(models: &Models) -> ChannelScorer {
+        ChannelScorer {
+            embeddings: EmbeddingStream::new(),
+            heads: OwwStream::new(&models.heads),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Resets both states: the next span handed anchors them again. The
+    /// discontinuity operation, for any frames the channel will not be
+    /// given.
+    pub fn reset(&mut self) {
+        self.embeddings.reset();
+        self.heads.reset();
+    }
+
+    /// Embeds `span` of `audio` with `models.front` and scores each
+    /// embedding, in order, with `models.heads`, handing `messages` one
+    /// message per head per chunk the span completes, chunk by chunk and,
+    /// within a chunk, in head order.
+    ///
+    /// Refuses, before anything changes, heads stopped by a failure or of
+    /// other windows than this scorer was made for, as [`OwwStream::check`]
+    /// does, as [`ChannelError::Heads`]. Then refuses or fails as
+    /// [`EmbeddingStream::embed`] does, as [`ChannelError::Embeddings`],
+    /// before any embedding is scored; then fails as [`OwwStream::score`]
+    /// does on a head's failure, as [`ChannelError::Heads`], after which
+    /// every call is refused until [`ChannelScorer::reset`]. On a failure of
+    /// the heads, the messages of the chunks before the one that failed have
+    /// been handed to `messages`; a caller that says nothing of a failed
+    /// call collects them and drops them. `models` are the ones this scorer
+    /// was made for; only the heads' windows are checked.
+    pub fn score(
+        &mut self,
+        models: &mut Models,
+        audio: &(impl FrameSource<i16> + ?Sized),
+        span: Span,
+        messages: &mut impl MessageSink<Message<HeadScore>>,
+    ) -> Result<(), ChannelError> {
+        self.heads
+            .check(&models.heads)
+            .map_err(ChannelError::Heads)?;
+        let scratch = &mut self.scratch;
+        scratch.clear();
+        self.embeddings
+            .embed(&mut models.front, audio, span, &mut |m| scratch.push(m))
+            .map_err(ChannelError::Embeddings)?;
+        for embedding in scratch.iter() {
+            self.heads
+                .score(&mut models.heads, embedding, &mut *messages)
+                .map_err(ChannelError::Heads)?;
+        }
+        Ok(())
+    }
+
+    /// [`OwwStream::arm`] on the heads' state: head `head`'s `score` of the
+    /// chunk `chunk` against `threshold`, under that head's refractory.
+    ///
+    /// Panics if `head` is not below the models' head count.
+    pub fn arm(
+        &mut self,
+        head: usize,
+        chunk: Span,
+        score: f32,
+        threshold: f32,
+    ) -> Option<WakeDetected> {
+        self.heads.arm(head, chunk, score, threshold)
+    }
+
+    /// Saves the front's state and then the heads', as `brenn_stage::saved`
+    /// states; the buffer is scratch and is not saved.
+    pub fn save(&self, put: &mut Put<'_>) {
+        self.embeddings.save(put);
+        self.heads.save(put);
+    }
+
+    /// Restores what [`ChannelScorer::save`] saved, into a scorer made for
+    /// heads of the same windows: it then continues exactly as the saved one
+    /// would. Refuses whatever either state's restore refuses, heads of other
+    /// windows among it, and then changes nothing, `take` included.
+    pub fn restore(&mut self, take: &mut Take<'_>) -> Result<(), Refused> {
+        let mut ahead = take.clone();
+        let mut embeddings = self.embeddings.clone();
+        let mut heads = self.heads.clone();
+        embeddings.restore(&mut ahead)?;
+        heads.restore(&mut ahead)?;
+        self.embeddings = embeddings;
+        self.heads = heads;
+        *take = ahead;
+        Ok(())
+    }
 }
 
 /// A word scored, and the threshold its scores are armed at. Word `i` of a
@@ -313,12 +469,19 @@ pub enum ScoringError {
         channel: usize,
         frame: u64,
     },
-    /// A scored channel's scorer failed.
+    /// A scored channel's heads failed.
     #[error("stream {} channel {channel}: the scorer: {error}", stream.0)]
     Scorer {
         stream: StreamKey,
         channel: usize,
         error: OwwError,
+    },
+    /// A scored channel's front failed.
+    #[error("stream {} channel {channel}: the scorer: {error}", stream.0)]
+    Embeddings {
+        stream: StreamKey,
+        channel: usize,
+        error: EmbeddingError,
     },
     /// The level of a claim's span was refused for another reason than the
     /// span not being held, which is [`ScoringError::ClaimSpanNotHeld`].
@@ -348,11 +511,11 @@ struct WordState {
     threshold: f32,
 }
 
-/// One scored channel: its scorer's state, and where it listens if it claims.
+/// One scored channel: its scorer, and where it listens if it claims.
 #[derive(Clone)]
 struct Scorer {
     channel: usize,
-    stream: OwwStream,
+    scorer: ChannelScorer,
     /// `Some` for a beam, which claims; `None` for the microphone, which
     /// crosses.
     direction: Option<Direction>,
@@ -384,7 +547,7 @@ impl StreamState {
 const STREAMS: usize = 2;
 
 /// [`Scoring`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"wsc1");
+const MARK: u32 = u32::from_le_bytes(*b"wsc2");
 
 /// Wake scorers over a stream of beams and one channel of a stream of
 /// microphones. The [crate documentation](crate) says what it says, what
@@ -395,16 +558,16 @@ const MARK: u32 = u32::from_le_bytes(*b"wsc1");
 /// measures leaves it unusable: every later call answers
 /// [`ScoringError::Unusable`].
 pub struct Scoring {
-    models: OwwModels,
+    models: Models,
     /// In head order.
     words: Box<[WordState]>,
     gain: f64,
     clocks: StreamClocks<STREAMS>,
     epochs: ClockEpochs<STREAMS>,
     streams: [StreamState; STREAMS],
-    /// One channel's new frames, converted, for the scorer to read.
+    /// One channel's new frames, converted, for the front to read.
     samples: Vec<i16>,
-    /// The scorer's messages of one channel in one call.
+    /// The heads' messages of one channel in one call.
     chunks: Vec<Message<HeadScore>>,
     usable: bool,
 }
@@ -420,7 +583,7 @@ impl Scoring {
     /// rate is not [`OWW_SAMPLE_RATE_HZ`]; equal keys, or one clock offered at
     /// two rates ([`ScoringError::Clock`]); a gain that is not finite or not
     /// above zero.
-    pub fn new(config: Config<'_>, models: OwwModels) -> Result<Scoring, ScoringError> {
+    pub fn new(config: Config<'_>, models: Models) -> Result<Scoring, ScoringError> {
         if config.words.is_empty() {
             return Err(ScoringError::NoWords);
         }
@@ -432,10 +595,10 @@ impl Scoring {
                 return Err(ScoringError::DuplicateWord { index: i });
             }
         }
-        if models.heads() != config.words.len() {
+        if models.heads.heads() != config.words.len() {
             return Err(ScoringError::Heads {
                 words: config.words.len(),
-                heads: models.heads(),
+                heads: models.heads.heads(),
             });
         }
         if config.beam_directions.is_empty() {
@@ -474,7 +637,7 @@ impl Scoring {
                 .enumerate()
                 .map(|(channel, &direction)| Scorer {
                     channel,
-                    stream: OwwStream::new(config.words.len()),
+                    scorer: ChannelScorer::new(&models),
                     direction: Some(direction),
                 })
                 .collect(),
@@ -486,7 +649,7 @@ impl Scoring {
             channels: config.mics_channels,
             scorers: Box::new([Scorer {
                 channel: config.mic,
-                stream: OwwStream::new(config.words.len()),
+                scorer: ChannelScorer::new(&models),
                 direction: None,
             }]),
             read_to: None,
@@ -512,10 +675,32 @@ impl Scoring {
         })
     }
 
-    /// The scorer's timing, in frames of a scored stream's clock:
-    /// [`OWW_TIMING`].
+    /// The scorer's timing, in frames of a scored stream's clock: the front's
+    /// and the heads' added, lag `EMBEDDING_TIMING.lag` and context
+    /// `EMBEDDING_TIMING.context + heads.timing().context`; 1 279 and 32 000
+    /// for heads of sixteen. The sum is exact for a longest window of six or
+    /// more. Under six it is longer than needed by the heads' warm-up share,
+    /// at most five chunks: the glue anchors a channel's two states together,
+    /// and the front's ten chunks of context already carry a chunk past the
+    /// heads' warm-up.
     pub fn timing(&self) -> Timing {
-        OWW_TIMING
+        Timing {
+            lag: EMBEDDING_TIMING.lag,
+            context: EMBEDDING_TIMING.context + self.models.heads.timing().context,
+        }
+    }
+
+    /// The loaded heads' greatest reach back, in frames of a scored stream's
+    /// clock: the longest span a claim's or a crossing's address covers,
+    /// `heard_frames` of the longest window.
+    pub fn heard_frames(&self) -> u64 {
+        self.models.heads.heard_frames()
+    }
+
+    /// The window of word `word`'s head: the count of embeddings it reads.
+    /// Panics if `word` is not below the count of words.
+    pub fn window(&self, word: usize) -> usize {
+        self.models.heads.window(word)
     }
 
     /// The channel of the microphones' stream that is scored alone, as built.
@@ -565,7 +750,7 @@ impl Scoring {
                 continue;
             }
             for scorer in &mut stream.scorers {
-                scorer.stream.reset();
+                scorer.scorer.reset();
             }
             if let Some(at) = stream.read_to.take() {
                 said.emit(Said::Reset(Addressed {
@@ -627,7 +812,7 @@ impl Scoring {
             return Err(ScoringError::DiscontinuityElsewhere { stream, next, span });
         }
         for scorer in &mut scored.scorers {
-            scorer.stream.reset();
+            scorer.scorer.reset();
         }
         scored.pending = Some(span);
         said.emit(Said::Reset(Addressed {
@@ -669,9 +854,10 @@ impl Scoring {
     /// read nothing a source that holds frames before it
     /// ([`ScoringError::Missed`]): frames went by unread, which is never
     /// papered over. Fails, leaving the glue unusable: a sample that is not
-    /// finite ([`ScoringError::NonFinite`], at its frame), a scorer's
-    /// inference failure ([`ScoringError::Scorer`]), both naming the stream
-    /// and channel, and a claim whose span the source no longer holds
+    /// finite ([`ScoringError::NonFinite`], at its frame), an inference
+    /// failure, in the front ([`ScoringError::Embeddings`]) or a head
+    /// ([`ScoringError::Scorer`]), all three naming the stream and channel,
+    /// and a claim whose span the source no longer holds
     /// ([`ScoringError::ClaimSpanNotHeld`]).
     pub fn score(
         &mut self,
@@ -754,12 +940,19 @@ impl Scoring {
                 Planar::new(stream, from, &one).expect("the span read ends within the index");
             messages.clear();
             scorer
-                .stream
+                .scorer
                 .score(models, &converted, span, &mut |m| messages.push(m))
-                .map_err(|error| ScoringError::Scorer {
-                    stream,
-                    channel,
-                    error,
+                .map_err(|error| match error {
+                    ChannelError::Embeddings(error) => ScoringError::Embeddings {
+                        stream,
+                        channel,
+                        error,
+                    },
+                    ChannelError::Heads(error) => ScoringError::Scorer {
+                        stream,
+                        channel,
+                        error,
+                    },
                 })?;
             for m in messages.iter() {
                 let word = &words[m.body.head];
@@ -780,7 +973,7 @@ impl Scoring {
                     continue;
                 };
                 let Some(fire) = scorer
-                    .stream
+                    .scorer
                     .arm(m.body.head, m.span, score, word.threshold)
                 else {
                     continue;
@@ -798,9 +991,9 @@ impl Scoring {
     /// mark, the epochs, then for each stream in the order the configuration
     /// names them (the beams, then the microphones) where it read to, the
     /// discontinuity stated since, and each scored channel's
-    /// [`OwwStream`] in channel order. The words, the gain, the table of
+    /// [`ChannelScorer`] in channel order. The words, the gain, the table of
     /// clocks, the channels and the directions are configuration and are not
-    /// saved; the two buffers are scratch. Allocates only where `put`'s
+    /// saved; the buffers are scratch. Allocates only where `put`'s
     /// vector is short.
     ///
     /// Refuses [`ScoringError::Unusable`] on glue that is.
@@ -815,7 +1008,7 @@ impl Scoring {
             put.option(stream.read_to, Put::u64);
             put.option(stream.pending, Put::span);
             for scorer in &stream.scorers {
-                scorer.stream.save(put);
+                scorer.scorer.save(put);
             }
         }
         Ok(())
@@ -835,7 +1028,7 @@ impl Scoring {
     /// and the gain are this glue's own from here on.
     ///
     /// Refuses [`ScoringError::Restore`]: another mark, bytes that end
-    /// early, and whatever a scorer's restore refuses, another count of heads
+    /// early, and whatever a scorer's restore refuses, heads of other windows
     /// among it. A refusal of the mark or the epochs changes nothing; a
     /// refusal of a later part leaves the glue unusable. Refuses
     /// [`ScoringError::Unusable`] on glue that is. Bytes left after the state
@@ -860,7 +1053,7 @@ impl Scoring {
                 .map_err(ScoringError::Restore)?;
             for scorer in &mut stream.scorers {
                 scorer
-                    .stream
+                    .scorer
                     .restore(&mut ahead)
                     .map_err(ScoringError::Restore)?;
             }

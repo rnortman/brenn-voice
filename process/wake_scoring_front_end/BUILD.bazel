@@ -40,6 +40,7 @@ rust_library(
         "//process/wake_scoring_pipeline",
         "//sansio/audio_input",
         "//sansio/openwakeword",
+        "//sansio/openwakeword_embeddings",
         "//sansio/settings",
         "//sansio/silero_vad",
         "//sansio/speech_probability",

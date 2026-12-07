@@ -7,8 +7,8 @@ A process and glue on brenn-acoustics' brenn_stage protocol: it wires
 //sansio/audio_input and //io/event_lines together and owns the command line,
 reading its threshold and gain through //process/wake_scoring_front_end's
 parses, whose checks its sections' readers make too. It retains one buffer of
-the chosen channel's samples, holds the scorer's state, calls the scorer over
-each audio step's span and prints its messages.
+the chosen channel's samples, holds one //process/wake_scoring_pipeline
+ChannelScorer, calls it over each audio step's span and prints its messages.
 It embeds openWakeWord's front, its two graphs, through
 //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
 //sansio/openwakeword's README.md): the built binary carries them. It reads
@@ -32,6 +32,7 @@ rust_binary(
         "//io/frame_log_file",
         "//io/wake_head_files",
         "//process/wake_scoring_front_end",
+        "//process/wake_scoring_pipeline",
         "//sansio/audio_input",
         "//sansio/frame_log",
         "//sansio/openwakeword",

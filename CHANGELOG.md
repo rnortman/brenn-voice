@@ -4,6 +4,440 @@ All notable changes to this project are documented in this file. The
 format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- Messages from the brain now have a lifetime. A reply or an announcement
+  that is older than its lifetime when the device would act on it is not
+  spoken, so a device that reconnects after a long outage does not suddenly
+  speak a backlog of old announcements. The brain can set a message's
+  lifetime with a `<lifetime s="N"/>` marker, in whole seconds from when the
+  message was published (or from its release, for a message the brain
+  scheduled for later). A message without a marker gets the `[turn]`
+  section's new `lifetime_s`, and no marker is honoured for longer than its
+  `max_lifetime_s`.
+- The device now tells the brain what it did not act on, on the route's
+  utterances channel, so the brain can decide whether to send it again:
+  - `dropped`: a reply or an announcement refused as too old or as possibly
+    replayed, or an announcement dropped because too many were queued or
+    because it waited past its lifetime.
+  - `missed`: messages on a channel may never have reached the device; with
+    the cause `overflow` and the bus's count as `lost` where the bus dropped
+    messages while the device was attached.
+  - `restarted`: the device started, so the standing settings markers had
+    set (such as volume) are back at the device's configuration, except
+    those set by the messages the bus replayed. Published on every route at
+    each attachment until one publish is accepted.
+  Reports the brain can act on now are published at normal urgency and
+  wake it; `restarted`, and reports of old announcements replayed at a
+  start, are published at low urgency. A failed publish is logged
+  (`brenn_dropped_publish_failed`, `brenn_missed_publish_failed`,
+  `brenn_restarted_publish_failed`) and not retried. The contract document
+  the device publishes to the brain describes the marker and the three
+  reports.
+- An announcement that waits in the queue past its lifetime is dropped
+  unsaid, with the new `announcement_expired` line and `announcement_ended`
+  with `how` `expired`. `announcement_dropped` gains `message_id`.
+- `operator_view` shows refused deliveries, missed messages, overflow
+  counts, expired announcements and the publishing of the three reports.
+- For library users: `brain_codec::ContractTerms` gains `lifetime_s`,
+  `most_lifetime_s` and `reports`; `brain_codec::lifetime_seconds` rounds a
+  lifetime up to whole seconds; `brain_link::Link::new` takes the
+  `restarted` report, or none, and panics where that disagrees with the
+  contract's `reports` term.
+- How long a person may stay silent before their utterance is cut is now a
+  setting, and a required one: `end_silence_frames` in the `[listening]`
+  section, counted in frames of the captured stream from the end of their
+  speech. It must be above 4096 (0.256 s at 16 kHz); 19968 (1.248 s) keeps
+  the cut-off of earlier builds; the example settings use 12000 (0.75 s). A
+  settings file with a `[listening]` section but no `end_silence_frames` is
+  refused at start-up with an error naming the key. The `turn_pipeline_started` record reports the value as
+  `listen_end_silence_frames`.
+- Announcements can now end in `<listen/>`: once the announcement has been
+  played in full and its sound has died away, the device keeps listening so
+  the person can answer without saying the wake word. It listens in the
+  direction the wake word was last heard from; if no wake word has been heard
+  yet, or someone is already talking to the device, it does not listen.
+- The session record gains two lines: `announcement_listen`, when an
+  announcement opens a listening window (with where and when it listens), and
+  `announcement_forgone`, when an announcement asked to listen but could not,
+  with the reason (`nowhere` or `engaged`).
+- A new library, `//sansio/audible_end`, that tells when speech the device
+  was asked to say has actually finished sounding, judged from the playback
+  signal going quiet. The reply-tracking in turns now uses it too, with no
+  change in behaviour.
+- A recording states the wake heads (the per-word wake-word models) that
+  scored it. `flex_assistant` and
+  `flex_capture` save beside every run's recording, as
+  `<run>-<record_id>-0000000000.heads.json` in `recording.dir`, each wake
+  word's name, its head's `model` as the settings wrote it, the absolute path
+  the head was read from, and the SHA-256 of the head's bytes the run scored
+  with. A `flex_capture` run without the wake sections saves an empty list.
+  The file lives as long as a recording file of its run; a run that cannot
+  save it does not start.
+- `turn_replay --unchecked-heads` and `aec_beams_replay --unchecked-heads`
+  replay with the heads the settings name without checking them against the
+  heads file.
+- New libraries: `//io/run_file`, which keeps one whole file of a run beside
+  its recording, and `//io/run_heads`, which saves, loads and compares the
+  heads file. Switches, flags that take no value (`scan_switches`,
+  `Slots::switch`), in `//sansio/flag_words`.
+- A replay now runs under the settings its run was recorded with.
+  `flex_assistant` saves a copy of the settings file it was given beside its
+  recording, as `<run>-<record_id>-0000000000.settings.toml` in
+  `recording.dir`; a run that cannot save it does not start. `turn_replay`
+  given no `--settings` finds that copy and replays under it.
+- `turn_replay --set <KEY>=<VALUE>`, any number of times, overrides one
+  setting on top of the run's saved copy or the file given, for tuning a few
+  keys without restating the whole file. A key is written `section.key` or
+  `section[index].key`, the value as one TOML value, and is checked as a key
+  in the file would be.
+- A new library, `//io/run_settings`, saves a run's settings beside its
+  recording, finds them again by run and record id, and deletes the copy once
+  no recording file of its run is left.
+- Library additions behind the above: `Statement::set_aside`,
+  `Statement::set` and `section_of` in `//sansio/settings`;
+  `write_whole` and `remove_temporaries` in `//io/state_series`; repeatable
+  flags (`scan_with`, `Slots::many`) in `//sansio/flag_words`; and
+  `load_with_text` in `//io/settings_file`.
+- Automatic reply volume: with `volume.auto = true` under `[volume]`, each
+  reply plays at a volume that follows how loud the room was just before the
+  utterance it answers.
+- `//sansio/room_level`, a new library stage that tracks the room's
+  background level from one unprocessed microphone. It ignores readings taken
+  while the device is playing audio or while someone is speaking to it.
+- Each utterance now records the room's level, in the utterance body sent on
+  and in a new `turn_level` line of the turn record, whether or not automatic
+  volume is on.
+- Barge-in by speech (interrupting the assistant by talking): with `own_playback.speech = "cut"`, a person who talks
+  over a turn's reply cuts it without the wake word. What they said is
+  captured from just before they started, transcribed, and sent to the
+  assistant as the next turn, with `interrupted` saying how much of the reply
+  was heard. Speech over an announcement cuts nothing; the wake word still
+  cuts either. The rule is not yet measured on the reSpeaker Flex and may
+  cut a reply on the device's own voice; it is off unless chosen.
+- `own_playback.speech_threshold` and `own_playback.speech_sustain_frames`
+  set the rule's speech probability and how long speech must run over the
+  reply before it cuts, so it can be tuned by replaying a recording.
+- The assistant can choose per reply with `<barge speech="cut"/>` or
+  `<barge speech="off"/>`: the mark governs the reply that carries it,
+  continuation messages included, and no other. A reply with no mark gets
+  the setting. Under `mode = "mute"` a mark asking for `cut` is refused.
+- Every utterance sent to the assistant carries `via`: `wake`, `listen` or
+  `barge`, what opened the window it was heard in.
+- The record gains `barge_mark_set` and `barge_mark_refused`, and a speech
+  cut's `barge_cut` line, with the channel and route it was heard on. The
+  speech probabilities scored over a reply are written under the
+  `everything` detail.
+- The language spoken is now a setting. The `[transcription]` section of
+  `flex_assistant` and `aec_beams_replay` takes an optional `language`, the
+  language as the service names it, sent with every transcription request.
+  A value of nothing but white space is refused at start-up with the key
+  named.
+- `//io/wake_head_files`, a new library that reads openWakeWord wake heads
+  from files, keeps each file's SHA-256, and loads the models of the
+  compiled-in front and those heads. A file that cannot be read, or a head
+  the scorer refuses, is refused naming the head's index and path.
+- A wake head may now read a window of 1 to 41 embeddings, the count its
+  graph declares, where every head had to read sixteen. Heads of different
+  windows load side by side: the scorer keeps as many embeddings as the
+  longest window and hands each head the most recent it reads, so a head's
+  scores do not depend on the heads loaded beside it.
+- A new library, `//sansio/openwakeword_embeddings`: openWakeWord's front,
+  audio in and one embedding per 80 ms chunk out, as a stage of its own. A
+  component that scores heads over those embeddings runs without the front
+  being run twice.
+- `wake_scoring_started` states each word's `window`, the embeddings its head
+  reads.
+- `//process/wake_scoring_pipeline`'s `ChannelScorer` drives one channel's
+  front and heads together, reset, saved and restored as one, for a caller
+  that scores one channel without the claims; `wake_score` runs on it. It
+  refuses heads of other windows before the front reads the span, through
+  the new `OwwStream::check`.
+- `//sansio/wake_hint`, a new library that decides which configured wake
+  word's phrase, if any, goes to the transcriber with an utterance. It is
+  told every wake word's claim and answers for each utterance with one
+  word or none.
+
+### Changed
+
+- Announcements now follow the room's level too: with `volume.auto = true`,
+  an announcement plays at a volume set from how loud the room was last heard
+  when it is spoken, just as a reply follows the room before the utterance it
+  answers. The brain's `<volume/>` marks still apply to announcements.
+- The turn record gains an `announcement_level` line for each announcement
+  said, whether or not automatic volume is on. A recording made by an earlier
+  build that holds an announcement no longer replays to the lines its run
+  wrote.
+- **Settings:** every `[turn]` section must now state `lifetime_s` and
+  `max_lifetime_s` (the default lifetime of a brain message, and the most a
+  `<lifetime/>` marker is honoured for); a section without them is refused.
+  The example settings state 30 and 300.
+- **Recordings:** a turn recording made by an earlier build that holds a
+  bus delivery no longer replays, since its deliveries lack the timestamps
+  a message's age is computed from, and no flag brings it back. A recording
+  with no delivery replays given `--set turn.lifetime_s=…` and
+  `--set turn.max_lifetime_s=…`. Saved state of earlier builds is refused
+  (the turn pipeline's checkpoints, `tpl9`; the volume state, `vol2`; the
+  announcements stage, `ann3`).
+- **Clocks:** a message's age is the host's wall clock when it was read
+  less the bus server's timestamp, so the host's clock now matters. A host
+  whose clock runs minutes ahead of the bus server's refuses fresh messages
+  as expired (the refusal's line states the age); one behind is harmless.
+- **Reconnects:** the brain link resumes from the last message it read, so
+  an announcement published while the device was detached is spoken when it
+  is back, if it is still within its lifetime. After a start, messages the
+  bus may have replayed are refused rather than acted on, on the replies
+  channel as on the announcements channel, so a replayed reply is no longer
+  taken for a waiting turn's answer. A message whose id was already seen is
+  dropped.
+- **Volume settings** from a `<volume/>` marker take effect when the device
+  reads the message, whether or not it is ever spoken, including messages
+  refused as too old or replayed. Of two messages setting one attribute, the
+  later published wins whichever arrived first. At a start the settings in
+  the messages the bus replays are applied, the latest of each standing;
+  older ones are lost, which the `restarted` report tells the brain. The
+  new `turn_volume_stale` line shows a setting ignored as older than the
+  one in force.
+- A bus delivery now carries the time the bus released a scheduled message
+  and the host's wall clock when it was read, and the turn record writes
+  both. A scheduled message is aged from its release.
+- Lines: `brenn_delivery_refused` (reason `replayed` or `expired`) and
+  `brenn_missed` are new; `brenn_delivery_dropped` gives `seen`;
+  `brenn_reply` and `brenn_announcement` gain `published_unix_ms`,
+  `age_ms`, `lifetime_ms` and `expires_in_ms`. `operator_view` counts
+  refused deliveries beside dropped ones ("deliveries dropped or refused").
+- The contract document now says that announcements published while the
+  device is away are spoken on return if still within their lifetime, and
+  how `<volume/>` settings are applied; it no longer says that nothing is
+  sent back about an announcement.
+- The optimised build now has debug assertions and integer overflow checks on,
+  in every crate, so the gate's tests run with them, and a process built here
+  panics on an integer overflow or a failed debug assertion where it wrapped
+  or went on before. A dependant's build is not changed.
+- The reSpeaker Flex processes (`flex_capture`, `flex_assistant`) now set the
+  XVF3800 chip's output routing themselves from `card.roles`, the list that
+  says what each channel carries. Channels 0 and 1 may each be `beam0`,
+  `beam1` or `reference`. When the chip holds a different routing, the
+  process writes the one the roles call for, leaving the chip's other four
+  routing slots alone, and puts the earlier routing back at exit. Before,
+  a mismatch was refused at start unless `card.op_all` spelled out the
+  routing as raw register bytes.
+- A role list the chip cannot route (a role it cannot put on channel 0 or 1,
+  or fewer than two roles) is refused when the settings are read, naming the
+  channel and role, with exit status 2 and before any device is opened.
+- The recording header's `device_control.performed` is true when a routing
+  was written.
+- The cut-off no longer depends on how fast the speech-to-text service
+  answers. Earlier builds ended an utterance at a pause of about a quarter
+  second plus the service's answer time; now the utterance ends only when
+  the configured `end_silence_frames` of silence has passed, and a
+  transcript that arrived earlier is held until then.
+- Recordings made by earlier builds carry saved settings without
+  `listening.end_silence_frames`; `turn_replay` refuses them unless given
+  `--set listening.end_silence_frames=<n>`.
+- Checkpoints written by earlier builds are refused.
+- **Settings change required:** the `[turn]` section must now set
+  `listen_wait_frames`, how long (in captured frames) a follow-up listening
+  window waits for the person to start speaking. It used to be fixed at
+  128000 frames (8 s at 16 kHz); a settings file without it is refused at
+  start-up, naming the missing key. The example settings files show it.
+- Saved turn-pipeline checkpoints from earlier builds are refused.
+- A route whose announcements channel cannot be used for listening is now
+  refused when the turn pipeline is built, rather than later.
+- The record's `turn_unplaced` line now says whose listen request it was:
+  `turn` or `announcement`.
+- The guidance sent to the assistant now says that `<listen/>` works in an
+  announcement, and when the device will not listen after one.
+- Wake-word heads with a long window now load. A head (the small model that
+  scores one wake word in `//sansio/openwakeword`) whose window is longer than
+  41 embeddings, about 4 seconds of audio, was refused at load; it now loads and
+  reports that it is warming up until its window is full, after a start and after
+  every reset, then scores normally. Heads with a window of 41 or less behave
+  exactly as before. For library users: the constant `WAKE_READINESS_SAMPLES` is
+  replaced by `readiness_frames(window)`, since the time to a head's first score
+  now depends on its window.
+- `turn_replay` checks the heads it reads against the recording's heads file
+  before it replays, by each word's name and digest and not by path: a
+  recording with no heads file, as every one made before this release is, and
+  heads that differ from the ones it states are refused, exit 2, unless given
+  `--unchecked-heads`. A heads file stating no word is no difference: the
+  replay goes on and says so once on stderr.
+- `aec_beams_replay` with the wake sections checks its heads the same way,
+  against the heads file beside the first file of the recording it selects,
+  and refuses the same, exit 2, unless given `--unchecked-heads`; one file
+  whose name is no series name states no run and is refused too. Without the
+  wake sections nothing is checked.
+- `//io/run_settings` is built on `//io/run_file`, with its interface and
+  behaviour unchanged.
+- `turn_replay --settings` is now optional and accepts a live settings file
+  as it stands: its `[card]`, `[recording]` and `[relay]` sections are ignored
+  rather than refused, so they no longer need deleting first.
+  `process/turn_replay/settings.example.toml` is removed;
+  `process/flex_assistant/settings.example.toml` is the one example.
+- `volume.room_mic` is now required under `[volume]`: the index (below
+  `front_end.array_mics`) of the array microphone the room's level is read
+  from. A settings file without it is refused at start, naming the key.
+- `ambient_ref_dbfs` is now measured on the microphone the level is read
+  from, so a figure taken on another device does not carry over; the README
+  explains how to measure your own.
+- Checkpoints written by earlier builds are refused; replay such a recording
+  from its start.
+- An utterance's transcript is now asked for as soon as its speech ends,
+  without waiting the second or so the device listens for more speech. If
+  the person speaks again within that wait, the request is dropped: one not
+  yet sent to the speech-to-text service is never sent, and the answer to
+  one already sent is ignored. A transcript that arrives while the device is
+  still waiting is held and acted on when the wait ends, so a reply starts
+  sooner by the time the service took to answer.
+- The turn record drops `turn_transcribe` and gains `transcript_ask`,
+  `transcript_forgone`, `transcript_unanswered`, `transcript_stale`,
+  `transcript_in_hand`, `transcript_dropped`, `transcript_ready` and
+  `transcribe_forgo_asked`. `transcribe_asked` now comes before the
+  utterance is settled, and `turn_utterance_unread` no longer has the reason
+  `epoch_ended`.
+- Checkpoints written by earlier builds are refused.
+- **Settings change required:** the `[own_playback]` section must now set
+  `speech` (`"off"` or `"cut"`), `speech_threshold` and
+  `speech_sustain_frames`. A settings file without them is refused at
+  start-up, naming the first missing key; `"off"`, `0.6` and `4096` keep
+  today's behaviour. `"cut"` is refused under `mode = "mute"`, and a
+  threshold or length below utterance capture's onset threshold or onset
+  length is refused, naming its key. The example settings files show all three.
+- Saved turn-pipeline checkpoints from earlier builds are refused.
+- The record's `barge_cut` and `barge_spared` lines gain `by`: `wake` for a
+  wake word's, `speech` for a run of speech's. A line with no `by`, from an
+  earlier build, is a wake word's.
+- `turn_pipeline_started` states the three new settings.
+- The guidance sent to the assistant gains a section on talking over a
+  reply, the `<barge/>` marker and what the device is configured with, and
+  its account of an utterance's fields gains `via`.
+- The `transcribing_started` and `turn_pipeline_started` records now state
+  the `language` in use (`transcribe_language` on the latter; `null` when
+  unset).
+- `//sansio/openai_transcription`: a `language` of only white space is now
+  refused, as `FormError::EmptyLanguage`, where before only the empty string
+  was.
+- Breaking: wake word models are now read from files at start instead of
+  being compiled into the binaries. Each `[[word]]` in the settings of
+  `flex_assistant`, `flex_capture`, `aec_beams_replay` and `turn_replay`
+  needs a new `model` key, the path of the word's openWakeWord head (an
+  ONNX file); `name` now only labels the word's output lines. A missing or
+  empty `model`, an unreadable file, or a head that is refused stops the
+  process at start with exit status 1, naming `word[<i>].model` and the
+  path. Existing settings files must add `model` to every word.
+- Breaking: `wake_score` takes its head as `--head <FILE>`; `--word <NAME>`
+  is gone.
+- A wake head with the wrong shape (one that does not take a `[1, 16, 96]`
+  window and return one value) is now refused when the models load, as
+  `OwwError::HeadShape`, rather than failing on the first audio it scores.
+- `flex_assistant`'s `turn_pipeline_started` line now states each word's
+  `model` path and `model_sha256`. Recordings do not record which head
+  scored them, and a file can change between a run and its replay, so keep
+  that line beside a recording to know which head it used.
+- `//sansio/openwakeword_graphs` now holds only openWakeWord's front (its
+  two shared graphs); `PINNED`, `HEADS`, `head`, `GraphsError` and `models`
+  are removed.
+- Checkpoints written by an earlier build are refused: the scorer's saved
+  state now holds the front and the heads apart.
+- `//sansio/openwakeword` now scores heads over embeddings it is handed as
+  messages, and no longer takes audio. `OwwModels` and `OwwGraphs` are
+  replaced by `OwwFront` (in `//sansio/openwakeword_embeddings`) and
+  `OwwHeads`, loaded over the front's seed; `OwwStream::score` takes one
+  embedding's message, and `EmbeddingStream::embed` takes the audio;
+  `WAKE_HEARD_SAMPLES` is replaced by `heard_frames(window)` and
+  `OwwHeads::heard_frames`, and `OWW_TIMING` by `EMBEDDING_TIMING` and
+  `OwwHeads::timing`. `OwwGraph`, which said which graph an error was about,
+  is replaced for the front's two graphs by `FrontGraph` (in
+  `//sansio/openwakeword_embeddings`), which `EmbeddingError::Load` carries;
+  a head is now named by its index, the `head` of `OwwError::Load` and of
+  `OwwError::HeadShape`. A head of a window above 41, of an open window, or
+  answering other than one value is refused when the heads load.
+- The least `front_end.retain_frames` and the `heard_frames` and
+  `context_frames` of `wake_scoring_started` are now figures of the heads
+  loaded; with heads of sixteen they are unchanged. Their usage texts name
+  the wake heads' reach back in frames.
+- Speech-to-text hints now follow the wake word. An utterance opened by a
+  wake word is sent to transcription with that word's configured `phrase`
+  as its hint, and only such an utterance: listen windows, barges and
+  follow-ups get no hint, and neither does an utterance where a second
+  configured wake word also fired close to the first. This holds in
+  `flex_assistant`, `aec_beams_replay` and every process built on
+  `//process/wake_scoring_front_end`.
+- `[transcription]` takes a required `wake_phrase`: `"prompt"`,
+  `"hotwords"`, `"both"` or `"none"`, saying which fields of the request
+  carry the phrase. A settings file with `[transcription]` must state it;
+  a recording whose saved settings lack it replays with
+  `--set transcription.wake_phrase=...`.
+- Every `[[word]]`'s `phrase` must hold a letter or a digit and be at most
+  1024 bytes, `aec_beams_replay` included; otherwise start-up fails naming
+  `word[<i>].phrase`.
+- Records: `transcribing_started` states `wake_phrase` and
+  `hint_window_frames` (the window within which a second word withholds
+  the hint); `turn_pipeline_started` states `transcribe_wake_phrase` and
+  `transcribe_hint_window_frames`; `transcript`, `transcript_failed` and
+  `transcribe_asked` state `hint_word`, the word chosen for the utterance
+  or `null`, even under `"none"`.
+- Library interfaces: `//sansio/transcript`'s `Transcriber::transcribe`
+  takes the `Phrase` the audio is believed to hold, or `None`, and
+  `PhraseBuf` holds one owned. `//sansio/openai_transcription`'s
+  `Form::new` takes the model, the language and a `PhraseAs`, and
+  `Form::request` the phrase; `check_language` is its language rule.
+  `//io/http_transcriber`'s `Params` holds `language` and `phrase_as`.
+  `//sansio/barge`'s `Phrase::phrase` is a `transcript::Phrase`.
+  `//process/turn_pipeline`: each `Word` carries its `phrase`, from which
+  Barge's phrases are built, `Said::Transcribe` carries its `hint`,
+  `BuildError::Barge` is Barge's refusal of the words, and checkpoints of
+  earlier builds are refused.
+
+### Removed
+
+- `brenn_delivery_dropped`'s reasons `replayed` and `hold_not_open`: such
+  messages are now logged as `brenn_delivery_refused`.
+- The `<volume/>` mark on the `announcement_began` line, since an
+  announcement's volume settings now apply when it is read.
+- The `card.op_all` setting. Settings that still carry it are refused at
+  start, as any unknown key is; delete the line.
+- Library API: `xvf_routing::channels::check_roles` and the
+  `RoleError::NoRole` and `RoleError::Mismatch` variants, replaced by
+  `routing_for` and `RoleError::Unroutable`; `route_lines::check` and
+  `route_lines::apply`, replaced by `route_lines::settle`, whose result
+  `route_lines::restore` now takes.
+- `[transcription]`'s `prompt` and `hotwords` keys, which sent fixed text
+  with every request: a file that states either is refused as stating a key
+  the process does not understand. The `prompt` and `hotwords` fields of
+  `transcribing_started`, and `transcribe_prompt` and `transcribe_hotwords`
+  of `turn_pipeline_started`, are gone with them.
+- `//sansio/openai_transcription`'s `Hints`, `Hints::check`, `HintError`,
+  `FormError::Hint` and `MAX_HINT_BYTES`.
+- `//process/turn_pipeline`'s `Config::barge`, `BuildError::NoPhrase` and
+  `Layout::BargeWords`: Barge's phrases are the words' own, in their order.
+- `//sansio/barge`'s `holds_a_word` and `InvalidConfig::NoWordInPhrase`.
+
+### Fixed
+
+- `brain_probe --say` (the probe that speaks one turn to the brain and waits
+  for its answer) now succeeds only on a reply to its own `--turn`. Replies
+  the server replays on subscribing, or replies to other turns, no longer end
+  the wait; they are still printed, and if the wait times out the error names
+  the turn and counts what was skipped, by reason.
+- A command said after a wake word that ended within a second and a half of a
+  gap in the capture, or of the first audio the turn pipeline was handed of a
+  capture already counting, is now transcribed and answered. Earlier builds
+  dropped it, writing `turn_utterance_unread` with `before_floor`.
+- A window opened by speech that cut a reply, or by a listen request, soon
+  after a break in the capture now starts at the first frame after the break,
+  and what is said in it is transcribed. Earlier builds dropped it, writing
+  `turn_utterance_unread` with `before_floor`.
+- A replay that transcribes (`aec_beams_replay` with `[transcription]`) no
+  longer writes `utterance_unread` for a window opened soon after a gap.
+- A recording made by an earlier build that holds a window opened soon after
+  a gap no longer replays to the lines its run wrote. Where that build dropped
+  the command, this build hands it to be transcribed, and the run's turn
+  record holds no transcript for it; a `turn_replay` of the recording may not
+  run through whole.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

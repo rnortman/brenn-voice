@@ -173,7 +173,8 @@ pub struct Capture<'s> {
 
 impl<'s> Capture<'s> {
     /// Find the one card whose name contains `needle` and open its `hw:` device
-    /// at `spec`.
+    /// at `spec`, refused unless the device grants the spec's rate, channels
+    /// and format.
     pub fn open_card(needle: &str, spec: StreamSpec<'s>) -> Result<Self, CaptureError> {
         let card = card_named(needle)?;
         Self::open(&card.hw_device(), Some(card), spec)

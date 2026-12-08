@@ -80,18 +80,18 @@ fn events(lines: &[Value]) -> Vec<&str> {
 }
 
 #[test]
-fn a_token_file_of_mode_0644_is_refused_before_anything_is_dialled() {
+fn a_token_file_of_mode_0646_is_refused_before_anything_is_dialled() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
     listener.set_nonblocking(true).expect("non-blocking");
     let url = format!("ws://{}/ws", listener.local_addr().expect("an address"));
-    let (_dir, token) = token_file(0o644);
+    let (_dir, token) = token_file(0o646);
 
     let (status, lines, err) = probe(&args(&url, &token, "--attach-only"), &mut never);
 
     assert_eq!(status, 1);
     assert!(lines.is_empty(), "lines {lines:?}");
     assert!(
-        err.starts_with("brain_probe: refusing token file") && err.contains("0644"),
+        err.starts_with("brain_probe: refusing token file") && err.contains("0646"),
         "stderr {err:?}"
     );
     assert!(
@@ -131,6 +131,22 @@ fn attach_only_writes_the_attached_line_with_the_servers_facts() {
     assert_eq!(line["max_body_bytes"], 4096);
     assert_eq!(line["alert_granted"], true);
     assert!(server.reads().is_empty(), "reads {:?}", server.reads());
+}
+
+#[test]
+fn a_token_file_of_mode_0644_attaches() {
+    let server = Server::start(Script {
+        session: "probe-session".to_owned(),
+        max_body_bytes: 4096,
+        alert_granted: true,
+        ..Script::default()
+    });
+    let (_dir, token) = token_file(0o644);
+
+    let (status, lines, err) = probe(&args(server.url(), &token, "--attach-only"), &mut never);
+
+    assert_eq!(status, 0, "stderr {err:?}");
+    assert_eq!(events(&lines), ["brenn_attached"]);
 }
 
 #[test]

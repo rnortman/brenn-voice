@@ -1,0 +1,175 @@
+# A whole statement of flex_assistant's settings for a Reachy Mini on
+# Pollen's six-channel USB audio image, run from brenn-os's app slot, given
+# as `flex_assistant --settings <FILE>`. settings.example.toml beside it says
+# what each key means; this file comments only on the keys whose values
+# differ from that example's, and on wake.gain_db. The endpoints, the bus
+# token's path and the channels are placeholders, as there: a deployment's
+# own come with its private settings.
+
+[card]
+# The card's ALSA name.
+name = "Reachy Mini Audio"
+rate_hz = 16000
+format = "s16_le"
+roles = ["reference", "beam1", "mic0", "mic1", "mic2", "mic3"]
+# The card has two PCM playback elements, each of range 0 to 60, and both
+# were found at 60, which is 0 dB. At 0 dB the mixer adds no gain anywhere,
+# so volume.db alone sets the played level. The two figures are equal, so
+# which element has the lower index does not matter.
+playback_mixer = [60, 60]
+
+[recording]
+# The directory the payload's run script makes under brenn-os's TMPDIR, in
+# the app slot's store in RAM.
+dir = "/run/brenn-app/scratch/recordings"
+# 256 MiB, a quarter of the Flex example's, to fit the store: less two files
+# of file_bytes, over 12 bytes a frame, the recording is sure of 20971520
+# frames, 1310 seconds, four checkpoint intervals of five minutes and more.
+budget_bytes = 268435456
+file_bytes = 8388608
+# A placeholder naming the device kind.
+pod_id = "reachy-bench"
+build_commit = "0123456789abcdef0123456789abcdef01234567"
+stream_key = 7
+clock_id = 3
+
+[relay]
+queue_blocks = 64
+stall_frames = 160000
+
+[front_end]
+cancelled_stream_key = 8
+beams_stream_key = 9
+canceller_partitions = 8
+canceller_drift = 0.99
+array_mics = 4
+array_spacing_frames = 1.5
+beam_angles_deg = [0, 45, 90, 135, 180]
+retain_frames = 1200000
+reference_block_frames = 256
+reference_floor = 0.0001
+
+[wake]
+# Unity, as on the Flex: a unity gain takes no sample past the full scale the
+# 16-bit capture already bounds it to, so the Reachy's hotter microphones
+# reach the wake scorer unattenuated. The first runs' wake lines show whether
+# it wants lowering.
+gain_db = 0
+mic = 0
+
+[[word]]
+name = "hey_jarvis"
+model = "models/hey_jarvis_v0.1.onnx"
+phrase = "hey jarvis"
+threshold = 0.5
+meaning = "address"
+route = "brain"
+level_floor_db = "none"
+
+[deciding]
+saying_frames = 8000
+source = 1
+
+[listening]
+# The Flex example's +30 dB less the 33 dB by which the Reachy's raw
+# microphones read above the Flex's in the one room reading taken of each
+# (-39 against -72 dBFS), so that the speech scorer is fed about the level it
+# is fed on the Flex; at +30 dB the Reachy's room alone would reach about
+# -9 dBFS at the scorer and speech would clip. The figure rests on one
+# reading in each of two rooms: set it again from the ambient.dbfs of the
+# turn_level lines on the unit, against the Flex's -72.
+gain_db = -3
+wake_tail_frames = 4800
+command_wait_frames = 48000
+end_silence_frames = 12000
+
+[transcription]
+url = "http://127.0.0.1:9"
+model = "whisper"
+wake_phrase = "prompt"
+
+[gate]
+no_speech_max = 0.5
+avg_logprob_min = "none"
+
+[turn]
+room = "bench"
+response_wait_ms = 10000
+continuation_wait_s = 30
+quiet_frames = 8000
+audible_wait_ms = 5000
+interruption_wait_s = 60
+listen_wait_frames = 128000
+lifetime_s = 30
+max_lifetime_s = 300
+
+[own_playback]
+mode = "mute"
+speech = "off"
+speech_threshold = 0.6
+speech_sustain_frames = 4096
+
+[[route]]
+name = "brain"
+utterances = "ephemeral:pod.utterances"
+replies = "ephemeral:pod.replies"
+
+[bus]
+url = "ws://127.0.0.1:9/bus"
+# The bus token's file, refused if any other account may write it.
+token_file = "bus-token"
+# A placeholder naming the device kind.
+ident = "reachy-bench"
+first_attach_ms = 300
+# Optional, as in the Flex example. On brenn-os the provisioning's trust
+# anchor is /run/brenn/provisioning/ca/brenn-ca.pem, the app slot's
+# BRENN_CA_FILE, for a bus whose certificate chains to it.
+# ca_file = "/run/brenn/provisioning/ca/brenn-ca.pem"
+
+[speech]
+url = "http://127.0.0.1:9"
+model = "kokoro"
+voice = "af_heart"
+
+[volume]
+# Six dB below max_db, leaving the brain and the automatic adjustment room to
+# raise a reply.
+db = -19
+min_db = -30
+# The cap that keeps a reply from clipping the reference. The reference is
+# the played signal times 4, +12.04 dB. A reply's samples are at most full
+# scale before its gain, every reply's gain is held to max_db, and no other
+# gain acts on its samples, so at -13 dB its played peaks stay at or below
+# -13 dBFS and the reference at or below about -1 dBFS, whatever the speech
+# service sends. Check it on the unit with a recording of a reply.
+max_db = -13
+room_mic = 0
+auto = true
+auto_source = "raw_mic"
+k_ambient = 0.5
+# The Flex example's figure does not carry over. -39 is this card's one
+# reading: one Reachy Mini's raw microphones read -38.9 to -39.7 dBFS in one
+# room-sound capture. To set your own, read the ambient.dbfs of the
+# turn_level lines of a few turns in the room as it usually is.
+ambient_ref_dbfs = -39
+auto_min_db = -6
+auto_max_db = 6
+
+[turn_record]
+detail = "decisions"
+budget_bytes = 16777216
+file_bytes = 4194304
+# Five minutes at 16 kHz, half the Flex example's interval, so that a
+# recording a quarter of its size still holds four intervals.
+checkpoint_every_frames = 4800000
+# A recording sure of 20971520 frames at 4800000 a checkpoint spans five
+# intervals and asks for six checkpoints: the Flex example's span and
+# retain_frames, which 512 MiB holds. With the recording's 256 MiB and the
+# record's 16 MiB, the three budgets come to 784 MiB of brenn-os's 1536 MiB
+# store, leaving 752 MiB for the payload and the releases beside it. An
+# activation leaves only the one it runs; a push run only in the foreground
+# stays until an activation or a reboot, so such pushes pile up in that room.
+checkpoint_budget_bytes = 536870912
+
+[alerts]
+repeat_after_ms = 900000

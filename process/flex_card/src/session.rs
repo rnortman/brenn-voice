@@ -76,8 +76,9 @@ pub struct Running<B, K, A> {
 /// reason; the host's boot identity read under `session.proc_root`, one that
 /// cannot be read being `capture_failed`, reason `open`; the epoch minted and
 /// first seen; the card's capture opened; the card's USB device found and
-/// confirmed as the Flex, `routing_refused` with reason `not_flex`
-/// otherwise, so nothing is written to a card that is not the Flex; with
+/// confirmed as an image whose routing `//io/xvf_route` writes, given the
+/// capture's granted channels, `routing_refused` with reason `not_routable`
+/// otherwise, so nothing is written to any other card; with
 /// `card.playback_mixer`, the card's `PCM` playback elements set and read back,
 /// `playback_mixer_set`, or `playback_failed` with reason `mixer` before the
 /// playback device or the chip is touched; its playback device opened when
@@ -136,9 +137,10 @@ where
         .card
         .clone()
         .expect("a capture opened by card name records its card");
-    let device = match xvf_route::flex_device(&card, Path::new(SYS)) {
+    let capture_channels = capture.opened().granted.channels;
+    let device = match xvf_route::chip_device(&card, capture_channels, Path::new(SYS)) {
         Ok(device) => device,
-        Err(why) => return refused(lines, RefuseReason::NotFlex, &why),
+        Err(why) => return refused(lines, RefuseReason::NotRoutable, &why),
     };
     if let Some(figures) = &args.playback_mixer
         && let Err(status) = mixer_set(&card, figures, lines)
@@ -163,7 +165,8 @@ where
         timebase,
         playback,
     };
-    let mut writer = match xvf_route::open_writer(&device, Path::new(DEV_BUS_USB)) {
+    let mut writer = match xvf_route::open_writer(&device, capture_channels, Path::new(DEV_BUS_USB))
+    {
         Ok(writer) => writer,
         Err(e) => return refused(lines, RefuseReason::Open, &e),
     };

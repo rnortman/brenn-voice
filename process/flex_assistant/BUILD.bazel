@@ -109,7 +109,10 @@ rust_binary(
 alsa_rust_test(
     name = "flex_assistant_test",
     size = "small",
-    compile_data = ["settings.example.toml"],
+    compile_data = [
+        "settings.example.toml",
+        "settings.reachy.example.toml",
+    ],
     crate = ":flex_assistant",
     rule = onnxruntime_rust_test,
     deps = [

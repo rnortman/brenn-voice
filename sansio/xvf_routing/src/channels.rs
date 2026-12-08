@@ -1,6 +1,7 @@
 //! What `AUDIO_MGR_OP_ALL` says each capture channel of the reSpeaker Flex's
-//! six-channel USB image carries, and the routing that puts given roles on
-//! them.
+//! six-channel USB image, and of Pollen's Reachy Mini six-channel USB image,
+//! carries, and the routing that puts given roles on them. On both images slot
+//! 0 and slot 3 were measured to decide channels 0 and 1.
 //!
 //! With packing off (`AUDIO_MGR_OP_PACKED` reading 0, 0), channel 0 is decided
 //! by slot 0 (`AUDIO_MGR_OP_L_PK0`) and channel 1 by slot 3

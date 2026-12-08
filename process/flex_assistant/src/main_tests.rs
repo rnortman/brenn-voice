@@ -8,7 +8,7 @@ use std::time::Instant;
 use statement_text::{Written, cut, restated, without, written};
 
 use super::*;
-use crate::cli::tests::{example, whole};
+use crate::cli::tests::{EXAMPLE, REACHY_EXAMPLE, example, whole};
 
 /// A record directory and a token file only its owner can read.
 struct Dirs {
@@ -285,10 +285,26 @@ fn the_whole_statement_s_configuration_is_one_the_pipeline_takes() {
 
 #[test]
 fn the_example_statement_is_read_and_its_configuration_is_one_the_pipeline_takes() {
-    let line = written(&example());
+    let line = written(&example(EXAMPLE));
     let args = cli::parse(&line.line).unwrap();
     check(&args, pinned_models(&args)).unwrap();
     assert_eq!(args.card.record.dir, "recordings");
+}
+
+#[test]
+fn the_reachy_example_statement_is_read_and_its_configuration_is_one_the_pipeline_takes() {
+    let line = written(&example(REACHY_EXAMPLE));
+    let args = cli::parse(&line.line).unwrap();
+    check(&args, pinned_models(&args)).unwrap();
+}
+
+/// The reference is the played signal times 4, so a reply at `volume.max_db`
+/// from full scale reaches the reference at `max_db + 20·log10(4)` dBFS.
+#[test]
+fn the_reachy_example_s_loudest_reply_leaves_its_reference_unclipped() {
+    let args = cli::parse(&written(&example(REACHY_EXAMPLE)).line).unwrap();
+    let max_db = f64::from(args.settings.volume.bounds.max_db);
+    assert!(max_db + 20.0 * 4f64.log10() < 0.0, "{max_db}");
 }
 
 /// The pipeline `args` configure, as [`check`] builds it.
@@ -355,24 +371,26 @@ fn checkpoints_a_budget_cannot_hold_exit_2_naming_their_keys_before_the_bus_is_d
 
 #[test]
 fn the_example_s_checkpoints_lie_well_inside_its_recording_and_its_budget_holds_them() {
-    let args = cli::parse(&written(&example()).line).unwrap();
-    let record = &args.settings.record;
-    let limits = &args.card.record.limits;
-    let frame_bytes = args.card.spec().frame_bytes() as u64;
-    // The frames the recording is sure to hold: its budget less two files.
-    let sure = (limits.budget_bytes() - 2 * limits.file_bytes()) / frame_bytes;
-    assert!(
-        4 * record.checkpoint_every_frames < sure,
-        "{} {sure}",
-        record.checkpoint_every_frames
-    );
-    let room = checkpoint_room(&built(&args));
-    let span = sure.div_ceil(record.checkpoint_every_frames);
-    assert!(
-        (span + 1) * room <= record.checkpoint_budget_bytes,
-        "{span} {room} {}",
-        record.checkpoint_budget_bytes
-    );
+    for text in [EXAMPLE, REACHY_EXAMPLE] {
+        let args = cli::parse(&written(&example(text)).line).unwrap();
+        let record = &args.settings.record;
+        let limits = &args.card.record.limits;
+        let frame_bytes = args.card.spec().frame_bytes() as u64;
+        // The frames the recording is sure to hold: its budget less two files.
+        let sure = (limits.budget_bytes() - 2 * limits.file_bytes()) / frame_bytes;
+        assert!(
+            4 * record.checkpoint_every_frames < sure,
+            "{} {sure}",
+            record.checkpoint_every_frames
+        );
+        let room = checkpoint_room(&built(&args));
+        let span = sure.div_ceil(record.checkpoint_every_frames);
+        assert!(
+            (span + 1) * room <= record.checkpoint_budget_bytes,
+            "{span} {room} {}",
+            record.checkpoint_budget_bytes
+        );
+    }
 }
 
 #[test]
@@ -433,7 +451,7 @@ fn the_run_s_settings_are_saved_beside_its_recording_as_the_file_s_text() {
     let dir = tempfile::tempdir().unwrap();
     let recording = format!("0000000004-{}-0000000000.flog", scripted_card::RECORD_ID);
     std::fs::write(dir.path().join(&recording), b"frames").unwrap();
-    let text = format!("# kept as written\n\n{}", example());
+    let text = format!("# kept as written\n\n{}", example(EXAMPLE));
     let args = cli::parse(&written(&text).line).unwrap();
     save_settings(dir.path(), 4, scripted_card::RECORD_ID, &args.statement).unwrap();
     let name = format!(
@@ -495,7 +513,7 @@ fn recording_dir() -> tempfile::TempDir {
 /// The example statement with its word's head in the file `model`, parsed.
 fn scored_by(model: &Path) -> Args {
     let text = restated(
-        &example(),
+        &example(EXAMPLE),
         "[[word]]",
         "model",
         &settings::quoted(model.to_str().unwrap()),
@@ -585,14 +603,29 @@ fn heads_saved_before_the_recording_s_first_file_are_refused() {
 }
 
 #[test]
-fn a_token_file_others_can_read_exits_1_before_the_bus_is_dialled() {
+fn a_token_file_others_can_write_exits_1_before_the_bus_is_dialled() {
+    let dirs = Dirs::new();
+    let (listener, url) = unanswered_bus();
+    let token = dirs.token.path().join("token");
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o646)).unwrap();
+    let (status, out) = run_with(&dirs.line(&url).line);
+    assert_eq!(status, flex_card::FAILED);
+    assert!(out.is_empty());
+    assert!(dirs.untouched());
+    assert!(!dialled(&listener));
+}
+
+/// A token file other accounts can read is taken, and the bus is dialled with
+/// it; the bus never answers, so the run ends after the first attach wait.
+#[test]
+fn a_token_file_others_can_read_reaches_the_bus() {
     let dirs = Dirs::new();
     let (listener, url) = unanswered_bus();
     let token = dirs.token.path().join("token");
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (status, out) = run_with(&dirs.line(&url).line);
     assert_eq!(status, flex_card::FAILED);
-    assert!(out.is_empty());
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     assert!(dirs.untouched());
-    assert!(!dialled(&listener));
+    assert!(dialled(&listener));
 }

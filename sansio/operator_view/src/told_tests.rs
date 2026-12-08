@@ -134,9 +134,9 @@ fn every_told_event_says_its_sentence() {
         ),
         (
             "routing_refused",
-            json!({"reason": "not_flex", "detail": "no such chip"}),
+            json!({"reason": "not_routable", "detail": "no such chip"}),
             "card",
-            "routing refused: not_flex: no such chip",
+            "routing refused: not_routable: no such chip",
         ),
         (
             "routing_restore_failed",

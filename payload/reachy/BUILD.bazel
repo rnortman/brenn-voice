@@ -11,9 +11,14 @@ this package builds holds none, and a build adds it through `:extra`, a
 in this repository is tuned for the CM4's Cortex-A72, which has no
 Cryptography Extension, by the toolchains, so any target is built for the
 Reachy with `bazel build --platforms=//payload/reachy:cm4 <target>`.
+
+`:push` sends the archive to a unit's release store with the workstation's
+`ssh` and prints how to run it: `bazel run //payload/reachy:push -- <host>`,
+with a private build's flags on the same command line.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_test", "rustfmt_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("//tools/brenn_app:defs.bzl", "brenn_app_files", "brenn_app_payload")
 load(":extra_test.bzl", "extra_test", "fastbuild_test")
 
@@ -108,11 +113,35 @@ rust_test(
     deps = ["@brenn_voice_crates//:tempfile"],
 )
 
+sh_binary(
+    name = "push",
+    srcs = ["push.sh"],
+    args = [
+        "$(rootpath :reachy)",
+        "$(rootpath :reachy_mtree)",
+    ],
+    data = [
+        ":reachy",
+        ":reachy_mtree",
+    ],
+)
+
+rust_test(
+    name = "push_test",
+    size = "small",
+    srcs = ["push_test.rs"],
+    data = ["push.sh"],
+    edition = "2024",
+    env = {"REACHY_PUSH": "$(rootpath push.sh)"},
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
 rustfmt_test(
     name = "rustfmt_test",
     size = "small",
     targets = [
         ":payload_test",
+        ":push_test",
         ":run_test",
     ],
 )

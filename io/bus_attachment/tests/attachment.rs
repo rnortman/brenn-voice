@@ -869,27 +869,44 @@ fn parameters_from_good_files_hold_the_token_and_the_certificates() {
 }
 
 #[test]
-fn parameters_refuse_a_token_file_other_accounts_can_read() {
+fn parameters_refuse_a_token_file_other_accounts_can_write() {
+    for (mode, shown) in [(0o646, "0646"), (0o664, "0664")] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let token = token_file(dir.path(), mode);
+        let refused = Params::from_files(
+            "ws://127.0.0.1:1/remote/pod/ws".to_owned(),
+            &token,
+            "ident".to_owned(),
+            None,
+            WAIT,
+        )
+        .err()
+        .expect("a refusal");
+        assert!(
+            matches!(refused, ParamsError::Token(SecretError::Mode { .. })),
+            "{refused:?}"
+        );
+        let text = refused.to_string();
+        assert!(
+            text.starts_with("refusing token file") && text.contains(shown),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn parameters_take_a_token_file_other_accounts_can_read() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let token = token_file(dir.path(), 0o644);
-    let refused = Params::from_files(
+    let params = Params::from_files(
         "ws://127.0.0.1:1/remote/pod/ws".to_owned(),
         &token,
         "ident".to_owned(),
         None,
         WAIT,
     )
-    .err()
-    .expect("a refusal");
-    assert!(
-        matches!(refused, ParamsError::Token(SecretError::Mode { .. })),
-        "{refused:?}"
-    );
-    let text = refused.to_string();
-    assert!(
-        text.starts_with("refusing token file") && text.contains("0644"),
-        "{text}"
-    );
+    .expect("parameters");
+    assert_eq!(params.token.expose(), "t0ken");
 }
 
 #[test]

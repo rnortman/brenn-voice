@@ -18,10 +18,10 @@
 //!   call for: the routing the board held `before`, the `op_all` written, and
 //!   `write_error`, `null` or the write's own error although the read-back
 //!   matched.
-//! - `routing_refused`: the caller does not capture. `reason` is `not_flex`,
-//!   `open`, `read`, `roles` (no routing can be worked out from the roles: a
-//!   role no pair carries on channel 0 or 1, fewer than two roles, or packing
-//!   on) or `write`; `detail` the error's text.
+//! - `routing_refused`: the caller does not capture. `reason` is
+//!   `not_routable`, `open`, `read`, `roles` (no routing can be worked out from
+//!   the roles: a role no pair carries on channel 0 or 1, fewer than two roles,
+//!   or packing on) or `write`; `detail` the error's text.
 //! - `routing_restored`, after a `routing_written`: the `op_all` put back, and
 //!   `write_error` as above.
 //! - `routing_restore_failed`: the routing held `before`, what it `holds` now
@@ -47,8 +47,9 @@ use xvf3800_ctrl::{ControlRead, ControlTransport};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefuseReason {
-    /// The card is not the Flex's six-channel USB image, or is not on USB.
-    NotFlex,
+    /// The card is not on USB, or its USB device is not an image whose routing
+    /// `//io/xvf_route` writes.
+    NotRoutable,
     /// The chip's usbfs node would not open, or names another device.
     Open,
     /// A read of the chip got no answer, or a status other than done.
@@ -813,7 +814,7 @@ mod tests {
     fn a_refusal_names_its_reason_in_snake_case() {
         let mut out = lines();
         for reason in [
-            RefuseReason::NotFlex,
+            RefuseReason::NotRoutable,
             RefuseReason::Open,
             RefuseReason::Read,
             RefuseReason::Roles,
@@ -826,7 +827,7 @@ mod tests {
             .iter()
             .map(|e| e["reason"].as_str().unwrap())
             .collect();
-        assert_eq!(reasons, ["not_flex", "open", "read", "roles", "write"]);
+        assert_eq!(reasons, ["not_routable", "open", "read", "roles", "write"]);
         assert!(events.iter().all(|e| e["event"] == "routing_refused"));
         assert!(events.iter().all(|e| e["detail"] == "why"));
     }

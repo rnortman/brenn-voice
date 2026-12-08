@@ -1,7 +1,7 @@
 """The XVF3800 of a reSpeaker Flex on Seeed's six-channel USB audio image
-(2886:0022), reached from the sound card it presents: the USB device behind the
-card, and a control transport that writes the routing register and nothing
-else.
+(2886:0022) or of a Reachy Mini on Pollen's six-channel image (38fb:1001),
+reached from the sound card it presents: the USB device behind the card, and a
+control transport that writes the routing register and nothing else.
 
 An I/O library: sysfs and the kernel's usbfs control ioctl. It names the card
 by alsa_pcm's own CardInfo, so it links libasound and carries no run-time

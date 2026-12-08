@@ -87,10 +87,10 @@ pub struct Params {
 
 impl Params {
     /// The parameters with the token and the certificates read from their
-    /// files: the token file under [`Posture::OwnerOnly`], refused unread if
-    /// any other account may read it; the certificate file, when one is
-    /// named, read whole as PEM. Nothing is dialled. `first_attach` is a
-    /// duration on the host's monotonic clock.
+    /// files: the token file under [`Posture::Payload`], refused unread if any
+    /// other account may write it and taken when other accounts may read it;
+    /// the certificate file, when one is named, read whole as PEM. Nothing is
+    /// dialled. `first_attach` is a duration on the host's monotonic clock.
     pub fn from_files(
         url: String,
         token_file: &Path,
@@ -98,8 +98,9 @@ impl Params {
         ca_file: Option<&Path>,
         first_attach: Duration,
     ) -> Result<Params, ParamsError> {
-        let token = Secret::read(token_file, "token file", Posture::OwnerOnly)
-            .map_err(ParamsError::Token)?;
+        // TODO(bus-token-owner-only): read under Posture::OwnerOnly once brenn-os's payload can deliver a file only the account that runs it can read.
+        let token =
+            Secret::read(token_file, "token file", Posture::Payload).map_err(ParamsError::Token)?;
         let ca_pem = match ca_file {
             None => None,
             Some(path) => Some(std::fs::read(path).map_err(|source| ParamsError::CaFile {

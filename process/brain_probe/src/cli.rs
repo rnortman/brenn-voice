@@ -58,7 +58,7 @@ pub struct Args {
 pub struct Common {
     /// The server's `ws://` or `wss://` URL for this remote.
     pub url: String,
-    /// The bearer token's file, read as owner-only.
+    /// The bearer token's file, refused if any other account may write it.
     pub token_file: PathBuf,
     /// A build identifier for the server's logs.
     pub ident: String,

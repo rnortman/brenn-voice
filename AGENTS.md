@@ -222,7 +222,9 @@ runs `cargo`.
   `platform`, the `extra` label flag through which a private build adds the
   files the public tree must not hold, and the payload's tests. Its
   archive's root holds `run`, which brenn-os executes. The rule lives in
-  `//tools/brenn_app`.
+  `//tools/brenn_app`. A payload package may also hold `push`, a target run
+  by hand with `bazel run` that sends the payload to a unit's release store
+  with the workstation's `ssh` and prints how to run it.
 - A check that needs a real device is run by hand from the built binary and
   recorded outside the tree. No target in the tree needs a device, and none is
   tagged to be skipped.

@@ -1,9 +1,23 @@
-//! Writing the output routing of the XVF3800 on a reSpeaker Flex running
-//! Seeed's six-channel USB audio image (`2886:0022`), from a Linux host with no
-//! USB library.
+//! Writing the output routing of an XVF3800 from a Linux host with no USB
+//! library, on the two images whose routing this library writes:
 //!
-//! - [`flex_device`]: the USB device behind a sound card, refused unless it is
-//!   `2886:0022`.
+//! - the reSpeaker Flex on Seeed's six-channel USB audio image, `2886:0022`,
+//!   taken on its id;
+//! - Pollen's Reachy Mini on its six-channel USB audio image, `38fb:1001` with
+//!   [`REACHY_SIX_CHANNELS`] capture channels. Pollen's two-channel images share
+//!   the id, so the capture's channel count is what tells them apart.
+//!
+//! The functions that check the image take `capture_channels`: the channel count
+//! granted to a capture of the card's own `hw:` device, as
+//! [`alsa_pcm::Capture::open_card`] opens it. A USB audio stream's `hw:` device
+//! grants only the channels its interface offers, and `open_card` refuses any
+//! grant but the one it demanded, so that count is the count the image's
+//! capture stream offers. A count taken from a plug device or from settings
+//! makes the check meaningless. The count is handed in, not read here, because
+//! the caller holds the capture open and an `hw:` device opens once.
+//!
+//! - [`chip_device`]: the USB device behind a sound card, refused unless it is
+//!   one of those images.
 //! - [`ChipWriter`]: a [`ControlTransport`] that reads through
 //!   [`xvf3800_usb::ChipReader`] and writes through a usbfs node of its own. It
 //!   sends one write only: twelve bytes to `AUDIO_MGR_OP_ALL`.
@@ -26,43 +40,60 @@ use xvf3800_ctrl::{
 use xvf3800_usb::framing::{CONTROL_TIMEOUT, write_setup};
 use xvf3800_usb::sysfs::UsbDevice;
 use xvf3800_usb::usbfs::{Node, is_stall};
-use xvf3800_usb::{ChipReader, FLEX_IMAGE, ReadError, open_node, open_reader};
+use xvf3800_usb::{ChipReader, FLEX_IMAGE, REACHY_MINI, ReadError, open_node, open_reader};
 
-/// The one USB id this library writes to: the reSpeaker Flex on Seeed's
-/// six-channel USB audio image.
-pub const FLEX_IMAGE_ID: (u16, u16) = (FLEX_IMAGE.vendor, FLEX_IMAGE.product);
+/// The capture channels by which Pollen's six-channel Reachy Mini image is told
+/// from its two-channel images, which share its id.
+pub const REACHY_SIX_CHANNELS: u32 = 6;
 
 /// The USB device behind `card`, read from the sysfs tree at `sys_root`
-/// ([`alsa_pcm::SYS`] outside tests).
+/// ([`alsa_pcm::SYS`] outside tests), whose capture of the card's own `hw:`
+/// device was granted `capture_channels`.
 ///
-/// A card not on USB, a sysfs directory that does not read and a device whose
-/// id is not [`FLEX_IMAGE_ID`] are all refusals.
-pub fn flex_device(card: &alsa_pcm::CardInfo, sys_root: &Path) -> Result<UsbDevice, String> {
+/// A card not on USB, a sysfs directory that does not read and a device that
+/// [`require_routed_image`] refuses are all refusals.
+pub fn chip_device(
+    card: &alsa_pcm::CardInfo,
+    capture_channels: u32,
+    sys_root: &Path,
+) -> Result<UsbDevice, String> {
     let dir = alsa_pcm::usb_device_dir(card.index, sys_root)
         .map_err(|e| format!("{card}: sysfs: {e}"))?
         .ok_or_else(|| format!("{card} is not on USB"))?;
     let device = UsbDevice::read(&dir).map_err(|e| format!("{card}: sysfs: {e}"))?;
-    require_flex_image(&device)?;
+    require_routed_image(&device, capture_channels)?;
     Ok(device)
 }
 
-/// Refuse a device whose id is not [`FLEX_IMAGE_ID`]: the slots this library
-/// writes are those of that image alone.
-pub fn require_flex_image(device: &UsbDevice) -> Result<(), String> {
-    if (device.vendor, device.product) == FLEX_IMAGE_ID {
-        Ok(())
-    } else {
-        Err(format!(
-            "{device} is not the reSpeaker Flex six-channel USB audio image ({FLEX_IMAGE}); \
-             nothing is written to it"
-        ))
+/// Refuse a device that is not an image whose routing this library writes:
+/// [`FLEX_IMAGE`] whatever `capture_channels`, or [`REACHY_MINI`] with
+/// [`REACHY_SIX_CHANNELS`]. `capture_channels` is the count granted to a
+/// capture of the card's own `hw:` device.
+pub fn require_routed_image(device: &UsbDevice, capture_channels: u32) -> Result<(), String> {
+    if FLEX_IMAGE.matches(device.vendor, device.product) {
+        return Ok(());
     }
+    if REACHY_MINI.matches(device.vendor, device.product) {
+        if capture_channels == REACHY_SIX_CHANNELS {
+            return Ok(());
+        }
+        return Err(format!(
+            "{device} captures {capture_channels} channels; of {REACHY_MINI}, only Pollen's \
+             {REACHY_SIX_CHANNELS}-channel image is routed, because its two-channel images share \
+             the id; nothing is written to it"
+        ));
+    }
+    Err(format!(
+        "{device} is neither the reSpeaker Flex six-channel USB audio image ({FLEX_IMAGE}) nor \
+         Pollen's Reachy Mini six-channel image ({REACHY_MINI} with {REACHY_SIX_CHANNELS} capture \
+         channels); nothing is written to it"
+    ))
 }
 
 /// Why [`open_writer`] produced no writer.
 #[derive(Debug)]
 pub enum OpenError {
-    /// The device is not [`FLEX_IMAGE_ID`].
+    /// The device is not an image whose routing this library writes.
     NotTheImage(String),
     /// The device's usbfs node would not open, or names another device, for
     /// the reader or for the writer's own node.
@@ -83,12 +114,17 @@ impl std::error::Error for OpenError {}
 /// Open `device`'s usbfs node under `dev_bus_usb`
 /// ([`xvf3800_usb::DEV_BUS_USB`] outside tests) as a [`ChipWriter`].
 ///
-/// The device must be [`FLEX_IMAGE_ID`]. The reader is opened as
-/// [`open_reader`] opens it, and the writer's own node as [`open_node`] opens
-/// it, each refused unless the ids in the device descriptor it returns are the
-/// device's.
-pub fn open_writer(device: &UsbDevice, dev_bus_usb: &Path) -> Result<ChipWriter, OpenError> {
-    require_flex_image(device).map_err(OpenError::NotTheImage)?;
+/// The device must pass [`require_routed_image`] with `capture_channels`, the
+/// count granted to a capture of the card's own `hw:` device. The reader is
+/// opened as [`open_reader`] opens it, and the writer's own node as
+/// [`open_node`] opens it, each refused unless the ids in the device descriptor
+/// it returns are the device's.
+pub fn open_writer(
+    device: &UsbDevice,
+    capture_channels: u32,
+    dev_bus_usb: &Path,
+) -> Result<ChipWriter, OpenError> {
+    require_routed_image(device, capture_channels).map_err(OpenError::NotTheImage)?;
     let reader = open_reader(device, dev_bus_usb).map_err(OpenError::Open)?;
     let node = open_node(device, dev_bus_usb).map_err(OpenError::Open)?;
     Ok(ChipWriter { reader, node })
@@ -154,7 +190,7 @@ fn written(sent: io::Result<usize>, len: usize) -> Result<u8, ChipError> {
 }
 
 /// The XVF3800 control transport that can write, over one usbfs node of a
-/// [`FLEX_IMAGE_ID`] device.
+/// device that [`require_routed_image`] accepts.
 #[derive(Debug)]
 pub struct ChipWriter {
     reader: ChipReader,
@@ -267,21 +303,95 @@ mod tests {
         UsbDevice::read(&device_dir(sys, "2886", "0022")).expect("device")
     }
 
-    #[test]
-    fn a_device_other_than_the_flex_image_is_refused() {
+    /// What [`require_routed_image`], [`chip_device`] behind a sysfs card
+    /// fixture and [`open_writer`] on a regular-file node each make of
+    /// `vendor:product` at `channels` capture channels.
+    fn all_three(
+        vendor: &str,
+        product: &str,
+        channels: u32,
+    ) -> (
+        Result<(), String>,
+        Result<UsbDevice, String>,
+        Result<ChipWriter, OpenError>,
+    ) {
         let sys = tempfile::tempdir().expect("sys");
         let dev = tempfile::tempdir().expect("dev");
-        assert_eq!(require_flex_image(&flex(sys.path())), Ok(()));
-        for (vendor, product) in [("2886", "001a"), ("38fb", "1001"), ("2886", "0023")] {
-            let sys = tempfile::tempdir().expect("sys");
-            let device = UsbDevice::read(&device_dir(sys.path(), vendor, product)).expect("dev");
-            let why = require_flex_image(&device).expect_err("another id");
-            assert!(why.contains("nothing is written to it"), "{why}");
-            let v = u16::from_str_radix(vendor, 16).unwrap();
-            let p = u16::from_str_radix(product, 16).unwrap();
-            node_file(dev.path(), v, p);
-            let err = open_writer(&device, dev.path()).expect_err("another id");
+        let device = UsbDevice::read(&device_dir(sys.path(), vendor, product)).expect("device");
+        let required = require_routed_image(&device, channels);
+        let card_sys = tempfile::tempdir().expect("card sys");
+        usb_card(card_sys.path(), 2, vendor, product);
+        let found = chip_device(&card(2), channels, card_sys.path());
+        let v = u16::from_str_radix(vendor, 16).expect("vendor");
+        let p = u16::from_str_radix(product, 16).expect("product");
+        node_file(dev.path(), v, p);
+        let opened = open_writer(&device, channels, dev.path());
+        (required, found, opened)
+    }
+
+    #[test]
+    fn the_reachy_mini_with_six_capture_channels_is_routed() {
+        let (required, found, opened) = all_three("38fb", "1001", REACHY_SIX_CHANNELS);
+        assert_eq!(required, Ok(()));
+        let device = found.expect("the Reachy Mini");
+        assert_eq!(
+            (device.vendor, device.product),
+            (REACHY_MINI.vendor, REACHY_MINI.product)
+        );
+        opened.expect("writer");
+    }
+
+    #[test]
+    fn the_reachy_mini_with_other_than_six_capture_channels_is_refused() {
+        for channels in [2, 4, 8] {
+            let (required, found, opened) = all_three("38fb", "1001", channels);
+            for why in [
+                required.expect_err("not six channels"),
+                found.expect_err("not six channels"),
+            ] {
+                assert!(why.contains("38fb:1001"), "{why}");
+                assert!(
+                    why.contains(&format!("captures {channels} channels")),
+                    "{why}"
+                );
+                assert!(why.contains("only Pollen's 6-channel image"), "{why}");
+                assert!(why.ends_with("nothing is written to it"), "{why}");
+            }
+            let err = opened.expect_err("not six channels");
             assert!(matches!(err, OpenError::NotTheImage(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_of_neither_image_is_refused() {
+        for (vendor, product) in [("2886", "001a"), ("2886", "0023")] {
+            let (required, found, opened) = all_three(vendor, product, 6);
+            let err = opened.expect_err("neither image");
+            assert!(matches!(err, OpenError::NotTheImage(_)), "{err:?}");
+            for why in [
+                required.expect_err("neither image"),
+                found.expect_err("neither image"),
+                err.to_string(),
+            ] {
+                assert!(why.contains(&format!("{vendor}:{product}")), "{why}");
+                assert!(why.contains("2886:0022"), "{why}");
+                assert!(why.contains("38fb:1001 with 6 capture channels"), "{why}");
+                assert!(why.ends_with("nothing is written to it"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flex_image_is_routed_whatever_the_capture_channels() {
+        for channels in [2, 6] {
+            let (required, found, opened) = all_three("2886", "0022", channels);
+            assert_eq!(required, Ok(()), "{channels} channels");
+            let device = found.expect("the Flex");
+            assert_eq!(
+                (device.vendor, device.product),
+                (FLEX_IMAGE.vendor, FLEX_IMAGE.product)
+            );
+            opened.expect("writer");
         }
     }
 
@@ -290,7 +400,7 @@ mod tests {
         let sys = tempfile::tempdir().expect("sys");
         let dev = tempfile::tempdir().expect("dev");
         node_file(dev.path(), 0x046d, 0xc52b);
-        let err = open_writer(&flex(sys.path()), dev.path()).expect_err("another device");
+        let err = open_writer(&flex(sys.path()), 6, dev.path()).expect_err("another device");
         assert!(
             err.to_string()
                 .contains("is 046d:c52b, but sysfs named 2886:0022"),
@@ -300,7 +410,7 @@ mod tests {
 
     fn writer_on_a_regular_file(dev: &Path, sys: &Path) -> ChipWriter {
         node_file(dev, 0x2886, 0x0022);
-        open_writer(&flex(sys), dev).expect("writer")
+        open_writer(&flex(sys), 6, dev).expect("writer")
     }
 
     #[test]
@@ -424,9 +534,12 @@ mod tests {
     fn the_flex_behind_a_card_is_found() {
         let sys = tempfile::tempdir().expect("sys");
         let usb = usb_card(sys.path(), 2, "2886", "0022");
-        let device = flex_device(&card(2), sys.path()).expect("the Flex");
+        let device = chip_device(&card(2), 6, sys.path()).expect("the Flex");
         assert_eq!(device.dir, std::fs::canonicalize(&usb).expect("canonical"));
-        assert_eq!((device.vendor, device.product), FLEX_IMAGE_ID);
+        assert_eq!(
+            (device.vendor, device.product),
+            (FLEX_IMAGE.vendor, FLEX_IMAGE.product)
+        );
         assert_eq!((device.bus, device.address), (3, 28));
     }
 
@@ -434,10 +547,10 @@ mod tests {
     fn a_card_not_on_usb_is_refused() {
         let sys = tempfile::tempdir().expect("sys");
         sound_card(sys.path(), 2, &sys.path().join("devices/platform/hda"));
-        let why = flex_device(&card(2), sys.path()).expect_err("not on USB");
+        let why = chip_device(&card(2), 6, sys.path()).expect_err("not on USB");
         assert_eq!(why, "card 2 [L16K6Ch] Seeed Studio L16K6Ch is not on USB");
 
-        let missing = flex_device(&card(5), sys.path()).expect_err("no link");
+        let missing = chip_device(&card(5), 6, sys.path()).expect_err("no link");
         assert!(
             missing.starts_with("card 5 [L16K6Ch] Seeed Studio L16K6Ch: sysfs: "),
             "{missing}"
@@ -449,7 +562,7 @@ mod tests {
     fn a_usb_card_of_another_id_is_refused() {
         let sys = tempfile::tempdir().expect("sys");
         usb_card(sys.path(), 2, "2886", "001a");
-        let why = flex_device(&card(2), sys.path()).expect_err("another id");
+        let why = chip_device(&card(2), 6, sys.path()).expect_err("another id");
         assert!(why.contains("2886:001a"), "{why}");
         assert!(why.contains("nothing is written to it"), "{why}");
     }
@@ -459,7 +572,7 @@ mod tests {
         let sys = tempfile::tempdir().expect("sys");
         let usb = usb_card(sys.path(), 2, "2886", "0022");
         std::fs::remove_file(usb.join("idProduct")).expect("remove");
-        let why = flex_device(&card(2), sys.path()).expect_err("unreadable");
+        let why = chip_device(&card(2), 6, sys.path()).expect_err("unreadable");
         assert!(
             why.starts_with("card 2 [L16K6Ch] Seeed Studio L16K6Ch: sysfs: "),
             "{why}"

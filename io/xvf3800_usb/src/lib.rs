@@ -38,6 +38,13 @@ pub struct KnownId {
     pub name: &'static str,
 }
 
+impl KnownId {
+    /// Whether `vendor:product` is this id.
+    pub fn matches(&self, vendor: u16, product: u16) -> bool {
+        self.vendor == vendor && self.product == product
+    }
+}
+
 impl fmt::Display for KnownId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04x}:{:04x}", self.vendor, self.product)
@@ -51,14 +58,18 @@ pub const FLEX_IMAGE: KnownId = KnownId {
     name: "reSpeaker Flex XVF3800 on Seeed's six-channel USB audio image",
 };
 
+/// The XVF3800 of Pollen's Reachy Mini, whose two- and six-channel USB audio
+/// images share this id.
+pub const REACHY_MINI: KnownId = KnownId {
+    vendor: 0x38fb,
+    product: 0x1001,
+    name: "XVF3800 on Pollen's Reachy Mini firmware, two- or six-channel",
+};
+
 /// The ids a chip-state read is attempted for. This is what the reader knows how
 /// to read; it says nothing about what any program drives.
 pub const XVF3800_IDS: [KnownId; 3] = [
-    KnownId {
-        vendor: 0x38fb,
-        product: 0x1001,
-        name: "XVF3800 on the reachy firmware",
-    },
+    REACHY_MINI,
     KnownId {
         vendor: 0x2886,
         product: 0x001a,
@@ -69,9 +80,7 @@ pub const XVF3800_IDS: [KnownId; 3] = [
 
 /// The entry of [`XVF3800_IDS`] for `vendor:product`, if there is one.
 pub fn known_id(vendor: u16, product: u16) -> Option<&'static KnownId> {
-    XVF3800_IDS
-        .iter()
-        .find(|id| id.vendor == vendor && id.product == product)
+    XVF3800_IDS.iter().find(|id| id.matches(vendor, product))
 }
 
 /// A control read that did not deliver an answer.
@@ -267,6 +276,7 @@ mod tests {
         let ids: Vec<String> = XVF3800_IDS.iter().map(|id| id.to_string()).collect();
         assert_eq!(ids, ["38fb:1001", "2886:001a", "2886:0022"]);
         assert_eq!(known_id(0x2886, 0x0022), Some(&XVF3800_IDS[2]));
+        assert_eq!(XVF3800_IDS[0], REACHY_MINI);
         assert_eq!(known_id(0x2886, 0x0023), None);
     }
 

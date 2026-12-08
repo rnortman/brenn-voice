@@ -6,10 +6,10 @@
 //!             [--ca-file <PATH>] <MODE>
 //! ```
 //!
-//! The token file is read as owner-only and refused, before anything is
-//! dialled, if any other account may read it. `--ca-file` names PEM
-//! certificates to trust for `wss://`; absent, the machine's trust store is
-//! trusted. `--first-attach-ms` bounds the wait for the first attachment.
+//! The token file is refused, before anything is dialled, if any other account
+//! may write it. `--ca-file` names PEM certificates to trust for `wss://`;
+//! absent, the machine's trust store is trusted. `--first-attach-ms` bounds the
+//! wait for the first attachment.
 //!
 //! Modes, exactly one:
 //!

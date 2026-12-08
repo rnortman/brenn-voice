@@ -263,7 +263,7 @@ replies = "ephemeral:pod.replies"
 [bus]
 # The bus's URL, with no user information.
 url = "ws://127.0.0.1:9/bus"
-# The bus token's file, which only its owner may read.
+# The bus token's file, refused if any other account may write it.
 token_file = "bus-token"
 # Who the process attaches as.
 ident = "flex-bench"

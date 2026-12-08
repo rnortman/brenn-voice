@@ -258,8 +258,9 @@ The libraries and the processes:
   one pass.
 - `//sansio/xvf_routing`, a sans-I/O library: the chip's output routing,
   which decides what the capture channels carry; read, written and read back,
-  put back; what a routing says each of the Flex's first two capture
-  channels carries; and the routing that puts the roles given for those two
+  put back; what a routing says each of the first two capture channels of
+  the Flex's six-channel image, and of Pollen's Reachy Mini six-channel
+  image, carries; and the routing that puts the roles given for those two
   channels on them, the other four slots kept as the chip holds them.
 - `//sansio/xvf_state`, a sans-I/O library: the chip's state read under a
   bound, over any transport: no transfer begins once a stop flag is set or a
@@ -502,8 +503,12 @@ The libraries and the processes:
   mixer opened anew. It names no type of the `alsa` crate in its interface.
 - `//io/xvf3800_usb`, an I/O library: reads the XVF3800 over USB control
   transfers, with no USB library.
-- `//io/xvf_route`, an I/O library: finds the Flex's chip behind a sound card
-  and writes its routing, and nothing else.
+- `//io/xvf_route`, an I/O library: finds the chip behind a sound card and
+  writes its routing, and nothing else, on two images: the reSpeaker Flex's
+  six-channel USB image, `2886:0022`, and Pollen's Reachy Mini six-channel
+  USB image, `38fb:1001` with six capture channels. Pollen's two-channel
+  images share that id, so the caller hands in the channel count granted to
+  its capture of the card's `hw:` device, and every other device is refused.
 - `//io/xvf_device_state`, an I/O library: finds the USB device behind a
   sound card and, for an XVF3800, reads its chip's state under the bound,
   recording a card not on USB, another USB id, a node that will not open and
@@ -678,7 +683,7 @@ The libraries and the processes:
   stands, and raises an operator alert of a stated severity with a title and
   a body on a live attachment granted the alert plane; an alert handed off
   is not confirmed, and none is held across a detachment. Its parameters
-  are read from a token file, refused if other accounts can read it, and an
+  are read from a token file, refused if other accounts can write it, and an
   optional certificate file.
 - `//io/brain_bus`, an I/O library: the brain link carried over an
   attachment. Each call the link asks for runs on a thread of its own, so a
@@ -729,8 +734,9 @@ The libraries and the processes:
   capture of its own accord, with why. A
   request to transcribe is recorded as the utterance's address, never its
   samples.
-- `//process/flex_capture`, a process: captures every channel of a reSpeaker
-  Flex on its six-channel USB image, and reports the stream's gaps, late runs
+- `//process/flex_capture`, a process: captures every channel of an XVF3800
+  card whose routing `//io/xvf_route` writes, a reSpeaker Flex on its
+  six-channel USB image or a Reachy Mini on Pollen's, and reports the stream's gaps, late runs
   and levels as event lines until told to stop. It routes the chip to the
   roles it is given for channels 0 and 1, writing only where the chip holds
   another routing, and puts the earlier routing back after. Before the
@@ -828,7 +834,7 @@ The libraries and the processes:
   Runtime, so it starts only where `libonnxruntime.so.1` is found through
   its runfiles and a C++ runtime is installed, with or without the wake
   sections. Its account
-  must be able to open the Flex's USB device node,
+  must be able to open the chip's USB device node,
   `/dev/bus/usb/<bus>/<address>`, read-write.
 - `//process/flex_assistant`, a process: a voice assistant on a reSpeaker
   Flex. It owns the card through `//process/flex_card`'s session, as
@@ -1303,7 +1309,10 @@ brenn-acoustics' stage protocol crate.
 `bazel-bin`, with `--settings <FILE>` and nothing else on its command line.
 `<FILE>` is the run's settings: a statement in TOML, read once at start,
 whose sections are the ones below. `process/flex_assistant/settings.example.toml`
-is a whole statement, commented key by key. `--help` is not understood,
+is a whole statement, commented key by key.
+`process/flex_assistant/settings.reachy.example.toml` is one for a Reachy
+Mini on Pollen's six-channel image run from brenn-os's app slot, commented
+only where its values differ. `--help` is not understood,
 and a command line or a statement it does not understand prints the
 reason and the one line of usage, exit 2, before anything is opened.
 
@@ -1322,8 +1331,8 @@ The rules of the statement, the same for every section:
   the parser, with its line.
 - A path is used as given; a relative one is relative to the process's
   working directory.
-- The statement holds no secret: the bus token is a path to a file only
-  its owner may read, and a URL that holds user information is refused.
+- The statement holds no secret: the bus token is a path to a file no
+  other account may write, and a URL that holds user information is refused.
 - A refusal names a key by its path: `front_end.retain_frames`,
   `word[0].threshold`, `route[0].replies`.
 
@@ -1817,11 +1826,13 @@ the files of openWakeWord's v0.5.1 release, and
 `bazel cquery --output=files //sansio/openwakeword:hey_jarvis` prints where
 a checkout fetched one, to be copied.
 
-**What its account needs.** The card's ALSA device nodes; the Flex's usbfs
+**What its account needs.** The card's ALSA device nodes; the chip's usbfs
 node, `/dev/bus/usb/<bus>/<address>`, read-write, whose address changes at
 each plug; `recording.dir`, writable and searchable; the settings file;
-each word's head's file, readable; the token file, readable by the account with no group or world bit set
-(the check is of the file's mode alone, not its owner);
+each word's head's file, readable; the token file, readable by the account
+with no group or world write bit set, and taken if other accounts can read
+it, as a payload brenn-os unpacks delivers it (the check is of the file's
+mode alone, not its owner);
 `/proc/sys/kernel/random/boot_id`. No root and no capability. Outbound
 connections to the bus, the transcription service and the speech service.
 A relative path in the statement is taken against the working directory,
@@ -2042,7 +2053,10 @@ The archive built so carries no settings, and its `run` exits naming
 `settings.toml`. A private build adds the settings, and any other file the
 public tree must not hold, from a directory outside this tree and outside
 `/tmp` (the build's sandbox hides `/tmp`), whose `BUILD.bazel` declares a
-public `brenn_app_files` mapping its files to payload paths:
+public `brenn_app_files` mapping its files to payload paths (the starting
+point of its `settings.toml` is
+`process/flex_assistant/settings.reachy.example.toml`, with the device's
+own endpoints, token path, channels and room figures):
 
 ```starlark
 load("@@//tools/brenn_app:defs.bzl", "brenn_app_files")
@@ -2064,6 +2078,44 @@ bazel build //payload/reachy --inject_repository=<name>=<dir> \
 
 Every file added so lands at mode `0644`; a path given twice, `run`, an
 absolute path or one holding `..` fails the build.
+
+In development, a payload goes to a unit by push, built and sent in one
+step:
+
+```sh
+bazel run //payload/reachy:push -- <host>
+bazel run --inject_repository=<name>=<dir> --//payload/reachy:extra=@<name>//:reachy \
+    //payload/reachy:push -- <host>
+```
+
+The push refuses an archive without `settings.toml`, which is the public
+one, before anything is sent. It runs the workstation's `ssh` as root on
+`<host>` once, the archive on its standard input, and on the unit takes the
+release store's lock, `/run/brenn-app/.lock`, the one brenn-os's fetch and
+`brenn-app-activate` take. Under it, it makes
+`/run/brenn-app/releases/dev-<UTC time>` and unpacks the archive there as
+brenn-os's own install does, every file root's at the archive's mode, and
+removes the directory if the unpack fails. It writes nothing outside
+`/run/brenn-app`, and runs nothing. It prints the release's path and two
+ways to run it:
+
+- **Activate**: `brenn-app-activate` on the release, which runs it as
+  brenn-os runs a fetched payload, removes every other release in the
+  store, the running one included, and restarts a failing start every 5 s
+  until `brenn-app.service` is stopped.
+- **In the foreground**, for bring-up: `brenn-app.service` stopped, and
+  `run` started by `systemd-run` on the terminal, so a failing start is
+  seen once and Ctrl-C ends it. The command copies `brenn-app.service`'s
+  account, environment and sandbox as brenn-os stated them when the push
+  was written, without its restart policy, and does not follow a later
+  change to that unit. A start that passes in the foreground and fails
+  under activation is checked first against the unit as it now stands. The
+  service stays stopped afterwards, until an activation or
+  `systemctl start brenn-app.service`. Nothing removes a release run only
+  this way but an activation or a reboot, and the store is capped and holds
+  the recordings and checkpoints too, so foreground pushes pile up there;
+  the push says to activate a release before running it in the foreground
+  to remove the earlier ones.
 
 ## Licence
 

@@ -1664,6 +1664,9 @@ impl Link {
             Kind::Reply => REPLIES_RETAIN_DEPTH,
             Kind::Announcement => ANNOUNCEMENTS_RETAIN_DEPTH,
         };
+        // TODO(cursors-not-kept-across-restarts): no saved cursor is presented
+        // here, so a run's first subscribe is handed its channel's newest
+        // messages again.
         act(Action::Subscribe(Hold {
             channel,
             push_depth: hold.push_depth(),

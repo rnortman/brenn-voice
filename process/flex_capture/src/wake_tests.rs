@@ -35,7 +35,7 @@ use aec_beams_front_end::replay::{EndKind, REPRODUCIBLE_EVENTS, ReplayEnd, repla
 use aec_beams_front_end::{FrontArgs, LinesArgs, PipelineArgs};
 use event_lines::Lines;
 use front_end_lines::Detail;
-use openwakeword::WAKE_READINESS_SAMPLES;
+use openwakeword::readiness_frames;
 use recorded_series::{of, parsed};
 use serde_json::Value;
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
@@ -571,7 +571,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
     assert_eq!(failed.len(), 1, "{:?}", live.out);
     let detail = failed[0]["detail"].as_str().unwrap();
     // The failing head fails on the first chunk it runs on, the first after
-    // the warm-up, which ends at `WAKE_READINESS_SAMPLES`. The captured
+    // the warm-up, which ends at `readiness_frames(16)`. The captured
     // microphone's chunk completes before the beams', which the stages
     // delay, so the microphone's fails first.
     assert!(
@@ -580,10 +580,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
         )),
         "{detail}"
     );
-    assert!(
-        u(failed[0], "at_frame") >= WAKE_READINESS_SAMPLES,
-        "{detail}"
-    );
+    assert!(u(failed[0], "at_frame") >= readiness_frames(16), "{detail}");
     let stopped = of(&live.out, "front_end_stopped");
     assert_eq!(stopped.len(), 1, "{:?}", live.out);
     assert_eq!(stopped[0]["end"], "failed");
@@ -592,7 +589,7 @@ fn a_scoring_failure_live_fails_the_front_end_and_the_capture_goes_on() {
     // The wake lines are the warm-up chunks of every scored channel, the
     // microphone's then the beams' of each chunk, and nothing of the chunk
     // that failed or after it.
-    assert_eq!((WARMUP_CHUNKS + 1) * CHUNK, WAKE_READINESS_SAMPLES);
+    assert_eq!((WARMUP_CHUNKS + 1) * CHUNK, readiness_frames(16));
     let wake: Vec<(&str, u64, u64, u64, u64)> = live
         .front
         .iter()

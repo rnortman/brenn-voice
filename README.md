@@ -87,9 +87,11 @@ The libraries and the processes:
   will be handed, and the front's embeddings one message per chunk, and
   emits a message per chunk and head, warm-up or score, stamped with the
   chunk's span. Each head takes the window of embeddings its graph declares,
-  1 to 41; the stream keeps a ring of as many as the longest head loaded
+  one or more; the stream keeps a ring of as many as the longest head loaded
   takes and hands each head the most recent of them it takes, so a head
-  scores the same whatever is loaded beside it. As a separate step given a
+  scores the same whatever is loaded beside it. A head of a window over 41,
+  longer than the cold seed, says a warm-up after a start or a reset until
+  its window is full. As a separate step given a
   threshold, a score becomes a fire, which states where the word ends and
   the span of audio the firing score read, which is the head's own reach
   back. A scorer for a head of another kind takes the same embeddings, and
@@ -1321,8 +1323,9 @@ The rules of the statement, the same for every section:
 Bracketed keys are optional. The form states words and routes as arrays of
 tables, and a run takes one or more of each: none is refused. Each word is
 scored by the head in the file its `model` names, an openWakeWord head in
-ONNX that takes a window of 1 to 41 embeddings, the count its graph
-declares, and answers one score; the file
+ONNX that takes a window of one or more embeddings, the count its graph
+declares, and answers one score; a head of a window over 41 is not scored
+after a start or a reset until its window is full; the file
 is read once and checked at start, before anything is opened, and a head
 that cannot be read or is refused ends the process, exit 1, naming
 `word[<i>].model` and the path. Two words may name one file. No two words

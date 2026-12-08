@@ -216,10 +216,11 @@ fn a_file_of_another_shape_is_refused_at_load() {
     assert!(said.contains("[1, W, 96]"), "{said}");
 }
 
-/// A head of a window of 22 read from a file loads, its window read from its
-/// graph, and one of 42 is refused naming its path and the window it declares.
+/// Heads of windows of 22 and of 42, one longer than the seed, read from
+/// files each load beside `hey_jarvis`, their windows read from their
+/// graphs.
 #[test]
-fn a_head_of_22_read_from_a_file_loads_and_one_of_42_is_refused() {
+fn heads_of_22_and_42_read_from_files_load() {
     let dir = tempfile::tempdir().unwrap();
     let of_22 = dir.path().join("of_22.onnx");
     let of_42 = dir.path().join("of_42.onnx");
@@ -230,23 +231,9 @@ fn a_head_of_22_read_from_a_file_loads_and_one_of_42_is_refused() {
     assert_eq!((heads.window(0), heads.window(1)), (16, 22));
     assert_eq!(heads.look_back(), 22);
 
-    let Err(refused) = read(&[&jarvis, &of_42]).unwrap().models() else {
-        panic!("a head of 42 loaded");
-    };
-    assert!(matches!(
-        refused,
-        LoadError::Head {
-            index: 1,
-            source: OwwError::HeadShape { head: 1, .. },
-            ..
-        }
-    ));
-    let said = refused.keyed(|index| format!("word[{index}].model"));
-    assert!(
-        said.starts_with(&format!("word[1].model: {}: ", of_42.display())),
-        "{said}"
-    );
-    assert!(said.contains("42 embeddings"), "{said}");
+    let (_, heads) = read(&[&jarvis, &of_42]).unwrap().models().unwrap();
+    assert_eq!((heads.window(0), heads.window(1)), (16, 42));
+    assert_eq!(heads.look_back(), 42);
 }
 
 /// `models` called twice gives two sets that score alike, and a file replaced

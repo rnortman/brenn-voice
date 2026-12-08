@@ -6,7 +6,7 @@ use openwakeword_embeddings::{
 };
 use oww_test_graphs::{
     A_HEAD_ANSWERING_NO_NUMBER, A_HEAD_OF_1, A_HEAD_OF_22, A_HEAD_OF_41, A_HEAD_OF_42,
-    A_HEAD_OF_AN_OPEN_WINDOW, IDENTITY_OVER_A_WINDOW,
+    A_HEAD_OF_48, A_HEAD_OF_AN_OPEN_WINDOW, IDENTITY_OVER_A_WINDOW,
 };
 
 use super::*;
@@ -640,7 +640,7 @@ fn push_scores_on_the_embedding_cadence() {
         );
         assert_eq!(
             sc.end_sample,
-            WAKE_READINESS_SAMPLES + i as u64 * CHUNK_FRAMES,
+            readiness_frames(16) + i as u64 * CHUNK_FRAMES,
             "score {i} window-end cursor"
         );
     }
@@ -674,7 +674,8 @@ fn first_score_waits_for_warmup() {
     let report = stream.push(&mut models, &seeded_noise(9, CHUNK)).unwrap();
     assert_eq!(report.scored.len(), 1, "the next chunk scores");
     assert_eq!(
-        report.scored[0].end_sample, WAKE_READINESS_SAMPLES,
+        report.scored[0].end_sample,
+        readiness_frames(16),
         "the first score ends at the readiness cursor"
     );
     assert_eq!(
@@ -1166,15 +1167,13 @@ fn a_threshold_below_zero_still_cannot_wake_on_cold_silence() {
     let mut models = test_models();
     let mut stream = Fed::new(&models, 0);
     let scored = stream
-        .push(
-            &mut models,
-            &vec![0_i16; WAKE_READINESS_SAMPLES as usize - 1],
-        )
+        .push(&mut models, &vec![0_i16; readiness_frames(16) as usize - 1])
         .unwrap()
         .scored;
     assert!(
         scored.is_empty(),
-        "under {WAKE_READINESS_SAMPLES} samples cannot be scored: {scored:?}"
+        "under {} samples cannot be scored: {scored:?}",
+        readiness_frames(16)
     );
 
     let scored = stream.push(&mut models, &[0_i16]).unwrap().scored;
@@ -1702,13 +1701,15 @@ fn a_fire_of_the_head_of_22_hears_its_own_reach() {
 /// The heads' timing, held: streams anchored the front's context plus the
 /// heads' before a chunk, on the same chunk grid, score that chunk and every
 /// later one bit for bit as streams anchored much earlier do, for heads of
-/// sixteen and for a head of 22 beside one of sixteen. Its earlier scores
-/// differ, so the comparison is not of two streams that agree everywhere.
+/// sixteen, for a head of 22 beside one of sixteen, and for a head of 48,
+/// held past the warm-up, beside one of sixteen. Its earlier scores differ,
+/// so the comparison is not of two streams that agree everywhere.
 #[test]
 fn streams_anchored_the_context_before_a_chunk_score_it_as_earlier_ones() {
-    for (heads, context) in [
-        (vec![hey_jarvis()], 19_200),
-        (vec![hey_jarvis(), A_HEAD_OF_22], 26_880),
+    for (heads, context, held) in [
+        (vec![hey_jarvis()], 19_200, 39),
+        (vec![hey_jarvis(), A_HEAD_OF_22], 26_880, 39),
+        (vec![hey_jarvis(), A_HEAD_OF_48], 47 * CHUNK_FRAMES, 60),
     ] {
         let mut models = models_of(&heads);
         let timing = models.heads.timing();
@@ -1720,9 +1721,14 @@ fn streams_anchored_the_context_before_a_chunk_score_it_as_earlier_ones() {
         let source = Planar::new(KEY, first, &channels).unwrap();
         let whole_chunks = pcm.len() as u64 / CHUNK_FRAMES;
 
-        // The chunk whose scores are held, 40th of the audio.
-        let held_chunk_start = first + 39 * CHUNK_FRAMES;
+        // The chunk whose scores are held, the `held + 1`th of the audio.
+        assert!(
+            whole_chunks > held + 1,
+            "the audio reaches past the held chunk"
+        );
+        let held_chunk_start = first + held * CHUNK_FRAMES;
         let late_start = held_chunk_start - EMBEDDING_TIMING.context - timing.context;
+        assert!(late_start >= first, "the later stream starts in the audio");
         assert_eq!((late_start - first) % CHUNK_FRAMES, 0, "on the same grid");
 
         let scores = |start: u64, models: &mut Models| -> Vec<(u64, usize, u32)> {
@@ -1744,7 +1750,7 @@ fn streams_anchored_the_context_before_a_chunk_score_it_as_earlier_ones() {
         let compared = from(&late, held_chunk_start);
         assert_eq!(
             compared.len() as u64,
-            heads.len() as u64 * (whole_chunks - 39),
+            heads.len() as u64 * (whole_chunks - held),
             "every chunk from the held one on is scored"
         );
         assert_eq!(compared, from(&early, held_chunk_start));
@@ -1826,14 +1832,188 @@ fn a_head_of_41_reads_the_whole_seed_and_then_its_own() {
     assert!(*checked.last().unwrap() > SEED_EMBEDDINGS, "past the seed");
 }
 
-/// A head of 42 embeddings, a head of an open window, and the embedding graph
-/// as a head are refused at load as `HeadShape`, as the only head and as the
-/// second of two, naming the index and what the head declares.
+/// `score` within 1e-4 of the sum of `oldest`'s values, at chunk `k`.
+fn assert_sums_to(score: f32, oldest: &Embedding, k: usize) {
+    let expected: f32 = oldest.0.iter().sum();
+    assert!(
+        (score - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+        "chunk {k}: {score} where the oldest of the window sums to {expected}"
+    );
+}
+
+/// The seed followed by `embeddings`' bodies: the history a stream's ring is
+/// cut from.
+fn history_of(embeddings: &[Message<Embedding>]) -> Vec<Embedding> {
+    seed()
+        .iter()
+        .copied()
+        .chain(embeddings.iter().map(|m| m.body))
+        .collect()
+}
+
+/// A head of 42 embeddings, one longer than the seed, loads and is first
+/// scored with every other head, at chunk 6; every score of it is the sum of
+/// the oldest of a full window of seed and live embeddings, `history[k - 1]`
+/// at chunk `k`, and later of live ones alone.
+#[test]
+fn a_head_of_42_loads_and_reads_a_full_window() {
+    let mut models = models_of(&[A_HEAD_OF_42]);
+    assert_eq!(models.heads.window(0), 42);
+    assert_eq!(models.heads.look_back(), 42);
+    assert_eq!(readiness_frames(42), 7_680);
+    let pcm = seeded_noise(52, 50 * CHUNK);
+    let embeddings = embeddings_from(&mut models.front, 0, &pcm);
+    let (result, messages) = score_all(&mut models, &pcm);
+    result.unwrap();
+    assert_eq!(messages.len(), 50);
+
+    let history = history_of(&embeddings);
+    let mut checked = Vec::new();
+    for (i, message) in messages.iter().enumerate() {
+        let k = i + 1;
+        let ChunkScore::Score(score) = message.body.score else {
+            assert!(k <= WARMUP_CHUNKS as usize, "chunk {k} scored");
+            continue;
+        };
+        assert_sums_to(score, &history[k - 1], k);
+        checked.push(k - 1);
+    }
+    assert_eq!(checked.first(), Some(&(WARMUP_CHUNKS as usize)));
+    assert!(*checked.last().unwrap() > SEED_EMBEDDINGS, "past the seed");
+}
+
+/// A head of 48 beside `hey_jarvis`: the head of 48 says `Warmup` on chunks
+/// 1 to 6 and scores from chunk 7, whose window is the whole seed and seven
+/// live embeddings, every score the sum of `history[k - 7]` at chunk `k`;
+/// `hey_jarvis` says bit for bit what it says alone, a score on chunk 6
+/// included.
+#[test]
+fn a_head_of_48_is_held_until_its_window_is_full_and_a_head_of_16_beside_it_scores_as_alone() {
+    let pcm = seeded_noise(53, 60 * CHUNK);
+    let (alone, alone_messages) = score_all(&mut test_models(), &pcm);
+    alone.unwrap();
+
+    let mut models = models_of(&[hey_jarvis(), A_HEAD_OF_48]);
+    assert_eq!(models.heads.window(1), 48);
+    assert_eq!(models.heads.look_back(), 48);
+    assert_eq!(models.heads.heard_frames(), 72_800);
+    assert_eq!(readiness_frames(48), 8_960);
+    let embeddings = embeddings_from(&mut models.front, 0, &pcm);
+    let (result, messages) = score_all(&mut models, &pcm);
+    result.unwrap();
+    assert_eq!(messages.len(), 2 * alone_messages.len());
+    assert_eq!(alone_messages.len(), 60);
+
+    let history = history_of(&embeddings);
+    for (i, (pair, alone)) in messages.chunks(2).zip(&alone_messages).enumerate() {
+        let k = i + 1;
+        assert_eq!(
+            (pair[0].span, bits(&pair[0])),
+            (alone.span, bits(alone)),
+            "hey_jarvis beside a head of 48 at chunk {k}"
+        );
+        assert_eq!(pair[1].span, alone.span);
+        match pair[1].body.score {
+            ChunkScore::Warmup => assert!(k <= 6, "chunk {k} held"),
+            ChunkScore::Score(score) => {
+                assert!(k >= 7, "chunk {k} scored");
+                assert_sums_to(score, &history[k - 7], k);
+            }
+        }
+    }
+    assert!(
+        bits(&messages[2 * 5]).is_some(),
+        "hey_jarvis scores chunk 6"
+    );
+    assert_eq!(bits(&messages[2 * 5 + 1]), None, "the head of 48 holds it");
+}
+
+/// After a reset the head of 48 is held again: six `Warmup` chunks, then the
+/// scores a fresh stream gives the same audio.
+#[test]
+fn after_a_reset_the_head_of_48_is_held_again() {
+    let mut models = models_of(&[A_HEAD_OF_48]);
+    let a = seeded_noise(54, 12 * CHUNK);
+    let b = seeded_noise(55, 12 * CHUNK);
+
+    let mut reused = Fed::new(&models, 0);
+    let before = reused.push(&mut models, &a).unwrap();
+    assert!(!before.scored.is_empty(), "scored before the reset");
+    reused.reset(0);
+    let after_reset = reused.push(&mut models, &b).unwrap();
+
+    let mut fresh = Fed::new(&models, 0);
+    let fresh_report = fresh.push(&mut models, &b).unwrap();
+    assert_eq!(
+        after_reset.unscored,
+        Some(UnscoredRun {
+            chunks: 6,
+            first_chunk_end: CHUNK_FRAMES,
+            last_chunk_end: 6 * CHUNK_FRAMES,
+        })
+    );
+    assert_eq!(after_reset, fresh_report);
+}
+
+/// A stream over a head of 48 saved during its hold, after chunk 3 with a
+/// ring of 44, restored into a fresh stream: both say the same messages
+/// through the end of the hold and past it, and save the same bytes.
+#[test]
+fn a_stream_saved_during_the_hold_continues_exactly() {
+    let mut models = models_of(&[A_HEAD_OF_48]);
+    let embeddings = embeddings_from(&mut models.front, 0, &seeded_noise(56, 12 * CHUNK));
+    let mut original = OwwStream::new(&models.heads);
+    score_into(&mut original, &mut models.heads, &embeddings[..3]).unwrap();
+    assert_eq!(original.ring().len(), 44);
+    let bytes = saved_bytes(&original);
+
+    let mut restored = OwwStream::new(&models.heads);
+    let mut take = saved::Take::new(&bytes);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored), bytes, "a second save");
+
+    let said = |stream: &mut OwwStream, models: &mut Models| -> Vec<(Span, Option<u32>)> {
+        score_into(stream, &mut models.heads, &embeddings[3..])
+            .unwrap()
+            .iter()
+            .map(|m| (m.span, bits(m)))
+            .collect()
+    };
+    let a = said(&mut original, &mut models);
+    let b = said(&mut restored, &mut models);
+    assert_eq!(a, b);
+    assert_eq!(
+        a.iter().filter(|(_, s)| s.is_none()).count(),
+        3,
+        "chunks 4 to 6"
+    );
+    assert_eq!(
+        a.iter().filter(|(_, s)| s.is_some()).count(),
+        6,
+        "chunks 7 to 12"
+    );
+    assert_eq!(saved_bytes(&original), saved_bytes(&restored));
+}
+
+/// The frames to a head's first score: the end of chunk 6 for any window up
+/// to 47, of chunk `window - 41` past it.
+#[test]
+fn readiness_frames_is_the_end_of_a_heads_first_scored_chunk() {
+    for window in [1, 16, 41, 47] {
+        assert_eq!(readiness_frames(window), 7_680, "window {window}");
+    }
+    assert_eq!(readiness_frames(48), 8_960);
+    assert_eq!(readiness_frames(60), 24_320);
+}
+
+/// A head of an open window and the embedding graph as a head are refused at
+/// load as `HeadShape`, as the only head and as the second of two, naming the
+/// index and what the head declares.
 #[test]
 fn heads_of_another_shape_are_refused_at_load() {
     let embedding = graph_bytes().embedding.as_slice();
     for (bad, says) in [
-        (A_HEAD_OF_42, "42 embeddings"),
         (A_HEAD_OF_AN_OPEN_WINDOW, "left open"),
         (embedding, "4 dimensions where three are read"),
     ] {
@@ -1848,7 +2028,7 @@ fn heads_of_another_shape_are_refused_at_load() {
                 other => panic!("head {index}: {other:?}"),
             }
             assert!(
-                said.contains("[1, W, 96]") && said.contains("1 to 41"),
+                said.contains("a [1, W, 96] window of one or more embeddings in"),
                 "{said}"
             );
         }
@@ -1976,9 +2156,9 @@ fn the_head_check_keeps_the_order_of_load_errors() {
         OwwError::Load { head: 1, .. } => {}
         other => panic!("a head of no graph behind a head of another shape: {other:?}"),
     }
-    match refusal_of(&[A_HEAD_OF_42, &b"not a graph"[..]]) {
+    match refusal_of(&[A_HEAD_OF_AN_OPEN_WINDOW, &b"not a graph"[..]]) {
         OwwError::Load { head: 1, .. } => {}
-        other => panic!("a head of no graph behind a head of 42: {other:?}"),
+        other => panic!("a head of no graph behind a head of an open window: {other:?}"),
     }
     assert!(matches!(refusal_of(&[]), OwwError::NoHeads));
 }
@@ -2066,7 +2246,10 @@ fn a_restored_stream_continues_exactly_as_the_saved_one() {
 
 /// Bytes of another head count, of other windows, a wrong mark, truncated
 /// bytes, a ring of another length and a ring full beside no chunk are each
-/// refused, consume nothing, and leave a stream that scores as if not asked.
+/// refused, consume nothing, and leave a stream that scores as if not asked;
+/// and for a head of 48, a ring shorter than 42, a full ring beside three
+/// chunks, and a ring of 44 beside `u64::MAX` chunks, refused and not a
+/// panic.
 #[test]
 fn a_refused_restore_changes_nothing() {
     let mut models = test_models();
@@ -2089,12 +2272,12 @@ fn a_refused_restore_changes_nothing() {
     let mut wrong_mark = one_head.clone();
     wrong_mark[0] ^= 1;
     let short = one_head[..one_head.len() - 1].to_vec();
-    let ring_of = |len: usize, chunks: u64| {
+    let ring_of = |window: usize, len: usize, chunks: u64| {
         let mut out = Vec::new();
         let mut put = saved::Put::new(&mut out);
         put.mark(OWW_MARK);
         put.usize(1);
-        put.usize(16);
+        put.usize(window);
         put.usize(len);
         for _ in 0..len {
             put.f32s(&[0.0; EMBEDDING_DIM]);
@@ -2106,8 +2289,8 @@ fn a_refused_restore_changes_nothing() {
         put.bool(false);
         out
     };
-    let ring_of_15 = ring_of(15, 1);
-    let full_beside_none = ring_of(16, 0);
+    let ring_of_15 = ring_of(16, 15, 1);
+    let full_beside_none = ring_of(16, 16, 0);
 
     let cases: [(&[u8], saved::Refused); 6] = [
         (&two_heads, saved::Refused::Value { what: "head count" }),
@@ -2128,6 +2311,46 @@ fn a_refused_restore_changes_nothing() {
         ),
         (
             &full_beside_none,
+            saved::Refused::Value {
+                what: "chunks processed",
+            },
+        ),
+    ];
+    let mut fed = reference.clone();
+    let before = saved_bytes(&fed.stream);
+    for (bytes, refused) in cases {
+        let mut take = saved::Take::new(bytes);
+        assert_eq!(fed.stream.restore(&mut take), Err(refused));
+        assert_eq!(take.left(), bytes.len(), "nothing consumed");
+        assert_eq!(saved_bytes(&fed.stream), before);
+    }
+    assert_eq!(fed.push(&mut models, rest).unwrap(), expected);
+
+    // A head of 48, whose ring grows from 42 to 48 over its first chunks.
+    let mut models = models_of(&[A_HEAD_OF_48]);
+    let (first, rest) = audio.split_at(3 * CHUNK + 200);
+    let mut reference = Fed::new(&models, 0);
+    reference.push(&mut models, first).unwrap();
+    assert_eq!(reference.stream.ring().len(), 44);
+    let expected = reference.clone().push(&mut models, rest).unwrap();
+    let ring_of_41 = ring_of(48, 41, 1);
+    let full_beside_three = ring_of(48, 48, 3);
+    let beside_the_most_chunks = ring_of(48, 44, u64::MAX);
+    let cases: [(&[u8], saved::Refused); 3] = [
+        (
+            &ring_of_41,
+            saved::Refused::Value {
+                what: "ring length",
+            },
+        ),
+        (
+            &full_beside_three,
+            saved::Refused::Value {
+                what: "chunks processed",
+            },
+        ),
+        (
+            &beside_the_most_chunks,
             saved::Refused::Value {
                 what: "chunks processed",
             },

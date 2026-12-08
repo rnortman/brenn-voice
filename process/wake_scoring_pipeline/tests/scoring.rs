@@ -12,7 +12,10 @@ use brenn_stage::{
 };
 use openwakeword::{HeadScore, OwwError, OwwStream};
 use openwakeword_embeddings::EmbeddingStream;
-use oww_test_data::{alexa_s16, models, models_beside_a_head_of_22, models_of, phrase_f32};
+use oww_test_data::{
+    alexa_s16, models, models_beside_a_head_of_22, models_beside_a_head_of_48, models_of,
+    phrase_f32,
+};
 use wake_claim::Direction;
 use wake_scoring_pipeline::{
     CLAIM_LAG_FRAMES, ChannelError, ChannelScorer, Config, Models, Said, Scoring, ScoringError,
@@ -132,7 +135,7 @@ const ALEXA: &str = "alexa";
 /// static, so it can be kept.
 fn own(said: Said<'_>) -> Said<'static> {
     let word = |w: &str| {
-        *[WORD, ALEXA, OF_22]
+        *[WORD, ALEXA, OF_22, OF_48]
             .iter()
             .find(|&&known| known == w)
             .unwrap_or_else(|| panic!("an unknown word {w:?}"))
@@ -1158,6 +1161,62 @@ fn the_figures_are_those_of_the_longest_head() {
     assert_eq!(scoring.heard_frames(), 39_520);
     assert_eq!(scoring.heard_frames(), openwakeword::heard_frames(22));
     assert_eq!((scoring.window(0), scoring.window(1)), (16, 22));
+}
+
+/// The second word of the tests with a head of 48, scored by
+/// `oww_test_graphs::A_HEAD_OF_48`.
+const OF_48: &str = "of_48";
+
+/// With a head of 48 beside a pinned head of 16, the timing and the reach
+/// back are the head of 48's, and on a channel the word of 48 says one more
+/// warm-up than the word of 16 before its first score.
+#[test]
+fn a_head_of_48_is_held_one_chunk_past_the_warm_up() {
+    let words = [
+        WORDS[0],
+        Word {
+            name: OF_48,
+            threshold: f32::NAN,
+        },
+    ];
+    let mut scoring = scoring_of(&words, models_beside_a_head_of_48().into(), 1.0);
+    assert_eq!(
+        scoring.timing(),
+        brenn_stage::Timing {
+            lag: 1_279,
+            context: 12_800 + 47 * 1_280
+        }
+    );
+    assert_eq!(scoring.heard_frames(), 72_800);
+    assert_eq!((scoring.window(0), scoring.window(1)), (16, 48));
+
+    let mut said = Vec::new();
+    show(
+        &mut scoring,
+        BEAMS,
+        &beam_signals(),
+        0,
+        FRAMES as u64,
+        &mut said,
+    )
+    .unwrap();
+    let warm_ups_before_the_first_score = |word: &str| {
+        let scores: Vec<_> = said
+            .iter()
+            .filter_map(|s| match s {
+                Said::Score(m) if m.body.word == word && m.body.channel == 0 => Some(m.body.score),
+                _ => None,
+            })
+            .collect();
+        let held = scores
+            .iter()
+            .take_while(|s| matches!(s, openwakeword::ChunkScore::Warmup))
+            .count();
+        assert!(held < scores.len(), "{word} scores");
+        held
+    };
+    assert_eq!(warm_ups_before_the_first_score(WORD), 5);
+    assert_eq!(warm_ups_before_the_first_score(OF_48), 6);
 }
 
 /// A claim of each word is addressed to the span its own head read, its

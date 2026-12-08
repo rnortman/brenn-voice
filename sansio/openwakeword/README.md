@@ -63,19 +63,26 @@ the fetched file is, which is how a checkout gets a head to copy.
   seconds and keeps its 41 embeddings, the cold seed: a history of
   embeddings starts from them at a start or a reset, as upstream's does.
 - Each wake head: input f32 `[1, W, 96]`, a window of `W` embeddings, the
-  count its graph declares, from 1 to 41; output read as one sigmoid score.
+  count its graph declares, one or more; output read as one sigmoid score.
   The three here, `alexa_v0.1.onnx`, `hey_jarvis_v0.1.onnx` and
   `hey_mycroft_v0.1.onnx`, take 16. The heads' stream keeps a ring of as
   many embeddings as the longest head loaded takes and hands each head the
   most recent `W`, so a head scores the same whichever heads are loaded
   beside it, and a fire reads back `(W - 1) × 1280 + 12 640` frames, 31 840
-  for a head of 16. Each head is checked when the heads are loaded: one
-  whose graph declares other than one input, an input that is not a
-  three-dimensional `f32` tensor of 96 values per embedding, or a window
-  that is left open, zero or over 41, is refused there, and so is one that
-  then refuses its window of the cold seed or whose first output is not one
-  `f32` value. A head that answers one value that is not finite loads, and
-  fails at its first score.
+  for a head of 16. Every head says a warm-up for the first five chunks
+  after a start or a reset. A head of a window `W` over 41, longer than the
+  cold seed, is held until its window is full: it also says a warm-up on
+  every chunk before chunk `W - 41`, so that its first score is of the chunk
+  ending `max(6, W - 41) × 1280` frames after the stream's anchor, and a
+  head of up to 47 is first scored with every other. Each head is checked
+  when the heads are loaded: one whose graph declares other than one input,
+  an input that is not a three-dimensional `f32` tensor of 96 values per
+  embedding, or a window that is left open or zero, is refused there, and so
+  is one that then refuses a probe window or whose first output is not one
+  `f32` value. The probe is the cold seed's most recent `W` embeddings, or
+  for a head over 41 the seed repeated from its oldest until there are `W`,
+  which no stream scores. A head that answers one value that is not finite
+  loads, and fails at its first score.
 
 The recipe for the score tables the tests pin, and the provenance of the
 "Alexa" and "Hey Mycroft" test clips, are in `testdata/README.md`.

@@ -82,6 +82,14 @@ pub fn models_beside_a_head_of_22() -> (OwwFront, OwwHeads) {
     over_the_pinned_front(&[head("hey_jarvis"), oww_test_graphs::A_HEAD_OF_22])
 }
 
+/// The pinned front with two wake heads over its seed: `hey_jarvis`, of a
+/// window of 16, and then `oww_test_graphs::A_HEAD_OF_48`, of a window of 48,
+/// held after a start or a reset until chunk 7, whose score is the sum of
+/// the oldest embedding of its window.
+pub fn models_beside_a_head_of_48() -> (OwwFront, OwwHeads) {
+    over_the_pinned_front(&[head("hey_jarvis"), oww_test_graphs::A_HEAD_OF_48])
+}
+
 /// The pinned front with one wake head that takes the window and answers one
 /// value that is never a number, `oww_test_graphs::A_HEAD_ANSWERING_NO_NUMBER`:
 /// they load, run the five warm-up chunks, and every score fails with

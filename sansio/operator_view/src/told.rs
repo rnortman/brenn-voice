@@ -175,6 +175,10 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             given(ev.object("asked")?),
             ev.str("why")?
         ),
+        "turn_volume_stale" => format!(
+            "volume stale: asked {}: a later message set it",
+            given(ev.object("asked")?)
+        ),
         "barge_cut" => format!("barge: {} cut {}", barge_by(ev)?, owner(ev)?),
         "barge_spared" => format!(
             "barge: {} spared {}: {}",
@@ -201,12 +205,30 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             ev.str("channel")?,
             ev.str("reason")?
         ),
+        "brenn_delivery_refused" => format!(
+            "{} on {} refused: {}, {} ms old, lifetime {} ms: {}",
+            ev.str("kind")?,
+            ev.str("channel")?,
+            ev.str("reason")?,
+            ev.u64("age_ms")?,
+            ev.u64("lifetime_ms")?,
+            quoted(ev.str("speech")?)
+        ),
+        "brenn_missed" => missed(ev)?,
         "brenn_utterance_publish_failed" => publish_failed("utterance", "route", true, ev)?,
         "brenn_wake_publish_failed" => publish_failed("wake", "route", false, ev)?,
         "brenn_interruption_publish_failed" => publish_failed("interruption", "route", false, ev)?,
         "brenn_command_publish_failed" => publish_failed("command", "word", true, ev)?,
         "brenn_contract_publish_failed" => publish_failed("contract", "route", false, ev)?,
         "brenn_contract_published" => format!("contract published to {}", ev.str("route")?),
+        "brenn_dropped_publish_failed" => publish_failed("dropped report", "route", false, ev)?,
+        "brenn_missed_publish_failed" => publish_failed("missed report", "route", false, ev)?,
+        "brenn_restarted_publish_failed" => publish_failed("restarted report", "route", false, ev)?,
+        "brenn_restarted_published" => format!(
+            "restarted report published to {} on {}",
+            ev.str("route")?,
+            ev.str("channel")?
+        ),
         "brenn_attached" => format!(
             "attached, session {}, alerts {}",
             ev.str("session")?,
@@ -279,6 +301,12 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             "announcement from {} dropped: {}: {}",
             ev.str("route")?,
             ev.str("reason")?,
+            quoted(ev.str("speech")?)
+        ),
+        "announcement_expired" => format!(
+            "announcement {} from {} expired unsaid: {}",
+            ev.u64("announcement")?,
+            ev.str("route")?,
             quoted(ev.str("speech")?)
         ),
         "announcement_began" => format!("announcement {} began", ev.u64("announcement")?),
@@ -721,6 +749,18 @@ fn publish_failed(what: &str, key: &str, landed: bool, ev: &Ev) -> Result<String
         ev.str("channel")?,
         ev.str("detail")?
     ))
+}
+
+/// `brenn_missed`: for `overflow`, the server's count of messages lost; for a
+/// span's cause, that messages may be missing.
+fn missed(ev: &Ev) -> Result<String, Miss> {
+    let kind = ev.str("kind")?;
+    let channel = ev.str("channel")?;
+    let cause = ev.str("cause")?;
+    Ok(match ev.opt_u64("lost")? {
+        Some(lost) => format!("{lost} {kind} messages lost on {channel}: {cause}"),
+        None => format!("{kind} messages on {channel} may be missing: {cause}"),
+    })
 }
 
 fn bus_ended(ev: &Ev) -> Result<String, Miss> {

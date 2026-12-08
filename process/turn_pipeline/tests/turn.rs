@@ -3033,6 +3033,14 @@ fn two_addresses_on_two_routes_each_dispatch_and_hear_only_their_own() {
     )
     .unwrap();
     let mut run = jarvis_and_alexa(&WORDS, routes);
+    run.attached();
+    run.taken(Taken::Subscribed {
+        channel: SECOND_REPLIES.to_owned(),
+        answer: Ok(bus::Subscribed::Open {
+            replay_count: 0,
+            gap: None,
+        }),
+    });
     let nudged_on = |said: &[Rec]| -> Vec<String> {
         said.iter()
             .filter_map(|r| match r.turn() {
@@ -3628,7 +3636,7 @@ fn a_refused_mark_is_said_and_its_speech_is_still_asked_for() {
 }
 
 #[test]
-fn a_dropped_replys_mark_changes_nothing() {
+fn a_dropped_replys_standing_volume_is_applied_when_it_is_read() {
     let mut run = dispatched(Mode::Wake);
     let turn = run.turn();
     run.taken(Taken::Published {
@@ -3643,18 +3651,18 @@ fn a_dropped_replys_mark_changes_nothing() {
         r#"<reply to="elsewhere-9"/><volume hold="-20"/>Not yours."#.to_owned(),
     )));
     let dropped = &run.said[from..];
-    assert!(
-        dropped
-            .iter()
-            .any(|r| matches!(r.turn(), Some(turn_ledger::Said::Dropped { .. })))
-    );
-    assert!(
-        dropped
-            .iter()
-            .all(|r| r.volume().is_none() && r.say().is_none())
-    );
+    let set = first(dropped, 0, |r| r.volume().is_some());
+    let ledger = first(dropped, 0, |r| {
+        matches!(r.turn(), Some(turn_ledger::Said::Dropped { .. }))
+    });
+    assert!(set < ledger, "{dropped:?}");
+    assert!(matches!(
+        dropped[set].volume(),
+        Some(reply_volume::Said::Set { state, .. }) if state.held_db == -20.0
+    ));
+    assert!(dropped.iter().all(|r| r.say().is_none()));
     let taken = replied(&mut run, "Yours.");
-    assert_eq!(gains(&taken), vec![(-3.0, AutoStatus::Off)]);
+    assert_eq!(gains(&taken), vec![(-20.0, AutoStatus::Off)]);
 }
 
 #[test]
@@ -3683,9 +3691,9 @@ fn a_notice_resolves_at_the_standing_volume() {
     );
 }
 
-#[test]
-fn the_contract_published_states_the_volume_and_that_every_utterance_carries_a_level() {
-    let mut c = config(Mode::Wake);
+/// The contract `c`'s pipeline publishes on its first attaching, with the
+/// route given a contract channel.
+fn published_contract(mut c: Config<'static>) -> String {
     c.routes = Routes::new(
         vec![(
             ROUTE.to_owned(),
@@ -3707,8 +3715,7 @@ fn the_contract_published_states_the_volume_and_that_every_utterance_carries_a_l
         max_body_bytes: 65_536,
         alert_granted: false,
     })));
-    let text = said
-        .iter()
+    said.iter()
         .find_map(|r| match r {
             Rec::Publish {
                 publish,
@@ -3716,7 +3723,30 @@ fn the_contract_published_states_the_volume_and_that_every_utterance_carries_a_l
             } => Some(publish.text.clone()),
             _ => None,
         })
-        .expect("the contract is published on attaching");
+        .expect("the contract is published on attaching")
+}
+
+#[test]
+fn the_contract_published_tells_the_lifetimes_the_link_enforces_and_the_reports() {
+    let mut c = config(Mode::Wake);
+    c.lifetimes =
+        brain_link::Lifetimes::new(Duration::from_millis(2_500), Duration::from_millis(90_200))
+            .expect("valid lifetimes");
+    let text = published_contract(c);
+    assert!(text.contains("message lives 3 seconds;"), "{text}");
+    assert!(text.contains("at most 91."), "{text}");
+    for report in [
+        "`{\"type\": \"dropped\", ...}`",
+        "`{\"type\": \"missed\", ...}`",
+        "`{\"type\": \"restarted\", \"pod\": \"...\", \"room\": \"...\"}`",
+    ] {
+        assert!(text.contains(report), "{report:?} in {text}");
+    }
+}
+
+#[test]
+fn the_contract_published_states_the_volume_and_that_every_utterance_carries_a_level() {
+    let text = published_contract(config(Mode::Wake));
     assert!(text.contains("# Volume"), "{text}");
     assert!(text.contains("The operator allows\n-30 to 6 dB"), "{text}");
     assert!(text.contains("Starts off."), "{text}");
@@ -4115,10 +4145,7 @@ fn an_announcement_with_the_device_idle_is_said_at_the_next_reading() {
     assert!(matches!(
         &announced(&said)[..],
         [
-            announcements::Said::Began {
-                volume: Some(_),
-                ..
-            },
+            announcements::Said::Began { .. },
             announcements::Said::Say { db: Some(-6.0), .. },
         ]
     ));
@@ -4191,7 +4218,14 @@ fn an_announcement_waits_through_a_window_a_transcript_and_a_turn() {
         "{:?}",
         announced(&run.said[from..])
     );
-    // The mark changed nothing in the turn: its speech had the held volume.
+    // The mark's standing volume was applied when the announcement was
+    // read, so it governed the turn's speech, played next.
+    let volumes: Vec<&reply_volume::Said> =
+        run.said[from..].iter().filter_map(Rec::volume).collect();
+    assert!(
+        matches!(volumes[..], [reply_volume::Said::Set { state, .. }] if state.held_db == -12.0),
+        "{volumes:?}"
+    );
     let turn_gain = run.said[from..]
         .iter()
         .find_map(|r| match r {
@@ -4203,20 +4237,16 @@ fn an_announcement_waits_through_a_window_a_transcript_and_a_turn() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(turn_gain.held_db, -3.0);
-    assert!(run.said[from..].iter().all(|r| r.volume().is_none()));
+    assert_eq!(turn_gain.held_db, -12.0);
 
-    // The first reading after the turn ends says it, its mark first.
+    // The first reading after the turn ends says it, applying nothing again.
     let at = run.said.len();
     run.now += s(1);
     run.taken(Taken::Time);
     let began = first(&run.said, at, |r| {
         matches!(r.announcements(), Some(announcements::Said::Began { .. }))
     });
-    assert!(matches!(
-        run.said[began + 1].volume(),
-        Some(reply_volume::Said::Set { .. })
-    ));
+    assert!(run.said[at..].iter().all(|r| r.volume().is_none()));
     let Some((_, gain)) = run.said[began + 1..].iter().find_map(Rec::say) else {
         panic!("not asked: {:?}", &run.said[at..])
     };
@@ -4676,4 +4706,661 @@ fn an_announcing_route_whose_name_capture_does_not_take_is_refused() {
     );
     assert!(!refused.to_string().is_empty());
     Pipeline::new(with(false), spec(), models()).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `event`, a scripted delivery, published and read `after_ms` later than
+/// the script's own.
+fn published_later(event: Event, after_ms: i64) -> Event {
+    let Event::Delivery(mut delivery) = event else {
+        panic!("not a delivery: {event:?}")
+    };
+    delivery.published_unix_ms += after_ms;
+    delivery.received_unix_ms += after_ms;
+    Event::Delivery(delivery)
+}
+
+/// `event`, a scripted delivery, read `late_ms` later than the script's.
+fn read_late(event: Event, late_ms: i64) -> Event {
+    let Event::Delivery(mut delivery) = event else {
+        panic!("not a delivery: {event:?}")
+    };
+    delivery.received_unix_ms += late_ms;
+    Event::Delivery(delivery)
+}
+
+/// The state the last [`reply_volume::Said::Set`] among `said` left.
+fn last_set(said: &[Rec]) -> brain_codec::VolumeState {
+    said.iter()
+        .rev()
+        .find_map(|r| match r.volume() {
+            Some(reply_volume::Said::Set { state, .. }) => Some(*state),
+            _ => None,
+        })
+        .expect("a volume set")
+}
+
+fn refused_for(said: &[Rec], why: brain_link::Refusal) -> bool {
+    said.iter().any(
+        |r| matches!(r.link(), Some(brain_link::Said::Refused { reason, .. }) if *reason == why),
+    )
+}
+
+#[test]
+fn a_refused_messages_standing_volume_is_applied_whichever_the_reason() {
+    // Read before its hold's first answer: possibly replayed.
+    let mut run = Run::new(Mode::Wake);
+    let said = run
+        .taken(Taken::BusEvent(turn_script::announcement(
+            1,
+            r#"<volume hold="-15"/>Said before the restart."#,
+        )))
+        .to_vec();
+    assert!(
+        refused_for(&said, brain_link::Refusal::Replayed),
+        "{said:?}"
+    );
+    assert_eq!(last_set(&said).held_db, -15.0);
+    assert!(announced(&said).is_empty(), "{said:?}");
+
+    // Read past its lifetime.
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    let said = run
+        .taken(Taken::BusEvent(read_late(
+            turn_script::announcement(1, r#"<volume hold="-18"/>Too late."#),
+            31_000,
+        )))
+        .to_vec();
+    assert!(refused_for(&said, brain_link::Refusal::Expired), "{said:?}");
+    assert_eq!(last_set(&said).held_db, -18.0);
+    assert!(announced(&said).is_empty(), "{said:?}");
+}
+
+/// A start's replay of a route's two channels, the reply published a second
+/// after the announcement, handed with the reply first or last.
+fn replayed_at_a_start(reply_first: bool) -> Vec<Rec> {
+    let mut run = Run::new(Mode::Wake);
+    run.taken(Taken::BusEvent(Event::Attached(turn_script::facts())));
+    for channel in [REPLIES, turn_script::ANNOUNCEMENTS] {
+        run.taken(Taken::Subscribed {
+            channel: channel.to_owned(),
+            answer: Ok(Subscribed::Open {
+                replay_count: 1,
+                gap: None,
+            }),
+        });
+    }
+    let newer = published_later(
+        reply(r#"<volume hold="-10" k_ambient="0.25"/>Newer."#.to_owned()),
+        1_000,
+    );
+    let older = turn_script::announcement(1, r#"<volume hold="-20" auto="on"/>Older."#);
+    let from = run.said.len();
+    let order = if reply_first {
+        [newer, older]
+    } else {
+        [older, newer]
+    };
+    for event in order {
+        run.taken(Taken::BusEvent(event));
+    }
+    run.said[from..].to_vec()
+}
+
+#[test]
+fn a_starts_replay_of_two_channels_leaves_the_latest_published_setting_in_either_order() {
+    for reply_first in [true, false] {
+        let said = replayed_at_a_start(reply_first);
+        assert!(
+            refused_for(&said, brain_link::Refusal::Replayed),
+            "{said:?}"
+        );
+        let state = last_set(&said);
+        assert_eq!(
+            (state.held_db, state.k_ambient, state.auto),
+            (-10.0, 0.25, true),
+            "reply first: {reply_first}"
+        );
+        let stale = said
+            .iter()
+            .filter(|r| matches!(r.volume(), Some(reply_volume::Said::Stale { .. })))
+            .count();
+        assert_eq!(stale, usize::from(reply_first), "{said:?}");
+    }
+}
+
+#[test]
+fn an_announcement_waiting_behind_a_turn_does_not_replace_a_newer_replys_volume() {
+    let mut run = dispatched(Mode::Wake);
+    run.attached();
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+    run.announce(r#"<volume hold="-12"/>The timer is done."#);
+    let from = run.said.len();
+    run.taken(Taken::BusEvent(published_later(
+        reply(format!(
+            r#"<reply to="{turn}"/><volume hold="-6"/>It is noon."#
+        )),
+        1_000,
+    )));
+    assert_eq!(gains(&run.said[from..]), vec![(-6.0, AutoStatus::Off)]);
+    run.voice(started(1));
+    run.sound(3_200);
+    run.feed(3_200);
+    run.voice(Voice::Played);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+
+    let at = run.said.len();
+    run.now += s(1);
+    run.taken(Taken::Time);
+    assert!(
+        announced(&run.said[at..])
+            .iter()
+            .any(|s| matches!(s, announcements::Said::Began { .. })),
+        "{:?}",
+        &run.said[at..]
+    );
+    assert!(run.said[at..].iter().all(|r| r.volume().is_none()));
+    let asked: Vec<_> = run.said[at..].iter().filter_map(Rec::say).collect();
+    assert_eq!(asked.len(), 1, "{:?}", &run.said[at..]);
+    assert_eq!(asked[0].1.held_db, -6.0);
+}
+
+#[test]
+fn a_backlogged_announcements_standing_volume_stands_over_the_older_waiting_ones() {
+    let mut run = lent(Mode::Wake);
+    run.attached();
+    for i in 0..4 {
+        run.announce(&format!(r#"<volume hold="-12"/>Number {i}."#));
+    }
+    let said = run
+        .taken(Taken::BusEvent(published_later(
+            turn_script::announcement(5, r#"<volume hold="-18"/>One too many."#),
+            1_000,
+        )))
+        .to_vec();
+    assert!(
+        matches!(
+            &announced(&said)[..],
+            [announcements::Said::Dropped {
+                reason: announcements::DropReason::Backlogged,
+                ..
+            }]
+        ),
+        "{said:?}"
+    );
+    assert_eq!(last_set(&said).held_db, -18.0);
+}
+
+/// Every `dropped` and `missed` report `said` asks to publish: its text, its
+/// urgency and its purpose.
+fn reports(said: &[Rec]) -> Vec<(String, bus::Urgency, Purpose)> {
+    said.iter()
+        .filter_map(|r| match r {
+            Rec::Publish { publish, purpose }
+                if matches!(purpose, Purpose::Dropped { .. } | Purpose::Missed { .. }) =>
+            {
+                Some((publish.text.clone(), publish.urgency, purpose.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The message `event` delivers, as a report names it.
+fn origin_of(event: &Event) -> brain_codec::Origin {
+    let Event::Delivery(delivery) = event else {
+        panic!("not a delivery: {event:?}")
+    };
+    let bus::Body::Text(body) = &delivery.body else {
+        panic!("not text: {delivery:?}")
+    };
+    brain_codec::Origin {
+        channel: delivery.channel.clone(),
+        message_id: delivery.message_id.clone(),
+        published_unix_ms: delivery.published_unix_ms,
+        released_unix_ms: delivery.released_unix_ms,
+        body: body.clone(),
+    }
+}
+
+/// The one `dropped` report of `event`'s message, as the pipeline's pod and
+/// room state it, with its urgency.
+fn dropped_report(
+    event: &Event,
+    kind: brain_codec::Kind,
+    reason: brain_codec::DroppedReason,
+    age: Duration,
+    urgency: bus::Urgency,
+) -> (String, bus::Urgency, Purpose) {
+    let report =
+        brain_codec::Dropped::new("pod", "kitchen", kind, origin_of(event), reason, age, s(30));
+    (
+        report.render(),
+        urgency,
+        Purpose::Dropped {
+            route: ROUTE.to_owned(),
+        },
+    )
+}
+
+/// Where a run's holds stand before the delivery a case hands it.
+#[derive(Debug, Clone, Copy)]
+enum Before {
+    /// No answer read: every row is possibly replayed.
+    Nothing,
+    /// Both holds answered open with nothing replayed.
+    Attached,
+    /// The replies hold answered open counting one row replayed.
+    Replaying,
+}
+
+/// A `dropped` report's kind, reason, age and urgency.
+type Reported = (
+    brain_codec::Kind,
+    brain_codec::DroppedReason,
+    Duration,
+    bus::Urgency,
+);
+
+#[test]
+fn each_refusal_of_a_message_that_acts_is_reported_at_its_urgency() {
+    use brain_codec::DroppedReason::{Expired, Replayed};
+    use brain_codec::Kind::{Announcement, Reply};
+    use bus::Urgency::{Low, Normal};
+    let late = |event: Event| read_late(event, 31_000);
+    let fresh = Duration::from_millis(40);
+    let old = Duration::from_millis(31_040);
+    // (how the hold stands first, the delivery, what is reported)
+    let cases: Vec<(Before, Event, Option<Reported>)> = vec![
+        (
+            Before::Nothing,
+            turn_script::announcement(1, "Replayed, fresh."),
+            Some((Announcement, Replayed, fresh, Normal)),
+        ),
+        (
+            Before::Nothing,
+            late(turn_script::announcement(1, "Replayed, stale.")),
+            Some((Announcement, Replayed, old, Low)),
+        ),
+        (
+            Before::Replaying,
+            reply("<reply/>Replayed, fresh.".to_owned()),
+            Some((Reply, Replayed, fresh, Normal)),
+        ),
+        (
+            Before::Replaying,
+            late(reply("<reply/>Replayed, stale.".to_owned())),
+            None,
+        ),
+        (
+            Before::Attached,
+            late(turn_script::announcement(1, "Too late.")),
+            Some((Announcement, Expired, old, Normal)),
+        ),
+        (
+            Before::Attached,
+            late(reply("<reply/>Too late.".to_owned())),
+            Some((Reply, Expired, old, Normal)),
+        ),
+        (
+            Before::Attached,
+            late(turn_script::announcement(1, r#"<volume hold="-12"/>"#)),
+            None,
+        ),
+    ];
+    for (before, event, want) in cases {
+        let mut run = Run::new(Mode::Wake);
+        match before {
+            Before::Nothing => {}
+            Before::Attached => {
+                run.attached();
+            }
+            Before::Replaying => {
+                run.taken(Taken::BusEvent(Event::Attached(turn_script::facts())));
+                run.taken(Taken::Subscribed {
+                    channel: REPLIES.to_owned(),
+                    answer: Ok(Subscribed::Open {
+                        replay_count: 1,
+                        gap: None,
+                    }),
+                });
+            }
+        }
+        let said = run.taken(Taken::BusEvent(event.clone())).to_vec();
+        assert!(
+            said.iter()
+                .any(|r| matches!(r.link(), Some(brain_link::Said::Refused { .. }))),
+            "{event:?}: {said:?}"
+        );
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|(kind, reason, age, urgency)| dropped_report(&event, kind, reason, age, urgency))
+            .collect();
+        assert_eq!(reports(&said), want, "{event:?}");
+    }
+}
+
+#[test]
+fn a_backlogged_announcement_is_reported() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    for n in 0..announcements::PORTED_WAITING {
+        run.announce(&format!("Waiting {n}."));
+    }
+    let event = turn_script::announcement(99, "One too many.");
+    let said = run.taken(Taken::BusEvent(event.clone())).to_vec();
+    assert_eq!(
+        reports(&said),
+        vec![dropped_report(
+            &event,
+            brain_codec::Kind::Announcement,
+            brain_codec::DroppedReason::Backlogged,
+            Duration::from_millis(40),
+            bus::Urgency::Normal,
+        )]
+    );
+}
+
+#[test]
+fn an_announcement_that_waits_past_its_lifetime_is_not_said_and_is_reported() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    run.announce("First.");
+    run.taken(Taken::Time);
+    let first = run.announcement();
+    run.voice_of(Owner::Announcement(first), started(1));
+    let event = turn_script::announcement(2, "Second, waiting.");
+    run.announce("Second, waiting.");
+    run.now += s(31);
+    let said = run.taken(Taken::Time).to_vec();
+    assert!(
+        announced(&said)
+            .iter()
+            .any(|a| matches!(a, announcements::Said::Expired { .. })),
+        "{said:?}"
+    );
+    assert!(
+        !announced(&said)
+            .iter()
+            .any(|a| matches!(a, announcements::Said::Say { .. })),
+        "{said:?}"
+    );
+    // Its life ended 30 s less its 40 ms age after it was read; the offer
+    // came 31 s after.
+    assert_eq!(
+        reports(&said),
+        vec![dropped_report(
+            &event,
+            brain_codec::Kind::Announcement,
+            brain_codec::DroppedReason::Expired,
+            Duration::from_millis(31_040),
+            bus::Urgency::Normal,
+        )]
+    );
+}
+
+#[test]
+fn a_volume_only_announcement_backlogged_or_expired_is_not_reported() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    for n in 0..announcements::PORTED_WAITING {
+        run.announce(&format!("Waiting {n}."));
+    }
+    let said = run.announce(r#"<volume hold="-12"/>"#).to_vec();
+    assert!(
+        matches!(
+            &announced(&said)[..],
+            [announcements::Said::Dropped {
+                reason: announcements::DropReason::Backlogged,
+                ..
+            }]
+        ),
+        "{said:?}"
+    );
+    assert_eq!(reports(&said), vec![], "a message that does not act");
+
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    run.announce("First.");
+    run.taken(Taken::Time);
+    let first = run.announcement();
+    run.voice_of(Owner::Announcement(first), started(1));
+    run.announce(r#"<volume hold="-12"/>"#);
+    run.now += s(31);
+    let said = run.taken(Taken::Time).to_vec();
+    assert!(
+        announced(&said)
+            .iter()
+            .any(|a| matches!(a, announcements::Said::Expired { .. })),
+        "{said:?}"
+    );
+    assert_eq!(reports(&said), vec![], "a message that does not act");
+}
+
+#[test]
+fn a_span_that_may_have_lost_rows_is_reported_as_missed() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    let said = run
+        .taken(Taken::BusEvent(Event::Resubscribed {
+            channel: turn_script::ANNOUNCEMENTS.to_owned(),
+            replay_count: 0,
+            gap: Some(bus::Gap::EpochChanged),
+        }))
+        .to_vec();
+    let report = brain_codec::Missed::new(
+        "pod",
+        "kitchen",
+        brain_codec::Kind::Announcement,
+        turn_script::ANNOUNCEMENTS,
+        brain_codec::MissedCause::EpochChanged,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        reports(&said),
+        vec![(
+            report.render(),
+            bus::Urgency::Normal,
+            Purpose::Missed {
+                route: ROUTE.to_owned()
+            }
+        )]
+    );
+}
+
+#[test]
+fn a_delivery_whose_dropped_is_above_zero_is_reported_as_an_overflow() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    let Event::Delivery(mut delivery) = turn_script::announcement(1, "Hello.") else {
+        panic!("a delivery");
+    };
+    delivery.dropped = 3;
+    let said = run
+        .taken(Taken::BusEvent(Event::Delivery(delivery)))
+        .to_vec();
+    let report = brain_codec::Missed::new(
+        "pod",
+        "kitchen",
+        brain_codec::Kind::Announcement,
+        turn_script::ANNOUNCEMENTS,
+        brain_codec::MissedCause::Overflow,
+        Some(3),
+        None,
+        Some(turn_script::PUBLISHED_UNIX_MS),
+    );
+    let missed: Vec<_> = reports(&said)
+        .into_iter()
+        .filter(|(_, _, purpose)| matches!(purpose, Purpose::Missed { .. }))
+        .collect();
+    assert_eq!(
+        missed,
+        vec![(
+            report.render(),
+            bus::Urgency::Normal,
+            Purpose::Missed {
+                route: ROUTE.to_owned()
+            }
+        )]
+    );
+}
+
+#[test]
+fn the_restarted_report_is_published_at_the_first_attachment() {
+    let mut run = Run::new(Mode::Wake);
+    let said = run
+        .taken(Taken::BusEvent(Event::Attached(turn_script::facts())))
+        .to_vec();
+    let restarted: Vec<_> = said
+        .iter()
+        .filter_map(|r| match r {
+            Rec::Publish { publish, purpose } if matches!(purpose, Purpose::Restarted { .. }) => {
+                Some((publish.clone(), purpose.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        restarted,
+        vec![(
+            bus::Publish {
+                channel: turn_script::UTTERANCES.to_owned(),
+                text: brain_codec::Restarted {
+                    pod: "pod".to_owned(),
+                    room: "kitchen".to_owned(),
+                }
+                .render(),
+                urgency: bus::Urgency::Low,
+            },
+            Purpose::Restarted {
+                route: ROUTE.to_owned()
+            },
+        )]
+    );
+}
+
+#[test]
+fn a_replayed_reply_naming_no_turn_is_not_taken_for_the_waiting_turns_answer() {
+    let mut run = Run::new(Mode::Wake);
+    run.taken(Taken::BusEvent(Event::Attached(turn_script::facts())));
+    for (channel, replay_count) in [(REPLIES, 1), (turn_script::ANNOUNCEMENTS, 0)] {
+        run.taken(Taken::Subscribed {
+            channel: channel.to_owned(),
+            answer: Ok(Subscribed::Open {
+                replay_count,
+                gap: None,
+            }),
+        });
+    }
+    run.dispatch();
+    let turn = run.turn();
+    run.taken(Taken::Published {
+        purpose: Purpose::Utterance {
+            route: ROUTE.to_owned(),
+            turn: turn.clone(),
+        },
+        outcome: Ok(()),
+    });
+
+    let replayed = reply("<reply/>An answer from before the start.".to_owned());
+    let said = run.taken(Taken::BusEvent(replayed.clone())).to_vec();
+    assert!(
+        said.iter().any(|r| matches!(
+            r.link(),
+            Some(brain_link::Said::Refused {
+                reason: brain_link::Refusal::Replayed,
+                ..
+            })
+        )),
+        "{said:?}"
+    );
+    assert!(said.iter().all(|r| r.turn().is_none()), "{said:?}");
+    assert!(said.iter().all(|r| r.say().is_none()), "{said:?}");
+    assert_eq!(
+        reports(&said),
+        vec![dropped_report(
+            &replayed,
+            brain_codec::Kind::Reply,
+            brain_codec::DroppedReason::Replayed,
+            Duration::from_millis(40),
+            bus::Urgency::Normal,
+        )]
+    );
+
+    // The turn still waits: its own reply, the span's next row, answers it.
+    let Event::Delivery(mut live) = reply(format!("<reply to=\"{turn}\"/>It is noon.")) else {
+        unreachable!()
+    };
+    live.seq = 2;
+    let said = run.taken(Taken::BusEvent(Event::Delivery(live))).to_vec();
+    assert!(
+        said.iter().any(|r| matches!(
+            r.turn(),
+            Some(turn_ledger::Said::Segment { turn: answered, index: 1, .. }) if *answered == turn
+        )),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn an_announcement_published_during_a_detach_is_said_after_the_resubscribe() {
+    let mut run = Run::new(Mode::Wake);
+    run.attached();
+    run.taken(Taken::BusEvent(Event::Detached {
+        detail: "transport closed".to_owned(),
+    }));
+    run.taken(Taken::BusEvent(Event::Attached(turn_script::facts())));
+    run.taken(Taken::BusEvent(Event::Resubscribed {
+        channel: turn_script::ANNOUNCEMENTS.to_owned(),
+        replay_count: 1,
+        gap: None,
+    }));
+    let missed = turn_script::announcement(1, "Published while away.");
+    let said = run.taken(Taken::BusEvent(missed)).to_vec();
+    assert!(
+        said.iter()
+            .any(|r| matches!(r.link(), Some(brain_link::Said::Announcement { .. }))),
+        "{said:?}"
+    );
+    assert!(
+        matches!(&announced(&said)[..], [announcements::Said::Taken { .. }]),
+        "{said:?}"
+    );
+
+    run.now += s(1);
+    let after = run.taken(Taken::Time).to_vec();
+    let id = run.announcement();
+    assert!(
+        announced(&after).iter().any(
+            |a| matches!(a, announcements::Said::Began { announcement } if *announcement == id)
+        ),
+        "{after:?}"
+    );
+    assert!(
+        after.iter().any(|r| matches!(
+            r.say(),
+            Some((What::Text(text), _)) if text == "Published while away."
+        )),
+        "{after:?}"
+    );
+    for r in said.iter().chain(&after) {
+        assert!(
+            !matches!(
+                r.announcements(),
+                Some(announcements::Said::Expired { .. } | announcements::Said::Dropped { .. })
+            ),
+            "{r:?}"
+        );
+    }
+    assert_eq!(reports(&said), vec![]);
+    assert_eq!(reports(&after), vec![]);
 }

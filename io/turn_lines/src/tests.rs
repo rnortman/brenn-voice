@@ -194,6 +194,24 @@ fn publish_asked_states_the_publish_and_its_purpose() {
             json!({"purpose": "contract", "route": "r"}),
         ),
         (
+            Purpose::Restarted {
+                route: "r".to_owned(),
+            },
+            json!({"purpose": "restarted", "route": "r"}),
+        ),
+        (
+            Purpose::Dropped {
+                route: "r".to_owned(),
+            },
+            json!({"purpose": "dropped", "route": "r"}),
+        ),
+        (
+            Purpose::Missed {
+                route: "r".to_owned(),
+            },
+            json!({"purpose": "missed", "route": "r"}),
+        ),
+        (
             Purpose::Command {
                 word: "w".to_owned(),
             },
@@ -546,9 +564,21 @@ fn delivery(body: Body) -> Event {
         message_id: "m-1".to_owned(),
         sender: "brain".to_owned(),
         published_unix_ms: -5,
+        released_unix_ms: Some(i64::MAX),
+        received_unix_ms: i64::MIN,
         seq: u64::MAX,
         dropped: 2,
     })
+}
+
+/// [`delivery`] of a message never parked for later.
+fn unparked(body: Body) -> Event {
+    let Event::Delivery(mut d) = delivery(body) else {
+        unreachable!("delivery makes a delivery");
+    };
+    d.released_unix_ms = None;
+    d.received_unix_ms = 1_700_000_000_250;
+    Event::Delivery(d)
 }
 
 fn ends() -> Vec<End> {
@@ -606,6 +636,15 @@ fn purposes() -> Vec<Purpose> {
         Purpose::Contract {
             route: "kitchen".to_owned(),
         },
+        Purpose::Restarted {
+            route: "kitchen".to_owned(),
+        },
+        Purpose::Dropped {
+            route: "kitchen".to_owned(),
+        },
+        Purpose::Missed {
+            route: "kitchen".to_owned(),
+        },
         Purpose::Command {
             word: "lights_off".to_owned(),
         },
@@ -652,6 +691,7 @@ fn every_input() -> Vec<Input> {
     }
     for event in [
         delivery(Body::Text(AWKWARD.to_owned())),
+        unparked(Body::Text(AWKWARD.to_owned())),
         delivery(Body::Other {
             content_type: Some("application/octet-stream".to_owned()),
             bytes: vec![0, 1, 254, 255],
@@ -901,6 +941,37 @@ fn edited_input(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Strin
     let mut value: Value = serde_json::from_str(&line).unwrap();
     edit(value.as_object_mut().unwrap());
     value.to_string()
+}
+
+#[test]
+fn a_delivery_without_either_reading_of_its_age_is_refused() {
+    let placed = placements()[1];
+    let line = written(|l| {
+        super::input(
+            l,
+            &placed,
+            &Input::BusEvent(unparked(Body::Text("hi".to_owned()))),
+        )
+    });
+    let value: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(value["input"]["event"]["released_unix_ms"], Value::Null);
+    assert_eq!(
+        value["input"]["event"]["received_unix_ms"],
+        json!(1_700_000_000_250i64)
+    );
+    for key in ["released_unix_ms", "received_unix_ms"] {
+        let mut edited = value.clone();
+        edited["input"]["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        let edited = edited.to_string();
+        assert!(
+            matches!(read(&edited), Err(ReadError::Fields { event, .. }) if event == INPUT_EVENT),
+            "{key}: {:?}",
+            read(&edited)
+        );
+    }
 }
 
 #[test]
@@ -1471,6 +1542,20 @@ fn a_mark_set_or_refused_states_what_was_asked_and_the_state_or_why() {
             })
         );
     }
+    assert_eq!(
+        body(&written(|l| volume(
+            l,
+            &reply_volume::Said::Stale {
+                asked,
+                stamp_unix_ms: 1_765_150_865_123,
+            }
+        ))),
+        json!({
+            "event": "turn_volume_stale",
+            "asked": asked_fields,
+            "stamp_unix_ms": 1_765_150_865_123_i64,
+        })
+    );
 }
 
 /// A volume state of the given bounds and standing volume, the automatic
@@ -2122,39 +2207,52 @@ fn each_announcements_line_states_every_field() {
             reply_fields.clone()
         )
     );
+    let origin = brain_codec::Origin {
+        channel: "brenn:pod.announcements".to_owned(),
+        message_id: "m-9".to_owned(),
+        published_unix_ms: 1_800_000_000_000,
+        released_unix_ms: None,
+        body: "The timer is done.".to_owned(),
+    };
+    let life = announcements::Life {
+        lifetime: Duration::from_secs(30),
+        expires_at: Duration::from_secs(130),
+    };
     assert_eq!(
         line(Said::Dropped {
             route: "assistant".to_owned(),
-            reply,
+            reply: reply.clone(),
+            origin: origin.clone(),
+            life,
             reason: DropReason::Backlogged,
         }),
         with(
-            json!({"event": "announcement_dropped", "route": "assistant", "reason": "backlogged"}),
+            json!({
+                "event": "announcement_dropped", "route": "assistant",
+                "message_id": "m-9", "reason": "backlogged",
+            }),
+            reply_fields.clone()
+        )
+    );
+    assert_eq!(
+        line(Said::Expired {
+            announcement: id,
+            route: "assistant".to_owned(),
+            reply,
+            origin,
+            life,
+        }),
+        with(
+            json!({
+                "event": "announcement_expired", "announcement": 3,
+                "route": "assistant", "message_id": "m-9",
+            }),
             reply_fields
         )
     );
     assert_eq!(
-        line(Said::Began {
-            announcement: id,
-            volume: None,
-        }),
-        json!({"event": "announcement_began", "announcement": 3, "volume": null})
-    );
-    let mark = VolumeMark {
-        db: Some(-6.0),
-        hold_db: None,
-        auto: None,
-        k_ambient: None,
-        ambient_ref_dbfs: None,
-        auto_min_db: None,
-        auto_max_db: None,
-    };
-    assert_eq!(
-        line(Said::Began {
-            announcement: id,
-            volume: Some(mark),
-        })["volume"],
-        serde_json::to_value(VolumeMarkFields::of(&mark)).unwrap()
+        line(Said::Began { announcement: id }),
+        json!({"event": "announcement_began", "announcement": 3})
     );
     assert_eq!(
         line(Said::Say {
@@ -2185,6 +2283,7 @@ fn each_announcements_line_states_every_field() {
         (How::Cut, "cut"),
         (How::Lost, "lost"),
         (How::Silent, "silent"),
+        (How::Expired, "expired"),
     ] {
         assert_eq!(
             line(Said::Ended {

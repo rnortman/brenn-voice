@@ -39,6 +39,9 @@ pub(crate) enum EventWire {
         message_id: String,
         sender: String,
         published_unix_ms: i64,
+        #[serde(deserialize_with = "required")]
+        released_unix_ms: Option<i64>,
+        received_unix_ms: i64,
         seq: u64,
         dropped: u64,
     },
@@ -66,6 +69,8 @@ impl From<&Event> for EventWire {
                 message_id,
                 sender,
                 published_unix_ms,
+                released_unix_ms,
+                received_unix_ms,
                 seq,
                 dropped,
             }) => Self::Delivery {
@@ -83,6 +88,8 @@ impl From<&Event> for EventWire {
                 message_id,
                 sender,
                 published_unix_ms,
+                released_unix_ms,
+                received_unix_ms,
                 seq,
                 dropped,
             },
@@ -111,6 +118,8 @@ impl From<EventWire> for Event {
                 message_id,
                 sender,
                 published_unix_ms,
+                released_unix_ms,
+                received_unix_ms,
                 seq,
                 dropped,
             } => Event::Delivery(Delivery {
@@ -128,6 +137,8 @@ impl From<EventWire> for Event {
                 message_id,
                 sender,
                 published_unix_ms,
+                released_unix_ms,
+                received_unix_ms,
                 seq,
                 dropped,
             }),
@@ -316,6 +327,9 @@ pub(crate) enum PurposeWire {
     Interruption { route: String },
     Wake { route: String },
     Contract { route: String },
+    Restarted { route: String },
+    Dropped { route: String },
+    Missed { route: String },
     Command { word: String },
 }
 
@@ -329,6 +343,9 @@ impl From<&Purpose> for PurposeWire {
             Purpose::Interruption { route } => Self::Interruption { route },
             Purpose::Wake { route } => Self::Wake { route },
             Purpose::Contract { route } => Self::Contract { route },
+            Purpose::Restarted { route } => Self::Restarted { route },
+            Purpose::Dropped { route } => Self::Dropped { route },
+            Purpose::Missed { route } => Self::Missed { route },
             Purpose::Command { word } => Self::Command { word },
         }
     }
@@ -346,6 +363,9 @@ impl TryFrom<PurposeWire> for Purpose {
             PurposeWire::Interruption { route } => Purpose::Interruption { route },
             PurposeWire::Wake { route } => Purpose::Wake { route },
             PurposeWire::Contract { route } => Purpose::Contract { route },
+            PurposeWire::Restarted { route } => Purpose::Restarted { route },
+            PurposeWire::Dropped { route } => Purpose::Dropped { route },
+            PurposeWire::Missed { route } => Purpose::Missed { route },
             PurposeWire::Command { word } => Purpose::Command { word },
         })
     }

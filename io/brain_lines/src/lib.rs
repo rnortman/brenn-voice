@@ -13,11 +13,11 @@
 //! - `brenn_subscribed`: one of a route's inbound channels, its replies or
 //!   its announcements channel, named by `channel`, is listening;
 //!   `replay_count`, and `gap` as `null`, `epoch_changed` or
-//!   `beyond_retained`. On an announcements channel `replay_count` is how
-//!   many rows of the span the server replayed, each of them dropped: at
-//!   most that many lines that follow are `brenn_delivery_dropped` with
-//!   `replayed`, and a replayed row that reached the link before this line
-//!   was dropped `hold_not_open` instead.
+//!   `beyond_retained`. `replay_count` is how many rows open the span: in
+//!   the hold's first span of the run each is `brenn_delivery_refused` with
+//!   `replayed`, as is a row that reached the link before the hold's first
+//!   such line; in a later span they are the rows published while the hold
+//!   was down, each judged as any other.
 //! - `brenn_channel_unavailable`: one of a route's inbound channels, named by
 //!   `channel`, is not held.
 //!   `retry_in_ms` is an integer, never null: the milliseconds until it is
@@ -27,27 +27,48 @@
 //!   unavailable or dropped.
 //! - `brenn_unknown_channel`: an answer or a drop named a channel no route
 //!   holds; `retry_in_ms` is `null`, since nothing was scheduled.
-//! - `brenn_reply`: a reply read on a route's replies channel: its `channel`,
-//!   `message_id`, `seq` and `dropped` (a non-zero `dropped` is messages lost
-//!   ahead of it), the `speech`, each mark with its byte offset `at` into the
-//!   speech, and `answers`, the turn it names or `null`.
+//! - `brenn_reply`: a reply read on a route's replies channel and handed on:
+//!   its `channel`, `message_id`, `published_unix_ms`, `seq` and `dropped` (a
+//!   non-zero `dropped` is messages lost ahead of it), `age_ms`,
+//!   `lifetime_ms` and `expires_in_ms`, the `speech`, each mark with its
+//!   byte offset `at` into the speech, and `answers`, the turn it names or
+//!   `null`.
 //! - `brenn_announcement`: an announcement read on a route's announcements
-//!   channel that the server did not replay, with the fields `brenn_reply`
-//!   has.
+//!   channel and handed on, with the fields `brenn_reply` has.
+//! - `brenn_delivery_refused`: a message read on a route's inbound channel
+//!   whose action is not taken: `channel`, `kind` as `reply` or
+//!   `announcement`, `message_id`, `published_unix_ms`, `seq`, `dropped`,
+//!   `reason` as `replayed` (read in its hold's first span, where an earlier
+//!   run may have acted on it) or `expired` (older than its lifetime),
+//!   `age_ms`, `lifetime_ms`, and the reply's fields as `brenn_reply` states
+//!   them.
+//! - `brenn_missed`: messages on a route's inbound channel may never have
+//!   reached the link, or did not: `channel`, `kind`, `cause` as
+//!   `beyond_retained`, `epoch_changed` or `window_full`, where
+//!   `after_unix_ms` and `before_unix_ms` are the publish times that bound
+//!   the stretch, or `overflow`, where the server dropped `lost` messages
+//!   directly ahead of the one published at `before_unix_ms` and
+//!   `after_unix_ms` is the last read before it; each time `null` where
+//!   there is none, and `lost` present for `overflow` only.
 //! - `brenn_delivery_dropped`: a delivery handed to nobody; its `channel`,
 //!   `message_id`, `seq`, `dropped`, and `reason` as `not_text`,
-//!   `unexpected_channel`, `replayed` (a row on an announcements channel the
-//!   server replayed) or `hold_not_open` (a row on an announcements channel
-//!   before its subscribe's answer was read, or while it is not held).
+//!   `unexpected_channel` or `seen` (a message of that id was read on the
+//!   hold before, and nothing of it is read again).
 //! - `brenn_utterance_sent`: an utterance publish was accepted.
 //! - `brenn_utterance_publish_failed`: an utterance publish failed; `detail`
 //!   and `may_have_landed`.
-//! - `brenn_wake_publish_failed`, `brenn_interruption_publish_failed`: a
-//!   notice's publish failed; `channel` and `detail`.
+//! - `brenn_wake_publish_failed`, `brenn_interruption_publish_failed`,
+//!   `brenn_dropped_publish_failed`, `brenn_missed_publish_failed`: a
+//!   notice's or a report's publish failed, and is not retried; `channel` and
+//!   `detail`.
 //! - `brenn_command_publish_failed`: a granted command's publish failed;
 //!   `word`, `channel`, `may_have_landed` and `detail`. It names no route.
 //! - `brenn_contract_published`, `brenn_contract_publish_failed`: the
 //!   contract document's publish was accepted, or failed with `detail`.
+//! - `brenn_restarted_published`, `brenn_restarted_publish_failed`: the
+//!   `restarted` report's publish on a route's utterances `channel` was
+//!   accepted, or failed with `detail` and is published again at the next
+//!   attachment.
 //!
 //! [`FactsFields`], [`EndFields`], [`GapFields`], [`ReplyFields`] and
 //! [`VolumeMarkFields`] are the forms these lines give an attachment's facts,
@@ -59,13 +80,20 @@
 //! carries a credential.
 //!
 //! Clocks: `retry_in_ms` is a delay on the link's monotonic clock from the
-//! moment the link said it. `ts_ms` is the envelope's, the writer's wall
-//! clock. No line carries a frame index or a reading of a frame clock.
+//! moment the link said it. `published_unix_ms`, `after_unix_ms` and
+//! `before_unix_ms` are the bus server's wall clock in milliseconds since the
+//! Unix epoch. `age_ms` is a difference of the server's and the host's wall
+//! clocks, `lifetime_ms` a duration compared with it, and `expires_in_ms` a
+//! duration counted from when the link said it. `ts_ms` is the envelope's,
+//! the writer's wall clock. No line carries a frame index or a reading of a
+//! frame clock.
 
 use std::io::Write;
 
-use brain_codec::{Answers, CueKind, Mark, Reply, TurnRef, VolumeMark};
-use brain_link::{DropReason, Notice, Said};
+use std::time::Duration;
+
+use brain_codec::{Answers, CueKind, Kind, Mark, MissedCause, Reply, TurnRef, VolumeMark};
+use brain_link::{DropReason, Notice, Refusal, Said};
 use bus::{End, Facts, Gap};
 use event_lines::Lines;
 use serde::{Deserialize, Serialize};
@@ -106,10 +134,38 @@ enum Inner<'a> {
         route: &'a str,
         channel: &'a str,
         message_id: &'a str,
+        published_unix_ms: i64,
         seq: u64,
         dropped: u64,
+        age_ms: u64,
+        lifetime_ms: u64,
+        expires_in_ms: u64,
         #[serde(flatten)]
         reply: ReplyFields<'a>,
+    },
+    Refused {
+        route: &'a str,
+        channel: &'a str,
+        kind: Kind,
+        message_id: &'a str,
+        published_unix_ms: i64,
+        seq: u64,
+        dropped: u64,
+        reason: &'static str,
+        age_ms: u64,
+        lifetime_ms: u64,
+        #[serde(flatten)]
+        reply: ReplyFields<'a>,
+    },
+    Missed {
+        route: &'a str,
+        channel: &'a str,
+        kind: Kind,
+        cause: MissedCause,
+        after_unix_ms: Option<i64>,
+        before_unix_ms: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lost: Option<u64>,
     },
     Dropped {
         channel: &'a str,
@@ -375,9 +431,17 @@ enum MarkFields<'a> {
     Barge {
         speech: &'static str,
     },
+    Lifetime {
+        s: u32,
+    },
     Unknown {
         raw: &'a str,
     },
+}
+
+/// `duration` in whole milliseconds, held to [`u64::MAX`].
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The event name and the fields of `said`'s line.
@@ -410,7 +474,7 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
             Inner::Unavailable {
                 route,
                 channel,
-                retry_in_ms: u64::try_from(retry_in.as_millis()).unwrap_or(u64::MAX),
+                retry_in_ms: ms(*retry_in),
                 detail: failure.as_ref().map(ToString::to_string),
             },
         ),
@@ -423,38 +487,89 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
         ),
         Said::Reply {
             route,
-            channel,
+            origin,
             reply,
-            message_id,
             seq,
             dropped,
+            age,
+            lifetime,
+            expires_in,
+        }
+        | Said::Announcement {
+            route,
+            origin,
+            reply,
+            seq,
+            dropped,
+            age,
+            lifetime,
+            expires_in,
         } => (
-            "brenn_reply",
+            if matches!(said, Said::Reply { .. }) {
+                "brenn_reply"
+            } else {
+                "brenn_announcement"
+            },
             Inner::Reply {
                 route,
-                channel,
-                message_id,
+                channel: &origin.channel,
+                message_id: &origin.message_id,
+                published_unix_ms: origin.published_unix_ms,
                 seq: *seq,
                 dropped: *dropped,
+                age_ms: ms(*age),
+                lifetime_ms: ms(*lifetime),
+                expires_in_ms: ms(*expires_in),
                 reply: ReplyFields::of(reply),
             },
         ),
-        Said::Announcement {
+        Said::Refused {
             route,
-            channel,
+            kind,
             reply,
-            message_id,
+            origin,
             seq,
             dropped,
+            reason,
+            age,
+            lifetime,
         } => (
-            "brenn_announcement",
-            Inner::Reply {
+            "brenn_delivery_refused",
+            Inner::Refused {
                 route,
-                channel,
-                message_id,
+                channel: &origin.channel,
+                kind: *kind,
+                message_id: &origin.message_id,
+                published_unix_ms: origin.published_unix_ms,
                 seq: *seq,
                 dropped: *dropped,
+                reason: match reason {
+                    Refusal::Replayed => "replayed",
+                    Refusal::Expired => "expired",
+                },
+                age_ms: ms(*age),
+                lifetime_ms: ms(*lifetime),
                 reply: ReplyFields::of(reply),
+            },
+        ),
+        Said::Missed {
+            route,
+            kind,
+            channel,
+            cause,
+            lost,
+            after,
+            before,
+        } => (
+            "brenn_missed",
+            Inner::Missed {
+                route,
+                channel,
+                kind: *kind,
+                cause: *cause,
+                after_unix_ms: *after,
+                before_unix_ms: *before,
+                lost: *lost,
             },
         ),
         Said::Dropped {
@@ -473,8 +588,7 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
                 reason: match reason {
                     DropReason::NotText => "not_text",
                     DropReason::UnexpectedChannel => "unexpected_channel",
-                    DropReason::Replayed => "replayed",
-                    DropReason::HoldNotOpen => "hold_not_open",
+                    DropReason::Seen => "seen",
                 },
             },
         ),
@@ -503,6 +617,8 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
             match notice {
                 Notice::Wake => "brenn_wake_publish_failed",
                 Notice::Interruption => "brenn_interruption_publish_failed",
+                Notice::Dropped => "brenn_dropped_publish_failed",
+                Notice::Missed => "brenn_missed_publish_failed",
             },
             Inner::Failed {
                 route,
@@ -539,6 +655,22 @@ pub fn line(said: &Said) -> (&'static str, Fields<'_>) {
                 detail: failure.to_string(),
             },
         ),
+        Said::RestartedPublished { route, channel } => (
+            "brenn_restarted_published",
+            Inner::Published { route, channel },
+        ),
+        Said::RestartedRefused {
+            route,
+            channel,
+            failure,
+        } => (
+            "brenn_restarted_publish_failed",
+            Inner::Failed {
+                route,
+                channel,
+                detail: failure.to_string(),
+            },
+        ),
     };
     (event, Fields(inner))
 }
@@ -566,6 +698,7 @@ fn mark_fields(mark: &Mark) -> MarkFields<'_> {
         Mark::Barge(barge) => MarkFields::Barge {
             speech: barge.speech.name(),
         },
+        Mark::Lifetime { s } => MarkFields::Lifetime { s: *s },
         Mark::Unknown { raw } => MarkFields::Unknown { raw },
     }
 }

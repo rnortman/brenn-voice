@@ -290,8 +290,17 @@ fn say_through(server: &Server, wait_ms: u32, replies: &[Delivery]) -> (u8, Vec<
     running.join().expect("the probe returns")
 }
 
+/// The `reason` of each `brenn_delivery_refused` line of `lines`.
+fn refused(lines: &[Value]) -> Vec<&Value> {
+    lines
+        .iter()
+        .filter(|line| line["event"] == "brenn_delivery_refused")
+        .map(|line| &line["reason"])
+        .collect()
+}
+
 #[test]
-fn say_passes_over_the_rows_the_server_replays_at_subscribe() {
+fn say_passes_over_the_rows_the_link_refuses_as_replayed_at_subscribe() {
     let server = replaying(2);
 
     let (status, lines, err) = say_through(
@@ -310,11 +319,12 @@ fn say_passes_over_the_rows_the_server_replays_at_subscribe() {
         .find(|line| line["event"] == "brenn_subscribed")
         .expect("the subscribed line");
     assert_eq!(subscribed["replay_count"], 2, "{subscribed}");
+    assert_eq!(refused(&lines), ["replayed", "replayed"], "lines {lines:?}");
     let replies: Vec<&Value> = lines
         .iter()
         .filter(|line| line["event"] == "brenn_reply")
         .collect();
-    assert_eq!(replies.len(), 3, "lines {lines:?}");
+    assert_eq!(replies.len(), 1, "lines {lines:?}");
     let last = lines.last().expect("a line");
     assert_eq!(last["event"], "brenn_reply", "{last}");
     assert_eq!(last["seq"], 3, "{last}");
@@ -337,15 +347,16 @@ fn say_exits_1_when_only_replayed_rows_come_saying_so() {
         "brain_probe: no reply to turn t1 that is not continued within 1000 ms of the last; \
          passed over on brenn:pod.replies: 2 replayed\n"
     );
+    assert_eq!(refused(&lines), ["replayed", "replayed"], "lines {lines:?}");
     let replies = lines
         .iter()
         .filter(|line| line["event"] == "brenn_reply")
         .count();
-    assert_eq!(replies, 2, "lines {lines:?}");
+    assert_eq!(replies, 0, "lines {lines:?}");
 }
 
 #[test]
-fn say_judges_the_rows_of_a_span_resubscribed_during_the_wait_by_its_own_replay_count() {
+fn say_takes_a_reply_published_while_the_hold_was_down_from_a_resubscribed_span() {
     let server = Server::start(Script {
         subscribes: vec![
             Subscribed::Open {
@@ -376,9 +387,9 @@ fn say_judges_the_rows_of_a_span_resubscribed_during_the_wait_by_its_own_replay_
         assert!(Instant::now() < deadline, "no second subscribe was read");
         thread::sleep(Duration::from_millis(10));
     }
-    // Under the first span's count of 0 this row would end the run.
-    server.deliver(&reply("<reply to=\"t1\"/>Stale.", 1));
-    server.deliver(&reply("<reply to=\"t1\"/>Noon.", 2));
+    // After the first span, a replayed row the link has not read is judged
+    // by its age alone.
+    server.deliver(&reply("<reply to=\"t1\"/>Noon.", 1));
     let (status, lines, err) = running.join().expect("the probe returns");
 
     assert_eq!(status, 0, "stderr {err:?}");
@@ -388,14 +399,10 @@ fn say_judges_the_rows_of_a_span_resubscribed_during_the_wait_by_its_own_replay_
         .map(|line| &line["replay_count"])
         .collect();
     assert_eq!(counts, [0, 1], "lines {lines:?}");
-    let replies = lines
-        .iter()
-        .filter(|line| line["event"] == "brenn_reply")
-        .count();
-    assert_eq!(replies, 2, "lines {lines:?}");
+    assert!(refused(&lines).is_empty(), "lines {lines:?}");
     let last = lines.last().expect("a line");
     assert_eq!(last["event"], "brenn_reply", "{last}");
-    assert_eq!(last["seq"], 2, "{last}");
+    assert_eq!(last["seq"], 1, "{last}");
     assert_eq!(last["speech"], "Noon.", "{last}");
 }
 

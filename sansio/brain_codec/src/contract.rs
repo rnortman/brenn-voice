@@ -105,6 +105,17 @@ pub struct ContractTerms {
     /// caller states them. The document promises it; the caller keeps it equal
     /// to the wait it enforces, on whatever clock it enforces it.
     pub continued_wait_s: u64,
+    /// How long a message lives that carries no `<lifetime/>` marker, in
+    /// whole seconds as the caller states them; the caller keeps it equal to
+    /// the lifetime it enforces, by [`crate::lifetime_seconds`].
+    pub lifetime_s: u64,
+    /// The most a `<lifetime/>` marker is honoured for, in whole seconds as
+    /// the caller states them; the caller keeps it equal to the limit it
+    /// enforces, by [`crate::lifetime_seconds`].
+    pub most_lifetime_s: u64,
+    /// Whether the caller sends the `dropped`, `missed` and `restarted`
+    /// reports; the document describes them only where it does.
+    pub reports: bool,
     /// The volume facts; `None` when the caller has no volume state, and the
     /// document then has no volume section.
     pub volume: Option<ContractVolume>,
@@ -116,11 +127,15 @@ pub struct ContractTerms {
 /// The contract document, written at the language model that answers on the
 /// bus, not at a human reading reference documentation. It is prompt-style:
 /// direct imperatives, the exact markers to emit, and a worked example. The
-/// channel names, the movement vocabulary, the continuation wait and the
-/// volume facts are its dynamic content.
+/// channel names, the movement vocabulary, the continuation wait, the
+/// lifetimes, the volume facts and whether the reports are sent are its
+/// dynamic content.
 ///
-/// `terms.continued_wait_s` is a duration in whole seconds as the caller
-/// states it, written as a promise; nothing here measures it or reads a clock.
+/// `terms.continued_wait_s`, `terms.lifetime_s` and `terms.most_lifetime_s`
+/// are durations in whole seconds as the caller states them, written as
+/// promises; nothing here measures them or reads a clock. A lifetime is told
+/// to the brain as counted from a message's publish, or its release for one
+/// it scheduled, on the bus server's wall clock.
 pub fn contract(channels: &ContractChannels, terms: &ContractTerms) -> String {
     let wake_section = match &channels.wake {
         Some(wake) => format!(
@@ -132,6 +147,8 @@ pub fn contract(channels: &ContractChannels, terms: &ContractTerms) -> String {
         None => String::new(),
     };
     let continued_s = terms.continued_wait_s;
+    let lifetime_s = terms.lifetime_s;
+    let most_lifetime_s = terms.most_lifetime_s;
     let markers = format!(
         "\
 # The markers
@@ -149,6 +166,12 @@ pub fn contract(channels: &ContractChannels, terms: &ContractTerms) -> String {
   <motion name=\"M\" speed=\"S\"/>    play motion M over the current pose, once. A
                                   second motion replaces one still playing. S as
                                   above.
+  <lifetime s=\"N\"/>      how long this message stays worth acting on, in
+                         whole seconds from when you publish it (from its
+                         release, for one you scheduled). Without it a
+                         message lives {lifetime_s} seconds; the pod honours
+                         at most {most_lifetime_s}. A message that reaches
+                         the pod older than that is not spoken.
 
 Poses you may name: {poses}.
 Motions you may name: {motions}.
@@ -159,19 +182,31 @@ Motions you may name: {motions}.
     let volume = terms
         .volume
         .as_ref()
-        .map(|volume| volume_section(volume, channels.announcements.is_some()))
+        .map(|volume| volume_section(volume, channels.announcements.is_some(), terms.reports))
         .unwrap_or_default();
     let barge = terms.barge.as_ref().map(barge_section).unwrap_or_default();
     let announcements = channels
         .announcements
         .as_deref()
-        .map(|channel| announcements_section(channel, &channels.replies, terms.barge.is_some()))
+        .map(|channel| {
+            announcements_section(
+                channel,
+                &channels.replies,
+                terms.barge.is_some(),
+                terms.reports,
+            )
+        })
         .unwrap_or_default();
+    let reports = if terms.reports {
+        reports_section(&channels.replies, channels.announcements.as_deref())
+    } else {
+        String::new()
+    };
     format!(
         "{INTRO}\n\
          Utterances from the pods arrive on the channel `{utterances}`.\n\
          Publish every reply on the channel `{replies}`.\n\
-         {wake_section}{BODY}\n{markers}\n{volume}{barge}{announcements}{TAIL}",
+         {wake_section}{ARRIVES}{reports}{BODY}\n{markers}\n{volume}{barge}{announcements}{TAIL}",
         utterances = channels.utterances,
         replies = channels.replies,
     )
@@ -218,11 +253,19 @@ meant for the pod: someone in the room may have been talking to someone else.
 /// The `# Announcements` section: where speech nobody asked for is
 /// published, how it is written, when it is spoken and what can befall it,
 /// and that a reply for no pending turn is dropped; where the caller takes
-/// `<barge/>` (`barge`), that it does nothing there.
-fn announcements_section(channel: &str, replies: &str, barge: bool) -> String {
+/// `<barge/>` (`barge`), that it does nothing there; where it sends the
+/// reports (`reports`), which drops a `dropped` message tells.
+fn announcements_section(channel: &str, replies: &str, barge: bool, reports: bool) -> String {
     let barge = if barge {
         " `<barge/>` does nothing there either: only the wake word cuts an\n\
          announcement."
+    } else {
+        ""
+    };
+    let reports = if reports {
+        " When one is not spoken because it was too old, possibly\n\
+         replayed or one too many, a `dropped` message says so; nothing is sent back\n\
+         for one cut off or lost at the loudspeaker."
     } else {
         ""
     };
@@ -244,11 +287,97 @@ someone is already talking to it. `<continued/>` does nothing there: an
 announcement is one message.{barge}
 
 The pod speaks an announcement once nobody is talking to it or being answered
-by it, so it may wait. A few may wait; one more beyond those is dropped. One
-published while the pod is not connected is never spoken. A person can cut it
-off with the wake word. Nothing is sent back about what became of it.
+by it, so it may wait. A few may wait; one more beyond those is dropped, and one
+that waits past its lifetime is dropped. One published while the pod is not
+connected is spoken when the pod is back if it is still within its lifetime. A
+person can cut it off with the wake word.{reports}
 
 ",
+    )
+}
+
+/// The part of `# What arrives` that states the `dropped`, `missed` and
+/// `restarted` reports, each of which is never to be answered on `replies`,
+/// and that a reply published again is spoken only while its turn waits;
+/// where the caller takes announcements (`announcements`), that what is still
+/// worth saying of a reply can be published there.
+fn reports_section(replies: &str, announcements: Option<&str>) -> String {
+    let announced = announcements
+        .map(|channel| {
+            format!(
+                "\nWhat of such a reply is still worth saying can be published on `{channel}`,\n\
+                 as an announcement."
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "
+`{{\"type\": \"dropped\", ...}}` — the pod did not act on a message you published:
+it did not speak it, nor do what its markers ask, though it applied the
+message's volume settings all the same. Fields:
+
+  pod          which pod.
+  room         which room that pod is in.
+  kind         `reply` or `announcement`.
+  channel      the channel you published the message on.
+  message_id   the id the bus gave the message when you published it.
+  published    when you published it: a UTC time with milliseconds, such as
+               `2026-12-07T23:41:05.123Z`.
+  reason       `expired`: the pod could not act on it in time, and did not.
+               `replayed`: the pod had just started and cannot tell whether it
+               said this before it restarted; `age_ms` against `lifetime_s`
+               says whether it is still worth saying.
+               `backlogged`: too many announcements were waiting.
+  age_ms       how old the message was, in milliseconds, when the pod gave up
+               acting on it.
+  lifetime_s   the message's lifetime, in seconds.
+  text         the message as you published it, markers and all. Present with
+               `cut` true when it was too long to send back whole and is cut
+               short.
+
+Publish the message again if it is still worth saying. Never reply to this
+message on `{replies}`. A reply is spoken only while the turn it names is
+waiting for it, and no turn the pod had before it restarted is. A reply
+published again after its turn stopped waiting is dropped, and no `dropped`
+message comes for it.{announced}
+
+`{{\"type\": \"missed\", ...}}` — messages you published may never have reached the
+pod. Carries `pod`, `room`, `kind`, `channel` as above, and:
+
+  cause        `beyond_retained`: the pod was away longer than the bus keeps
+               messages for it. `epoch_changed`: the bus started the channel
+               afresh. `window_full`: when the pod came back, the bus handed it
+               as many messages as it hands at most, none of which the pod had
+               read. `overflow`: see below.
+  after        the publish time of the last message the pod read on the
+               channel, as `published` is written; absent where it has read
+               none since it started.
+  before       the publish time of the oldest message the bus then handed it;
+               absent where it handed none.
+  lost         for `overflow` only: how many messages the bus dropped.
+
+For every cause but `overflow`, messages published on that channel between
+`after` and `before` may never have reached the pod, and no `dropped` message
+comes for them: across such a stretch, the absence of a `dropped` message is
+no proof that a message was spoken.
+
+For `overflow`, the pod was connected, and the bus dropped messages on that
+channel before the pod took them. `lost` is how many, by the bus's count. They
+are the `lost` messages that came onto the channel directly ahead of the one
+published at `before`, and all of them came after the one published at
+`after`; a message you scheduled comes onto the channel at its release. None
+of them reached the pod: none was spoken, no setting a marker in them carried
+was applied, and no `dropped` message comes for any of them.
+
+Publish again what is still worth saying, and any standing setting you still
+want. Never reply to this message on `{replies}`.
+
+`{{\"type\": \"restarted\", \"pod\": \"...\", \"room\": \"...\"}}` — the pod started. Every
+standing setting a marker set is back at the pod's configuration, save what
+markers in the messages the bus replayed to it set, and the bus handed it only
+the newest few messages of each channel. The next utterance's `volume` object
+says where it stands. Never reply to this message on `{replies}`.
+"
     )
 }
 
@@ -256,12 +385,19 @@ off with the wake word. Nothing is sent back about what became of it.
 /// defaults, where the live state is reported, and what the `level` object
 /// carries or that there is none; where it carries one and the caller takes
 /// announcements (`announced`), that an announcement is adjusted by the room
-/// as last heard.
-fn volume_section(v: &ContractVolume, announced: bool) -> String {
+/// as last heard; when standing attributes take effect and which of two
+/// stands; where the caller sends the reports (`reports`), that a restart is
+/// told.
+fn volume_section(v: &ContractVolume, announced: bool, reports: bool) -> String {
     let levels = match (v.levels, announced) {
         (ContractLevels::Carried, true) => format!("{LEVEL_CARRIED}{LEVEL_ANNOUNCEMENTS}"),
         (ContractLevels::Carried, false) => LEVEL_CARRIED.to_owned(),
         (ContractLevels::Absent, _) => LEVEL_ABSENT.to_owned(),
+    };
+    let restart = if reports {
+        "\n                           A restart is told to you as a `restarted` message."
+    } else {
+        ""
     };
     format!(
         "\
@@ -273,7 +409,7 @@ produced, negative is quieter, positive is louder. The operator allows
 
   <volume db=\"N\"/>         play this message's speech at N dB. This message only.
   <volume hold=\"N\"/>       set the pod's standing volume to N dB. It stays until you
-                           change it or the pod restarts.
+                           change it or the pod restarts.{restart}
   <volume auto=\"on\"/>      let the pod adjust the volume to how loud the room is
                            (\"off\" turns that off). Starts {auto_state}.
   <volume k_ambient=\"A\" ambient_ref=\"B\"/>
@@ -290,7 +426,11 @@ Attributes combine in one marker: `<volume hold=\"-10\" auto=\"off\"/>`. Use one
 only the last is acted on and the others are discarded. A marker can be a whole
 message with no speech. A standing change takes effect from the message that
 carries it: earlier messages of the same reply keep the volume they were sent
-under, so put the marker in the message where the change should start.
+under, so put the marker in the message where the change should start. A
+marker's standing attributes (all but `db`) take effect when the pod reads the
+message, whether or not and whenever it is spoken. Of two messages that set the
+same attribute, the one published later stands, in whatever order they reach
+the pod.
 
 Every utterance carries a `volume` object with the pod's current state:
 `held_db` (the standing volume), `auto`, `level_source`, `k_ambient`,
@@ -367,7 +507,9 @@ not like they write: Long sentences create response latency; every syllable must
 be spoken, and that takes real time. Be concise, be informal, no extra scaffolding.
 ";
 
-const BODY: &str = "
+/// The `# What arrives` section, up to the reports where the caller sends
+/// them; [`BODY`] goes on from there.
+const ARRIVES: &str = "
 # What arrives
 
 Each message on the utterance channel is one JSON object with a `type` field.
@@ -390,7 +532,9 @@ command came out of the speech that cut you, or nothing was said after cutting
 you. Carries `pod`, `room`, and
 `interrupted`. Never reply to this message. No turn is pending, so anything you
 publish in response to it is dropped. Note it and wait.
+";
 
+const BODY: &str = "
 # The `interrupted` object
 
   utterance    id of the turn whose reply was cut off — one of your earlier answers.

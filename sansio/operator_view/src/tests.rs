@@ -626,6 +626,50 @@ fn control_characters_never_reach_the_terminal() {
 }
 
 #[test]
+fn refusals_count_beside_drops_and_report_publishes_as_the_contracts_do() {
+    let mut v = View::new();
+    shown(&mut v, &attached());
+    for line in [
+        ev(
+            "brenn_delivery_dropped",
+            json!({"channel": "c", "message_id": "m", "seq": 1, "dropped": 0, "reason": "seen"}),
+        ),
+        ev(
+            "brenn_delivery_refused",
+            json!({"route": "r", "channel": "c", "kind": "reply", "message_id": "n",
+                   "published_unix_ms": T, "seq": 1, "dropped": 0, "reason": "replayed",
+                   "age_ms": 40, "lifetime_ms": 30_000, "speech": "Hi.", "answers": null,
+                   "marks": []}),
+        ),
+        ev(
+            "brenn_restarted_published",
+            json!({"route": "r", "channel": "u"}),
+        ),
+    ] {
+        shown(&mut v, &line);
+    }
+    for failed in [
+        "brenn_dropped_publish_failed",
+        "brenn_missed_publish_failed",
+        "brenn_restarted_publish_failed",
+    ] {
+        shown(
+            &mut v,
+            &ev(failed, json!({"route": "r", "channel": "u", "detail": "x"})),
+        );
+    }
+    let mut out = String::new();
+    v.health(&mut out);
+    assert!(
+        out.contains(
+            "deliveries dropped or refused replayed 1, seen 1 · publishes failed dropped 1, \
+             missed 1, restarted 1"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
 fn notes_are_shown_and_losses_counted() {
     let mut v = View::new();
     let mut out = String::new();

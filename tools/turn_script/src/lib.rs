@@ -165,12 +165,20 @@ pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
         room_mic: 0,
         room: room_level::Figures::PORTED,
         routes: routes(),
+        lifetimes: lifetimes(),
         speech: barge::Speech {
             unmarked: brain_codec::BargeSpeech::Off,
             sustain: barge::Sustain::PORTED,
         },
         announcements_waiting: announcements::PORTED_WAITING,
     }
+}
+
+/// The lifetimes every run judges messages by: 30 s, at most 300 s, as the
+/// example settings state them.
+pub fn lifetimes() -> brain_link::Lifetimes {
+    brain_link::Lifetimes::new(Duration::from_secs(30), Duration::from_secs(300))
+        .expect("valid lifetimes")
 }
 
 /// What a person says for [`JARVIS`].
@@ -303,6 +311,8 @@ quiet_frames = 1600
 audible_wait_ms = 5000
 interruption_wait_s = 30
 listen_wait_frames = 128000
+lifetime_s = 30
+max_lifetime_s = 300
 
 [own_playback]
 mode = "mute"
@@ -428,26 +438,55 @@ pub fn spoken(text: &str) -> Transcript {
     }
 }
 
+/// The bus server's wall clock at the publish of every scripted delivery, in
+/// milliseconds since the Unix epoch.
+pub const PUBLISHED_UNIX_MS: i64 = 1_700_000_000_000;
+
+/// The host's wall clock when every scripted delivery is read, in
+/// milliseconds since the Unix epoch: 40 ms after [`PUBLISHED_UNIX_MS`].
+pub const RECEIVED_UNIX_MS: i64 = PUBLISHED_UNIX_MS + 40;
+
+/// A message id in the bus's hyphenated form, derived from what tells one
+/// scripted message from another: equal parts, equal ids.
+fn message_id(channel: &str, seq: u64, body: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let seq = seq.to_le_bytes();
+    for byte in channel.bytes().chain([0]).chain(seq).chain(body.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff)
+}
+
+/// A text delivery of `body` on [`REPLIES`] at `seq` 1, published at
+/// [`PUBLISHED_UNIX_MS`] and read at [`RECEIVED_UNIX_MS`], never parked. Its
+/// id is derived from its body: two replies of one body are one message.
 pub fn reply(body: String) -> Event {
     Event::Delivery(Delivery {
         channel: REPLIES.to_owned(),
+        message_id: message_id(REPLIES, 1, &body),
         body: Body::Text(body),
-        message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
         sender: "system:brain".to_owned(),
-        published_unix_ms: 1_700_000_000_000,
+        published_unix_ms: PUBLISHED_UNIX_MS,
+        released_unix_ms: None,
+        received_unix_ms: RECEIVED_UNIX_MS,
         seq: 1,
         dropped: 0,
     })
 }
 
-/// A text delivery of `body` on [`ANNOUNCEMENTS`] at `seq` of its span.
+/// A text delivery of `body` on [`ANNOUNCEMENTS`] at `seq` of its span,
+/// published at [`PUBLISHED_UNIX_MS`] and read at [`RECEIVED_UNIX_MS`], never
+/// parked. Its id is derived from `seq` and its body.
 pub fn announcement(seq: u64, body: &str) -> Event {
     Event::Delivery(Delivery {
         channel: ANNOUNCEMENTS.to_owned(),
         body: Body::Text(body.to_owned()),
-        message_id: format!("00000000-0000-0000-0000-{seq:012}"),
+        message_id: message_id(ANNOUNCEMENTS, seq, body),
         sender: "system:brain".to_owned(),
-        published_unix_ms: 1_700_000_000_000,
+        published_unix_ms: PUBLISHED_UNIX_MS,
+        released_unix_ms: None,
+        received_unix_ms: RECEIVED_UNIX_MS,
         seq,
         dropped: 0,
     })
@@ -885,6 +924,8 @@ pub struct Run {
     /// The `seq` of the last delivery [`Run::announce`] handed in the span
     /// [`Run::attached`] opened.
     pub announced: u64,
+    /// [`Run::attached`] has run: the link's holds are open.
+    pub listening: bool,
 }
 
 /// The sink of one call: each thing said is handed to `tee`, when given,
@@ -940,6 +981,7 @@ impl Run {
             now: Duration::ZERO,
             tee,
             announced: 0,
+            listening: false,
         };
         run.epoch(epoch);
         assert!(run.said.is_empty(), "{:?}", run.said);
@@ -1071,6 +1113,25 @@ impl Run {
         self.next += BLOCK as u64;
     }
 
+    /// A delivery on [`REPLIES`] handed to a run whose bus was never
+    /// [`Run::attached`] attaches it first, so that the link takes the reply
+    /// as live rather than as a row an earlier run may have acted on.
+    /// An answer for [`REPLIES`] handed in by the caller counts as
+    /// attached: a run that replays a recording hands its own.
+    fn ready_for(&mut self, input: &Taken) {
+        match input {
+            Taken::Subscribed { channel, .. } if channel == REPLIES => {
+                self.listening = true;
+            }
+            Taken::BusEvent(Event::Delivery(delivery))
+                if delivery.channel == REPLIES && !self.listening =>
+            {
+                self.attached();
+            }
+            _ => {}
+        }
+    }
+
     /// One outside input handed at the reading `now` through
     /// [`Pipeline::take`]: what it returned.
     pub fn take(&mut self, input: Taken) -> Result<(), PipelineError> {
@@ -1086,6 +1147,7 @@ impl Run {
 
     /// [`Run::take`], which must not refuse: what it said.
     pub fn taken(&mut self, input: Taken) -> &[Rec] {
+        self.ready_for(&input);
         let from = self.said.len();
         self.take(input).unwrap_or_else(|e| panic!("{e}"));
         &self.said[from..]
@@ -1169,6 +1231,7 @@ impl Run {
             });
         }
         self.announced = 0;
+        self.listening = true;
         &self.said[from..]
     }
 

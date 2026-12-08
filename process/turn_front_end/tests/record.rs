@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::time::Duration;
 
 use aec_beams_pipeline::Said as FrontSaid;
 use announcements::{Id, Owner};
@@ -106,6 +107,7 @@ fn event(rec: &Rec) -> String {
         Rec::Announcements(a) => match a {
             announcements::Said::Taken { .. } => "announcement_taken",
             announcements::Said::Dropped { .. } => "announcement_dropped",
+            announcements::Said::Expired { .. } => "announcement_expired",
             announcements::Said::Began { .. } => "announcement_began",
             announcements::Said::Say { .. } => "announcement_say",
             announcements::Said::Cut { .. } => "announcement_cut",
@@ -119,6 +121,7 @@ fn event(rec: &Rec) -> String {
         Rec::AnnouncementLevel { .. } => "announcement_level".into(),
         Rec::Volume(reply_volume::Said::Set { .. }) => "turn_volume_set".into(),
         Rec::Volume(reply_volume::Said::Refused { .. }) => "turn_volume_refused".into(),
+        Rec::Volume(reply_volume::Said::Stale { .. }) => "turn_volume_stale".into(),
         Rec::Say { .. } => "turn_gain".into(),
         Rec::Link(l) => brain_lines::line(l).0.into(),
         Rec::Requests(r) => match r {
@@ -519,7 +522,16 @@ fn unreached() -> Vec<Said<'static>> {
         Said::Announcements(announcements::Said::Dropped {
             route: "assistant".to_owned(),
             reply: brain_codec::read_reply("Dinner is ready."),
+            origin: unreached_origin(),
+            life: unreached_life(),
             reason: announcements::DropReason::Backlogged,
+        }),
+        Said::Announcements(announcements::Said::Expired {
+            announcement,
+            route: "assistant".to_owned(),
+            reply: brain_codec::read_reply("Dinner is ready."),
+            origin: unreached_origin(),
+            life: unreached_life(),
         }),
         Said::Announcements(announcements::Said::Cut { announcement }),
         Said::Announcements(announcements::Said::Interrupted {
@@ -575,6 +587,25 @@ fn unreached() -> Vec<Said<'static>> {
         },
         Said::Requests(transcript_requests::Said::Dropped(address)),
     ]
+}
+
+/// The message an unreached announcement came in.
+fn unreached_origin() -> brain_codec::Origin {
+    brain_codec::Origin {
+        channel: "brenn:pod.announcements".to_owned(),
+        message_id: "m-1".to_owned(),
+        published_unix_ms: 1_800_000_000_000,
+        released_unix_ms: None,
+        body: "Dinner is ready.".to_owned(),
+    }
+}
+
+/// An unreached announcement's life.
+fn unreached_life() -> announcements::Life {
+    announcements::Life {
+        lifetime: Duration::from_secs(30),
+        expires_at: Duration::from_secs(31),
+    }
 }
 
 /// The lines of [`unreached`]'s messages as their own line functions write
@@ -638,6 +669,7 @@ fn the_messages_no_run_says_are_their_lines() {
             "barge_mark_refused",
             "cut_asked",
             "announcement_dropped",
+            "announcement_expired",
             "announcement_cut",
             "announcement_interrupted",
             "announcement_listen",

@@ -49,8 +49,9 @@
 //!   to `turn_reply_dropped`, by [`ledger`].
 //! - What the announcements stage says, one line for each of its messages,
 //!   `announcement_taken` to `announcement_forgone`, by [`announcements`].
-//! - What the volume state says of a mark, `turn_volume_set` or
-//!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
+//! - What the volume state says of a mark, `turn_volume_set`,
+//!   `turn_volume_refused` or `turn_volume_stale`, by [`volume`]; the gain
+//!   resolved for a thing
 //!   asked to be said, `turn_gain`, by [`gain`].
 //! - The level measured of an utterance, `turn_level`, by [`level`]; the
 //!   room's level as last heard when an announcement came up to be said,
@@ -92,8 +93,11 @@
 //! lines before it. `now_ns` and `now_origin_mono_us` are readings of the host's
 //! `CLOCK_MONOTONIC` in the boot the header names; nothing compares one
 //! with a frame index. `rate_hz` and `nominal_rate_hz` are the nominal rate
-//! of the capture's clock. A delivery's `published_unix_ms` is the server's
-//! wall clock, carried for a record. `earlier_epochs` is a count, on no
+//! of the capture's clock. A delivery's `published_unix_ms` and
+//! `released_unix_ms` are the bus server's wall clock and its
+//! `received_unix_ms` the host's, in milliseconds since the Unix epoch, each
+//! written as the run read it so that a replay computes the ages the run did;
+//! the last two are required on reading. `earlier_epochs` is a count, on no
 //! clock. The envelope's `ts_ms` is the writer's wall clock, a diagnostic
 //! stamp and no part of the record's content.
 
@@ -894,6 +898,12 @@ struct VolumeRefusedLine {
     why: RefusalName,
 }
 
+#[derive(Serialize)]
+struct VolumeStaleLine {
+    asked: VolumeMarkFields,
+    stamp_unix_ms: i64,
+}
+
 /// What the volume state said of a mark, as its line:
 ///
 /// - `turn_volume_set`: `asked`, the mark's attributes (`db`, `hold_db`,
@@ -902,8 +912,13 @@ struct VolumeRefusedLine {
 ///   utterance body's `volume` object.
 /// - `turn_volume_refused`: `asked`, and `why`: `non_finite` or
 ///   `min_above_max`.
+/// - `turn_volume_stale`: `asked`, and `stamp_unix_ms`, the mark's stamp: at
+///   least one of its standing attributes was left out because a message of
+///   a later stamp had set it.
 ///
-/// On no clock.
+/// Clocks: `stamp_unix_ms` is the bus server's wall clock in milliseconds
+/// since the Unix epoch, as the volume state took it; nothing else is on a
+/// clock.
 pub fn volume<W: Write>(lines: &mut Lines<W>, said: &reply_volume::Said) {
     match said {
         reply_volume::Said::Set { asked, state } => lines.emit(
@@ -921,6 +936,16 @@ pub fn volume<W: Write>(lines: &mut Lines<W>, said: &reply_volume::Said) {
                     Refusal::NonFinite => RefusalName::NonFinite,
                     Refusal::MinAboveMax => RefusalName::MinAboveMax,
                 },
+            },
+        ),
+        reply_volume::Said::Stale {
+            asked,
+            stamp_unix_ms,
+        } => lines.emit(
+            "turn_volume_stale",
+            &VolumeStaleLine {
+                asked: VolumeMarkFields::of(asked),
+                stamp_unix_ms: *stamp_unix_ms,
             },
         ),
     }
@@ -1629,15 +1654,24 @@ enum AnnouncementDropName {
 #[derive(Serialize)]
 struct AnnouncementDroppedLine<'a> {
     route: &'a str,
+    message_id: &'a str,
     #[serde(flatten)]
     reply: ReplyFields<'a>,
     reason: AnnouncementDropName,
 }
 
 #[derive(Serialize)]
+struct AnnouncementExpiredLine<'a> {
+    announcement: u64,
+    route: &'a str,
+    message_id: &'a str,
+    #[serde(flatten)]
+    reply: ReplyFields<'a>,
+}
+
+#[derive(Serialize)]
 struct AnnouncementBeganLine {
     announcement: u64,
-    volume: Option<VolumeMarkFields>,
 }
 
 #[derive(Serialize)]
@@ -1667,6 +1701,7 @@ enum HowName {
     Cut,
     Lost,
     Silent,
+    Expired,
 }
 
 #[derive(Serialize)]
@@ -1703,15 +1738,17 @@ struct AnnouncementForgoneLine {
 ///
 /// - `announcement_taken`: `announcement`, `route`, and the body whole with
 ///   its marks, as `brenn_reply` states one.
-/// - `announcement_dropped`: `route`, the body, and `reason`: `backlogged`.
-/// - `announcement_began`: `announcement`, and `volume`, its `<volume/>`
-///   mark's attributes as `turn_volume_set`'s `asked`, or `null`.
+/// - `announcement_dropped`: `route`, the bus's `message_id` of the message
+///   it came in, the body, and `reason`: `backlogged`.
+/// - `announcement_expired`: `announcement`, `route`, the bus's `message_id`
+///   and the body: it waited past its lifetime and was never said.
+/// - `announcement_began`: `announcement`.
 /// - `announcement_say`: `announcement`, `text`, and `db`, the gain the body
 ///   asked for this speech alone, or `null`.
 /// - `announcement_cut`: `announcement`.
 /// - `announcement_interrupted`: `announcement`, and `by`: `wake` or `turn`.
 /// - `announcement_ended`: `announcement`, and `how`: `played`, `cut`,
-///   `lost` or `silent`.
+///   `lost`, `silent` or `expired`.
 /// - `announcement_listen`: `announcement`, `route`, the place's
 ///   `stream_key`, `channel` and `direction`, and `after`, the audible span's
 ///   address as an object, or `null`.
@@ -1739,25 +1776,39 @@ pub fn announcements<W: Write>(lines: &mut Lines<W>, said: &announcements::Said)
         Said::Dropped {
             route,
             reply,
+            origin,
             reason,
+            ..
         } => lines.emit(
             "announcement_dropped",
             &AnnouncementDroppedLine {
                 route,
+                message_id: &origin.message_id,
                 reply: ReplyFields::of(reply),
                 reason: match reason {
                     DropReason::Backlogged => AnnouncementDropName::Backlogged,
                 },
             },
         ),
-        Said::Began {
+        Said::Expired {
             announcement,
-            volume,
+            route,
+            reply,
+            origin,
+            ..
         } => lines.emit(
+            "announcement_expired",
+            &AnnouncementExpiredLine {
+                announcement: announcement.get(),
+                route,
+                message_id: &origin.message_id,
+                reply: ReplyFields::of(reply),
+            },
+        ),
+        Said::Began { announcement } => lines.emit(
             "announcement_began",
             &AnnouncementBeganLine {
                 announcement: announcement.get(),
-                volume: volume.as_ref().map(VolumeMarkFields::of),
             },
         ),
         Said::Say {
@@ -1797,6 +1848,7 @@ pub fn announcements<W: Write>(lines: &mut Lines<W>, said: &announcements::Said)
                     How::Cut => HowName::Cut,
                     How::Lost => HowName::Lost,
                     How::Silent => HowName::Silent,
+                    How::Expired => HowName::Expired,
                 },
             },
         ),

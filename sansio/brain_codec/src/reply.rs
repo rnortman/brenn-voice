@@ -42,9 +42,14 @@ pub enum Mark {
     Volume(VolumeMark),
     /// What sustained speech over the reply that carries it does.
     Barge(BargeMark),
+    /// How long the message stays worth acting on, `s` whole seconds above
+    /// zero, as the brain states it: a duration whose origin and bound are
+    /// the reader's.
+    Lifetime { s: u32 },
     /// A tag-shaped island the vocabulary does not cover, one mangled past
-    /// reading, or a `<volume/>` or `<barge/>` superseded by a later one of
-    /// its name in the same body. Never spoken and never to be acted on.
+    /// reading, or a `<volume/>`, `<barge/>` or `<lifetime/>` superseded by a
+    /// later one of its name in the same body. Never spoken and never to be
+    /// acted on.
     Unknown { raw: String },
 }
 
@@ -205,6 +210,31 @@ impl Reply {
         })
     }
 
+    /// The lifetime mark's whole seconds; a body keeps at most one.
+    pub fn lifetime(&self) -> Option<u32> {
+        self.marks.iter().find_map(|p| match p.mark {
+            Mark::Lifetime { s } => Some(s),
+            _ => None,
+        })
+    }
+
+    /// Whether the message asks the pod to do something: its speech does not
+    /// trim to nothing, or it holds a known mark other than a lifetime and a
+    /// volume mark with no `db`. A message whose marks only set standing
+    /// volume, state a lifetime or are unknown does not act.
+    pub fn acts(&self) -> bool {
+        !self.speech.trim().is_empty()
+            || self.marks.iter().any(|p| match &p.mark {
+                Mark::Reply { .. }
+                | Mark::Continued
+                | Mark::Listen
+                | Mark::Cue(_)
+                | Mark::Barge(_) => true,
+                Mark::Volume(volume) => volume.db.is_some(),
+                Mark::Lifetime { .. } | Mark::Unknown { .. } => false,
+            })
+    }
+
     /// The raw text of every unknown mark, in order.
     pub fn unknown(&self) -> impl Iterator<Item = &str> {
         self.marks.iter().filter_map(|p| match &p.mark {
@@ -315,6 +345,10 @@ static VOLUME_MAX: LazyLock<MarkerAttr> = LazyLock::new(|| MarkerAttr::new("max"
 /// check: absent and unreadable both mangle the marker.
 static BARGE_SPEECH: LazyLock<Regex> = LazyLock::new(|| attr_pattern("speech"));
 
+/// The `s` attribute of a lifetime marker. Required, so it has no key check:
+/// absent and unreadable both mangle the marker.
+static LIFETIME_S: LazyLock<Regex> = LazyLock::new(|| attr_pattern("s"));
+
 /// Read a reply body into its speech and its marks. Never fails.
 ///
 /// Known markers are lifted out as their [`Mark`]; unknown or mangled
@@ -323,8 +357,8 @@ static BARGE_SPEECH: LazyLock<Regex> = LazyLock::new(|| attr_pattern("speech"));
 /// entity-decoded), and the whitespace around and between islands (nothing
 /// outside an island is trimmed).
 ///
-/// A body keeps at most one [`Mark::Volume`] and at most one
-/// [`Mark::Barge`]: when it has several of one, the last is kept and every
+/// A body keeps at most one [`Mark::Volume`], one [`Mark::Barge`] and one
+/// [`Mark::Lifetime`]: when it has several of one, the last is kept and every
 /// earlier one becomes [`Mark::Unknown`], so it is reported as stripped
 /// rather than dropped unseen. One marker's attributes are one request, and
 /// the vocabulary has no rule for combining two.
@@ -334,12 +368,14 @@ pub fn read_reply(body: &str) -> Reply {
     let mut cursor = 0;
     let mut volume_at: Option<(usize, &str)> = None;
     let mut barge_at: Option<(usize, &str)> = None;
+    let mut lifetime_at: Option<(usize, &str)> = None;
     for island in ISLAND.find_iter(body) {
         speech.push_str(&body[cursor..island.start()]);
         let mark = read_island(island.as_str());
         let kept = match mark {
             Mark::Volume(_) => Some(&mut volume_at),
             Mark::Barge(_) => Some(&mut barge_at),
+            Mark::Lifetime { .. } => Some(&mut lifetime_at),
             _ => None,
         };
         if let Some(kept) = kept
@@ -393,8 +429,20 @@ fn read_island(raw: &str) -> Mark {
         "barge" => attr_value(&BARGE_SPEECH, attrs)
             .and_then(|speech| speech.trim().parse().ok())
             .map_or_else(unknown, |speech| Mark::Barge(BargeMark { speech })),
+        "lifetime" => attr_value(&LIFETIME_S, attrs)
+            .and_then(|s| lifetime_seconds(s.trim()))
+            .map_or_else(unknown, |s| Mark::Lifetime { s }),
         _ => unknown(),
     }
+}
+
+/// A lifetime's `s`: ASCII digits only, read as whole seconds above zero.
+/// A sign, a fraction, a unit or a zero is no lifetime.
+fn lifetime_seconds(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok().filter(|&s| s > 0)
 }
 
 /// A volume marker: every attribute optional, at least one present. A marker

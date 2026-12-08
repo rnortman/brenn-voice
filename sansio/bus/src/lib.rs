@@ -5,12 +5,16 @@
 //! No I/O and no voice type. No type of brenn's appears here: an I/O library
 //! translates between these values and the client it is built on.
 //!
-//! Clocks: no value here carries a frame index or is on a stream's clock.
-//! [`Delivery::published_unix_ms`] is a reading of the server's wall clock at
-//! the publish, another host's clock that may step; it is comparable with
-//! nothing here and is carried for a record. [`Delivery::seq`] and
-//! [`Delivery::dropped`] count messages, not time. [`Delivery::message_id`] is
-//! the server's identity for the message.
+//! Clocks: no value here carries a frame index or is on a stream's clock. A
+//! delivery carries three wall-clock readings, each in milliseconds since the
+//! Unix epoch and each of a clock that may step:
+//! [`Delivery::published_unix_ms`] and [`Delivery::released_unix_ms`] are the
+//! server's, at the publish and at the release of a message parked for later;
+//! [`Delivery::received_unix_ms`] is the receiving host's, when the delivery
+//! was read off the attachment. A holder that compares the host's reading with
+//! the server's two assumes the two hosts' wall clocks agree to within
+//! seconds. [`Delivery::seq`] and [`Delivery::dropped`] count messages, not
+//! time. [`Delivery::message_id`] is the server's identity for the message.
 
 use std::fmt;
 
@@ -110,9 +114,17 @@ pub struct Delivery {
     /// Who the server says published it.
     pub sender: String,
     /// The server's wall clock at the publish, in milliseconds since the Unix
-    /// epoch: another host's clock, which may step. Compared with nothing;
-    /// carried for a record.
+    /// epoch: another host's clock, which may step. A message parked for later
+    /// keeps the reading of the call that parked it.
     pub published_unix_ms: i64,
+    /// The server's wall clock at which a message parked for later was due to
+    /// be released, in milliseconds since the Unix epoch; the server releases
+    /// it at or after that reading. `None` for a message never parked.
+    pub released_unix_ms: Option<i64>,
+    /// The receiving host's wall clock when the delivery was read off the
+    /// attachment, in milliseconds since the Unix epoch. A clock that may
+    /// step, assumed to agree with the server's to within seconds.
+    pub received_unix_ms: i64,
     /// The message's place in its subscription span, restarting at 1 with each
     /// span. A count of messages, not time.
     pub seq: u64,

@@ -7,6 +7,14 @@ use super::*;
 
 const WAIT: Duration = Duration::from_secs(5);
 
+/// The host's wall clock in milliseconds since the Unix epoch.
+fn wall_unix_ms() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a wall clock after 1970");
+    i64::try_from(since.as_millis()).expect("milliseconds within i64")
+}
+
 type Client = WebSocket<MaybeTlsStream<TcpStream>>;
 
 fn codec() -> Codec {
@@ -155,6 +163,7 @@ fn a_scripted_exchange_is_read_back_as_scripted() {
         }
     );
 
+    let before = wall_unix_ms();
     let id = server.deliver(&Delivery {
         channel: "brenn:b".to_string(),
         body: Body::Text("hello".to_string()),
@@ -162,6 +171,7 @@ fn a_scripted_exchange_is_read_back_as_scripted() {
         seq: 2,
         dropped: 1,
     });
+    let after = wall_unix_ms();
     let ServerFrame::Deliver { channel, rows } = read_frame(&mut client) else {
         panic!("not a delivery");
     };
@@ -171,10 +181,12 @@ fn a_scripted_exchange_is_read_back_as_scripted() {
     assert_eq!(row.envelope.message_id.hyphenated().to_string(), id);
     assert_eq!(row.envelope.body.as_text(), Some("hello"));
     assert_eq!(row.envelope.sender, SENDER);
-    assert_eq!(
-        row.envelope.publish_ts.timestamp_millis(),
-        PUBLISHED_UNIX_MS
+    let published = row.envelope.publish_ts.timestamp_millis();
+    assert!(
+        (before..=after).contains(&published),
+        "published at {published}, delivered between {before} and {after}"
     );
+    assert_eq!(row.envelope.deferred_until, None);
     assert_eq!((row.seq, row.dropped), (2, 1));
     assert_eq!(cursor_text(&row.cursor), "loopback-2");
 

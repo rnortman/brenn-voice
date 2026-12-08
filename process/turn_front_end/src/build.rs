@@ -135,6 +135,7 @@ pub fn build(
         room_mic: settings.room_mic,
         room: room_level::Figures::PORTED,
         routes,
+        lifetimes: turn.lifetimes,
         speech: turn.speech,
         announcements_waiting: announcements::PORTED_WAITING,
     };

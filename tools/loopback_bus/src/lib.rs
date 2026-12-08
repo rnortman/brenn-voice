@@ -5,12 +5,16 @@
 //!
 //! Its interface is `//sansio/bus` values and plain text, so a test that uses
 //! it names no type of brenn's. Every envelope it delivers is
-//! `brenn_envelope::testutils::fixture_envelope`'s, published at
-//! [`PUBLISHED_UNIX_MS`] by [`SENDER`].
+//! `brenn_envelope::testutils::fixture_envelope`'s, sent by [`SENDER`], never
+//! parked for later, and stamped as published at the host's wall clock when
+//! [`Server::deliver`] is called.
 //!
-//! Clocks: the server reads no clock of its own beyond the waits its callers
-//! bound; it advertises a heartbeat of an hour and sends none, so no client's
-//! liveness window passes within a test.
+//! Clocks: the server reads the host's wall clock once per
+//! [`Server::deliver`], for the envelope's publish stamp, so a client that
+//! reads the same wall clock sees a message milliseconds old. It reads no
+//! other clock beyond the waits its callers bound; it advertises a heartbeat
+//! of an hour and sends none, so no client's liveness window passes within a
+//! test.
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -19,14 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use brenn_attach_proto::{
     AlertSeverity, ClientFrame, Codec, Cursor, DeliverRow, GapInfo, GapReason, HelloRead,
     MessageBody, PublishOutcome, ServerFrame, SubscribeOutcome, Urgency as WireUrgency,
     VersionRange, WireMessage, encode_server_hello, negotiate, read_client_hello,
 };
-use brenn_envelope::testutils::{NOW_MS, fixture_envelope};
+use brenn_envelope::testutils::fixture_envelope;
 use bus::{Body, Gap, Refusal, Severity, Subscribed, Urgency};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, WebSocket};
@@ -36,10 +40,6 @@ pub const PROTOCOL: u32 = 6;
 
 /// The heartbeat the welcome advertises, in seconds. No heartbeat is sent.
 pub const HEARTBEAT_SECS: u32 = 3600;
-
-/// The publish time of every delivered envelope, in milliseconds since the
-/// Unix epoch.
-pub const PUBLISHED_UNIX_MS: i64 = NOW_MS as i64;
 
 /// The sender of every delivered envelope.
 pub const SENDER: &str = "fixture";
@@ -254,7 +254,8 @@ impl Server {
     /// Deliver one message on every live connection; the message's id, in
     /// hyphenated text. A connection is live before its welcome is sent, so a
     /// client that has attached is reached, and the message follows the
-    /// welcome.
+    /// welcome. The message is stamped as published at the host's wall clock
+    /// read once in this call, the same stamp on every connection.
     pub fn deliver(&self, delivery: &Delivery) -> String {
         let body = match &delivery.body {
             Body::Text(text) => MessageBody::text(text.as_str()),
@@ -264,7 +265,8 @@ impl Server {
             } => MessageBody::from_parts(content_type.as_deref(), bytes)
                 .expect("a body brenn accepts"),
         };
-        let envelope = fixture_envelope(&delivery.channel, &delivery.label, body);
+        let mut envelope = fixture_envelope(&delivery.channel, &delivery.label, body);
+        envelope.publish_ts = SystemTime::now().into();
         let id = envelope.message_id.hyphenated().to_string();
         let frame = ServerFrame::Deliver {
             channel: delivery.channel.clone(),

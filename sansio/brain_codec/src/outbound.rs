@@ -404,6 +404,6 @@ impl Utterance {
 /// booleans and numbers checked finite at construction, so serialisation
 /// cannot fail; a failure here would be a serde contract violation, not a
 /// condition to handle.
-fn render<T: Serialize>(body: &T) -> String {
+pub(crate) fn render<T: Serialize>(body: &T) -> String {
     serde_json::to_string(body).expect("outbound body serializes")
 }

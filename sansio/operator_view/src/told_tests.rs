@@ -513,6 +513,14 @@ fn every_told_event_says_its_sentence() {
             "volume refused: asked auto_max_db=1.0 auto_min_db=5.0: min_above_max",
         ),
         (
+            "turn_volume_stale",
+            json!({"asked": {"db": null, "hold_db": -9.0, "auto": null, "k_ambient": null,
+                             "ambient_ref_dbfs": null, "auto_min_db": null, "auto_max_db": null},
+                   "stamp_unix_ms": 1_765_150_865_123_i64}),
+            "turn",
+            "volume stale: asked hold_db=-9.0: a later message set it",
+        ),
+        (
             "barge_cut",
             with(
                 json!({"turn": "t-1", "word": "hey_brenn", "source": 0}),
@@ -596,9 +604,58 @@ fn every_told_event_says_its_sentence() {
         ),
         (
             "brenn_delivery_dropped",
-            json!({"channel": "c", "message_id": "m", "seq": 1, "dropped": 0, "reason": "replayed"}),
+            json!({"channel": "c", "message_id": "m", "seq": 1, "dropped": 0, "reason": "seen"}),
             "brain",
-            "delivery on c dropped: replayed",
+            "delivery on c dropped: seen",
+        ),
+        (
+            "brenn_delivery_refused",
+            with(
+                json!({"route": "hall", "channel": "c", "kind": "announcement",
+                       "message_id": "m", "published_unix_ms": T, "seq": 1, "dropped": 0,
+                       "reason": "expired", "age_ms": 41_250, "lifetime_ms": 30_000}),
+                json!({"speech": "Dinner.", "answers": null, "marks": []}),
+            ),
+            "brain",
+            "announcement on c refused: expired, 41250 ms old, lifetime 30000 ms: \"Dinner.\"",
+        ),
+        (
+            "brenn_missed",
+            json!({"route": "hall", "channel": "c", "kind": "announcement",
+                   "cause": "beyond_retained", "after_unix_ms": T, "before_unix_ms": null}),
+            "brain",
+            "announcement messages on c may be missing: beyond_retained",
+        ),
+        (
+            "brenn_missed",
+            json!({"route": "hall", "channel": "c", "kind": "reply", "cause": "overflow",
+                   "after_unix_ms": null, "before_unix_ms": T, "lost": 5}),
+            "brain",
+            "5 reply messages lost on c: overflow",
+        ),
+        (
+            "brenn_dropped_publish_failed",
+            json!({"route": "kitchen", "channel": "u", "detail": "x"}),
+            "brain",
+            "dropped report publish FAILED for kitchen on u: x",
+        ),
+        (
+            "brenn_missed_publish_failed",
+            json!({"route": "kitchen", "channel": "u", "detail": "x"}),
+            "brain",
+            "missed report publish FAILED for kitchen on u: x",
+        ),
+        (
+            "brenn_restarted_publish_failed",
+            json!({"route": "kitchen", "channel": "u", "detail": "x"}),
+            "brain",
+            "restarted report publish FAILED for kitchen on u: x",
+        ),
+        (
+            "brenn_restarted_published",
+            json!({"route": "kitchen", "channel": "u"}),
+            "brain",
+            "restarted report published to kitchen on u",
         ),
         (
             "brenn_utterance_publish_failed",
@@ -774,15 +831,24 @@ fn every_told_event_says_its_sentence() {
         (
             "announcement_dropped",
             with(
-                json!({"route": "hall", "reason": "backlogged"}),
+                json!({"route": "hall", "message_id": "m", "reason": "backlogged"}),
                 reply_fields(),
             ),
             "announce",
             "announcement from hall dropped: backlogged: \"It is four o'clock.\"",
         ),
         (
+            "announcement_expired",
+            with(
+                json!({"announcement": 2, "route": "hall", "message_id": "m"}),
+                reply_fields(),
+            ),
+            "announce",
+            "announcement 2 from hall expired unsaid: \"It is four o'clock.\"",
+        ),
+        (
             "announcement_began",
-            json!({"announcement": 1, "volume": null}),
+            json!({"announcement": 1}),
             "announce",
             "announcement 1 began",
         ),

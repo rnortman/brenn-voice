@@ -333,7 +333,10 @@ fn rule(h: &mut Health, ev: &Ev, said: &mut Vec<String>) -> Result<Outcome, Miss
         "brenn_wake_publish_failed"
         | "brenn_interruption_publish_failed"
         | "brenn_command_publish_failed"
-        | "brenn_contract_publish_failed" => {
+        | "brenn_contract_publish_failed"
+        | "brenn_dropped_publish_failed"
+        | "brenn_missed_publish_failed"
+        | "brenn_restarted_publish_failed" => {
             let kind = name
                 .trim_start_matches("brenn_")
                 .trim_end_matches("_publish_failed");
@@ -348,12 +351,12 @@ fn rule(h: &mut Health, ev: &Ev, said: &mut Vec<String>) -> Result<Outcome, Miss
             h.brain.seen = true;
             h.brain.announcements += 1;
         }
-        "brenn_delivery_dropped" => {
+        "brenn_delivery_dropped" | "brenn_delivery_refused" => {
             let reason = ev.str("reason")?;
             h.brain.seen = true;
             h.brain.dropped.add(reason);
         }
-        "brenn_contract_published" => h.brain.seen = true,
+        "brenn_contract_published" | "brenn_restarted_published" => h.brain.seen = true,
         "speech_synthesised" => {
             let clipped = ev.u64("clipped_samples")?;
             h.synthesis.seen = true;

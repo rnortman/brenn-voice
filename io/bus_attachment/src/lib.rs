@@ -45,13 +45,17 @@
 //!
 //! Clocks: every timeout and budget is a duration on the host's monotonic
 //! clock, as the standard library reads it. Nothing here is handed a frame
-//! index or reads a frame clock. [`Delivery::published_unix_ms`] is the
-//! server's wall clock, carried and compared with nothing.
+//! index or reads a frame clock. [`Delivery::published_unix_ms`] and
+//! [`Delivery::released_unix_ms`] are the server's wall clock, taken from the
+//! message's envelope (`publish_ts` and `deferred_until`) and compared with
+//! nothing here. [`Delivery::received_unix_ms`] is the host's wall clock, read
+//! here once per [`Attachment::recv`] that takes an event from the client; a
+//! clock that may step, and one that reads before the Unix epoch panics.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brenn_attach_blocking::{AttachParams, BlockingClient, PublishRequest, SubscriptionDepths};
 use brenn_attach_proto::MessageBody;
@@ -337,7 +341,7 @@ impl Attachment {
             return Ok(Some(Event::Attached(facts)));
         }
         match self.client.recv(timeout, interrupted) {
-            Ok(event) => Ok(event.map(translate::event)),
+            Ok(event) => Ok(event.map(|event| translate::event(event, wall_unix_ms()))),
             Err(error) => Err(translate::recv_error(&error)),
         }
     }
@@ -357,4 +361,18 @@ impl Attachment {
     pub fn close(&self) {
         self.client.close();
     }
+}
+
+/// The host's wall clock, `CLOCK_REALTIME`, in milliseconds since the Unix
+/// epoch. Disciplined by time sync and able to step.
+///
+/// # Panics
+///
+/// On a clock that reads before 1970. A reading of 0 in its place would make
+/// every delivery's age against the server's stamp zero.
+fn wall_unix_ms() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("CLOCK_REALTIME read before 1970");
+    i64::try_from(since.as_millis()).expect("CLOCK_REALTIME beyond i64 milliseconds")
 }

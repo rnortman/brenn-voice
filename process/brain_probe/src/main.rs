@@ -21,12 +21,12 @@
 //!   replies channel is listening, send a wake if `--wake` is given and an
 //!   utterance of `TEXT` for turn `TOKEN`, then pump and write every line
 //!   until a reply that counts and is not continued. A reply counts when the
-//!   server did not replay it at subscribe, its `seq` being above the replay
-//!   count of the replies hold's latest `brenn_subscribed`, and it is the
-//!   turn's: it names `TOKEN`, or it names no turn and the last reply that
-//!   counted was continued. A reply read with no hold open, replayed, naming
-//!   another turn, or naming none with no continuation open, is passed over
-//!   and changes nothing; an unnamed reply while a continuation is open
+//!   link hands it on, neither possibly replayed nor older than its lifetime,
+//!   and it is the turn's: it names `TOKEN`, or it names no turn and the last
+//!   reply that counted was continued. The link's lifetimes are `--wait-ms`,
+//!   default and most alike. A reply the link refuses, one naming another
+//!   turn, or one naming none with no continuation open, is passed over and
+//!   changes nothing; an unnamed reply while a continuation is open
 //!   counts, whoever it was for. Every reply is still written as its line,
 //!   with its `seq` and the turn it names. `--turn` wants a token no earlier
 //!   turn on the route was given: a live reply to an earlier turn of the same
@@ -72,7 +72,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use brain_bus::{Budgets, Carrier};
-use brain_codec::ContractTerms;
+use brain_codec::{ContractTerms, lifetime_seconds};
 use brain_link::{Link, Outbound, Said};
 use bus::{CallFailure, Publish, RecvFailure};
 use bus_attachment::{AttachFailure, Attachment, Params};
@@ -205,10 +205,14 @@ fn say<W: Write>(
     lines: &mut Lines<W>,
     interrupted: &mut dyn FnMut() -> bool,
 ) -> Result<(), String> {
+    let wait_s = lifetime_seconds(say.wait);
     let terms = ContractTerms {
         poses: Vec::new(),
         motions: Vec::new(),
         continued_wait_s: say.wait.as_secs(),
+        lifetime_s: wait_s,
+        most_lifetime_s: wait_s,
+        reports: false,
         volume: None,
         barge: None,
     };
@@ -219,7 +223,7 @@ fn say<W: Write>(
         .map(|(_, channels)| channels.replies.clone())
         .expect("a route table holds a route");
     let mut carrier = Carrier::new(
-        Link::new(say.routes.clone(), &terms),
+        Link::new(say.routes.clone(), say.lifetimes, &terms, None),
         Arc::clone(attachment),
         Budgets::default(),
     );
@@ -266,7 +270,7 @@ fn say<W: Write>(
             match said {
                 // The route table holds the one route, so every reply is on
                 // its replies channel.
-                Said::Reply { reply, seq, .. } => match own.judge(seq, &reply) {
+                Said::Reply { reply, .. } => match own.judge(&reply) {
                     Verdict::Continued => deadline = Instant::now() + say.wait,
                     Verdict::Final => return Ok(()),
                     Verdict::Passed(_) => {}

@@ -4,14 +4,14 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bus::{
     Alert, AlertFailure, Body, CallFailure, DialFailure, End, Event, Facts, Hold, Publish,
     RecvFailure, Refusal, Resume, Severity, Status, Subscribed, Urgency,
 };
 use bus_attachment::{AttachFailure, Attachment, Params, ParamsError};
-use loopback_bus::{Delivery, PUBLISHED_UNIX_MS, PublishAnswer, Read, SENDER, Script, Server};
+use loopback_bus::{Delivery, PublishAnswer, Read, SENDER, Script, Server};
 use secret_file::{Posture, Secret, SecretError};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -293,6 +293,7 @@ fn a_delivery_arrives_with_its_channel_text_seq_dropped_id_and_time() {
     let server = Server::start(Script::default());
     let attachment = attached(&server);
     subscribed(&attachment, Resume::Cursorless);
+    let before = wall_unix_ms();
     let id = server.deliver(&Delivery {
         channel: REPLIES.to_string(),
         body: Body::Text("<reply to=\"t1\"/>hello".to_string()),
@@ -300,19 +301,45 @@ fn a_delivery_arrives_with_its_channel_text_seq_dropped_id_and_time() {
         seq: 1,
         dropped: 2,
     });
-    let event = recv_until(&attachment, |event| matches!(event, Event::Delivery(_)));
+    let Event::Delivery(delivery) =
+        recv_until(&attachment, |event| matches!(event, Event::Delivery(_)))
+    else {
+        unreachable!("recv_until returns the event it waited for");
+    };
+    let after = wall_unix_ms();
+    assert!(
+        (before..=after).contains(&delivery.published_unix_ms),
+        "published at {}, delivered between {before} and {after}",
+        delivery.published_unix_ms
+    );
+    assert!(
+        (delivery.published_unix_ms..=after).contains(&delivery.received_unix_ms),
+        "received at {}, published at {}, read by {after}",
+        delivery.received_unix_ms,
+        delivery.published_unix_ms
+    );
     assert_eq!(
-        event,
-        Event::Delivery(bus::Delivery {
+        delivery,
+        bus::Delivery {
             channel: REPLIES.to_string(),
             body: Body::Text("<reply to=\"t1\"/>hello".to_string()),
             message_id: id,
             sender: SENDER.to_string(),
-            published_unix_ms: PUBLISHED_UNIX_MS,
+            published_unix_ms: delivery.published_unix_ms,
+            released_unix_ms: None,
+            received_unix_ms: delivery.received_unix_ms,
             seq: 1,
             dropped: 2,
-        })
+        }
     );
+}
+
+/// The host's wall clock in milliseconds since the Unix epoch.
+fn wall_unix_ms() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a wall clock after 1970");
+    i64::try_from(since.as_millis()).expect("milliseconds within i64")
 }
 
 #[test]

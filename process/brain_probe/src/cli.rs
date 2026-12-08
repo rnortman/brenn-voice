@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use brain_codec::{TurnRef, Utterance, Wake};
-use brain_link::{RouteChannels, Routes};
+use brain_link::{Lifetimes, RouteChannels, Routes};
 use bus::{Publish, Urgency};
 
 pub const USAGE: &str = "usage: brain_probe --url <URL> --token-file <PATH> --ident <IDENT> \
@@ -93,6 +93,9 @@ pub struct Say {
     /// channel to listen, for the first reply that counts after the utterance
     /// is sent, and for each reply that counts after a continued one.
     pub wait: Duration,
+    /// The link's lifetimes: `wait`, default and most alike, compared with a
+    /// difference of the bus server's and this host's wall clocks.
+    pub lifetimes: Lifetimes,
 }
 
 /// The flags given, by name, each with its value; the switch has an empty
@@ -252,12 +255,15 @@ fn say(given: &mut Given) -> Result<Say, String> {
     let turn = TurnRef::new(&token).map_err(|e| format!("--turn {token:?}: {e}"))?;
     let utterance =
         Utterance::new(turn, pod.clone(), room, text).map_err(|e| format!("--say: {e}"))?;
+    let wait = given.millis("--wait-ms")?;
+    let lifetimes = Lifetimes::new(wait, wait).map_err(|e| format!("--wait-ms: {e}"))?;
     Ok(Say {
         route,
         routes,
         wake: wakes.then_some(Wake { pod }),
         utterance,
-        wait: given.millis("--wait-ms")?,
+        wait,
+        lifetimes,
     })
 }
 

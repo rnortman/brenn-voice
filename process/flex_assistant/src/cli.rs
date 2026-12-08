@@ -271,6 +271,8 @@ pub(crate) mod tests {
                 "audible_wait_ms",
                 "interruption_wait_s",
                 "listen_wait_frames",
+                "lifetime_s",
+                "max_lifetime_s",
             ],
         ),
         (

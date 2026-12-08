@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use brain_codec::{TurnRef, read_reply};
+use brain_codec::{Kind, MissedCause, Origin, TurnRef, read_reply};
 use brain_link::{DropReason, Notice, Said};
 use bus::{CallFailure, End, Facts, Gap, Refusal};
 use event_lines::Lines;
@@ -26,6 +26,35 @@ fn rendered(said: &Said) -> (&'static str, Value) {
 
 fn turn(token: &str) -> TurnRef {
     TurnRef::new(token).expect("a token")
+}
+
+/// The publish time every scripted message carries.
+const PUBLISHED: i64 = 1_700_000_000_000;
+
+/// A message of `body` on `channel`, published at [`PUBLISHED`], never
+/// parked.
+fn origin(channel: &str, body: &str) -> Origin {
+    Origin {
+        channel: channel.to_owned(),
+        message_id: ID.to_owned(),
+        published_unix_ms: PUBLISHED,
+        released_unix_ms: None,
+        body: body.to_owned(),
+    }
+}
+
+/// A reply of `body` on [`REPLIES`] at `seq`, 40 ms old with 30 s to live.
+fn reply_said(body: &str, seq: u64, dropped: u64) -> Said {
+    Said::Reply {
+        route: ROUTE.to_owned(),
+        origin: origin(REPLIES, body),
+        reply: read_reply(body),
+        seq,
+        dropped,
+        age: Duration::from_millis(40),
+        lifetime: Duration::from_secs(30),
+        expires_in: Duration::from_millis(29_960),
+    }
 }
 
 #[test]
@@ -181,18 +210,12 @@ fn an_unheld_channel_refusal_schedules_no_re_ask() {
 
 #[test]
 fn a_reply_line_carries_its_speech_its_marks_at_their_offsets_and_what_it_answers() {
-    let reply = read_reply(
+    let said = reply_said(
         "<reply to=\"t-7\"/>Fine. <pose name=\"nod\" speed=\"1.5\"/>Thanks<volume db=\"-3\"/>\
          <whatever/>!<listen/><continued/>",
+        5,
+        3,
     );
-    let said = Said::Reply {
-        route: ROUTE.to_owned(),
-        channel: REPLIES.to_owned(),
-        reply,
-        message_id: ID.to_owned(),
-        seq: 5,
-        dropped: 3,
-    };
     assert_eq!(
         rendered(&said),
         (
@@ -201,8 +224,12 @@ fn a_reply_line_carries_its_speech_its_marks_at_their_offsets_and_what_it_answer
                 "route": ROUTE,
                 "channel": REPLIES,
                 "message_id": ID,
+                "published_unix_ms": PUBLISHED,
                 "seq": 5,
                 "dropped": 3,
+                "age_ms": 40,
+                "lifetime_ms": 30_000,
+                "expires_in_ms": 29_960,
                 "speech": "Fine. Thanks!",
                 "answers": "t-7",
                 "marks": [
@@ -230,14 +257,7 @@ fn a_reply_line_carries_its_speech_its_marks_at_their_offsets_and_what_it_answer
 
 #[test]
 fn a_barge_mark_is_written_with_its_speech() {
-    let said = Said::Reply {
-        route: ROUTE.to_owned(),
-        channel: REPLIES.to_owned(),
-        reply: read_reply("<reply to=\"t-7\"/>Go on.<barge speech=\"cut\"/>"),
-        message_id: ID.to_owned(),
-        seq: 2,
-        dropped: 0,
-    };
+    let said = reply_said("<reply to=\"t-7\"/>Go on.<barge speech=\"cut\"/>", 2, 0);
     let (_, fields) = rendered(&said);
     assert_eq!(
         fields["marks"],
@@ -249,15 +269,21 @@ fn a_barge_mark_is_written_with_its_speech() {
 }
 
 #[test]
+fn a_lifetime_mark_is_written_with_its_seconds() {
+    let said = reply_said("<reply to=\"t-7\"/>Soon.<lifetime s=\"90\"/>", 2, 0);
+    let (_, fields) = rendered(&said);
+    assert_eq!(
+        fields["marks"],
+        json!([
+            { "at": 0, "mark": "reply", "to": "t-7" },
+            { "at": 5, "mark": "lifetime", "s": 90 },
+        ])
+    );
+}
+
+#[test]
 fn a_reply_that_names_no_turn_answers_null() {
-    let said = Said::Reply {
-        route: ROUTE.to_owned(),
-        channel: REPLIES.to_owned(),
-        reply: read_reply("<reply/><motion name=\"shrug\"/>hm"),
-        message_id: ID.to_owned(),
-        seq: 1,
-        dropped: 0,
-    };
+    let said = reply_said("<reply/><motion name=\"shrug\"/>hm", 1, 0);
     let (_, fields) = rendered(&said);
     assert_eq!(fields["answers"], Value::Null);
     assert_eq!(
@@ -271,13 +297,19 @@ fn a_reply_that_names_no_turn_answers_null() {
 
 #[test]
 fn an_announcement_line_carries_the_fields_a_reply_line_has() {
+    let body = "<volume hold=\"-10\"/>Dinner is ready.<listen/>";
     let said = Said::Announcement {
         route: ROUTE.to_owned(),
-        channel: "brenn:pod.announce".to_owned(),
-        reply: read_reply("<volume hold=\"-10\"/>Dinner is ready.<listen/>"),
-        message_id: ID.to_owned(),
+        origin: Origin {
+            released_unix_ms: Some(PUBLISHED + 5_000),
+            ..origin("brenn:pod.announce", body)
+        },
+        reply: read_reply(body),
         seq: 4,
         dropped: 1,
+        age: Duration::from_millis(1_500),
+        lifetime: Duration::from_secs(90),
+        expires_in: Duration::from_millis(88_500),
     };
     assert_eq!(
         rendered(&said),
@@ -287,8 +319,12 @@ fn an_announcement_line_carries_the_fields_a_reply_line_has() {
                 "route": ROUTE,
                 "channel": "brenn:pod.announce",
                 "message_id": ID,
+                "published_unix_ms": PUBLISHED,
                 "seq": 4,
                 "dropped": 1,
+                "age_ms": 1_500,
+                "lifetime_ms": 90_000,
+                "expires_in_ms": 88_500,
                 "speech": "Dinner is ready.",
                 "answers": null,
                 "marks": [
@@ -315,8 +351,7 @@ fn a_dropped_line_carries_its_seq_dropped_and_reason() {
     for (reason, text) in [
         (DropReason::NotText, "not_text"),
         (DropReason::UnexpectedChannel, "unexpected_channel"),
-        (DropReason::Replayed, "replayed"),
-        (DropReason::HoldNotOpen, "hold_not_open"),
+        (DropReason::Seen, "seen"),
     ] {
         let said = Said::Dropped {
             channel: REPLIES.to_owned(),
@@ -339,6 +374,123 @@ fn a_dropped_line_carries_its_seq_dropped_and_reason() {
             )
         );
     }
+}
+
+#[test]
+fn a_refused_line_carries_its_kind_reason_age_lifetime_and_reply() {
+    for (kind, reason, text) in [
+        (Kind::Reply, brain_link::Refusal::Replayed, "replayed"),
+        (Kind::Announcement, brain_link::Refusal::Expired, "expired"),
+    ] {
+        let body = "<volume hold=\"-6\"/>Old news.";
+        let said = Said::Refused {
+            route: ROUTE.to_owned(),
+            kind,
+            reply: read_reply(body),
+            origin: origin(REPLIES, body),
+            seq: 2,
+            dropped: 0,
+            reason,
+            age: Duration::from_millis(41_250),
+            lifetime: Duration::from_secs(30),
+        };
+        let (event, fields) = rendered(&said);
+        assert_eq!(event, "brenn_delivery_refused");
+        assert_eq!(
+            fields,
+            json!({
+                "route": ROUTE,
+                "channel": REPLIES,
+                "kind": serde_json::to_value(kind).expect("a kind"),
+                "message_id": ID,
+                "published_unix_ms": PUBLISHED,
+                "seq": 2,
+                "dropped": 0,
+                "reason": text,
+                "age_ms": 41_250,
+                "lifetime_ms": 30_000,
+                "speech": "Old news.",
+                "answers": null,
+                "marks": [{
+                    "at": 0,
+                    "mark": "volume",
+                    "db": null,
+                    "hold_db": -6.0,
+                    "auto": null,
+                    "k_ambient": null,
+                    "ambient_ref_dbfs": null,
+                    "auto_min_db": null,
+                    "auto_max_db": null,
+                }],
+            })
+        );
+    }
+}
+
+#[test]
+fn a_missed_line_carries_its_cause_and_the_stretch() {
+    let said = |cause, after, before| Said::Missed {
+        route: ROUTE.to_owned(),
+        kind: Kind::Announcement,
+        channel: "brenn:pod.announce".to_owned(),
+        cause,
+        lost: None,
+        after,
+        before,
+    };
+    assert_eq!(
+        rendered(&said(
+            MissedCause::BeyondRetained,
+            Some(PUBLISHED),
+            Some(PUBLISHED + 9)
+        )),
+        (
+            "brenn_missed",
+            json!({
+                "route": ROUTE,
+                "channel": "brenn:pod.announce",
+                "kind": "announcement",
+                "cause": "beyond_retained",
+                "after_unix_ms": PUBLISHED,
+                "before_unix_ms": PUBLISHED + 9,
+            })
+        )
+    );
+    for (cause, text) in [
+        (MissedCause::EpochChanged, "epoch_changed"),
+        (MissedCause::WindowFull, "window_full"),
+    ] {
+        let (_, fields) = rendered(&said(cause, None, None));
+        assert_eq!(fields["cause"], json!(text));
+        assert_eq!(
+            (&fields["after_unix_ms"], &fields["before_unix_ms"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert!(fields.get("lost").is_none(), "no lost for a span cause");
+    }
+    assert_eq!(
+        rendered(&Said::Missed {
+            route: ROUTE.to_owned(),
+            kind: Kind::Announcement,
+            channel: "brenn:pod.announce".to_owned(),
+            cause: MissedCause::Overflow,
+            lost: Some(5),
+            after: None,
+            before: Some(PUBLISHED + 9),
+        }),
+        (
+            "brenn_missed",
+            json!({
+                "route": ROUTE,
+                "channel": "brenn:pod.announce",
+                "kind": "announcement",
+                "cause": "overflow",
+                "after_unix_ms": null,
+                "before_unix_ms": PUBLISHED + 9,
+                "lost": 5,
+            })
+        )
+    );
 }
 
 #[test]
@@ -429,6 +581,32 @@ fn a_refused_wake_nudge_reports_the_wake_failure_line() {
 }
 
 #[test]
+fn a_reports_failed_publish_has_a_line_of_its_own() {
+    for (notice, event) in [
+        (Notice::Dropped, "brenn_dropped_publish_failed"),
+        (Notice::Missed, "brenn_missed_publish_failed"),
+    ] {
+        let said = Said::NoticeFailed {
+            route: ROUTE.to_owned(),
+            channel: UTTERANCES.to_owned(),
+            notice,
+            failure: CallFailure::Refused(Refusal::Failed),
+        };
+        assert_eq!(
+            rendered(&said),
+            (
+                event,
+                json!({
+                    "route": ROUTE,
+                    "channel": UTTERANCES,
+                    "detail": "the peer accepted the frame but the publish failed",
+                })
+            )
+        );
+    }
+}
+
+#[test]
 fn an_interruption_notice_rides_the_publish_channel_at_high_urgency() {
     let said = Said::NoticeFailed {
         route: ROUTE.to_owned(),
@@ -477,6 +655,35 @@ fn a_refused_help_document_is_published_again_at_the_next_attachment() {
             json!({
                 "route": ROUTE,
                 "channel": HELP,
+                "detail": "the peer rate-limited the publish",
+            })
+        )
+    );
+}
+
+#[test]
+fn the_restarted_lines_name_the_utterances_channel_and_a_refusals_detail() {
+    assert_eq!(
+        rendered(&Said::RestartedPublished {
+            route: ROUTE.to_owned(),
+            channel: UTTERANCES.to_owned(),
+        }),
+        (
+            "brenn_restarted_published",
+            json!({ "route": ROUTE, "channel": UTTERANCES })
+        )
+    );
+    assert_eq!(
+        rendered(&Said::RestartedRefused {
+            route: ROUTE.to_owned(),
+            channel: UTTERANCES.to_owned(),
+            failure: CallFailure::Refused(Refusal::RateLimited),
+        }),
+        (
+            "brenn_restarted_publish_failed",
+            json!({
+                "route": ROUTE,
+                "channel": UTTERANCES,
                 "detail": "the peer rate-limited the publish",
             })
         )

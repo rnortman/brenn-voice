@@ -99,6 +99,43 @@
 //! as last heard; that level is said as [`Said::AnnouncementLevel`] and the
 //! announcement's gain resolves against it.
 //!
+//! A message's standing volume settings, its `<volume/>` mark, go to the
+//! volume state where the link says it read the message, a reply, an
+//! announcement or a message refused, before anything else is done with it,
+//! with the message's stamp (`brain_codec::Origin::stamp_unix_ms`). So a
+//! setting stands whether the message's speech is then said, dropped by the
+//! ledger, held back, cut or refused, and of two messages that set one
+//! attribute the later stamped stands, whichever reached the pipeline first,
+//! across a route's two channels as on one. The exception is a mark the
+//! volume state refuses for leaving `min` above `max`: which mark that is can
+//! depend on the order the messages reached the pipeline. A message the link
+//! drops as seen is not read and hands nothing. The mark's `db` stays with the
+//! message's speech, resolved when the speech is asked.
+//!
+//! An announcement the link reads goes to the announcements with the message
+//! it came in and its life: its lifetime, and a deadline that is the reading
+//! the bus event was taken at plus the link's `expires_in`. One that waits
+//! past its deadline is dropped at the next offer. The reading is later than
+//! the delivery's `received_unix_ms` by the time the event waited in the
+//! caller's inbox, milliseconds where the inbox is read every pass, so an
+//! announcement may live that much past its lifetime.
+//!
+//! The brain is told what was not acted on, on the route the message came
+//! on, with a `dropped` report (`brain_codec::Dropped`), for a message that
+//! acts (`brain_codec::Reply::acts`): a message the link refused as expired;
+//! one it refused as possibly replayed, but for a reply whose report is a
+//! stale replay (`brain_codec::Dropped::stale_replay`), which answers a turn
+//! of an earlier run; an announcement dropped as backlogged, of the age the
+//! link read it at; and one that expired waiting, of the age its lifetime plus the time
+//! the offer was past its deadline. Each loss the link says, a span that may
+//! have lost rows or an overflow the server counted, is told with a `missed`
+//! report (`brain_codec::Missed`). The link chooses each report's urgency.
+//! The link is handed a `restarted` report (`brain_codec::Restarted`) of the
+//! ledger's pod and room, which it publishes on every route at each
+//! attachment until one publish is accepted, and the contract document it
+//! publishes states the lifetimes, in whole seconds rounded up, and the three
+//! reports.
+//!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
 //! holds the stages' states, calls them in a fixed order, routes what each
 //! says to the next, and holds no decision: no threshold, timer or choice of
@@ -197,6 +234,13 @@
 //!   table says its stream shares the beams' clock and its epoch is the one
 //!   that clock is in. A place they are told is a stream's key, a channel
 //!   and a direction, on no clock.
+//! - A message's stamp, handed to the volume state with its mark, is the bus
+//!   server's wall clock in milliseconds since the Unix epoch, as the link
+//!   carries it; the volume state compares stamps with each other only.
+//! - A lifetime and an age are durations of the wall clocks of two hosts, as
+//!   the link says them; a waiting announcement's deadline is a reading of
+//!   the host's monotonic clock, the clock of `now`, and does not move when
+//!   the wall clock steps.
 //! - A saved pipeline ([`Pipeline::save`]) is of the capture's stream in the
 //!   epoch it was last told, and its indices are that clock's; the readings
 //!   inside it, a turn's deadlines and a hold's retry time, are of the
@@ -255,7 +299,8 @@
 //! 4. **Every other item is a figure**: the restore is taken and the figure
 //!    rules from the restore on, over state the saved run's figures made. The
 //!    volume's held level and automatic figures are the exception: a reply's
-//!    mark moves them, so they are state, and the saved values rule. An open
+//!    or an announcement's mark moves them, so they are state, and the saved
+//!    values rule, with the stamp of the message that last set each. An open
 //!    reply's `<barge/>` mark is state too, saved with the reply's floor and
 //!    ended with the reply. `speech.unmarked` is a figure: a restore under
 //!    another governs every unmarked reply by the new one, the reply in
@@ -286,8 +331,8 @@ use aec_beams_pipeline::PipelineError as FrontError;
 use announcements::{Announcements, Fate, Owner};
 use audio_input::{Gap, InputBlock, StreamSpec};
 use barge::Barge;
-use brain_codec::{ContractBarge, ContractLevels, ContractTerms};
-use brain_link::{Link, Purpose, Routes};
+use brain_codec::{ContractBarge, ContractLevels, ContractTerms, Restarted, lifetime_seconds};
+use brain_link::{Lifetimes, Link, Purpose, Routes};
 use brenn_acoustics::activity::{Activity, ActivityConfig};
 use brenn_stage::{Address, ClockEpochs, EpochId, Span, StreamClocks};
 use bus::{CallFailure, End, Event, Subscribed};
@@ -387,6 +432,10 @@ pub struct Config<'a> {
     /// The brain link's table: its routes, and a channel for every command
     /// word of `words` and for nothing else.
     pub routes: Routes,
+    /// How old a reply or an announcement may be when the link hands it on:
+    /// durations compared with a difference of the bus server's and this
+    /// host's wall clocks.
+    pub lifetimes: Lifetimes,
     /// Barge's speech rule: what sustained speech over a reply that carries
     /// no `<barge/>` mark does, and the rule's two figures.
     pub speech: barge::Speech,
@@ -722,16 +771,24 @@ impl Pipeline {
             .expect("the front end refused equal keys, and both are on one clock");
         let link = Link::new(
             config.routes,
+            config.lifetimes,
             &ContractTerms {
                 poses: Vec::new(),
                 motions: Vec::new(),
                 continued_wait_s: continuation_wait.as_secs(),
+                lifetime_s: lifetime_seconds(config.lifetimes.default()),
+                most_lifetime_s: lifetime_seconds(config.lifetimes.most()),
+                reports: true,
                 volume: Some(contract_volume),
                 barge: Some(ContractBarge {
                     speech: config.speech.unmarked,
                     deaf: own.mode() == own_playback::Mode::Mute,
                 }),
             },
+            Some(&Restarted {
+                pod: config.ledger.pod.clone(),
+                room: config.ledger.room.clone(),
+            }),
         );
         Ok(Pipeline {
             front,
@@ -750,6 +807,7 @@ impl Pipeline {
                 hints,
                 gate,
                 pod: config.ledger.pod.clone(),
+                pod_room: config.ledger.room.clone(),
                 barge,
                 ledger,
                 announcements: Announcements::new(announcements),

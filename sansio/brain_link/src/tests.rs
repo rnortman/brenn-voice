@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use brain_codec::{
-    Answers, Command, ContractTerms, Interrupted, Interruption, Mark, TurnRef, Utterance, Wake,
+    Answers, Command, ContractTerms, DroppedReason, Interrupted, Interruption, Mark, TurnRef,
+    Utterance, Wake,
 };
 use bus::{
     Body, CallFailure, Delivery, End, Event, Facts, Gap, Hold, Publish, Refusal, Resume,
@@ -55,6 +56,9 @@ fn terms() -> ContractTerms {
         poses: Vec::new(),
         motions: Vec::new(),
         continued_wait_s: 12,
+        lifetime_s: 30,
+        most_lifetime_s: 300,
+        reports: false,
         volume: None,
         barge: None,
     }
@@ -100,16 +104,54 @@ fn interruption() -> Interruption {
     }
 }
 
+/// The publish time of every scripted delivery that states none.
+const PUBLISHED: i64 = 1_700_000_000_000;
+
+/// When every scripted delivery that states none is read: 40 ms after
+/// [`PUBLISHED`].
+const RECEIVED: i64 = PUBLISHED + 40;
+
+/// The id [`delivery`] gives a message: equal channel, `seq` and body, equal
+/// ids.
+fn id_of(channel: &str, seq: u64, body: &Body) -> String {
+    match body {
+        Body::Text(text) => format!("{channel}/{seq}/{text}"),
+        Body::Other { .. } => format!("{channel}/{seq}/other"),
+    }
+}
+
 fn delivery(channel: &str, body: Body, seq: u64, dropped: u64) -> Event {
     Event::Delivery(Delivery {
         channel: channel.to_owned(),
+        message_id: id_of(channel, seq, &body),
         body,
-        message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
         sender: "system:harness".to_owned(),
-        published_unix_ms: 1_700_000_000_000,
+        published_unix_ms: PUBLISHED,
+        released_unix_ms: None,
+        received_unix_ms: RECEIVED,
         seq,
         dropped,
     })
+}
+
+/// A text delivery of `body` with its id, `seq` and readings stated.
+fn message(channel: &str, id: &str, seq: u64, body: &str, published: i64, received: i64) -> Event {
+    Event::Delivery(Delivery {
+        channel: channel.to_owned(),
+        message_id: id.to_owned(),
+        body: text(body),
+        sender: "system:harness".to_owned(),
+        published_unix_ms: published,
+        released_unix_ms: None,
+        received_unix_ms: received,
+        seq,
+        dropped: 0,
+    })
+}
+
+/// The lifetimes every scripted link judges by: 30 s, at most 300 s.
+fn lifetimes() -> Lifetimes {
+    Lifetimes::new(s(30), s(300)).expect("valid lifetimes")
 }
 
 fn text(body: &str) -> Body {
@@ -121,7 +163,7 @@ fn replies_hold(channel: &str) -> Hold {
         channel: channel.to_owned(),
         push_depth: 4,
         retain_depth: 0,
-        resume: Resume::Cursorless,
+        resume: Resume::Resume,
     }
 }
 
@@ -144,6 +186,8 @@ struct Run {
     link: Link,
     actions: Vec<Action>,
     said: Vec<Said>,
+    /// Ids minted by [`announced`].
+    minted: u64,
 }
 
 impl Run {
@@ -152,12 +196,34 @@ impl Run {
     }
 
     fn with_commands(routes: Vec<(&str, RouteChannels)>, commands: Vec<(&str, &str)>) -> Self {
+        Self::built(routes, commands, None)
+    }
+
+    /// A run whose link is handed [`restarted`].
+    fn restarting(routes: Vec<(&str, RouteChannels)>) -> Self {
+        Self::built(routes, vec![], Some(&restarted()))
+    }
+
+    fn built(
+        routes: Vec<(&str, RouteChannels)>,
+        commands: Vec<(&str, &str)>,
+        restarted: Option<&Restarted>,
+    ) -> Self {
         let routes =
             Routes::new(owned_routes(routes), owned_commands(commands)).expect("a valid table");
         Self {
-            link: Link::new(routes, &terms()),
+            link: Link::new(
+                routes,
+                lifetimes(),
+                &ContractTerms {
+                    reports: restarted.is_some(),
+                    ..terms()
+                },
+                restarted,
+            ),
             actions: Vec::new(),
             said: Vec::new(),
+            minted: 0,
         }
     }
 
@@ -283,9 +349,10 @@ fn a_delivery_that_lost_messages_ahead_of_it_reports_the_gap() {
     );
     let said = run.take_said();
     let [
+        missed,
         Said::Reply {
             route,
-            channel,
+            origin,
             reply,
             seq,
             dropped,
@@ -293,16 +360,28 @@ fn a_delivery_that_lost_messages_ahead_of_it_reports_the_gap() {
         },
     ] = said.as_slice()
     else {
-        panic!("one reply is said: {said:?}");
+        panic!("the loss, then one reply, is said: {said:?}");
     };
+    assert_eq!(
+        *missed,
+        Said::Missed {
+            route: ROUTE.to_owned(),
+            kind: Kind::Reply,
+            channel: REPLIES.to_owned(),
+            cause: MissedCause::Overflow,
+            lost: Some(3),
+            after: None,
+            before: Some(PUBLISHED),
+        }
+    );
     assert_eq!(route, ROUTE);
-    assert_eq!(channel, REPLIES);
+    assert_eq!(origin.channel, REPLIES);
     assert_eq!(*seq, 5);
     assert_eq!(*dropped, 3);
     assert_eq!(reply.answers(), Answers::Named(&turn("7")));
     assert!(
         !said.iter().any(|s| matches!(s, Said::Dropped { .. })),
-        "the message was accepted; only its gap is reported"
+        "the message was accepted; only the loss ahead of it is reported"
     );
 }
 
@@ -358,6 +437,101 @@ fn a_wake_nudge_with_no_configured_channel_publishes_nothing() {
     let (publish, _) = only_publish(run.take_actions());
     assert_eq!(publish.text, interruption().render());
     assert!(run.take_said().is_empty(), "nothing is said of the nudge");
+}
+
+fn dropped_report(reason: DroppedReason, age: Duration) -> Dropped {
+    Dropped::new(
+        "kitchen",
+        "kitchen",
+        Kind::Announcement,
+        Origin {
+            channel: ANNOUNCE.to_owned(),
+            message_id: "m-1".to_owned(),
+            published_unix_ms: PUBLISHED,
+            released_unix_ms: None,
+            body: "Dinner is ready.".to_owned(),
+        },
+        reason,
+        age,
+        s(30),
+    )
+}
+
+#[test]
+fn a_dropped_report_is_low_only_for_a_stale_replay_and_its_failure_is_a_notice() {
+    let cases = [
+        (DroppedReason::Replayed, s(31), Urgency::Low),
+        (DroppedReason::Replayed, s(30), Urgency::Normal),
+        (DroppedReason::Expired, s(31), Urgency::Normal),
+        (DroppedReason::Backlogged, s(31), Urgency::Normal),
+    ];
+    for (reason, age, urgency) in cases {
+        let mut run = Run::listening(channels(false, false));
+        let report = dropped_report(reason, age);
+        run.send(ROUTE, Outbound::Dropped(&report))
+            .expect("a route");
+        let (publish, purpose) = only_publish(run.take_actions());
+        assert_eq!(publish.channel, UTTERANCES);
+        assert_eq!(publish.urgency, urgency, "{reason:?} at {age:?}");
+        assert_eq!(publish.text, report.render());
+        assert_eq!(
+            purpose,
+            Purpose::Dropped {
+                route: ROUTE.to_owned()
+            }
+        );
+
+        run.published(purpose.clone(), Ok(()));
+        assert!(run.take_said().is_empty());
+        run.published(purpose, Err(CallFailure::Refused(Refusal::Failed)));
+        assert_eq!(
+            run.take_said(),
+            vec![Said::NoticeFailed {
+                route: ROUTE.to_owned(),
+                channel: UTTERANCES.to_owned(),
+                notice: Notice::Dropped,
+                failure: CallFailure::Refused(Refusal::Failed),
+            }]
+        );
+        assert!(run.take_actions().is_empty(), "not retried");
+    }
+}
+
+#[test]
+fn a_missed_report_is_normal_and_its_failure_is_a_notice() {
+    let mut run = Run::listening(channels(false, false));
+    let report = Missed::new(
+        "kitchen",
+        "kitchen",
+        Kind::Reply,
+        REPLIES,
+        MissedCause::WindowFull,
+        None,
+        Some(PUBLISHED),
+        None,
+    );
+    run.send(ROUTE, Outbound::Missed(&report)).expect("a route");
+    let (publish, purpose) = only_publish(run.take_actions());
+    assert_eq!(publish.channel, UTTERANCES);
+    assert_eq!(publish.urgency, Urgency::Normal);
+    assert_eq!(publish.text, report.render());
+    assert_eq!(
+        purpose,
+        Purpose::Missed {
+            route: ROUTE.to_owned()
+        }
+    );
+    run.published(purpose, Err(CallFailure::Refused(Refusal::RateLimited)));
+    assert_eq!(
+        run.take_said(),
+        vec![Said::NoticeFailed {
+            route: ROUTE.to_owned(),
+            channel: UTTERANCES.to_owned(),
+            notice: Notice::Missed,
+            failure: CallFailure::Refused(Refusal::RateLimited),
+        }]
+    );
+    assert!(run.take_actions().is_empty(), "not retried");
 }
 
 #[test]
@@ -533,6 +707,232 @@ fn a_refused_help_document_is_published_again_at_the_next_attachment() {
             route: ROUTE.to_owned(),
             channel: HELP.to_owned(),
         }]
+    );
+}
+
+fn restarted() -> Restarted {
+    Restarted {
+        pod: "kitchen".to_owned(),
+        room: "kitchen".to_owned(),
+    }
+}
+
+/// The publishes among `actions`, in order.
+fn publishes(actions: Vec<Action>) -> Vec<(Publish, Purpose)> {
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Publish { publish, purpose } => Some((publish, purpose)),
+            Action::Subscribe(_) => None,
+        })
+        .collect()
+}
+
+fn restarted_on(route: &str) -> Purpose {
+    Purpose::Restarted {
+        route: route.to_owned(),
+    }
+}
+
+fn one_route() -> Routes {
+    Routes::new(owned_routes(vec![(ROUTE, channels(false, false))]), vec![]).expect("a valid table")
+}
+
+#[test]
+#[should_panic(expected = "the contract's `reports` term must be set exactly where")]
+fn a_link_promised_reports_without_a_restarted_report_is_refused() {
+    Link::new(
+        one_route(),
+        lifetimes(),
+        &ContractTerms {
+            reports: true,
+            ..terms()
+        },
+        None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "the contract's `reports` term must be set exactly where")]
+fn a_restarted_report_the_contract_does_not_describe_is_refused() {
+    Link::new(one_route(), lifetimes(), &terms(), Some(&restarted()));
+}
+
+#[test]
+fn the_restarted_report_is_published_on_every_route_at_each_attachment_until_accepted() {
+    let mut run = Run::restarting(vec![
+        (ROUTE, channels(false, false)),
+        (OTHER, other_channels()),
+    ]);
+    let detach_attach = |run: &mut Run, now: u64| {
+        run.event(
+            Event::Detached {
+                detail: "transport closed".to_owned(),
+            },
+            s(now),
+        );
+        run.attach(s(now + 1));
+        publishes(run.take().0)
+    };
+
+    run.attach(s(0));
+    let body = restarted().render();
+    assert_eq!(
+        publishes(run.take_actions()),
+        vec![
+            (
+                Publish {
+                    channel: UTTERANCES.to_owned(),
+                    text: body.clone(),
+                    urgency: Urgency::Low,
+                },
+                restarted_on(ROUTE),
+            ),
+            (
+                Publish {
+                    channel: OTHER_UTTERANCES.to_owned(),
+                    text: body.clone(),
+                    urgency: Urgency::Low,
+                },
+                restarted_on(OTHER),
+            ),
+        ]
+    );
+    run.take_said();
+    assert!(
+        detach_attach(&mut run, 1).is_empty(),
+        "an unanswered publish is not asked again"
+    );
+
+    run.published(restarted_on(ROUTE), Ok(()));
+    run.published(
+        restarted_on(OTHER),
+        Err(CallFailure::Refused(Refusal::RateLimited)),
+    );
+    assert_eq!(
+        run.take_said(),
+        vec![
+            Said::RestartedPublished {
+                route: ROUTE.to_owned(),
+                channel: UTTERANCES.to_owned(),
+            },
+            Said::RestartedRefused {
+                route: OTHER.to_owned(),
+                channel: OTHER_UTTERANCES.to_owned(),
+                failure: CallFailure::Refused(Refusal::RateLimited),
+            },
+        ]
+    );
+    let again = run.take_actions();
+    assert_eq!(
+        publishes(again),
+        vec![(
+            Publish {
+                channel: OTHER_UTTERANCES.to_owned(),
+                text: body.clone(),
+                urgency: Urgency::Low,
+            },
+            restarted_on(OTHER),
+        )],
+        "asked on an earlier attachment and refused: asked again at once on this one"
+    );
+
+    run.published(restarted_on(OTHER), Ok(()));
+    run.take_said();
+    assert!(
+        detach_attach(&mut run, 3).is_empty(),
+        "an accepted report is not published again"
+    );
+}
+
+#[test]
+fn a_refused_restarted_report_on_the_current_attachment_waits_for_the_next() {
+    let mut run = Run::restarting(vec![(ROUTE, channels(false, false))]);
+    run.attach(s(0));
+    run.take();
+    run.published(
+        restarted_on(ROUTE),
+        Err(CallFailure::Refused(Refusal::RateLimited)),
+    );
+    assert!(publishes(run.take_actions()).is_empty());
+    run.event(
+        Event::Detached {
+            detail: "transport closed".to_owned(),
+        },
+        s(1),
+    );
+    run.attach(s(2));
+    let [(publish, purpose)] = <[_; 1]>::try_from(publishes(run.take_actions())).unwrap();
+    assert_eq!(publish.channel, UTTERANCES);
+    assert_eq!(purpose, restarted_on(ROUTE));
+}
+
+#[test]
+fn a_link_handed_no_restarted_report_publishes_none_and_takes_no_outcome_for_one() {
+    let mut run = Run::one(channels(false, false));
+    run.attach(s(0));
+    assert!(publishes(run.take().0).is_empty());
+    assert_eq!(
+        run.try_published(restarted_on(ROUTE), Ok(())),
+        Err(UnaskedPurpose::Channel {
+            route: ROUTE.to_owned(),
+            field: "restarted",
+        })
+    );
+    assert!(run.take_said().is_empty());
+}
+
+#[test]
+fn a_restarted_reports_state_is_saved_and_restored() {
+    let routes = || vec![(ROUTE, channels(false, true)), (OTHER, other_channels())];
+    let mut original = Run::restarting(routes());
+    original.attach(s(0));
+    original.take();
+    original.published(restarted_on(ROUTE), Ok(()));
+    original.take();
+    let bytes = saved_bytes(&original.link);
+
+    let mut restored = Run::restarting(routes());
+    let mut take = saved::Take::new(&bytes);
+    restored.link.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored.link), bytes);
+
+    let run_on = |run: &mut Run| {
+        run.published(
+            restarted_on(OTHER),
+            Err(CallFailure::Refused(Refusal::RateLimited)),
+        );
+        run.event(
+            Event::Detached {
+                detail: "transport closed".to_owned(),
+            },
+            s(1),
+        );
+        run.attach(s(2));
+        run.take()
+    };
+    let (actions, said) = run_on(&mut original);
+    assert_eq!(
+        publishes(actions.clone())
+            .into_iter()
+            .map(|(_, purpose)| purpose)
+            .collect::<Vec<_>>(),
+        vec![restarted_on(OTHER)],
+        "the contract's publish is unanswered and the first route's report accepted"
+    );
+    assert_eq!(run_on(&mut restored), (actions, said));
+
+    let mut without = Run::new(routes());
+    assert_eq!(
+        without.link.restore(&mut saved::Take::new(&bytes)),
+        Err(saved::Refused::Value { what: "restarts" })
+    );
+    let mut with = Run::restarting(routes());
+    assert_eq!(
+        with.link
+            .restore(&mut saved::Take::new(&saved_bytes(&without.link))),
+        Err(saved::Refused::Value { what: "restarts" })
     );
 }
 
@@ -988,13 +1388,13 @@ fn the_first_attachment_asks_for_every_routes_hold_with_the_stated_depths() {
                 channel: REPLIES.to_owned(),
                 push_depth: 4,
                 retain_depth: 0,
-                resume: Resume::Cursorless,
+                resume: Resume::Resume,
             }),
             Action::Subscribe(Hold {
                 channel: OTHER_REPLIES.to_owned(),
                 push_depth: 4,
                 retain_depth: 0,
-                resume: Resume::Cursorless,
+                resume: Resume::Resume,
             }),
         ]
     );
@@ -1493,14 +1893,14 @@ fn a_non_text_delivery_and_one_on_an_unknown_channel_are_dropped_with_their_reas
         vec![
             Said::Dropped {
                 channel: REPLIES.to_owned(),
-                message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                message_id: format!("{REPLIES}/1/other"),
                 seq: 1,
                 dropped: 0,
                 reason: DropReason::NotText,
             },
             Said::Dropped {
                 channel: UTTERANCES.to_owned(),
-                message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                message_id: format!("{UTTERANCES}/2/hello"),
                 seq: 2,
                 dropped: 1,
                 reason: DropReason::UnexpectedChannel,
@@ -1558,6 +1958,8 @@ fn two_routes_keep_their_channels_apart() {
         (OTHER, other_channels()),
     ]);
     run.attach(s(0));
+    run.subscribed(REPLIES, open(), s(0));
+    run.subscribed(OTHER_REPLIES, open(), s(0));
     run.take();
 
     run.send(OTHER, Outbound::Utterance(&utterance("d")))
@@ -1803,7 +2205,7 @@ fn announcements_hold() -> Hold {
         channel: ANNOUNCE.to_owned(),
         push_depth: 4,
         retain_depth: 0,
-        resume: Resume::Cursorless,
+        resume: Resume::Resume,
     }
 }
 
@@ -1824,39 +2226,72 @@ fn announcing_asked() -> Run {
     run
 }
 
-/// What a text delivery on the announcements channel at `seq` is said as:
-/// `Ok(seq)` an announcement, `Err(reason)` a drop.
-fn announced(run: &mut Run, seq: u64) -> Result<u64, DropReason> {
-    run.event(delivery(ANNOUNCE, text("Dinner is ready."), seq, 0), s(1));
+/// What a text delivery that is not handed on is said as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Not {
+    Refused(crate::Refusal),
+    Dropped(DropReason),
+}
+
+/// What a text delivery on the announcements channel at `seq`, of an id no
+/// other call hands, is said as: `Ok(seq)` an announcement, `Err` a refusal
+/// or a drop.
+fn announced(run: &mut Run, seq: u64) -> Result<u64, Not> {
+    run.minted += 1;
+    let id = format!("announced-{}", run.minted);
+    run.event(
+        message(ANNOUNCE, &id, seq, "Dinner is ready.", PUBLISHED, RECEIVED),
+        s(1),
+    );
+    one_outcome(run, ANNOUNCE)
+}
+
+/// The one thing said of a delivery on `channel` since the last `take`.
+fn one_outcome(run: &mut Run, channel: &str) -> Result<u64, Not> {
     match <[Said; 1]>::try_from(run.take_said()) {
         Ok(
             [
                 Said::Announcement {
-                    route,
-                    channel,
-                    reply,
-                    seq,
-                    ..
+                    route, origin, seq, ..
                 },
             ],
         ) => {
-            assert_eq!((route.as_str(), channel.as_str()), (ROUTE, ANNOUNCE));
-            assert_eq!(reply.speech, "Dinner is ready.");
+            assert_eq!((route.as_str(), origin.channel.as_str()), (ROUTE, channel));
             Ok(seq)
         }
         Ok(
             [
-                Said::Dropped {
-                    channel, reason, ..
+                Said::Reply {
+                    route, origin, seq, ..
                 },
             ],
         ) => {
-            assert_eq!(channel, ANNOUNCE);
-            Err(reason)
+            assert_eq!((route.as_str(), origin.channel.as_str()), (ROUTE, channel));
+            Ok(seq)
         }
-        other => panic!("one announcement or drop, got {other:?}"),
+        Ok([Said::Refused { origin, reason, .. }]) => {
+            assert_eq!(origin.channel, channel);
+            Err(Not::Refused(reason))
+        }
+        Ok(
+            [
+                Said::Dropped {
+                    channel: on,
+                    reason,
+                    ..
+                },
+            ],
+        ) => {
+            assert_eq!(on, channel);
+            Err(Not::Dropped(reason))
+        }
+        other => panic!("one outcome, got {other:?}"),
     }
 }
+
+const REPLAYED: Result<u64, Not> = Err(Not::Refused(crate::Refusal::Replayed));
+const EXPIRED: Result<u64, Not> = Err(Not::Refused(crate::Refusal::Expired));
+const SEEN: Result<u64, Not> = Err(Not::Dropped(DropReason::Seen));
 
 #[test]
 fn the_table_refuses_a_bad_or_doubled_announcements_channel() {
@@ -2040,19 +2475,30 @@ fn a_delivery_on_each_inbound_channel_is_said_as_its_kind() {
     run.event(delivery(REPLIES, text("<reply to=\"7\"/>Yes."), 1, 0), s(1));
     assert!(matches!(
         run.take_said().as_slice(),
-        [Said::Reply { channel, .. }] if channel == REPLIES
+        [Said::Reply { origin, .. }] if origin.channel == REPLIES
     ));
     run.event(delivery(ANNOUNCE, text("Dinner is ready."), 1, 3), s(1));
     assert_eq!(
         run.take_said(),
-        vec![Said::Announcement {
-            route: ROUTE.to_owned(),
-            channel: ANNOUNCE.to_owned(),
-            reply: brain_codec::read_reply("Dinner is ready."),
-            message_id: "00000000-0000-0000-0000-000000000001".to_owned(),
-            seq: 1,
-            dropped: 3,
-        }]
+        vec![
+            overflow(3, None, PUBLISHED),
+            Said::Announcement {
+                route: ROUTE.to_owned(),
+                origin: Origin {
+                    channel: ANNOUNCE.to_owned(),
+                    message_id: format!("{ANNOUNCE}/1/Dinner is ready."),
+                    published_unix_ms: PUBLISHED,
+                    released_unix_ms: None,
+                    body: "Dinner is ready.".to_owned(),
+                },
+                reply: brain_codec::read_reply("Dinner is ready."),
+                seq: 1,
+                dropped: 3,
+                age: Duration::from_millis(40),
+                lifetime: s(30),
+                expires_in: s(30) - Duration::from_millis(40),
+            },
+        ]
     );
 }
 
@@ -2078,22 +2524,22 @@ fn the_contract_names_the_announcements_channel() {
     );
 }
 
-// The replay rule: nothing published before the hold was granted is handed
-// on.
+// The first span: what is read before the hold's first answer, or among the
+// rows it counts, may have been acted on by an earlier run.
 
 #[test]
-fn rows_at_or_below_the_replay_count_are_dropped_replayed() {
+fn rows_at_or_below_the_first_replay_count_are_refused_replayed() {
     let mut run = announcing_asked();
     run.subscribed(ANNOUNCE, open_with(3), s(1));
     run.take();
     for seq in 1..=3 {
-        assert_eq!(announced(&mut run, seq), Err(DropReason::Replayed));
+        assert_eq!(announced(&mut run, seq), REPLAYED);
     }
     assert_eq!(announced(&mut run, 4), Ok(4));
 }
 
 #[test]
-fn with_a_replay_count_of_zero_the_first_row_is_an_announcement() {
+fn with_a_first_replay_count_of_zero_the_first_row_is_an_announcement() {
     let mut run = announcing_asked();
     run.subscribed(ANNOUNCE, open_with(0), s(1));
     run.take();
@@ -2101,19 +2547,119 @@ fn with_a_replay_count_of_zero_the_first_row_is_an_announcement() {
 }
 
 #[test]
-fn rows_before_the_subscribes_answer_are_dropped_hold_not_open() {
-    let mut run = announcing_asked();
+fn rows_before_the_first_answer_are_refused_replayed_on_both_kinds() {
+    let mut run = Run::one(announcing());
+    run.attach(s(0));
+    run.take();
     for seq in [1, 2, 7] {
-        assert_eq!(announced(&mut run, seq), Err(DropReason::HoldNotOpen));
+        assert_eq!(announced(&mut run, seq), REPLAYED);
+        run.event(
+            message(
+                REPLIES,
+                &format!("r{seq}"),
+                seq,
+                "Yes.",
+                PUBLISHED,
+                RECEIVED,
+            ),
+            s(1),
+        );
+        assert_eq!(one_outcome(&mut run, REPLIES), REPLAYED);
     }
     run.subscribed(ANNOUNCE, open_with(2), s(1));
+    run.subscribed(REPLIES, open_with(2), s(1));
     run.take();
-    assert_eq!(announced(&mut run, 2), Err(DropReason::Replayed));
+    assert_eq!(announced(&mut run, 2), REPLAYED);
     assert_eq!(announced(&mut run, 3), Ok(3));
+    run.event(
+        message(REPLIES, "r-2", 2, "Yes.", PUBLISHED, RECEIVED),
+        s(1),
+    );
+    assert_eq!(one_outcome(&mut run, REPLIES), REPLAYED);
+    run.event(
+        message(REPLIES, "r-3", 3, "Yes.", PUBLISHED, RECEIVED),
+        s(1),
+    );
+    assert_eq!(one_outcome(&mut run, REPLIES), Ok(3));
 }
 
 #[test]
-fn a_resubscribe_sets_the_count_of_its_new_span() {
+fn a_replayed_reply_naming_no_turn_is_refused_not_said_as_a_reply() {
+    let mut run = Run::one(announcing());
+    run.attach(s(0));
+    run.subscribed(REPLIES, open_with(3), s(0));
+    run.take();
+    run.event(delivery(REPLIES, text("It is four o'clock."), 1, 0), s(1));
+    let said = run.take_said();
+    let [
+        Said::Refused {
+            kind,
+            reason,
+            reply,
+            ..
+        },
+    ] = said.as_slice()
+    else {
+        panic!("one refusal: {said:?}");
+    };
+    assert_eq!(*kind, Kind::Reply);
+    assert_eq!(*reason, crate::Refusal::Replayed);
+    assert_eq!(reply.answers(), Answers::Unnamed);
+}
+
+#[test]
+fn trouble_in_the_first_span_keeps_rows_possibly_replayed_until_an_answer() {
+    let troubles: [fn(&mut Run); 2] = [
+        |run| run.subscribed(ANNOUNCE, Ok(Subscribed::Unavailable), s(10)),
+        |run| run.subscribed(ANNOUNCE, Err(CallFailure::TimedOut), s(10)),
+    ];
+    for trouble in troubles {
+        let mut run = announcing_asked();
+        trouble(&mut run);
+        run.take();
+        assert_eq!(announced(&mut run, 1), REPLAYED);
+        run.time(s(40));
+        assert_eq!(
+            run.take_actions(),
+            vec![Action::Subscribe(announcements_hold())]
+        );
+        assert_eq!(announced(&mut run, 9), REPLAYED);
+        run.subscribed(ANNOUNCE, open_with(1), s(40));
+        run.take();
+        assert_eq!(announced(&mut run, 1), REPLAYED);
+        assert_eq!(announced(&mut run, 2), Ok(2));
+    }
+}
+
+#[test]
+fn after_the_first_span_rows_are_judged_by_seen_and_age_alone() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(0), s(5));
+    run.event(
+        Event::SubscriptionDropped {
+            channel: ANNOUNCE.to_owned(),
+        },
+        s(10),
+    );
+    run.take();
+    assert_eq!(announced(&mut run, 1), Ok(1), "read while not held");
+    run.time(s(40));
+    assert_eq!(
+        run.take_actions(),
+        vec![Action::Subscribe(announcements_hold())]
+    );
+    assert_eq!(announced(&mut run, 1), Ok(1), "read before the answer");
+    run.subscribed(ANNOUNCE, open_with(2), s(40));
+    run.take();
+    assert_eq!(
+        announced(&mut run, 2),
+        Ok(2),
+        "a replay row of a later span"
+    );
+}
+
+#[test]
+fn a_resubscribe_after_the_first_span_hands_on_fresh_rows_and_refuses_old_ones() {
     let mut run = announcing_asked();
     run.subscribed(ANNOUNCE, open_with(0), s(1));
     run.take();
@@ -2134,42 +2680,20 @@ fn a_resubscribe_sets_the_count_of_its_new_span() {
         s(3),
     );
     run.take();
-    assert_eq!(announced(&mut run, 1), Err(DropReason::Replayed));
-    assert_eq!(announced(&mut run, 2), Err(DropReason::Replayed));
+    run.event(
+        message(
+            ANNOUNCE,
+            "old",
+            1,
+            "Old news.",
+            PUBLISHED - 60_000,
+            RECEIVED,
+        ),
+        s(3),
+    );
+    assert_eq!(one_outcome(&mut run, ANNOUNCE), EXPIRED);
+    assert_eq!(announced(&mut run, 2), Ok(2));
     assert_eq!(announced(&mut run, 3), Ok(3));
-}
-
-#[test]
-fn rows_while_the_hold_is_not_held_are_dropped_and_the_new_count_governs() {
-    let troubles: [fn(&mut Run); 3] = [
-        |run| run.subscribed(ANNOUNCE, Ok(Subscribed::Unavailable), s(10)),
-        |run| run.subscribed(ANNOUNCE, Err(CallFailure::TimedOut), s(10)),
-        |run| {
-            run.subscribed(ANNOUNCE, open_with(0), s(5));
-            run.event(
-                Event::SubscriptionDropped {
-                    channel: ANNOUNCE.to_owned(),
-                },
-                s(10),
-            )
-        },
-    ];
-    for trouble in troubles {
-        let mut run = announcing_asked();
-        trouble(&mut run);
-        run.take();
-        assert_eq!(announced(&mut run, 1), Err(DropReason::HoldNotOpen));
-        run.time(s(40));
-        assert_eq!(
-            run.take_actions(),
-            vec![Action::Subscribe(announcements_hold())]
-        );
-        assert_eq!(announced(&mut run, 9), Err(DropReason::HoldNotOpen));
-        run.subscribed(ANNOUNCE, open_with(1), s(40));
-        run.take();
-        assert_eq!(announced(&mut run, 1), Err(DropReason::Replayed));
-        assert_eq!(announced(&mut run, 2), Ok(2));
-    }
 }
 
 #[test]
@@ -2186,7 +2710,7 @@ fn a_superseded_answer_does_not_set_the_count() {
     run.take();
     run.subscribed(ANNOUNCE, open_with(0), s(2));
     assert_eq!(run.take(), (vec![], vec![]));
-    assert_eq!(announced(&mut run, 2), Err(DropReason::Replayed));
+    assert_eq!(announced(&mut run, 2), REPLAYED);
     assert_eq!(announced(&mut run, 3), Ok(3));
 }
 
@@ -2213,16 +2737,652 @@ fn a_non_text_row_on_the_announcements_channel_is_not_text_at_any_seq() {
 }
 
 #[test]
-fn a_replies_hold_says_a_replayed_row_as_a_reply() {
-    let mut run = Run::one(announcing());
-    run.attach(s(0));
-    run.subscribed(REPLIES, open_with(3), s(0));
+fn lifetimes_refuse_a_zero_a_default_above_the_most_and_one_above_the_longest() {
+    assert_eq!(
+        Lifetimes::new(Duration::ZERO, s(300)),
+        Err(InvalidLifetimes::Zero)
+    );
+    assert_eq!(
+        Lifetimes::new(s(30), Duration::ZERO),
+        Err(InvalidLifetimes::Zero)
+    );
+    assert_eq!(
+        Lifetimes::new(s(31), s(30)),
+        Err(InvalidLifetimes::DefaultAboveMost)
+    );
+    assert_eq!(
+        Lifetimes::new(s(30), Lifetimes::LONGEST + Duration::from_millis(1)),
+        Err(InvalidLifetimes::AboveLongest)
+    );
+    assert_eq!(
+        Lifetimes::new(s(u64::MAX), s(u64::MAX)),
+        Err(InvalidLifetimes::AboveLongest)
+    );
+    let longest = Lifetimes::new(Lifetimes::LONGEST, Lifetimes::LONGEST).expect("the longest");
+    assert_eq!(longest.most(), s(u64::from(u32::MAX)));
+    let equal = Lifetimes::new(s(30), s(30)).expect("equal is allowed");
+    assert_eq!((equal.default(), equal.most()), (s(30), s(30)));
+}
+
+/// What a reply of `body` published at `published`, released at `released`
+/// and read at `received` is said as, on a replies hold past its first span.
+fn aged(body: &str, published: i64, released: Option<i64>, received: i64) -> Said {
+    let mut run = Run::listening(channels(false, false));
+    run.event(
+        Event::Delivery(Delivery {
+            channel: REPLIES.to_owned(),
+            message_id: "aged".to_owned(),
+            body: text(body),
+            sender: "system:harness".to_owned(),
+            published_unix_ms: published,
+            released_unix_ms: released,
+            received_unix_ms: received,
+            seq: 1,
+            dropped: 0,
+        }),
+        s(1),
+    );
+    let said = run.take_said();
+    <[Said; 1]>::try_from(said)
+        .unwrap_or_else(|said| panic!("one said: {said:?}"))
+        .into_iter()
+        .next()
+        .expect("one")
+}
+
+/// The refusal, age and lifetime of `said`, or `None` with its age and
+/// lifetime where it was handed on.
+fn verdict(said: &Said) -> (Option<crate::Refusal>, Duration, Duration) {
+    match said {
+        Said::Reply {
+            age,
+            lifetime,
+            expires_in,
+            ..
+        } => {
+            assert_eq!(*expires_in, *lifetime - *age);
+            (None, *age, *lifetime)
+        }
+        Said::Refused {
+            reason,
+            age,
+            lifetime,
+            ..
+        } => (Some(*reason), *age, *lifetime),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_message_older_than_its_lifetime_is_refused_expired() {
+    let ms = Duration::from_millis;
+    assert_eq!(
+        verdict(&aged("Yes.", PUBLISHED, None, PUBLISHED + 30_000)),
+        (None, s(30), s(30)),
+        "an age equal to the lifetime does not exceed it"
+    );
+    assert_eq!(
+        verdict(&aged("Yes.", PUBLISHED, None, PUBLISHED + 30_001)),
+        (Some(crate::Refusal::Expired), ms(30_001), s(30))
+    );
+}
+
+#[test]
+fn a_scheduled_message_is_aged_from_its_release() {
+    let ms = Duration::from_millis;
+    let released = PUBLISHED + 3_600_000;
+    assert_eq!(
+        verdict(&aged("Yes.", PUBLISHED, Some(released), released + 500)),
+        (None, ms(500), s(30))
+    );
+    assert_eq!(
+        verdict(&aged(
+            "Yes.",
+            PUBLISHED,
+            Some(PUBLISHED - 10_000),
+            PUBLISHED + 500
+        )),
+        (None, ms(500), s(30)),
+        "a release before the publish leaves the publish the stamp"
+    );
+}
+
+#[test]
+fn a_negative_age_is_zero() {
+    assert_eq!(
+        verdict(&aged("Yes.", PUBLISHED, None, PUBLISHED - 5_000)),
+        (None, Duration::ZERO, s(30))
+    );
+}
+
+#[test]
+fn a_lifetime_mark_is_honoured_and_held_to_the_most() {
+    assert_eq!(
+        verdict(&aged(
+            "<lifetime s=\"120\"/>Yes.",
+            PUBLISHED,
+            None,
+            PUBLISHED + 100_000
+        )),
+        (None, s(100), s(120))
+    );
+    assert_eq!(
+        verdict(&aged(
+            "<lifetime s=\"5\"/>Yes.",
+            PUBLISHED,
+            None,
+            PUBLISHED + 6_000
+        )),
+        (Some(crate::Refusal::Expired), s(6), s(5))
+    );
+    assert_eq!(
+        verdict(&aged(
+            "<lifetime s=\"9000\"/>Yes.",
+            PUBLISHED,
+            None,
+            PUBLISHED + 301_000
+        )),
+        (Some(crate::Refusal::Expired), s(301), s(300))
+    );
+}
+
+#[test]
+fn an_old_first_span_row_is_refused_replayed_not_expired() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(1), s(1));
     run.take();
-    run.event(delivery(REPLIES, text("<reply to=\"7\"/>Yes."), 1, 0), s(1));
-    assert!(matches!(
-        run.take_said().as_slice(),
-        [Said::Reply { seq: 1, .. }]
-    ));
+    run.event(
+        message(
+            ANNOUNCE,
+            "old",
+            1,
+            "Old news.",
+            PUBLISHED - 600_000,
+            RECEIVED,
+        ),
+        s(1),
+    );
+    let said = run.take_said();
+    assert!(
+        matches!(
+            said.as_slice(),
+            [Said::Refused { reason: crate::Refusal::Replayed, age, kind: Kind::Announcement, .. }]
+                if *age == Duration::from_millis(600_040)
+        ),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_row_seen_before_is_dropped_seen_in_a_fresh_tail_and_an_epoch_gap() {
+    for gap in [None, Some(Gap::EpochChanged)] {
+        let mut run = announcing_asked();
+        run.subscribed(ANNOUNCE, open_with(0), s(1));
+        run.take();
+        run.event(
+            message(
+                ANNOUNCE,
+                "a",
+                1,
+                "<volume hold=\"-6\"/>One.",
+                PUBLISHED,
+                RECEIVED,
+            ),
+            s(1),
+        );
+        assert_eq!(one_outcome(&mut run, ANNOUNCE), Ok(1));
+        run.event(
+            Event::SubscriptionDropped {
+                channel: ANNOUNCE.to_owned(),
+            },
+            s(2),
+        );
+        run.time(s(40));
+        run.subscribed(
+            ANNOUNCE,
+            Ok(Subscribed::Open {
+                replay_count: 2,
+                gap,
+            }),
+            s(40),
+        );
+        run.take();
+        run.event(
+            message(
+                ANNOUNCE,
+                "a",
+                1,
+                "<volume hold=\"-6\"/>One.",
+                PUBLISHED,
+                RECEIVED,
+            ),
+            s(40),
+        );
+        let said = run.take_said();
+        assert!(
+            matches!(
+                said.as_slice(),
+                [Said::Dropped {
+                    reason: DropReason::Seen,
+                    seq: 1,
+                    ..
+                }]
+            ),
+            "nothing of a seen row is read again, its settings included: {said:?}"
+        );
+        assert_eq!(announced(&mut run, 2), Ok(2));
+    }
+}
+
+#[test]
+fn the_seventeenth_oldest_id_is_forgotten() {
+    let mut run = Run::listening(channels(false, false));
+    for n in 0..=SEEN_MESSAGES {
+        run.event(
+            message(
+                REPLIES,
+                &format!("m{n}"),
+                1 + n as u64,
+                "Yes.",
+                PUBLISHED,
+                RECEIVED,
+            ),
+            s(1),
+        );
+    }
+    run.take();
+    run.event(message(REPLIES, "m1", 1, "Yes.", PUBLISHED, RECEIVED), s(1));
+    assert_eq!(one_outcome(&mut run, REPLIES), SEEN);
+    run.event(message(REPLIES, "m0", 1, "Yes.", PUBLISHED, RECEIVED), s(1));
+    assert_eq!(
+        one_outcome(&mut run, REPLIES),
+        Ok(1),
+        "the oldest of seventeen is no longer among the seen"
+    );
+}
+
+/// An announcing route whose announcements hold is past its first span:
+/// answered open, a row read at `PUBLISHED`, then dropped and asked for
+/// again, its answer outstanding.
+fn re_asked() -> Run {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(0), s(1));
+    run.event(message(ANNOUNCE, "a", 1, "One.", PUBLISHED, RECEIVED), s(1));
+    run.event(
+        Event::SubscriptionDropped {
+            channel: ANNOUNCE.to_owned(),
+        },
+        s(2),
+    );
+    run.time(s(40));
+    run.take();
+    run
+}
+
+fn missed(cause: MissedCause, after: Option<i64>, before: Option<i64>) -> Said {
+    Said::Missed {
+        route: ROUTE.to_owned(),
+        kind: Kind::Announcement,
+        channel: ANNOUNCE.to_owned(),
+        cause,
+        lost: None,
+        after,
+        before,
+    }
+}
+
+fn overflow(lost: u64, after: Option<i64>, before: i64) -> Said {
+    Said::Missed {
+        route: ROUTE.to_owned(),
+        kind: Kind::Announcement,
+        channel: ANNOUNCE.to_owned(),
+        cause: MissedCause::Overflow,
+        lost: Some(lost),
+        after,
+        before: Some(before),
+    }
+}
+
+/// `event` as a delivery whose `dropped` is `dropped`.
+fn with_dropped(event: Event, dropped: u64) -> Event {
+    let Event::Delivery(mut delivery) = event else {
+        panic!("a delivery");
+    };
+    delivery.dropped = dropped;
+    Event::Delivery(delivery)
+}
+
+fn missed_of(said: &[Said]) -> Vec<&Said> {
+    said.iter()
+        .filter(|s| matches!(s, Said::Missed { .. }))
+        .collect()
+}
+
+#[test]
+fn a_later_span_with_a_stated_gap_says_missed_once_with_and_without_rows() {
+    let later = PUBLISHED + 60_000;
+    let mut run = re_asked();
+    run.subscribed(
+        ANNOUNCE,
+        Ok(Subscribed::Open {
+            replay_count: 2,
+            gap: Some(Gap::BeyondRetained),
+        }),
+        s(40),
+    );
+    assert!(
+        missed_of(&run.take_said()).is_empty(),
+        "the first row is awaited"
+    );
+    run.event(message(ANNOUNCE, "b", 1, "Two.", later, later + 40), s(40));
+    run.event(
+        message(ANNOUNCE, "c", 2, "Three.", later, later + 40),
+        s(40),
+    );
+    let said = run.take_said();
+    assert_eq!(
+        missed_of(&said),
+        vec![&missed(
+            MissedCause::BeyondRetained,
+            Some(PUBLISHED),
+            Some(later)
+        )]
+    );
+
+    let mut run = re_asked();
+    run.subscribed(
+        ANNOUNCE,
+        Ok(Subscribed::Open {
+            replay_count: 0,
+            gap: Some(Gap::EpochChanged),
+        }),
+        s(40),
+    );
+    assert_eq!(
+        missed_of(&run.take_said()),
+        vec![&missed(MissedCause::EpochChanged, Some(PUBLISHED), None)]
+    );
+}
+
+#[test]
+fn a_full_window_whose_first_row_is_unseen_says_missed_read_before_or_after_the_answer() {
+    let later = PUBLISHED + 60_000;
+    let rows = |run: &mut Run| {
+        for seq in 1..=4 {
+            run.event(
+                message(
+                    ANNOUNCE,
+                    &format!("n{seq}"),
+                    seq,
+                    "New.",
+                    later + seq as i64,
+                    later + 100,
+                ),
+                s(40),
+            );
+        }
+    };
+    let expected = missed(MissedCause::WindowFull, Some(PUBLISHED), Some(later + 1));
+
+    let mut run = re_asked();
+    run.subscribed(ANNOUNCE, open_with(4), s(40));
+    rows(&mut run);
+    assert_eq!(missed_of(&run.take_said()), vec![&expected], "answer first");
+
+    let mut run = re_asked();
+    rows(&mut run);
+    run.subscribed(ANNOUNCE, open_with(4), s(40));
+    assert_eq!(missed_of(&run.take_said()), vec![&expected], "rows first");
+}
+
+#[test]
+fn a_later_span_whose_first_row_is_not_text_says_missed_after_its_drop() {
+    let later = PUBLISHED + 60_000;
+    let other_at_1 = Event::Delivery(Delivery {
+        channel: ANNOUNCE.to_owned(),
+        message_id: "other".to_owned(),
+        body: Body::Other {
+            content_type: Some("application/octet-stream".to_owned()),
+            bytes: vec![1, 2, 3],
+        },
+        sender: "system:harness".to_owned(),
+        published_unix_ms: later,
+        released_unix_ms: None,
+        received_unix_ms: later + 40,
+        seq: 1,
+        dropped: 0,
+    });
+    for (replay_count, gap, cause) in [
+        (2, Some(Gap::BeyondRetained), MissedCause::BeyondRetained),
+        (4, None, MissedCause::WindowFull),
+    ] {
+        let mut run = re_asked();
+        run.subscribed(ANNOUNCE, Ok(Subscribed::Open { replay_count, gap }), s(40));
+        assert!(
+            missed_of(&run.take_said()).is_empty(),
+            "the first row is awaited"
+        );
+        run.event(other_at_1.clone(), s(40));
+        let said = run.take_said();
+        assert!(
+            matches!(
+                said.as_slice(),
+                [
+                    Said::Dropped {
+                        reason: DropReason::NotText,
+                        seq: 1,
+                        ..
+                    },
+                    Said::Missed { .. }
+                ]
+            ),
+            "{said:?}"
+        );
+        assert_eq!(
+            missed_of(&said),
+            vec![&missed(cause, Some(PUBLISHED), Some(later))]
+        );
+        run.event(message(ANNOUNCE, "n2", 2, "New.", later, later + 40), s(40));
+        assert!(
+            missed_of(&run.take_said()).is_empty(),
+            "said once for the span"
+        );
+    }
+}
+
+#[test]
+fn no_missed_for_a_seen_first_row_a_short_window_or_the_first_span() {
+    // A full window whose first row was read before.
+    let mut run = re_asked();
+    run.subscribed(ANNOUNCE, open_with(4), s(40));
+    run.event(
+        message(ANNOUNCE, "a", 1, "One.", PUBLISHED, RECEIVED),
+        s(40),
+    );
+    for seq in 2..=4 {
+        run.event(
+            message(
+                ANNOUNCE,
+                &format!("n{seq}"),
+                seq,
+                "New.",
+                PUBLISHED,
+                RECEIVED,
+            ),
+            s(40),
+        );
+    }
+    assert!(missed_of(&run.take_said()).is_empty());
+
+    // A short window, none of it seen, no gap.
+    let mut run = re_asked();
+    run.subscribed(ANNOUNCE, open_with(3), s(40));
+    for seq in 1..=3 {
+        run.event(
+            message(
+                ANNOUNCE,
+                &format!("n{seq}"),
+                seq,
+                "New.",
+                PUBLISHED,
+                RECEIVED,
+            ),
+            s(40),
+        );
+    }
+    assert!(missed_of(&run.take_said()).is_empty());
+
+    // The first span, with a gap and a full window.
+    let mut run = announcing_asked();
+    run.subscribed(
+        ANNOUNCE,
+        Ok(Subscribed::Open {
+            replay_count: 4,
+            gap: Some(Gap::BeyondRetained),
+        }),
+        s(1),
+    );
+    assert!(missed_of(&run.take_said()).is_empty());
+    for seq in 1..=4 {
+        assert_eq!(announced(&mut run, seq), REPLAYED);
+    }
+    assert!(missed_of(&run.take_said()).is_empty());
+}
+
+#[test]
+fn a_delivery_with_dropped_says_overflow_before_the_row_in_the_first_span() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(0), s(1));
+    run.event(message(ANNOUNCE, "a", 1, "One.", PUBLISHED, RECEIVED), s(1));
+    run.take();
+    let at = PUBLISHED + 1_000;
+    run.event(
+        with_dropped(message(ANNOUNCE, "b", 2, "Two.", at, at + 40), 5),
+        s(2),
+    );
+    let said = run.take_said();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0], overflow(5, Some(PUBLISHED), at));
+    assert!(
+        matches!(
+            &said[1],
+            Said::Announcement {
+                seq: 2,
+                dropped: 5,
+                ..
+            }
+        ),
+        "the row is read as any row is, its count kept: {said:?}"
+    );
+
+    run.event(message(ANNOUNCE, "c", 3, "Three.", at, at + 40), s(2));
+    assert!(
+        missed_of(&run.take_said()).is_empty(),
+        "nothing for a dropped of zero"
+    );
+}
+
+#[test]
+fn an_overflow_before_the_first_answer_has_no_after_and_its_row_is_refused() {
+    let mut run = announcing_asked();
+    run.event(
+        with_dropped(message(ANNOUNCE, "a", 1, "One.", PUBLISHED, RECEIVED), 2),
+        s(1),
+    );
+    let said = run.take_said();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0], overflow(2, None, PUBLISHED));
+    assert!(
+        matches!(
+            &said[1],
+            Said::Refused {
+                reason: crate::Refusal::Replayed,
+                ..
+            }
+        ),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn an_overflow_on_a_row_published_before_after_still_names_the_two() {
+    let mut run = announcing_asked();
+    run.subscribed(ANNOUNCE, open_with(0), s(1));
+    run.event(message(ANNOUNCE, "a", 1, "One.", PUBLISHED, RECEIVED), s(1));
+    run.take();
+    let early = PUBLISHED - 5_000;
+    run.event(
+        with_dropped(message(ANNOUNCE, "b", 2, "Two.", early, RECEIVED), 1),
+        s(2),
+    );
+    assert_eq!(
+        missed_of(&run.take_said()),
+        vec![&overflow(1, Some(PUBLISHED), early)]
+    );
+}
+
+#[test]
+fn an_overflow_on_a_row_not_text_or_seen_comes_before_its_drop() {
+    let at = PUBLISHED + 1_000;
+    let other = Event::Delivery(Delivery {
+        channel: ANNOUNCE.to_owned(),
+        message_id: "other".to_owned(),
+        body: Body::Other {
+            content_type: Some("application/octet-stream".to_owned()),
+            bytes: vec![1, 2, 3],
+        },
+        sender: "system:harness".to_owned(),
+        published_unix_ms: at,
+        released_unix_ms: None,
+        received_unix_ms: at + 40,
+        seq: 2,
+        dropped: 4,
+    });
+    let seen = with_dropped(message(ANNOUNCE, "a", 2, "One.", at, at + 40), 4);
+    for (event, reason) in [(other, DropReason::NotText), (seen, DropReason::Seen)] {
+        let mut run = announcing_asked();
+        run.subscribed(ANNOUNCE, open_with(0), s(1));
+        run.event(message(ANNOUNCE, "a", 1, "One.", PUBLISHED, RECEIVED), s(1));
+        run.take();
+        run.event(event, s(2));
+        let said = run.take_said();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], overflow(4, Some(PUBLISHED), at));
+        assert!(
+            matches!(&said[1], Said::Dropped { reason: r, dropped: 4, .. } if *r == reason),
+            "{said:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stated_gap_then_an_overflow_in_the_new_span_says_two() {
+    let later = PUBLISHED + 60_000;
+    let mut run = re_asked();
+    run.subscribed(
+        ANNOUNCE,
+        Ok(Subscribed::Open {
+            replay_count: 1,
+            gap: Some(Gap::BeyondRetained),
+        }),
+        s(40),
+    );
+    run.event(message(ANNOUNCE, "b", 1, "Two.", later, later + 40), s(40));
+    run.event(
+        with_dropped(
+            message(ANNOUNCE, "c", 2, "Three.", later + 5, later + 45),
+            3,
+        ),
+        s(41),
+    );
+    assert_eq!(
+        missed_of(&run.take_said()),
+        vec![
+            &missed(MissedCause::BeyondRetained, Some(PUBLISHED), Some(later)),
+            &overflow(3, Some(later), later + 5),
+        ],
+        "the overflow's after is the last row read, not the span's noted after"
+    );
 }
 
 fn saved_bytes(link: &Link) -> Vec<u8> {
@@ -2246,9 +3406,9 @@ fn saving_routes() -> Vec<(&'static str, RouteChannels)> {
 }
 
 /// Attached once: the first route's replies hold answered unavailable, its
-/// announcements hold open with two rows replayed, its contract's publish
-/// unanswered, and the second route's subscribe unanswered. Gives the
-/// contract's purpose.
+/// announcements hold open with two rows replayed and the first of them read,
+/// its contract's publish unanswered, and the second route's subscribe
+/// unanswered. Gives the contract's purpose.
 fn mid_way_link() -> (Run, Purpose) {
     let mut run = Run::new(saving_routes());
     run.attach(s(0));
@@ -2269,6 +3429,7 @@ fn mid_way_link() -> (Run, Purpose) {
         }),
         s(1),
     );
+    run.event(delivery(ANNOUNCE, text("Replayed first."), 1, 0), s(1));
     run.take();
     (run, purpose)
 }
@@ -2323,6 +3484,85 @@ fn a_restored_link_continues_as_the_saved_one() {
     assert!(
         said.iter()
             .any(|s| matches!(s, Said::ContractPublished { .. }))
+    );
+}
+
+#[test]
+fn a_link_restored_mid_way_through_a_later_span_says_its_missed_as_the_saved_one() {
+    let mut original = re_asked();
+    let later = PUBLISHED + 60_000;
+    original.event(message(ANNOUNCE, "n1", 1, "New.", later, later + 40), s(40));
+    original.take();
+    let bytes = saved_bytes(&original.link);
+    let mut restored = Run::one(announcing());
+    let mut take = saved::Take::new(&bytes);
+    restored.link.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(saved_bytes(&restored.link), bytes);
+
+    let go_on = |run: &mut Run| {
+        run.subscribed(
+            ANNOUNCE,
+            Ok(Subscribed::Open {
+                replay_count: 4,
+                gap: Some(Gap::BeyondRetained),
+            }),
+            s(41),
+        );
+        run.event(
+            message(ANNOUNCE, "a", 2, "One.", PUBLISHED, RECEIVED),
+            s(41),
+        );
+        run.take()
+    };
+    let (actions, said) = go_on(&mut original);
+    assert_eq!(go_on(&mut restored), (actions, said.clone()));
+    assert_eq!(
+        missed_of(&said),
+        vec![&missed(
+            MissedCause::BeyondRetained,
+            Some(PUBLISHED),
+            Some(later)
+        )]
+    );
+    assert!(
+        said.iter().any(|s| matches!(
+            s,
+            Said::Dropped {
+                reason: DropReason::Seen,
+                ..
+            }
+        )),
+        "the seen ids were restored"
+    );
+}
+
+#[test]
+fn a_link_refuses_bytes_of_the_earlier_layout_and_too_many_seen_ids() {
+    let (original, _) = mid_way_link();
+    let mut bytes = saved_bytes(&original.link);
+    bytes[..4].copy_from_slice(b"lnk1");
+    let mut fresh = Run::new(saving_routes());
+    assert!(matches!(
+        fresh.link.restore(&mut saved::Take::new(&bytes)),
+        Err(saved::Refused::Mark { .. })
+    ));
+
+    let mut put = Vec::new();
+    {
+        let mut put = saved::Put::new(&mut put);
+        put.mark(LINK_MARK);
+        put.usize(1);
+        put.bool(false);
+        put.option(None::<u64>, saved::Put::u64);
+        put.option(None::<Duration>, saved::Put::duration);
+        put.u8(0);
+        put.usize(SEEN_MESSAGES + 1);
+    }
+    let mut one = Run::listening(channels(false, false));
+    assert_eq!(
+        one.link.restore(&mut saved::Take::new(&put)),
+        Err(saved::Refused::Value { what: "seen ids" })
     );
 }
 

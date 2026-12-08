@@ -15,6 +15,8 @@ rust_library(
         "src/lib.rs",
         "src/outbound.rs",
         "src/reply.rs",
+        "src/reports.rs",
+        "src/reports/tests.rs",
         "src/saving.rs",
         "src/tests.rs",
     ],

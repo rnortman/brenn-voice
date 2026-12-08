@@ -468,10 +468,22 @@ impl Rig {
         panic!("no {event} line in {:?}", self.lines());
     }
 
-    /// Blocks until both of the route's holds are answered in the record,
-    /// so no answer of the bus's is handed after this.
-    fn holds_answered(&mut self) {
+    /// Blocks until both of the route's holds and the attachment's
+    /// `restarted` publish are answered in the record, so no answer of the
+    /// bus's is handed after this.
+    fn attachment_answered(&mut self) {
         self.answered(2);
+        for _ in 0..(turn_script::BUDGET / BLOCK) {
+            let lines = self.lines();
+            if !of(&lines, "brenn_restarted_published").is_empty()
+                || !of(&lines, "brenn_restarted_publish_failed").is_empty()
+            {
+                return;
+            }
+            self.block().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the restarted publish was not answered: {:?}", self.lines());
     }
 
     /// Blocks until the record holds `count` answers or events about the
@@ -592,23 +604,31 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
     let mut rig = Rig::new(served);
 
     // The bus's first event, handed at a block, subscribes the replies and
-    // the announcements channels through the calls, which the server reads
-    // in either order.
+    // the announcements channels and publishes the `restarted` report on the
+    // utterances channel through the calls, which the server reads in any
+    // order.
     rig.until("subscribe_asked");
-    let reads = server.wait_reads(2, WAIT);
-    let mut channels: Vec<&str> = reads
-        .iter()
-        .map(|read| match read {
-            Read::Subscribe { channel, .. } => channel.as_str(),
-            other => panic!("not a subscribe: {other:?}"),
-        })
-        .collect();
+    let reads = server.wait_reads(3, WAIT);
+    let mut channels: Vec<&str> = Vec::new();
+    let mut restarted = 0;
+    for read in &reads {
+        match read {
+            Read::Subscribe { channel, .. } => channels.push(channel.as_str()),
+            Read::Publish { channel, text, .. }
+                if channel == turn_script::UTTERANCES && text.contains("\"restarted\"") =>
+            {
+                restarted += 1;
+            }
+            other => panic!("neither a subscribe nor the restarted report: {other:?}"),
+        }
+    }
     channels.sort_unstable();
     assert_eq!(
         channels,
         [turn_script::ANNOUNCEMENTS, turn_script::REPLIES],
         "{reads:?}"
     );
+    assert_eq!(restarted, 1, "{reads:?}");
 
     // The request is in the record while the transcriber holds it, and the
     // wake word's phrase goes with it.
@@ -802,7 +822,7 @@ fn a_record_that_cannot_be_written_ends_the_consumer() {
     let (_server, served) = quiet_services();
     let mut rig = Rig::new(served);
     rig.block().unwrap();
-    rig.holds_answered();
+    rig.attachment_answered();
     rig.broken.store(true, Ordering::Release);
     rig.input(detached("unwritten"));
     let error = rig.block().unwrap_err();
@@ -1418,10 +1438,10 @@ fn announcement_row(seq: u64, text: &str) -> loopback_bus::Delivery {
     }
 }
 
-/// The `seq` of each `brenn_delivery_dropped` line of `lines` on the
+/// The `seq` of each `brenn_delivery_refused` line of `lines` on the
 /// announcements channel, with its reason.
-fn announcements_dropped(lines: &[Value]) -> Vec<(u64, String)> {
-    of(lines, "brenn_delivery_dropped")
+fn announcements_refused(lines: &[Value]) -> Vec<(u64, String)> {
+    of(lines, "brenn_delivery_refused")
         .into_iter()
         .filter(|l| l["channel"] == turn_script::ANNOUNCEMENTS)
         .map(|l| {
@@ -1434,14 +1454,13 @@ fn announcements_dropped(lines: &[Value]) -> Vec<(u64, String)> {
 }
 
 #[test]
-fn announcements_the_server_replays_are_dropped_at_each_attachment_and_a_live_one_is_taken() {
+fn announcements_replayed_at_the_start_are_refused_and_one_published_while_detached_is_taken() {
     let open = |replay_count| bus::Subscribed::Open {
         replay_count,
         gap: None,
     };
     // The two holds are asked for on threads of their own and read in either
-    // order, so each attachment answers both with one count; a replies hold
-    // says a reply whatever its count.
+    // order, so each attachment answers both with one count.
     let server = Server::start(Script {
         subscribes: vec![open(2), open(2), open(1), open(1)],
         ..Script::default()
@@ -1462,7 +1481,7 @@ fn announcements_the_server_replays_are_dropped_at_each_attachment_and_a_live_on
     );
     let mut rig = Rig::new(served);
     rig.wave.clear();
-    rig.holds_answered();
+    rig.attachment_answered();
     let subscribed = of(&rig.lines(), "brenn_subscribed")
         .into_iter()
         .find(|l| l["channel"] == turn_script::ANNOUNCEMENTS)
@@ -1480,7 +1499,7 @@ fn announcements_the_server_replays_are_dropped_at_each_attachment_and_a_live_on
     rig.until("announcement_taken");
     let lines = rig.lines();
     assert_eq!(
-        announcements_dropped(&lines),
+        announcements_refused(&lines),
         [(1, "replayed".to_owned()), (2, "replayed".to_owned())]
     );
     let read = of(&lines, "brenn_announcement");
@@ -1489,24 +1508,25 @@ fn announcements_the_server_replays_are_dropped_at_each_attachment_and_a_live_on
     assert_eq!(of(&lines, "announcement_taken").len(), 1);
 
     // The connection drops; the client attaches again and resubscribes on
-    // its own, each hold answered with a count of 1.
+    // its own, each hold answered with a count of 1: the announcement
+    // published while the pod was detached, within its lifetime, is taken.
     server.drop_connections();
     rig.answered(4);
-    server.deliver(&announcement_row(1, "Stale news."));
+    server.deliver(&announcement_row(1, "Missed while detached."));
     for _ in 0..(turn_script::BUDGET / BLOCK) {
-        if announcements_dropped(&rig.lines()).len() == 3 {
+        if of(&rig.lines(), "announcement_taken").len() == 2 {
             break;
         }
         rig.block().unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
     let lines = rig.lines();
-    assert_eq!(
-        announcements_dropped(&lines)[2..],
-        [(1, "replayed".to_owned())]
-    );
-    assert_eq!(of(&lines, "brenn_announcement").len(), 1);
-    assert_eq!(of(&lines, "announcement_taken").len(), 1);
+    assert_eq!(announcements_refused(&lines).len(), 2);
+    let read = of(&lines, "brenn_announcement");
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(read[1]["speech"], "Missed while detached.", "{}", read[1]);
+    assert_eq!(of(&lines, "announcement_taken").len(), 2);
+    assert!(of(&lines, "brenn_missed").is_empty());
 }
 
 /// A transcriber that hears `what time is it` at once.

@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use brenn_stage::EpochId;
-use bus::{End, Event, Facts};
+use bus::End;
 use line_series::{Limits, LineSeries, Name};
 use recorded_series::{
     Capture, ROLES, from_checkpoint, of, parsed, without_checkpoints, without_ts,
@@ -127,16 +127,6 @@ fn replay_in(text: &str, dir: &Path, record_out: &Path, extra: &[&OsString]) -> 
     run_with(text, &flags.iter().collect::<Vec<_>>())
 }
 
-/// The bus attached.
-fn attached() -> Taken {
-    Taken::BusEvent(Event::Attached(Facts {
-        session: "s-1".to_owned(),
-        protocol: 6,
-        max_body_bytes: 65_536,
-        alert_granted: false,
-    }))
-}
-
 /// The publish of the turn the run last started, accepted.
 fn published(run: &turn_script::Run) -> Taken {
     Taken::Published {
@@ -157,7 +147,7 @@ fn published(run: &turn_script::Run) -> Taken {
 /// play's start and end, the turn's end.
 fn whole_turn(run: &mut turn_script::Run) {
     run.now = s(1);
-    run.taken(attached());
+    run.attached();
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     let forgone = run.lent().address;

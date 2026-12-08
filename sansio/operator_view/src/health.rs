@@ -112,6 +112,7 @@ pub(crate) struct Brain {
     pub(crate) sent: u64,
     pub(crate) replies: u64,
     pub(crate) announcements: u64,
+    /// Deliveries dropped and messages refused, under their reasons.
     pub(crate) dropped: Tally,
     pub(crate) failed: Tally,
     pub(crate) commands: u64,
@@ -342,7 +343,7 @@ impl Health {
             Item::Brain => {
                 let b = &self.brain;
                 format!(
-                    "utterances sent {} · replies read {} · announcements read {} · deliveries dropped {} · publishes failed {} · commands {}",
+                    "utterances sent {} · replies read {} · announcements read {} · deliveries dropped or refused {} · publishes failed {} · commands {}",
                     b.sent, b.replies, b.announcements, b.dropped, b.failed, b.commands
                 )
             }

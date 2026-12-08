@@ -1,6 +1,6 @@
 //! Saving and restoring the values other states hold: [`TurnRef`],
-//! [`Interrupted`], [`Level`], [`BargeSpeech`] and [`Reply`] with its marks, in
-//! `brenn_stage`'s saved layout.
+//! [`Interrupted`], [`Level`], [`BargeSpeech`], [`Reply`] with its marks, and
+//! [`Origin`], in `brenn_stage`'s saved layout.
 //!
 //! Each value's `save` appends it to a [`saved::Put`]; its `restore` is an
 //! associated function that reads one back and gives it, or refuses,
@@ -9,13 +9,14 @@
 //!
 //! Clocks: none of these values is on a frame clock or carries a frame index.
 //! [`Interrupted`]'s durations and [`Ambient::age_ms`] are written as held;
-//! [`Placed::at`] is a byte offset into text.
+//! [`Placed::at`] is a byte offset into text. [`Origin`]'s two readings of
+//! the server's wall clock are written as held and compared with nothing.
 
 use brenn_stage::saved;
 
 use crate::{
-    Ambient, BargeMark, BargeSpeech, Cue, CueKind, Interrupted, Level, LevelSource, Mark, Placed,
-    Reply, RoomSurvey, TurnRef, VolumeMark,
+    Ambient, BargeMark, BargeSpeech, Cue, CueKind, Interrupted, Level, LevelSource, Mark, Origin,
+    Placed, Reply, RoomSurvey, TurnRef, VolumeMark,
 };
 
 /// Reads an optional `f32`, refusing one present that is not finite as
@@ -239,6 +240,10 @@ impl Mark {
                 put.u8(6);
                 barge.speech.save(put);
             }
+            Mark::Lifetime { s } => {
+                put.u8(7);
+                put.u32(*s);
+            }
         }
     }
 
@@ -270,6 +275,10 @@ impl Mark {
             6 => Mark::Barge(BargeMark {
                 speech: BargeSpeech::restore(take)?,
             }),
+            7 => match take.u32()? {
+                0 => return Err(saved::Refused::Value { what: "lifetime" }),
+                s => Mark::Lifetime { s },
+            },
             _ => return Err(saved::Refused::Value { what: "mark" }),
         })
     }
@@ -292,7 +301,7 @@ impl Reply {
     /// the speech, a mark [`read_reply`](crate::read_reply) never gives (a
     /// cue with no name or a speed that is not finite, a volume mark with no
     /// attribute or a number that is not finite, a token [`TurnRef::new`]
-    /// refuses), and bytes that end early.
+    /// refuses, a lifetime of zero seconds), and bytes that end early.
     pub fn restore(take: &mut saved::Take<'_>) -> Result<Reply, saved::Refused> {
         let mut ahead = take.clone();
         let speech = ahead.str("reply's speech")?.to_owned();
@@ -319,5 +328,33 @@ impl Reply {
         }
         *take = ahead;
         Ok(Reply { speech, marks })
+    }
+}
+
+impl Origin {
+    /// Appends the origin to `put`: its channel, its id, its two readings of
+    /// the server's wall clock as held, and its body.
+    pub fn save(&self, put: &mut saved::Put<'_>) {
+        put.str(&self.channel);
+        put.str(&self.message_id);
+        put.i64(self.published_unix_ms);
+        put.option(self.released_unix_ms, saved::Put::i64);
+        put.str(&self.body);
+    }
+
+    /// Reads an origin [`Origin::save`] wrote. Refuses, consuming nothing,
+    /// text that is not UTF-8 and bytes that end early.
+    pub fn restore(take: &mut saved::Take<'_>) -> Result<Origin, saved::Refused> {
+        const WHAT: &str = "origin";
+        let mut ahead = take.clone();
+        let origin = Origin {
+            channel: ahead.str(WHAT)?.to_owned(),
+            message_id: ahead.str(WHAT)?.to_owned(),
+            published_unix_ms: ahead.i64()?,
+            released_unix_ms: ahead.option(WHAT, saved::Take::i64)?,
+            body: ahead.str(WHAT)?.to_owned(),
+        };
+        *take = ahead;
+        Ok(origin)
     }
 }

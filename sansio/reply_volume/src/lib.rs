@@ -6,7 +6,8 @@
 //!   is not valid with an [`InvalidConfig`], and [`Config::contract`] gives
 //!   the facts the contract document states of a valid one.
 //! - [`Volume::mark`] applies a mark's persistent attributes whole or not at
-//!   all, and says what it did as a [`Said`].
+//!   all, leaving out each one a later message already set, and says what it
+//!   did as a [`Said`].
 //! - [`Volume::resolve`] gives the gain of one play as a [`Resolution`]: the
 //!   standing volume plus the automatic term, or the play's own override,
 //!   clamped into the operator's bounds, with the reason the automatic term is
@@ -18,12 +19,13 @@
 //! # Saved state
 //!
 //! A mark replaces the standing volume and the policy's `enabled`,
-//! `k_ambient`, `ambient_ref_dbfs`, `min_db` and `max_db`, so those figures
+//! `k_ambient`, `ambient_ref_dbfs`, `min_db` and `max_db`, and stamps each
+//! figure it set with its message's stamp, so those figures and their stamps
 //! are state: [`Volume::save`] writes them, and [`Volume::restore`] puts them
-//! in place of whatever the restoring state was built with. Nothing in the
-//! state tells a figure a mark moved from one its configuration seeded, so a
-//! state restored under a configuration of other such figures runs on the
-//! saved ones. The operator's bounds and the policy's level source are not
+//! in place of whatever the restoring state was built with. A state restored
+//! under a configuration of other such figures runs on the saved ones, a
+//! figure its configuration seeded included. The operator's bounds and the
+//! policy's level source are not
 //! movable: they are not saved, the restoring state's rule, and a saved
 //! standing volume outside its bounds is refused, not clamped.
 //!
@@ -45,6 +47,18 @@
 //! compares it with [`AMBIENT_FRESH_MS`] and [`AMBIENT_STALE_MS`] and with
 //! nothing else.
 //!
+//! A mark's stamp, handed to [`Volume::mark`], is the bus server's wall clock
+//! in milliseconds since the Unix epoch, as the caller states it: when the
+//! message that carries the mark became current on the server. Stamps are
+//! compared with each other and with nothing else, on the assumption that one
+//! server stamped them all; a server clock set back makes its newer marks
+//! older than those it stamped before, and [`Said::Stale`] shows it. Marks
+//! handed out of their stamps' order leave each figure at the latest stamped
+//! value of the marks applied. Whether a mark is applied can depend on that
+//! order: one is refused whole where it would leave `min` above `max`, and
+//! which of two marks that set `min` and `max` apart is refused depends on
+//! which is handed first.
+//!
 //! # Allocation
 //!
 //! None in any operation: [`Volume`] is plain `Copy` data, so a copy continues
@@ -63,7 +77,12 @@ use brenn_stage::saved;
 mod tests;
 
 /// [`Volume`]'s mark in saved bytes.
-const VOLUME_MARK: u32 = u32::from_le_bytes(*b"vol1");
+const VOLUME_MARK: u32 = u32::from_le_bytes(*b"vol2");
+
+/// How many figures a mark can move: the standing volume and the policy's
+/// `enabled`, `k_ambient`, `ambient_ref_dbfs`, `min_db` and `max_db`, in that
+/// order wherever they are listed.
+const FIGURES: usize = 6;
 
 /// An ambient reading up to this old is the room, at full weight.
 pub const AMBIENT_FRESH_MS: u32 = 30_000;
@@ -296,6 +315,14 @@ pub enum Said {
     },
     /// The mark was refused whole and the state is unchanged.
     Refused { asked: VolumeMark, why: Refusal },
+    /// At least one persistent attribute of the mark was left out because a
+    /// message of a later stamp had already set its figure. `asked` is the
+    /// mark as handed, `stamp_unix_ms` its stamp. Said before what was done
+    /// with the rest, if anything was left.
+    Stale {
+        asked: VolumeMark,
+        stamp_unix_ms: i64,
+    },
 }
 
 /// Why a mark was refused whole.
@@ -362,37 +389,72 @@ pub struct Volume {
     bounds: Bounds,
     held_db: f32,
     auto: AutoPolicy,
+    /// The stamp of the mark that last set each figure, in [`FIGURES`]'
+    /// order; `None` for a figure its configuration seeded.
+    stamps: [Option<i64>; FIGURES],
 }
 
 impl Volume {
-    /// The state `config` describes, or why it cannot start from it.
+    /// The state `config` describes, or why it cannot start from it. No
+    /// figure carries a stamp.
     pub fn new(config: Config) -> Result<Volume, InvalidConfig> {
         config.check()?;
         Ok(Volume {
             bounds: config.bounds,
             held_db: config.held_db,
             auto: config.auto,
+            stamps: [None; FIGURES],
         })
     }
 
-    /// The persistent attributes of `mark` applied, whole or not at all.
+    /// The persistent attributes of `mark`, stamped `stamp_unix_ms`, applied
+    /// whole or not at all, less each whose figure carries a later stamp.
     ///
-    /// `hold` is clamped into the operator's bounds; `auto`, `k_ambient`,
-    /// `ambient_ref`, `min` and `max` replace the policy's values as given. A
-    /// mark holding a persistent attribute that is not finite, or whose result
-    /// would leave the swing's floor above its ceiling, is refused and the
-    /// state is unchanged. Says [`Said::Set`] or [`Said::Refused`] once; a
-    /// mark with no persistent attribute (only `db`, which is a play's own)
-    /// says nothing and changes nothing.
-    pub fn mark(&mut self, mark: &VolumeMark, said: &mut impl FnMut(Said)) {
-        let numbers = [
-            mark.hold_db,
-            mark.k_ambient,
-            mark.ambient_ref_dbfs,
-            mark.auto_min_db,
-            mark.auto_max_db,
+    /// An attribute whose figure a mark of a later stamp set is left out, and
+    /// [`Said::Stale`] is said once where any was; an equal stamp does not
+    /// leave one out, so two marks of one stamp apply in the order handed.
+    /// Of what is left, `hold` is clamped into the operator's bounds; `auto`,
+    /// `k_ambient`, `ambient_ref`, `min` and `max` replace the policy's values
+    /// as given, and each figure applied takes `stamp_unix_ms`. What is left
+    /// holding an attribute that is not finite, or whose result would leave
+    /// the swing's floor above its ceiling, is refused, and the state and its
+    /// stamps are unchanged. Says [`Said::Set`] or [`Said::Refused`] once
+    /// where anything was left; a mark with no persistent attribute (only
+    /// `db`, which is a play's own) says nothing and changes nothing.
+    ///
+    /// Clocks: `stamp_unix_ms` is the bus server's wall clock (see the crate's
+    /// clock paragraph), compared only with the stamps of earlier marks.
+    pub fn mark(&mut self, mark: &VolumeMark, stamp_unix_ms: i64, said: &mut impl FnMut(Said)) {
+        let asked = [
+            mark.hold_db.is_some(),
+            mark.auto.is_some(),
+            mark.k_ambient.is_some(),
+            mark.ambient_ref_dbfs.is_some(),
+            mark.auto_min_db.is_some(),
+            mark.auto_max_db.is_some(),
         ];
-        if numbers.iter().all(Option::is_none) && mark.auto.is_none() {
+        let mut kept = asked;
+        for (keep, stamp) in kept.iter_mut().zip(self.stamps) {
+            if stamp.is_some_and(|stamp| stamp > stamp_unix_ms) {
+                *keep = false;
+            }
+        }
+        if kept != asked {
+            said(Said::Stale {
+                asked: *mark,
+                stamp_unix_ms,
+            });
+        }
+        let [hold, auto, k_ambient, ambient_ref, min, max] = kept;
+        let keep = |on: bool, value: Option<f32>| value.filter(|_| on);
+        let hold_db = keep(hold, mark.hold_db);
+        let auto = mark.auto.filter(|_| auto);
+        let k_ambient = keep(k_ambient, mark.k_ambient);
+        let ambient_ref_dbfs = keep(ambient_ref, mark.ambient_ref_dbfs);
+        let min_db = keep(min, mark.auto_min_db);
+        let max_db = keep(max, mark.auto_max_db);
+        let numbers = [hold_db, k_ambient, ambient_ref_dbfs, min_db, max_db];
+        if numbers.iter().all(Option::is_none) && auto.is_none() {
             return;
         }
         if numbers.iter().flatten().any(|v| !v.is_finite()) {
@@ -403,21 +465,26 @@ impl Volume {
             return;
         }
         let mut next = *self;
-        if let Some(hold) = mark.hold_db {
+        if let Some(hold) = hold_db {
             next.held_db = self.bounds.clamp(hold);
         }
         let a = &mut next.auto;
-        a.enabled = mark.auto.unwrap_or(a.enabled);
-        a.k_ambient = mark.k_ambient.unwrap_or(a.k_ambient);
-        a.ambient_ref_dbfs = mark.ambient_ref_dbfs.unwrap_or(a.ambient_ref_dbfs);
-        a.min_db = mark.auto_min_db.unwrap_or(a.min_db);
-        a.max_db = mark.auto_max_db.unwrap_or(a.max_db);
+        a.enabled = auto.unwrap_or(a.enabled);
+        a.k_ambient = k_ambient.unwrap_or(a.k_ambient);
+        a.ambient_ref_dbfs = ambient_ref_dbfs.unwrap_or(a.ambient_ref_dbfs);
+        a.min_db = min_db.unwrap_or(a.min_db);
+        a.max_db = max_db.unwrap_or(a.max_db);
         if a.min_db > a.max_db {
             said(Said::Refused {
                 asked: *mark,
                 why: Refusal::MinAboveMax,
             });
             return;
+        }
+        for (stamp, applied) in next.stamps.iter_mut().zip(kept) {
+            if applied {
+                *stamp = Some(stamp_unix_ms);
+            }
         }
         *self = next;
         said(Said::Set {
@@ -463,11 +530,13 @@ impl Volume {
 
     /// Appends the figures a mark can move to `put`: the standing volume and
     /// the policy's `enabled`, `k_ambient`, `ambient_ref_dbfs`, `min_db` and
-    /// `max_db`, whether a mark ever moved them or not. The operator's
-    /// bounds and the policy's level source are configuration and are not
-    /// saved. It allocates nothing where `put`'s vector has room.
+    /// `max_db`, whether a mark ever moved them or not, then each figure's
+    /// stamp. The operator's bounds and the policy's level source are
+    /// configuration and are not saved. It allocates nothing where `put`'s
+    /// vector has room.
     ///
-    /// Clocks: on no clock; nothing saved is an index, a reading or an age.
+    /// Clocks: the stamps are the bus server's wall clock, as
+    /// [`Volume::mark`] took them; nothing saved is an index or an age.
     pub fn save(&self, put: &mut saved::Put<'_>) {
         put.mark(VOLUME_MARK);
         put.f32(self.held_db);
@@ -476,10 +545,14 @@ impl Volume {
         put.f32(self.auto.ambient_ref_dbfs);
         put.f32(self.auto.min_db);
         put.f32(self.auto.max_db);
+        for stamp in self.stamps {
+            put.option(stamp, saved::Put::i64);
+        }
     }
 
-    /// Restores the figures [`Volume::save`] saved, replacing this state's
-    /// standing volume and movable policy figures with the saved ones under
+    /// Restores the figures and stamps [`Volume::save`] saved, replacing this
+    /// state's standing volume, movable policy figures and their stamps with
+    /// the saved ones under
     /// this state's own bounds and level source. Refuses, changing nothing
     /// and clamping nothing, another mark, a number that is not finite, a
     /// standing volume outside this state's bounds, a swing whose floor is
@@ -487,7 +560,8 @@ impl Volume {
     /// outside [`AMBIENT_REF_MIN_DBFS`] to [`AMBIENT_REF_MAX_DBFS`] is taken:
     /// [`Volume::mark`] can set one there, so a state can hold one.
     ///
-    /// Clocks: on no clock.
+    /// Clocks: the stamps are taken as saved, on the clock [`Volume::save`]
+    /// states.
     pub fn restore(&mut self, take: &mut saved::Take<'_>) -> Result<(), saved::Refused> {
         let mut ahead = take.clone();
         ahead.mark(VOLUME_MARK)?;
@@ -497,6 +571,10 @@ impl Volume {
         let ambient_ref_dbfs = ahead.f32()?;
         let min_db = ahead.f32()?;
         let max_db = ahead.f32()?;
+        let mut stamps = [None; FIGURES];
+        for stamp in &mut stamps {
+            *stamp = ahead.option("volume stamp", saved::Take::i64)?;
+        }
         if ![held_db, k_ambient, ambient_ref_dbfs, min_db, max_db]
             .iter()
             .all(|value| value.is_finite())
@@ -517,6 +595,7 @@ impl Volume {
         }
         *take = ahead;
         self.held_db = held_db;
+        self.stamps = stamps;
         self.auto = AutoPolicy {
             enabled,
             level_source: self.auto.level_source,

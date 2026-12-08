@@ -5,10 +5,12 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, Rings, Said as FrontSaid, Tap};
-use announcements::{Announcements, Engaged, Owner, Place};
+use announcements::{Announcements, Engaged, Life, Owner, Place};
 use barge::{Barge, By};
-use brain_codec::{Ambient, Level, LevelSource, RoomSurvey, Wake};
-use brain_link::{Action, Link, Outbound};
+use brain_codec::{
+    Ambient, Dropped, DroppedReason, Kind, Level, LevelSource, Missed, Origin, RoomSurvey, Wake,
+};
+use brain_link::{Action, Link, Outbound, Refusal};
 use brenn_acoustics::activity::{Activity, Block};
 use brenn_stage::{
     Address, Addressed, ClockEpochs, EpochId, FrameSource, Message, MessageSink, Span,
@@ -161,7 +163,10 @@ pub(crate) struct Turn {
     /// The volume state, for the pipeline's life, across epochs.
     pub(crate) volume: Volume,
     pub(crate) link: Link,
+    /// The pod and the room the ledger names, as a report to the brain names
+    /// them.
     pub(crate) pod: String,
+    pub(crate) pod_room: String,
     pub(crate) clocks: StreamClocks<STREAMS>,
     pub(crate) epochs: ClockEpochs<STREAMS>,
     pub(crate) captured: StreamKey,
@@ -404,14 +409,18 @@ impl Turn {
 
     /// What [`Announcements::offer`](announcements::Announcements::offer)
     /// said at `now`, each message passed on and routed as
-    /// [`Turn::announced`] routes it, but for a thing asked to be said: the
-    /// room stage is asked the room as last heard at `now` and the level said
-    /// as [`Said::AnnouncementLevel`], then the thing goes to Barge with its
-    /// text and is asked again as [`Said::Say`], owned by the announcement,
-    /// with the gain the volume state resolved for it against that level.
+    /// [`Turn::announced`] routes it, but for two. A thing asked to be said:
+    /// the room stage is asked the room as last heard at `now` and the level
+    /// said as [`Said::AnnouncementLevel`], then the thing goes to Barge with
+    /// its text and is asked again as [`Said::Say`], owned by the
+    /// announcement, with the gain the volume state resolved for it against
+    /// that level. An announcement expired, whose message acts: reported to
+    /// the brain on its route as `expired`, its age its lifetime plus the
+    /// time `now` is past its `expires_at`.
     ///
-    /// **Clocks.** `now` is a reading of the host's clock; the room as last
-    /// heard names no frame, so no table is asked.
+    /// **Clocks.** `now` is a reading of the host's clock, the clock of every
+    /// `expires_at`; the room as last heard names no frame, so no table is
+    /// asked. A lifetime and an age are durations of the wall clocks.
     pub(crate) fn offered(
         &mut self,
         out: Vec<announcements::Said>,
@@ -441,23 +450,83 @@ impl Turn {
                         said,
                     );
                 }
+                announcements::Said::Expired {
+                    route,
+                    reply,
+                    origin,
+                    life,
+                    ..
+                } => {
+                    if reply.acts() {
+                        let age = life.lifetime + now.saturating_sub(life.expires_at);
+                        let report = self.dropped(
+                            Kind::Announcement,
+                            origin,
+                            DroppedReason::Expired,
+                            age,
+                            life.lifetime,
+                        );
+                        self.send(&route, Outbound::Dropped(&report), said);
+                    }
+                }
                 s => self.route_announced(s, said)?,
             }
         }
         Ok(())
     }
 
-    /// What the announcements said anywhere but an offer: passed on, then
-    /// routed. A `<volume/>` mark an announcement comes up with goes to the
-    /// volume state before its speech is asked; a cut is asked as
-    /// [`Said::Cut`]; an interruption and an end go to Barge as the
-    /// announcement's speech over; a listen request is placed as a turn's is.
-    /// A request forgone is passed on and goes nowhere.
+    /// What [`Announcements::taken`](announcements::Announcements::taken)
+    /// said of an announcement the link read at `age`, each message passed
+    /// on and routed as [`Turn::announced`] routes it, but for one: an
+    /// announcement dropped as backlogged, whose message acts, is reported
+    /// to the brain on its route as `backlogged` at `age`.
+    ///
+    /// **Clocks.** `age` is the link's, a difference of two hosts' wall
+    /// clocks.
+    fn taken(
+        &mut self,
+        out: Vec<announcements::Said>,
+        age: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        for s in out {
+            said.emit(Said::Announcements(s.clone()));
+            match s {
+                announcements::Said::Dropped {
+                    route,
+                    reply,
+                    origin,
+                    life,
+                    reason: announcements::DropReason::Backlogged,
+                } => {
+                    if reply.acts() {
+                        let report = self.dropped(
+                            Kind::Announcement,
+                            origin,
+                            DroppedReason::Backlogged,
+                            age,
+                            life.lifetime,
+                        );
+                        self.send(&route, Outbound::Dropped(&report), said);
+                    }
+                }
+                s => self.route_announced(s, said)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// What the announcements said anywhere but an offer or a take: passed
+    /// on, then routed. A cut is asked as [`Said::Cut`]; an interruption and
+    /// an end go to Barge as the announcement's speech over; a listen request
+    /// is placed as a turn's is. A request forgone is passed on and goes
+    /// nowhere.
     ///
     /// # Panics
     ///
-    /// On a thing asked to be said: only an offer says one, and
-    /// [`Turn::offered`] routes what an offer says.
+    /// On a thing asked to be said or an expiry: only an offer says one, and
+    /// [`Turn::offered`] routes what an offer says. On a drop: only a take
+    /// says one, and [`Turn::taken`] routes what a take says.
     pub(crate) fn announced(
         &mut self,
         out: Vec<announcements::Said>,
@@ -478,13 +547,13 @@ impl Turn {
         said: &mut impl Sink,
     ) -> Result<(), PipelineError> {
         match s {
-            announcements::Said::Began {
-                volume: Some(mark), ..
-            } => {
-                self.volume.mark(&mark, &mut |v| said.emit(Said::Volume(v)));
+            announcements::Said::Say { .. } | announcements::Said::Expired { .. } => {
+                unreachable!(
+                    "only an offer says a thing to be said or an expiry, routed by Turn::offered"
+                )
             }
-            announcements::Said::Say { .. } => {
-                unreachable!("only an offer says a thing to be said, routed by Turn::offered")
+            announcements::Said::Dropped { .. } => {
+                unreachable!("only a take says a drop, routed by Turn::taken")
             }
             announcements::Said::Cut { announcement } => said.emit(Said::Cut {
                 owner: Owner::Announcement(announcement),
@@ -630,14 +699,14 @@ impl Turn {
     }
 
     /// What the ledger said: passed on, then routed. A nudge, a command, a
-    /// dispatch and an interruption go to the link, a listen request is placed, a
-    /// segment's `<volume/>` mark goes to the volume state, and a thing asked
-    /// to be said goes to Barge with its text and is asked again as
-    /// [`Said::Say`] with the gain the volume state resolved for it. A
-    /// segment's `<barge/>` mark goes to Barge as the turn's, said as
-    /// [`Said::BargeMark`]. A segment comes before its own `Say`, so a
-    /// standing change in a reply, and a reply's mark, governs that reply's
-    /// speech. A reply over goes to Barge, and a cut is asked as
+    /// dispatch and an interruption go to the link, a listen request is
+    /// placed, and a thing asked to be said goes to Barge with its text and
+    /// is asked again as [`Said::Say`] with the gain the volume state
+    /// resolved for it. A segment's `<barge/>` mark goes to Barge as the
+    /// turn's, said as [`Said::BargeMark`]. A segment comes before its own
+    /// `Say`, so a reply's mark governs that reply's speech; its standing
+    /// volume was applied when the link read it. A reply over goes to Barge,
+    /// and a cut is asked as
     /// [`Said::Cut`]. A turn's start goes to Barge as where a talker over the
     /// turn's reply is heard, the utterance's stream, channel, direction and
     /// route, then to the announcements, before anything the turn asks to be
@@ -685,9 +754,6 @@ impl Turn {
                     said,
                 )?,
                 turn_ledger::Said::Segment { turn, reply, .. } => {
-                    if let Some(mark) = reply.volume() {
-                        self.volume.mark(mark, &mut |v| said.emit(Said::Volume(v)));
-                    }
                     if let Some(mark) = reply.barge() {
                         self.barge.mark(&Owner::Turn(turn), mark, &mut |m| {
                             said.emit(Said::BargeMark(m))
@@ -774,6 +840,27 @@ impl Turn {
         });
     }
 
+    /// The `dropped` report of `origin`, of `kind`, given up for `reason` at
+    /// `age` with `lifetime`, from this pod and its room.
+    fn dropped(
+        &self,
+        kind: Kind,
+        origin: Origin,
+        reason: DroppedReason,
+        age: Duration,
+        lifetime: Duration,
+    ) -> Dropped {
+        Dropped::new(
+            self.pod.clone(),
+            self.pod_room.clone(),
+            kind,
+            origin,
+            reason,
+            age,
+            lifetime,
+        )
+    }
+
     /// One body sent on `route`: its publish leaves as a request.
     fn send(&mut self, route: &str, body: Outbound<'_>, said: &mut impl Sink) {
         let mut out = Vec::new();
@@ -785,9 +872,17 @@ impl Turn {
     }
 
     /// What the link asked for and said, in order: each request leaves, each
-    /// message is passed on, a reply goes to the ledger with its route and a
+    /// message is passed on, the `<volume/>` mark of a message the link read
+    /// (a reply, an announcement or a refused message) goes to the volume
+    /// state with the message's stamp before anything else is done with it,
+    /// a reply goes to the ledger with its route and a
     /// failed send to the ledger, at `now`, and an announcement to the
-    /// announcements with its route.
+    /// announcements with its route, its message and its life, which ends
+    /// `expires_in` after `now`, what they say routed by [`Turn::taken`] at
+    /// the link's age. A refused message that acts is reported to the brain
+    /// on its route, as `expired` or `replayed`, but for a reply whose report
+    /// is a [`Dropped::stale_replay`], which answers a turn of an earlier
+    /// run; a span that may have lost rows is reported as `missed`.
     fn link_out(
         &mut self,
         out: Vec<LinkOut>,
@@ -803,6 +898,15 @@ impl Turn {
                 LinkOut::Said(s) => {
                     said.emit(Said::Link(s.clone()));
                     let mut told = Vec::new();
+                    if let brain_link::Said::Reply { origin, reply, .. }
+                    | brain_link::Said::Announcement { origin, reply, .. }
+                    | brain_link::Said::Refused { origin, reply, .. } = &s
+                        && let Some(mark) = reply.volume()
+                    {
+                        self.volume.mark(mark, origin.stamp_unix_ms(), &mut |v| {
+                            said.emit(Said::Volume(v))
+                        });
+                    }
                     match s {
                         brain_link::Said::Reply { route, reply, .. } => {
                             let now = now.expect("a reply is read at a reading");
@@ -812,11 +916,66 @@ impl Turn {
                             let now = now.expect("a failed send is told at a reading");
                             self.ledger.send_failed(&turn, now, &mut |s| told.push(s));
                         }
-                        brain_link::Said::Announcement { route, reply, .. } => {
+                        brain_link::Said::Announcement {
+                            route,
+                            reply,
+                            origin,
+                            age,
+                            lifetime,
+                            expires_in,
+                            ..
+                        } => {
+                            let now = now.expect("an announcement is read at a reading");
+                            let life = Life {
+                                lifetime,
+                                expires_at: now + expires_in,
+                            };
                             let mut out = Vec::new();
                             self.announcements
-                                .taken(&route, reply, &mut |s| out.push(s));
-                            self.announced(out, said)?;
+                                .taken(&route, reply, origin, life, &mut |s| out.push(s));
+                            self.taken(out, age, said)?;
+                        }
+                        brain_link::Said::Refused {
+                            route,
+                            kind,
+                            reply,
+                            origin,
+                            reason,
+                            age,
+                            lifetime,
+                            ..
+                        } => {
+                            let reason = match reason {
+                                Refusal::Replayed => DroppedReason::Replayed,
+                                Refusal::Expired => DroppedReason::Expired,
+                            };
+                            if reply.acts() {
+                                let report = self.dropped(kind, origin, reason, age, lifetime);
+                                if !(kind == Kind::Reply && report.stale_replay()) {
+                                    self.send(&route, Outbound::Dropped(&report), said);
+                                }
+                            }
+                        }
+                        brain_link::Said::Missed {
+                            route,
+                            kind,
+                            channel,
+                            cause,
+                            lost,
+                            after,
+                            before,
+                        } => {
+                            let report = Missed::new(
+                                self.pod.clone(),
+                                self.pod_room.clone(),
+                                kind,
+                                channel,
+                                cause,
+                                lost,
+                                after,
+                                before,
+                            );
+                            self.send(&route, Outbound::Missed(&report), said);
                         }
                         _ => {}
                     }

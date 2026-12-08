@@ -22,8 +22,11 @@
 //! utterance awaiting its decision, no turn open. One is in progress at a
 //! time, across every route. A turn that begins cuts the one in progress, so
 //! a turn's reply and an announcement are never in progress together. An
-//! announcement cut or lost is over and is not said again; nothing ages one
-//! that waits.
+//! announcement cut or lost is over and is not said again. One that waits
+//! until its [`Life`]'s `expires_at` is dropped at the next
+//! [`Announcements::offer`], whatever the device is doing: [`Said::Expired`],
+//! then [`Said::Ended`] with [`How::Expired`]. One that has come up does not
+//! expire: its speech has been asked for.
 //!
 //! An announcement whose body carries a `<listen/>` mark, played whole and
 //! not interrupted, asks to listen. Where the stage has been told of no place
@@ -61,6 +64,11 @@
 //!   origin its caller keeps: the clock the turn ledger is handed.
 //!   [`Config`]'s `audible_wait` is a duration on it, and readings are
 //!   compared only with each other.
+//! - A [`Life`]'s `expires_at` is a reading of that same clock, from the same
+//!   origin, compared with `now` at each offer; its `lifetime` is a duration
+//!   carried for a report and compared with nothing.
+//! - An [`Origin`]'s readings are the bus server's wall clock, carried for a
+//!   report and compared with nothing here.
 //! - A [`Place`]'s stream is a key and carries no index; the stage sets no
 //!   index of it beside the reference's. [`Said::Listen`]'s `after` leaves
 //!   under its stream and epoch, so that glue can ask its table before using
@@ -73,7 +81,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use audible_end::AudibleEnd;
-use brain_codec::{Reply, TurnRef, VolumeMark};
+use brain_codec::{Origin, Reply, TurnRef};
 use brenn_stage::{Address, StreamKey, saved};
 use wake_claim::Direction;
 use wake_policy::{restore_direction, save_direction};
@@ -82,7 +90,35 @@ use wake_policy::{restore_direction, save_direction};
 mod tests;
 
 /// [`Announcements`]' mark in saved bytes.
-const ANNOUNCEMENTS_MARK: u32 = u32::from_le_bytes(*b"ann2");
+const ANNOUNCEMENTS_MARK: u32 = u32::from_le_bytes(*b"ann3");
+
+/// How long an announcement stays worth saying.
+///
+/// **Clocks:** `expires_at` is a reading of the clock of
+/// [`Announcements::offer`]'s `now`, from the origin its caller keeps: the
+/// announcement is dropped at the first offer at or after it. `lifetime` is
+/// the duration the message was given, carried for a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Life {
+    pub lifetime: Duration,
+    pub expires_at: Duration,
+}
+
+impl Life {
+    /// Appends the two durations to `put`.
+    fn save(self, put: &mut saved::Put<'_>) {
+        put.duration(self.lifetime);
+        put.duration(self.expires_at);
+    }
+
+    /// Reads a [`Life`] [`Life::save`] wrote.
+    fn restore(take: &mut saved::Take<'_>) -> Result<Life, saved::Refused> {
+        Ok(Life {
+            lifetime: take.duration("announcement's lifetime")?,
+            expires_at: take.duration("announcement's expiry")?,
+        })
+    }
+}
 
 /// How many announcements wait beyond the one in progress in the ported
 /// configuration.
@@ -267,6 +303,8 @@ pub enum How {
     Lost,
     /// Its speech trims to nothing, and nothing was asked to be said.
     Silent,
+    /// It waited past its [`Life`]'s `expires_at` and was never said.
+    Expired,
 }
 
 impl From<Fate> for How {
@@ -289,18 +327,27 @@ pub enum Said {
         route: String,
         reply: Reply,
     },
-    /// A body taken for nothing, whole; no [`Id`] was minted for it.
+    /// A body taken for nothing, whole, with the message it came in and its
+    /// life; no [`Id`] was minted for it.
     Dropped {
         route: String,
         reply: Reply,
+        origin: Origin,
+        life: Life,
         reason: DropReason,
     },
-    /// The announcement's moment has come. `volume` is its `<volume/>` mark,
-    /// for the volume state, said before its [`Said::Say`].
-    Began {
+    /// `announcement` waited past its life's `expires_at` and is dropped
+    /// unsaid, with its body whole, the message it came in and its life;
+    /// its [`Said::Ended`] with [`How::Expired`] follows.
+    Expired {
         announcement: Id,
-        volume: Option<VolumeMark>,
+        route: String,
+        reply: Reply,
+        origin: Origin,
+        life: Life,
     },
+    /// The announcement's moment has come, said before its [`Said::Say`].
+    Began { announcement: Id },
     /// For the synthesiser and whatever plays: say `text`, the body's speech
     /// untrimmed, owned by [`Owner::Announcement`] of `announcement`. `db` is
     /// the mark's gain for this speech alone, as asked and unbounded; `None`
@@ -360,6 +407,8 @@ struct Waiting {
     announcement: Id,
     route: String,
     reply: Reply,
+    origin: Origin,
+    life: Life,
 }
 
 /// The announcement in progress.
@@ -427,17 +476,30 @@ impl Announcements {
         self.place
     }
 
-    /// A body read on `route`'s announcements channel. With fewer than the
-    /// bound waiting, mints the next [`Id`], says [`Said::Taken`] and keeps
-    /// it at the end of those waiting; otherwise says [`Said::Dropped`] with
+    /// A body read on `route`'s announcements channel, from the message
+    /// `origin`, worth saying for `life`. With fewer than the bound waiting,
+    /// mints the next [`Id`], says [`Said::Taken`] and keeps it at the end of
+    /// those waiting; otherwise says [`Said::Dropped`] with
     /// [`DropReason::Backlogged`] and mints nothing. The one in progress does
     /// not count against the bound. Never says the announcement in this call,
     /// whatever the device is doing.
-    pub fn taken(&mut self, route: &str, reply: Reply, said: &mut impl FnMut(Said)) {
+    ///
+    /// **Clocks:** `life`'s `expires_at` is of the clock of `now` on
+    /// [`Announcements::offer`].
+    pub fn taken(
+        &mut self,
+        route: &str,
+        reply: Reply,
+        origin: Origin,
+        life: Life,
+        said: &mut impl FnMut(Said),
+    ) {
         if self.waiting.len() >= self.config.most_waiting {
             said(Said::Dropped {
                 route: route.to_owned(),
                 reply,
+                origin,
+                life,
                 reason: DropReason::Backlogged,
             });
             return;
@@ -453,24 +515,57 @@ impl Announcements {
             announcement,
             route: route.to_owned(),
             reply,
+            origin,
+            life,
         });
     }
 
-    /// Glue's reading of the device, at `now`. First, a listen request whose
+    /// Glue's reading of the device, at `now`. First, every waiting
+    /// announcement whose life's `expires_at` is at or before `now` is
+    /// dropped, oldest first, whatever the device is doing: [`Said::Expired`]
+    /// then [`Said::Ended`] with [`How::Expired`]. Then a listen request whose
     /// audio is over at `now` is settled against `engaged`, and nothing comes
     /// up in this call: what it said may open a window `engaged` does not
     /// show. Otherwise, with an announcement in progress, a listen request
-    /// waiting, none waiting, or the device [`Engaged`], says nothing and
-    /// changes nothing. Otherwise the oldest waiting comes up:
-    /// [`Said::Began`] with its volume mark; then, where its speech does not
+    /// waiting, none waiting, or the device [`Engaged`], says nothing more and
+    /// changes nothing more. Otherwise the oldest waiting comes up:
+    /// [`Said::Began`]; then, where its speech does not
     /// trim to nothing, [`Said::Say`], and it is in progress; where it does,
     /// [`Said::Ended`] with [`How::Silent`], and the next waiting comes up in
     /// the same call, until one is in progress or none waits.
     ///
     /// **Clocks:** `now` is a reading of the clock every reading handed to
     /// the stage is of; it is compared only with the reading a fate was told
-    /// at.
+    /// at and with each waiting announcement's `expires_at`.
     pub fn offer(&mut self, engaged: Engaged, now: Duration, said: &mut impl FnMut(Said)) {
+        let mut index = 0;
+        while index < self.waiting.len() {
+            if self.waiting[index].life.expires_at > now {
+                index += 1;
+                continue;
+            }
+            let Waiting {
+                announcement,
+                route,
+                reply,
+                origin,
+                life,
+            } = self
+                .waiting
+                .remove(index)
+                .expect("an index below the length");
+            said(Said::Expired {
+                announcement,
+                route,
+                reply,
+                origin,
+                life,
+            });
+            said(Said::Ended {
+                announcement,
+                how: How::Expired,
+            });
+        }
         if let Some(request) = &self.request {
             if request.end.over(
                 self.config.quiet_frames,
@@ -488,13 +583,11 @@ impl Announcements {
             announcement,
             route,
             reply,
+            ..
         }) = self.waiting.pop_front()
         {
-            let volume = reply.volume().copied();
-            said(Said::Began {
-                announcement,
-                volume,
-            });
+            let db = reply.volume().and_then(|mark| mark.db);
+            said(Said::Began { announcement });
             if reply.speech.trim().is_empty() {
                 said(Said::Ended {
                     announcement,
@@ -512,7 +605,7 @@ impl Announcements {
             said(Said::Say {
                 announcement,
                 text: reply.speech,
-                db: volume.and_then(|mark| mark.db),
+                db,
             });
             return;
         }
@@ -693,7 +786,8 @@ impl Announcements {
     }
 
     /// Appends the state to `put`: the count minted; those waiting, oldest
-    /// first, each with its route and its body whole; the place last told;
+    /// first, each with its route, its body whole, the message it came in and
+    /// its life; the place last told;
     /// the one in progress with whether it was cut, whether it asked to
     /// listen, its route and its audio on the reference; and the listen
     /// request waiting with its route and its audio. The configuration is
@@ -711,6 +805,8 @@ impl Announcements {
             waiting.announcement.save(put);
             put.str(&waiting.route);
             waiting.reply.save(put);
+            waiting.origin.save(put);
+            waiting.life.save(put);
         }
         put.option(self.place, |put, place| {
             put.stream(place.stream);
@@ -733,7 +829,8 @@ impl Announcements {
 
     /// Restores a state [`Announcements::save`] saved. Refuses, changing
     /// nothing, another mark, more waiting than the configuration's bound,
-    /// an [`Id`] above the count minted, a body [`Reply::restore`] refuses, a
+    /// an [`Id`] above the count minted, a body [`Reply::restore`] refuses or
+    /// an origin [`Origin::restore`] refuses, a
     /// direction or an audible end its reader refuses, a listen request with
     /// no place or beside an announcement in progress, and bytes that end
     /// early.
@@ -769,6 +866,8 @@ impl Announcements {
                 announcement: minted_id(&mut ahead)?,
                 route: ahead.str("announcement's route")?.to_owned(),
                 reply: Reply::restore(&mut ahead)?,
+                origin: Origin::restore(&mut ahead)?,
+                life: Life::restore(&mut ahead)?,
             });
         }
         let place = ahead.option("place heard", |take| {

@@ -805,6 +805,9 @@ fn help_cues() -> ContractTerms {
         poses: vec!["neutral".into(), "peek".into()],
         motions: vec!["bench/nod".into()],
         continued_wait_s: 30,
+        lifetime_s: 30,
+        most_lifetime_s: 300,
+        reports: false,
         volume: Some(
             ContractVolume::new(
                 -30.0,
@@ -1230,12 +1233,172 @@ fn the_announcements_section_says_what_befalls_an_announcement() {
         "so it does not listen before it has heard one, nor when\nsomeone is already talking to it.",
         "`<continued/>` does nothing there: an\nannouncement is one message.",
         "so it may wait",
-        "A few may wait; one more beyond those is dropped.",
-        "published while the pod is not connected is never spoken",
-        "cut it\noff with the wake word",
-        "Nothing is sent back about what became of it.",
+        "A few may wait; one more beyond those is dropped, and one\nthat waits past its \
+         lifetime is dropped.",
+        "One published while the pod is not\nconnected is spoken when the pod is back if \
+         it is still within its lifetime.",
+        "cut it off with the wake word",
     ] {
         assert!(section.contains(needle), "{needle:?} in {section}");
+    }
+    for gone in [
+        "not connected is never spoken",
+        "connected is never spoken",
+        "Nothing is sent back",
+        "`dropped`",
+    ] {
+        assert!(!section.contains(gone), "{gone:?} in {section}");
+    }
+}
+
+fn help_with_reports(reports: bool) -> String {
+    contract(
+        &ContractChannels {
+            announcements: Some("brenn:pod.announce".into()),
+            ..help_channels()
+        },
+        &ContractTerms {
+            reports,
+            ..help_cues()
+        },
+    )
+}
+
+#[test]
+fn the_lifetime_marker_is_stated_with_the_callers_default_and_limit() {
+    let help = contract(
+        &help_channels(),
+        &ContractTerms {
+            lifetime_s: 45,
+            most_lifetime_s: 600,
+            ..help_cues()
+        },
+    );
+    for needle in [
+        "<lifetime s=\"N\"/>      how long this message stays worth acting on, in\n\
+         \x20                        whole seconds from when you publish it (from its\n\
+         \x20                        release, for one you scheduled).",
+        "Without it a\n                         message lives 45 seconds; the pod honours\n\
+         \x20                        at most 600.",
+        "A message that reaches\n                         the pod older than that is not spoken.",
+    ] {
+        assert!(help.contains(needle), "{needle:?} in {help}");
+    }
+}
+
+/// The text the reports add, each piece of it absent without them.
+const REPORTS_TEXT: [&str; 24] = [
+    "`{\"type\": \"dropped\", ...}` — the pod did not act on a message you published",
+    "though it applied the\nmessage's volume settings all the same.",
+    "message_id   the id the bus gave the message when you published it.",
+    "a UTC time with milliseconds, such as\n               `2026-12-07T23:41:05.123Z`.",
+    "`expired`: the pod could not act on it in time, and did not.",
+    "`replayed`: the pod had just started and cannot tell whether it\n               \
+     said this before it restarted; `age_ms` against `lifetime_s`\n               \
+     says whether it is still worth saying.",
+    "`backlogged`: too many announcements were waiting.",
+    "Publish the message again if it is still worth saying. Never reply to this\n\
+     message on `brenn:pod.speak`.",
+    "A reply is spoken only while the turn it names is\nwaiting for it, and no turn the \
+     pod had before it restarted is.",
+    "A reply\npublished again after its turn stopped waiting is dropped, and no `dropped`\n\
+     message comes for it.",
+    "`{\"type\": \"missed\", ...}` — messages you published may never have reached the\npod.",
+    "`beyond_retained`",
+    "`epoch_changed`",
+    "`window_full`",
+    "`overflow`: see below.",
+    "lost         for `overflow` only: how many messages the bus dropped.",
+    "messages published on that channel between\n`after` and `before` may never have \
+     reached the pod, and no `dropped` message\ncomes for them",
+    "the absence of a `dropped` message is\nno proof that a message was spoken.",
+    "For `overflow`, the pod was connected, and the bus dropped messages on that\n\
+     channel before the pod took them. `lost` is how many, by the bus's count.",
+    "None\nof them reached the pod: none was spoken, no setting a marker in them carried\n\
+     was applied, and no `dropped` message comes for any of them.",
+    "any standing setting you still\nwant.",
+    "`{\"type\": \"restarted\", \"pod\": \"...\", \"room\": \"...\"}` — the pod started.",
+    "the bus handed it only\nthe newest few messages of each channel. The next \
+     utterance's `volume` object\nsays where it stands.",
+    "A restart is told to you as a `restarted` message.",
+];
+
+/// What the reports add, where the caller takes announcements, of where a
+/// reply still worth saying can go.
+const ANNOUNCED_REPLY: &str = "message comes for it.\nWhat of such a reply is still worth saying \
+                               can be published on `brenn:pod.announce`,\nas an announcement.";
+
+#[test]
+fn a_reply_still_worth_saying_is_pointed_at_announcements_only_where_there_are_some() {
+    let without_announcements = contract(
+        &help_channels(),
+        &ContractTerms {
+            reports: true,
+            ..help_cues()
+        },
+    );
+    for needle in REPORTS_TEXT {
+        assert!(
+            without_announcements.contains(needle),
+            "{needle:?} in {without_announcements}"
+        );
+    }
+    assert!(
+        without_announcements.contains("message comes for it.\n\n`{\"type\": \"missed\""),
+        "{without_announcements}"
+    );
+    assert!(
+        !without_announcements.contains("as an announcement"),
+        "{without_announcements}"
+    );
+}
+
+#[test]
+fn the_reports_are_stated_where_the_caller_sends_them_and_not_otherwise() {
+    let with = help_with_reports(true);
+    for needle in REPORTS_TEXT {
+        assert!(with.contains(needle), "{needle:?} in {with}");
+    }
+    let section = &with[with.find("# Announcements").expect("the section")..];
+    assert!(
+        section.contains(
+            "When one is not spoken because it was too old, possibly\nreplayed or one too \
+             many, a `dropped` message says so; nothing is sent back\nfor one cut off or lost \
+             at the loudspeaker."
+        ),
+        "{section}"
+    );
+    let arrives = with.find("# What arrives").expect("what arrives");
+    let interrupted = with.find("# The `interrupted` object").expect("the object");
+    for needle in ["\"dropped\"", "\"missed\"", "\"restarted\""] {
+        let at = with.find(needle).expect(needle);
+        assert!(arrives < at && at < interrupted, "{needle} in {with}");
+    }
+
+    assert!(with.contains(ANNOUNCED_REPLY), "{with}");
+
+    let without = help_with_reports(false);
+    for needle in REPORTS_TEXT {
+        assert!(!without.contains(needle), "{needle:?} in {without}");
+    }
+    assert!(!without.contains(ANNOUNCED_REPLY), "{without}");
+    for absent in ["`dropped`", "`missed`", "`restarted`", "\"dropped\""] {
+        assert!(!without.contains(absent), "{absent:?} in {without}");
+    }
+}
+
+#[test]
+fn the_volume_section_says_standing_attributes_take_effect_when_read_and_the_later_stands() {
+    for reports in [false, true] {
+        let help = help_with_reports(reports);
+        assert!(
+            help.contains(
+                "A\nmarker's standing attributes (all but `db`) take effect when the pod reads \
+                 the\nmessage, whether or not and whenever it is spoken. Of two messages that \
+                 set the\nsame attribute, the one published later stands"
+            ),
+            "{help}"
+        );
     }
 }
 
@@ -1583,7 +1746,7 @@ fn saved_values_never_read_are_refused_consuming_nothing() {
     put.bytes(b"");
     put.usize(1);
     put.usize(0);
-    put.u8(7);
+    put.u8(8);
     assert_eq!(
         refused(&untagged, &as_reply),
         Refused::Value { what: "mark" }
@@ -1654,4 +1817,115 @@ fn saved_values_never_read_are_refused_consuming_nothing() {
         refused(&good[..good.len() - 1], &as_level),
         Refused::Short { .. }
     ));
+}
+
+// --- lifetimes and acting ---
+
+#[test]
+fn a_lifetime_marker_is_read_in_each_quoting_with_and_without_the_slash() {
+    for body in [
+        "Soon.<lifetime s=\"90\"/>",
+        "Soon.<lifetime s='90'/>",
+        "Soon.<lifetime s=90>",
+        "Soon.<lifetime  s = \"90\" />",
+    ] {
+        let reply = read_reply(body);
+        assert_eq!(reply.speech, "Soon.", "{body}");
+        assert_eq!(tags(body), vec![Mark::Lifetime { s: 90 }], "{body}");
+        assert_eq!(reply.lifetime(), Some(90), "{body}");
+    }
+    assert_eq!(read_reply("No marker.").lifetime(), None);
+}
+
+#[test]
+fn a_lifetime_that_is_not_whole_seconds_above_zero_is_unknown() {
+    for body in [
+        "<lifetime s=\"0\"/>",
+        "<lifetime s=\"30s\"/>",
+        "<lifetime s=\"1.5\"/>",
+        "<lifetime s=\"-5\"/>",
+        "<lifetime s=\"+5\"/>",
+        "<lifetime s=\"\"/>",
+        "<lifetime s=\"99999999999\"/>",
+        "<lifetime/>",
+        "<lifetime seconds=\"30\"/>",
+    ] {
+        assert_eq!(
+            tags(body),
+            vec![Mark::Unknown { raw: body.into() }],
+            "{body}"
+        );
+        assert_eq!(read_reply(body).lifetime(), None, "{body}");
+    }
+}
+
+#[test]
+fn only_the_last_lifetime_marker_in_a_message_is_kept() {
+    let reply = read_reply("<lifetime s=\"5\"/>Hi<lifetime s=\"60\"/><lifetime s=\"x\"/>");
+    assert_eq!(
+        tags("<lifetime s=\"5\"/>Hi<lifetime s=\"60\"/><lifetime s=\"x\"/>"),
+        vec![
+            Mark::Unknown {
+                raw: "<lifetime s=\"5\"/>".into()
+            },
+            Mark::Lifetime { s: 60 },
+            Mark::Unknown {
+                raw: "<lifetime s=\"x\"/>".into()
+            },
+        ]
+    );
+    assert_eq!(reply.lifetime(), Some(60));
+}
+
+#[test]
+fn a_message_acts_by_its_speech_or_a_mark_that_asks_for_something() {
+    for body in [
+        "Dinner is ready.",
+        "<reply to=\"7\"/>",
+        "<reply/>",
+        "<continued/>",
+        "<listen/>",
+        "<pose name=\"peek\"/>",
+        "<motion name=\"nod\"/>",
+        "<barge speech=\"cut\"/>",
+        "<volume db=\"-3\"/>",
+        "<volume db=\"-3\" hold=\"-6\"/>",
+        "<lifetime s=\"30\"/>Soon.",
+    ] {
+        assert!(read_reply(body).acts(), "{body}");
+    }
+    for body in [
+        "",
+        "  \n ",
+        "<volume hold=\"-6\"/>",
+        "<volume auto=\"on\" k_ambient=\"0.5\" ambient_ref=\"-40\" min=\"-9\" max=\"3\"/>",
+        "<lifetime s=\"30\"/>",
+        "<lifetime s=\"30\"/> <volume hold=\"-6\"/> ",
+        "<x/><volume db=\"loud\"/>",
+    ] {
+        assert!(!read_reply(body).acts(), "{body:?}");
+    }
+}
+
+#[test]
+fn a_lifetime_mark_is_saved_and_one_of_zero_seconds_refused() {
+    use brenn_stage::saved::{Put, Refused, Take};
+
+    let reply = read_reply("<reply to=\"t-1\"/>Soon.<lifetime s=\"4294967295\"/>");
+    assert_eq!(reply.lifetime(), Some(u32::MAX));
+    assert_eq!(round_trip(&reply, Reply::save, Reply::restore), reply);
+
+    let mut zero = Vec::new();
+    let mut put = Put::new(&mut zero);
+    put.str("Soon.");
+    put.usize(1);
+    put.usize(0);
+    put.u8(7);
+    put.u32(0);
+    let mut take = Take::new(&zero);
+    assert_eq!(
+        Reply::restore(&mut take),
+        Err(Refused::Value { what: "lifetime" })
+    );
+    assert_eq!(take.left(), zero.len());
 }

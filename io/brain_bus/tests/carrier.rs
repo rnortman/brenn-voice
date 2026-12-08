@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use brain_bus::{Answer, Budgets, Calls, Carrier, Reader, Received};
 use brain_codec::{Answers, ContractChannels, ContractTerms, TurnRef, Utterance, Wake};
-use brain_link::{Action, Link, Outbound, Purpose, RouteChannels, Routes, Said};
+use brain_link::{Action, Lifetimes, Link, Outbound, Purpose, RouteChannels, Routes, Said};
 use bus::{Body, CallFailure, End, Event, Hold, Publish, RecvFailure, Resume, Subscribed, Urgency};
 use bus_attachment::{Attachment, Params};
 use loopback_bus::{Delivery, PublishAnswer, Read, Script, Server};
@@ -52,11 +52,20 @@ fn channels(wake: bool, contract: bool) -> RouteChannels {
     }
 }
 
+/// A minute, default and most alike: the loopback bus stamps each publish as
+/// it delivers.
+fn lifetimes() -> Lifetimes {
+    Lifetimes::new(Duration::from_secs(60), Duration::from_secs(60)).expect("valid lifetimes")
+}
+
 fn terms() -> ContractTerms {
     ContractTerms {
         poses: Vec::new(),
         motions: Vec::new(),
         continued_wait_s: 12,
+        lifetime_s: 60,
+        most_lifetime_s: 60,
+        reports: false,
         volume: None,
         barge: None,
     }
@@ -68,7 +77,11 @@ fn carrier(server: &Server, channels: RouteChannels, budgets: Budgets) -> Carrie
     let attachment = Attachment::attach(params(server.url()), &mut never).expect("an attachment");
     let routes =
         Routes::new(vec![(ROUTE.to_owned(), channels)], Vec::new()).expect("a route table");
-    Carrier::new(Link::new(routes, &terms()), Arc::new(attachment), budgets)
+    Carrier::new(
+        Link::new(routes, lifetimes(), &terms(), None),
+        Arc::new(attachment),
+        budgets,
+    )
 }
 
 /// Pumps until `done` holds of everything said so far, which `said` collects;
@@ -263,20 +276,20 @@ fn a_delivery_scripted_after_a_send_comes_out_as_a_reply() {
     });
     let Some(Said::Reply {
         route,
-        channel,
+        origin,
         reply,
-        message_id,
         seq,
         dropped,
+        ..
     }) = said.iter().find(|s| matches!(s, Said::Reply { .. }))
     else {
         unreachable!("a reply was said");
     };
     assert_eq!(route, ROUTE);
-    assert_eq!(channel, REPLIES);
+    assert_eq!(origin.channel, REPLIES);
     assert_eq!(reply.speech, "It is noon.");
     assert_eq!(reply.answers(), Answers::Named(&turn("t1")));
-    assert_eq!(message_id, &id);
+    assert_eq!(origin.message_id, id);
     assert_eq!((*seq, *dropped), (1, 0));
 }
 
@@ -339,7 +352,7 @@ fn an_attachment_closed_under_the_carrier_ends_a_pump_after_the_end_is_said() {
     let routes = Routes::new(vec![(ROUTE.to_owned(), channels(false, false))], Vec::new())
         .expect("a route table");
     let mut carrier = Carrier::new(
-        Link::new(routes, &terms()),
+        Link::new(routes, lifetimes(), &terms(), None),
         Arc::clone(&attachment),
         Budgets::default(),
     );
@@ -437,7 +450,7 @@ fn replies_hold() -> Hold {
         channel: REPLIES.to_owned(),
         push_depth: brain_link::REPLIES_PUSH_DEPTH,
         retain_depth: brain_link::REPLIES_RETAIN_DEPTH,
-        resume: Resume::Cursorless,
+        resume: Resume::Resume,
     }
 }
 

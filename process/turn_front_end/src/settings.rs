@@ -19,7 +19,9 @@
 //! of the captured stream's clock; `turn.response_wait_ms`, `turn.continuation_wait_s`,
 //! `turn.audible_wait_ms`, `turn.interruption_wait_s` and
 //! `bus.first_attach_ms` and `alerts.repeat_after_ms` are durations on the
-//! host's monotonic clock; a
+//! host's monotonic clock; `turn.lifetime_s` and `turn.max_lifetime_s` are
+//! durations compared with a difference of the bus server's and this host's
+//! wall clocks; a
 //! gain, a threshold, a byte count and a name are on no clock. The front
 //! end's and the wake scoring's keys are on the clocks their readers state.
 
@@ -28,7 +30,7 @@ use std::time::Duration;
 use ::settings::{Section, Statement, quoted};
 use aec_beams_front_end::{PipelineArgs, holds_user_information};
 use brain_codec::LevelAdmission;
-use brain_link::RouteChannels;
+use brain_link::{InvalidLifetimes, Lifetimes, RouteChannels};
 use bus_attachment::{Params, ParamsError};
 use line_series::Limits;
 use turn_lines::Detail;
@@ -40,7 +42,9 @@ use wake_scoring_front_end::{DecideArgs, ListenArgs, TranscribeArgs, WakeArgs, W
 ///
 /// **Clocks.** `quiet_frames`, `listen_wait_frames` and `speech`'s
 /// `sustain.frames` are frames of the captured stream's clock; the four
-/// waits are durations on the host's monotonic clock.
+/// waits are durations on the host's monotonic clock; `lifetimes` are
+/// durations compared with a difference of the bus server's and this host's
+/// wall clocks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnArgs {
     pub room: String,
@@ -55,6 +59,12 @@ pub struct TurnArgs {
     /// announcement that asked for it, waits for speech to begin; above
     /// zero.
     pub listen_wait_frames: u64,
+    /// How old a reply or an announcement may be when the pod acts on it:
+    /// `lifetime_s` where its `<lifetime/>` marker says nothing, whole
+    /// seconds above zero, and `max_lifetime_s` the most a marker is
+    /// honoured for, whole seconds not below `lifetime_s` and not above
+    /// `u32::MAX`.
+    pub lifetimes: Lifetimes,
     /// What the device does with sound heard over its own playback.
     pub own_playback: own_playback::Mode,
     /// `own_playback.speech`, `speech_threshold` and
@@ -270,7 +280,7 @@ fn read_own_playback(own: &mut Section) -> Result<(own_playback::Mode, barge::Sp
 }
 
 /// `[turn]`: `room`, not empty, then the waits in milliseconds and whole
-/// seconds and the quiet frames, with `[own_playback]`'s.
+/// seconds, the quiet frames and the two lifetimes, with `[own_playback]`'s.
 fn read_turn(
     turn: &mut Section,
     own_playback: own_playback::Mode,
@@ -288,8 +298,28 @@ fn read_turn(
         audible_wait: Duration::from_millis(turn.count("audible_wait_ms")?),
         interruption_wait: Duration::from_secs(turn.count("interruption_wait_s")?),
         listen_wait_frames: turn.count_above_zero("listen_wait_frames")?,
+        lifetimes: read_lifetimes(turn)?,
         own_playback,
         speech,
+    })
+}
+
+/// `turn.lifetime_s`, above zero, and `turn.max_lifetime_s`, not below it
+/// and not above `Lifetimes::LONGEST`.
+fn read_lifetimes(turn: &mut Section) -> Result<Lifetimes, String> {
+    let default = turn.count_above_zero("lifetime_s")?;
+    let most: u64 = turn.count("max_lifetime_s")?;
+    Lifetimes::new(Duration::from_secs(default), Duration::from_secs(most)).map_err(|e| match e {
+        InvalidLifetimes::Zero | InvalidLifetimes::DefaultAboveMost => format!(
+            "{} {most} is below {} {default}",
+            turn.name("max_lifetime_s"),
+            turn.name("lifetime_s")
+        ),
+        InvalidLifetimes::AboveLongest => format!(
+            "{} {most} is above {}",
+            turn.name("max_lifetime_s"),
+            Lifetimes::LONGEST.as_secs()
+        ),
     })
 }
 
@@ -546,6 +576,8 @@ quiet_frames = 8000
 audible_wait_ms = 3000
 interruption_wait_s = 30
 listen_wait_frames = 128000
+lifetime_s = 30
+max_lifetime_s = 300
 
 [own_playback]
 mode = "wake"
@@ -676,6 +708,8 @@ repeat_after_ms = 900000
                     audible_wait: Duration::from_secs(3),
                     interruption_wait: Duration::from_secs(30),
                     listen_wait_frames: 128_000,
+                    lifetimes: Lifetimes::new(Duration::from_secs(30), Duration::from_secs(300))
+                        .unwrap(),
                     own_playback: own_playback::Mode::Wake,
                     speech: barge::Speech {
                         unmarked: brain_codec::BargeSpeech::Off,
@@ -760,6 +794,25 @@ repeat_after_ms = 900000
     }
 
     #[test]
+    fn the_two_lifetimes_are_required_and_may_be_equal() {
+        for key in ["lifetime_s", "max_lifetime_s"] {
+            let without: String = WHOLE
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{key} = ")))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert_eq!(
+                settings(&without).unwrap_err(),
+                format!("turn.{key} is required")
+            );
+        }
+        let equal = with("[turn]", "max_lifetime_s", "30").unwrap();
+        assert_eq!(equal.turn.lifetimes.most(), Duration::from_secs(30));
+        let longest = with("[turn]", "max_lifetime_s", "4294967295").unwrap();
+        assert_eq!(longest.turn.lifetimes.most(), Lifetimes::LONGEST);
+    }
+
+    #[test]
     fn the_turn_s_waits_are_milliseconds_and_whole_seconds() {
         let zero = with("[turn]", "continuation_wait_s", "0").unwrap();
         assert_eq!(zero.turn.continuation_wait, Duration::ZERO);
@@ -795,6 +848,36 @@ repeat_after_ms = 900000
                 "listen_wait_frames",
                 "0",
                 "turn.listen_wait_frames 0 is not above zero",
+            ),
+            (
+                "[turn]",
+                "lifetime_s",
+                "0",
+                "turn.lifetime_s 0 is not above zero",
+            ),
+            (
+                "[turn]",
+                "max_lifetime_s",
+                "29",
+                "turn.max_lifetime_s 29 is below turn.lifetime_s 30",
+            ),
+            (
+                "[turn]",
+                "max_lifetime_s",
+                "0",
+                "turn.max_lifetime_s 0 is below turn.lifetime_s 30",
+            ),
+            (
+                "[turn]",
+                "max_lifetime_s",
+                "4294967296",
+                "turn.max_lifetime_s 4294967296 is above 4294967295",
+            ),
+            (
+                "[turn]",
+                "lifetime_s",
+                "1.5",
+                "turn.lifetime_s 1.5 is not a whole number",
             ),
             (
                 "[turn]",

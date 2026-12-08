@@ -231,13 +231,15 @@ The libraries and the processes:
   handed to it.
 - `//sansio/announcements`, a sans-I/O library: when speech nobody asked
   for is said. It takes each announcement read on a route's announcements
-  channel and keeps it waiting, at most `PORTED_WAITING` (4) beyond the one
+  channel, with the message it came in and a deadline on its caller's
+  clock, and keeps it waiting, at most `PORTED_WAITING` (4) beyond the one
   in progress, dropping one more as backlogged. At each reading its caller
-  offers it, it brings up the oldest waiting once nothing is in progress and
+  offers it, it first drops every waiting announcement past its deadline,
+  unsaid, then brings up the oldest waiting once nothing is in progress and
   the device is not engaged with a person: no capture window open, no
   settled utterance awaiting its decision, no turn open. It then asks for
   the announcement's text to be said, owned by the announcement and not by
-  a turn, with its `<volume/>` mark applied as it comes up. One is in
+  a turn, with its `<volume/>` mark's gain for that speech. One is in
   progress at a time, across every route. A turn that begins cuts the one in
   progress; a wake's cut, by way of Barge, interrupts it; what became of its
   play ends it, and nothing cut or lost is said again. An announcement whose
@@ -326,12 +328,16 @@ The libraries and the processes:
   one ended, and why a call failed, with whether a failed publish may have
   landed. It checks a channel name's shape, and names no type of brenn's.
 - `//sansio/brain_codec`, a sans-I/O library: the bodies exchanged with the
-  brain. It renders a wake, an utterance and an interruption as JSON, and
-  the contract document that tells the brain what to send back; it reads a
-  reply into speech and the marks lifted out of it (what turn it answers, a
-  continuation, a request to listen, cues, volume, what speech over the
-  reply does (`<barge speech="cut"/>` or `"off"`), and anything unknown),
-  never failing. A turn is named by a short token. An utterance carries
+  brain. It renders a wake, an utterance and an interruption as JSON, the
+  three reports of what became of the brain's messages, `dropped`, `missed`
+  and `restarted`, and the contract document that tells the brain what to
+  send back; it reads a reply into speech and the marks lifted out of it
+  (what turn it answers, a continuation, a request to listen, cues, volume,
+  what speech over the reply does (`<barge speech="cut"/>` or `"off"`), how
+  long the message stays worth acting on (`<lifetime s="N"/>`), and anything
+  unknown), never failing. The contract states a message's default lifetime
+  and the limit a marker is held to and, where its caller sends them, the
+  three reports. A turn is named by a short token. An utterance carries
   `via`, what opened the window it was heard in: `wake`, `listen` or
   `barge`, the last with no wake word over a reply it cut. The contract's
   barge section, where its caller gives one, states the configured value,
@@ -342,12 +348,14 @@ The libraries and the processes:
   turn pipeline's contract says that every utterance carries one.
 - `//sansio/reply_volume`, a sans-I/O library: the volume state of one pod.
   It holds the operator's bounds, the standing volume and the automatic
-  policy, refuses a start outside them, applies a reply's volume mark whole
-  or not at all and says what it did, resolves the gain of one play from the
+  policy, refuses a start outside them, applies a message's volume mark whole
+  or not at all, less each standing attribute a message published later
+  already set, and says what it did, resolves the gain of one play from the
   standing volume, the play's own override and the room's level where one is
   given, with the reason the automatic term is what it is, and reports the
   state an utterance carries. It allocates nothing in any operation. The
-  turn pipeline holds one: each reply's mark goes to it, each thing a turn
+  turn pipeline holds one: the mark of every reply and announcement the
+  brain link reads, taken or refused, goes to it when it is read, each thing a turn
   asks to be said is asked for at the gain it resolves against the level
   `//sansio/room_level` said of the turn's utterance, an announcement's
   against the room as last heard when it comes up, and each utterance
@@ -356,15 +364,22 @@ The libraries and the processes:
   for a table of routes, each its channels: the replies channel and, where
   the route names one, the announcements channel, each held on its own and
   asked for again when it is not held; the contract document it publishes at
-  each attachment until one is accepted, where each outbound body goes and
-  at what urgency, and what each delivery and each call's outcome becomes.
+  each attachment until one is accepted, and the `restarted` report its
+  caller hands it, published on every route the same way; where each
+  outbound body goes and at what urgency, a `dropped` and a `missed` report
+  to the route's utterances channel among them; and what each delivery and
+  each call's outcome becomes.
   A text on a replies channel is a reply and one on an announcements channel
-  an announcement, whatever its markup. The server replays retained rows to
-  every fresh subscribe; on an announcements channel the link drops each
-  row the subscribe's answer counts as replayed, and each row that reaches
-  it before that answer, so nothing published before the hold was granted
-  is said. It asks its caller for every subscribe and publish and says what
-  happened; it holds no decision about a turn or an announcement.
+  an announcement, whatever its markup. Every hold resumes from the last
+  row read, so what was published while it was down arrives, up to its push
+  depth. Each message is given an age, from its publish or its scheduled
+  release to the host's reading, and a lifetime, its `<lifetime/>` marker's
+  held to a limit or a default; one older than its lifetime is refused, as
+  is every row of a hold's first span of the run, which an earlier run may
+  have acted on, and a row whose id it has read before is dropped. Where a
+  later span may have lost rows it says so. It asks its caller for every
+  subscribe and publish and says what happened; it holds no decision about
+  a turn or an announcement.
 - `//sansio/audible_end`, a sans-I/O library: when the audio of what a
   holder asked to be said is over on the playback reference. It keeps the
   span over which the reference was active, the inactive frames counted once
@@ -679,9 +694,13 @@ The libraries and the processes:
   `alert_handed_off` and `alert_not_handed_off`, carry the whole alert.
   Finished, it tries every alert still queued before it joins.
 - `//io/brain_lines`, an I/O library: what the brain link says, as event
-  lines: an announcement read as `brenn_announcement`, and a row dropped as
-  `brenn_delivery_dropped` with its reason, `replayed` and `hold_not_open`
-  among them.
+  lines: an announcement read as `brenn_announcement`, a message refused as
+  `brenn_delivery_refused` with its reason, `replayed` or `expired`, its age
+  and its lifetime, a stretch that may have been missed, or messages the
+  bus dropped while attached with their count, as `brenn_missed`,
+  a row dropped as `brenn_delivery_dropped` with its reason, `seen`
+  among them, and the publish of a report, `brenn_restarted_published` or a
+  failure such as `brenn_dropped_publish_failed`.
 - `//io/turn_lines`, an I/O library: the turn's record as event lines. Its
   header, `turn_record_started`, and each outside input the turn pipeline
   took, `turn_input`, with its frame stamp and its reading of the host's
@@ -697,7 +716,8 @@ The libraries and the processes:
   requests, `transcript_ask` to `transcript_ready`, and
   one line for each message of the turn ledger, replies and the utterance
   bodies published whole; one line for each message of the announcements
-  stage, `announcement_taken`, `announcement_dropped`, `announcement_began`,
+  stage, `announcement_taken`, `announcement_dropped`,
+  `announcement_expired`, `announcement_began`,
   `announcement_say`, `announcement_cut`, `announcement_interrupted`,
   `announcement_ended`, `announcement_listen` and `announcement_forgone`;
   every line that names a play's owner names it by
@@ -1009,8 +1029,8 @@ The libraries and the processes:
 - `//process/brain_probe`, a process: attaches to brenn's bus as a remote,
   by hand, against a real server. `--attach-only` reports the attachment's
   facts; `--say` runs the brain link for one route, sends a wake and an
-  utterance, and writes every line until a reply to its own turn, not
-  replayed by the server, that is not continued;
+  utterance, and writes every line until a reply to its own turn, one the
+  link does not refuse, that is not continued;
   `--publish` makes one text publish, standing in for a brain on a test
   server. It opens no device.
 - `//process/aec_beams_pipeline`, glue as a library: the front end's first
@@ -1311,7 +1331,7 @@ The rules of the statement, the same for every section:
 | `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` `end_silence_frames` (frames from the end of speech to the cut, above 4096) | `//process/wake_scoring_front_end` |
 | `[transcription]` | `url` `model` `wake_phrase` (`prompt`, `hotwords`, `both` or `none`: how a wake word's phrase is sent) `[language]` (sent with every request) | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
-| `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` | `//process/turn_front_end` |
+| `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` `lifetime_s` `max_lifetime_s` | `//process/turn_front_end` |
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) `speech` (`"off"` or `"cut"`) `speech_threshold` `speech_sustain_frames` | `//process/turn_front_end` |
 | `[[route]]`, one or more | `name` `utterances` `replies` `[wake]` `[contract]` `[announcements]` | `//process/turn_front_end` |
 | `[bus]` | `url` `token_file` `ident` `first_attach_ms` `[ca_file]` | `//process/turn_front_end` |
@@ -1396,11 +1416,27 @@ cause, since a refused subscribe and a network drop look the same from the
 client; the signature is `brenn_channel_unavailable` naming the
 announcements channel with the failed call's `detail`, repeating, with
 `brenn_detached` beside it. An announcement published while the device is
-not attached, or before its subscription is open, is never said: the
-server replays the newest retained rows to each subscribe, and such rows
-are written `brenn_delivery_dropped` with the reason `replayed`, or
-`hold_not_open` for one that reached the device before the subscribe's
-answer.
+detached is said when the device is back, if it is still within its
+lifetime (`turn.lifetime_s`, or its `<lifetime/>` marker's held to
+`turn.max_lifetime_s`); one older is written `brenn_delivery_refused` with
+the reason `expired`. At a start the server replays the newest retained
+rows of each channel; the device cannot tell whether it said them before
+it restarted, and writes each `brenn_delivery_refused` with the reason
+`replayed`, as it does a row that reaches it before its first subscribe's
+answer. Where more were published while it was detached than the server
+hands back, `brenn_missed` names the stretch. Where the bus drops
+messages on a channel while the device is attached, the next delivery
+carries their count, and `brenn_missed` states it with the cause
+`overflow`.
+
+The brain is told on the route's utterances channel. A message refused,
+as too old or possibly replayed, and an announcement dropped as one too
+many or that waited past its lifetime, are each sent back as a `dropped`
+message naming it, where the message asks for something more than volume
+settings, save a reply replayed at a start and already past its lifetime,
+which answers a turn of an earlier run; each `brenn_missed` is sent as a `missed` message; and at a start
+the device sends a `restarted` message on every route until one is
+accepted. The contract document describes all three to the brain.
 
 A command word's `channel` is where its grant is published: once for each
 grant, at high urgency, whether a turn is open or not, and never again,

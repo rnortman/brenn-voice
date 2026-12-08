@@ -17,7 +17,7 @@ use std::rc::Rc;
 use aec_beams_front_end::replay::{EndKind, Recorded, ReplayEnd};
 use announcements::Owner;
 use brenn_stage::{ClockId, EpochId, StreamKey};
-use bus::{End, Event, Facts};
+use bus::End;
 use event_lines::Lines;
 use line_series::{Limits, LineSeries, Name};
 use recorded_series::{Capture, Shared, walk_of, without_ts};
@@ -231,16 +231,6 @@ fn assert_refused(end: &ReplayEnd) -> &str {
     }
 }
 
-/// The bus attached.
-fn attached() -> Taken {
-    Taken::BusEvent(Event::Attached(Facts {
-        session: "s-1".to_owned(),
-        protocol: 6,
-        max_body_bytes: 65_536,
-        alert_granted: false,
-    }))
-}
-
 /// The publish of the turn the run last started, accepted.
 fn published(run: &Run) -> Taken {
     Taken::Published {
@@ -258,7 +248,7 @@ fn published(run: &Run) -> Taken {
 /// horizon, the end. The index the run stands at after the last block.
 fn whole_turn(run: &mut Run) -> u64 {
     run.now = s(1);
-    run.taken(attached());
+    run.attached();
     run.room(0, turn_script::BEFORE, 100);
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
@@ -385,7 +375,7 @@ fn a_declined_wake_and_its_retry_replay_as_recorded() {
     let mut live = Live::new(Mode::Wake);
     let run = &mut live.run;
     run.now = s(1);
-    run.taken(attached());
+    run.attached();
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     run.now = s(2);
@@ -702,7 +692,7 @@ fn commanded_twice() -> Live {
     let mut live = Live::built(config, models);
     let run = &mut live.run;
     run.now = s(1);
-    run.taken(attached());
+    run.attached();
     let alexa = oww_test_data::alexa_s16();
     run.say(BEFORE, alexa);
     // Two seconds later, beyond a saying and a refractory.
@@ -762,10 +752,11 @@ fn a_granted_command_and_its_recorded_outcomes_replay_as_recorded() {
         assert_eq!(count("turn_command"), 2, "{detail:?}");
         assert_eq!(count("brenn_command_publish_failed"), 1, "{detail:?}");
         assert_eq!(count("turn_started"), 0, "{detail:?}");
-        let asked: Vec<&Value> = wrote
+        let (restarted, asked): (Vec<&Value>, Vec<&Value>) = wrote
             .iter()
             .filter(|l| event_of(l) == "publish_asked")
-            .collect();
+            .partition(|l| l["purpose"] == "restarted");
+        assert_eq!(restarted.len(), 1, "the attachment's report: {restarted:?}");
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(
             asked.iter().all(|l| l["purpose"] == "command"
@@ -1036,7 +1027,7 @@ fn a_loss_and_a_block_not_taken_replay_as_recorded() {
     live.run.phrase_and_command();
     live.run.until(Rec::is_transcribe);
     live.run.now = s(1);
-    live.run.taken(attached());
+    live.run.attached();
     live.run.gap(Some(320));
     live.run.now = s(2);
     live.run.transcript("what time is it");
@@ -1059,7 +1050,9 @@ fn a_loss_and_a_block_not_taken_replay_as_recorded() {
         let replay = replayed_lines(&files, record, detail);
         assert_whole(&replay.end);
         assert_eq!(bare(&replay.record), bare(&wrote), "{detail:?}");
-        assert_eq!(inputs(&replay.record).len(), 3);
+        // The attachment, its two holds' answers and the publish's outcome,
+        // with the transcript.
+        assert_eq!(inputs(&replay.record).len(), 5);
     }
 }
 
@@ -1074,7 +1067,7 @@ fn cut_by(cut: impl FnOnce(&mut Run)) -> (Live, usize, usize) {
     let lines = live.record(Detail::Decisions).len();
     cut(&mut live.run);
     live.run.now = s(1);
-    live.run.taken(attached());
+    live.run.attached();
     live.run.now = s(2);
     live.run.taken(Taken::BusEnded(End::Closed));
     (live, calls, lines)
@@ -1154,7 +1147,7 @@ const NEXT_SEEN_WALL_US: u64 = 1_794_000_100_000_000;
 fn a_run_through_two_epochs_writes_a_record_of_each_and_replays_only_the_first() {
     let mut live = Live::new(Mode::Wake);
     live.run.feed(2 * BLOCK);
-    live.run.taken(attached());
+    live.run.attached();
     live.run.feed(BLOCK);
     let first_calls = live.run.calls.len();
     let first_record = live.everything.clone();
@@ -1289,7 +1282,7 @@ fn a_recorded_muted_wake_replays_as_recorded_under_mute_and_to_a_grant_under_wak
     let mut live = Live::new(Mode::Mute);
     let run = &mut live.run;
     run.now = s(1);
-    run.taken(attached());
+    run.attached();
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
     run.now = s(2);
@@ -1645,7 +1638,7 @@ fn replayed_from(
 fn two_turns(live: &mut Live, awaiting: bool, headers: &[Started]) -> (Vec<u8>, Vec<Checkpoint>) {
     let mut taken = None;
     live.run.now = s(1);
-    live.run.taken(attached());
+    live.run.attached();
     for (n, at) in [(0, 2), (1, 20)] {
         let run = &mut live.run;
         run.now = s(at);
@@ -1808,7 +1801,7 @@ fn a_replay_from_a_checkpoint_with_both_first_files_gone_is_the_run_s_record_fro
 fn a_later_epoch_s_record_is_replayed_from_its_first_checkpoint() {
     let mut live = Live::new(Mode::Wake);
     live.run.feed(2 * BLOCK);
-    live.run.taken(attached());
+    live.run.attached();
     live.run.feed(BLOCK);
     let first_calls = live.run.calls.len();
 

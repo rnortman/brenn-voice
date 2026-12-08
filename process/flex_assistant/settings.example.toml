@@ -210,6 +210,15 @@ interruption_wait_s = 60
 # after a reply or an announcement that asked it to with <listen/>, in frames
 # of the captured stream, above zero.
 listen_wait_frames = 128000
+# How old a reply or an announcement may be when the device acts on it,
+# where the brain's <lifetime/> marker says nothing, in whole seconds above
+# zero. Age is counted from the bus server's publish (or release, for a
+# message the brain scheduled) to this host's reading, so the two hosts'
+# wall clocks must agree to within seconds.
+lifetime_s = 30
+# The most a <lifetime/> marker is honoured for, in whole seconds, not below
+# lifetime_s and not above 4294967295.
+max_lifetime_s = 300
 
 [own_playback]
 # What the device does with sound heard over its own playback: "wake", the

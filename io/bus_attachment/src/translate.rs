@@ -239,7 +239,12 @@ pub(crate) fn status(status: &UpStatus) -> Status {
     }
 }
 
-pub(crate) fn delivery(delivery: &brenn_attach_blocking::Delivery) -> Delivery {
+/// `received_unix_ms` is the host's wall clock when the client's event was
+/// taken, in milliseconds since the Unix epoch.
+pub(crate) fn delivery(
+    delivery: &brenn_attach_blocking::Delivery,
+    received_unix_ms: i64,
+) -> Delivery {
     let envelope = &delivery.envelope;
     let body = match envelope.body.as_text() {
         Some(text) => Body::Text(text.to_string()),
@@ -254,15 +259,19 @@ pub(crate) fn delivery(delivery: &brenn_attach_blocking::Delivery) -> Delivery {
         message_id: envelope.message_id.hyphenated().to_string(),
         sender: envelope.sender.clone(),
         published_unix_ms: envelope.publish_ts.timestamp_millis(),
+        released_unix_ms: envelope.deferred_until.map(|at| at.timestamp_millis()),
+        received_unix_ms,
         seq: delivery.seq,
         dropped: delivery.dropped,
     }
 }
 
-pub(crate) fn event(event: brenn_attach_blocking::Event) -> Event {
+/// `received_unix_ms` is the host's wall clock when the client's event was
+/// taken, carried on a delivery and on nothing else.
+pub(crate) fn event(event: brenn_attach_blocking::Event, received_unix_ms: i64) -> Event {
     use brenn_attach_blocking::Event as Up;
     match event {
-        Up::Delivery(up) => Event::Delivery(delivery(&up)),
+        Up::Delivery(up) => Event::Delivery(delivery(&up, received_unix_ms)),
         Up::Resubscribed {
             channel,
             replay_count,

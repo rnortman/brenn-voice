@@ -58,10 +58,19 @@ fn auto_on() -> VolumeMark {
     }
 }
 
-/// Everything `mark` said, in order.
+/// The stamp the tests that are not about stamps hand every mark: equal
+/// stamps never leave an attribute out.
+const STAMP: i64 = 1_765_000_000_000;
+
+/// Everything `mark` said, in order, stamped [`STAMP`].
 fn said_by(v: &mut Volume, mark: &VolumeMark) -> Vec<Said> {
+    said_at(v, mark, STAMP)
+}
+
+/// Everything `mark` said, in order, stamped `stamp`.
+fn said_at(v: &mut Volume, mark: &VolumeMark, stamp: i64) -> Vec<Said> {
     let mut said = Vec::new();
-    v.mark(mark, &mut |s| said.push(s));
+    v.mark(mark, stamp, &mut |s| said.push(s));
     said
 }
 
@@ -617,7 +626,8 @@ fn random_markers_never_break_the_invariants() {
                 auto_min_db: value(&mut next),
                 auto_max_db: value(&mut next),
             };
-            v.mark(&mark, &mut |_| {});
+            let stamp = i64::from(next() % 5);
+            v.mark(&mark, stamp, &mut |_| {});
             let s = v.state();
             assert!(s.held_db >= lo && s.held_db <= hi, "{s:?}");
             assert!(s.auto_min_db <= s.auto_max_db, "{s:?}");
@@ -789,6 +799,9 @@ fn a_volume_refused_changes_nothing() {
         put.f32(-50.0);
         put.f32(min);
         put.f32(max);
+        for _ in 0..6 {
+            put.option(None, saved::Put::i64);
+        }
         bytes
     };
     assert_eq!(
@@ -803,4 +816,156 @@ fn a_volume_refused_changes_nothing() {
             what: "automatic swing"
         }
     );
+}
+
+fn hold(db: f32) -> VolumeMark {
+    VolumeMark {
+        hold_db: Some(db),
+        ..VolumeMark::default()
+    }
+}
+
+#[test]
+fn a_mark_of_a_later_stamp_replaces_and_of_an_equal_one_applies() {
+    let mut v = plain();
+    assert!(matches!(
+        said_at(&mut v, &hold(-3.0), 100).as_slice(),
+        [Said::Set { .. }]
+    ));
+    assert!(matches!(
+        said_at(&mut v, &hold(-5.0), 200).as_slice(),
+        [Said::Set { .. }]
+    ));
+    assert_eq!(v.state().held_db, -5.0);
+    assert!(matches!(
+        said_at(&mut v, &hold(-7.0), 200).as_slice(),
+        [Said::Set { .. }]
+    ));
+    assert_eq!(v.state().held_db, -7.0);
+}
+
+#[test]
+fn a_mark_of_an_earlier_stamp_is_left_out_and_said_stale() {
+    let mut v = plain();
+    said_at(&mut v, &hold(-5.0), 200);
+    let older = hold(-3.0);
+    assert_eq!(
+        said_at(&mut v, &older, 100),
+        [Said::Stale {
+            asked: older,
+            stamp_unix_ms: 100
+        }]
+    );
+    assert_eq!(v.state().held_db, -5.0);
+}
+
+/// Each figure keeps its own stamp: an older mark's attribute that no newer
+/// mark set still applies, and takes the older stamp.
+#[test]
+fn a_mark_with_one_stale_and_one_fresh_attribute_applies_the_fresh() {
+    let mut v = plain();
+    said_at(&mut v, &hold(-5.0), 200);
+    let older = VolumeMark {
+        hold_db: Some(-3.0),
+        k_ambient: Some(0.25),
+        ..VolumeMark::default()
+    };
+    match said_at(&mut v, &older, 100).as_slice() {
+        [
+            Said::Stale {
+                asked,
+                stamp_unix_ms: 100,
+            },
+            Said::Set { asked: set, state },
+        ] => {
+            assert_eq!((asked, set), (&older, &older));
+            assert_eq!((state.held_db, state.k_ambient), (-5.0, 0.25));
+        }
+        other => panic!("stale then set, not {other:?}"),
+    }
+    // `k_ambient` now carries stamp 100: one of 150 replaces it, and the
+    // standing volume's 200 still leaves 150's hold out.
+    let between = VolumeMark {
+        hold_db: Some(-1.0),
+        k_ambient: Some(0.75),
+        ..VolumeMark::default()
+    };
+    let said = said_at(&mut v, &between, 150);
+    assert!(matches!(
+        said.as_slice(),
+        [Said::Stale { .. }, Said::Set { .. }]
+    ));
+    assert_eq!((v.state().held_db, v.state().k_ambient), (-5.0, 0.75));
+}
+
+#[test]
+fn a_refused_mark_moves_no_stamp() {
+    let mut v = plain();
+    let bad = VolumeMark {
+        hold_db: Some(-4.0),
+        auto_min_db: Some(3.0),
+        auto_max_db: Some(-3.0),
+        ..VolumeMark::default()
+    };
+    assert!(matches!(
+        said_at(&mut v, &bad, 500).as_slice(),
+        [Said::Refused {
+            why: Refusal::MinAboveMax,
+            ..
+        }]
+    ));
+    assert_eq!(v, plain());
+    assert!(matches!(
+        said_at(&mut v, &hold(-2.0), 100).as_slice(),
+        [Said::Set { .. }]
+    ));
+    assert_eq!(v.state().held_db, -2.0);
+}
+
+/// A mark whose every attribute is stale says only that, even where the rest
+/// would have been refused.
+#[test]
+fn a_wholly_stale_mark_says_only_stale() {
+    let mut v = plain();
+    said_at(&mut v, &hold(-5.0), 200);
+    let older = hold(f32::NAN);
+    assert!(matches!(
+        said_at(&mut v, &older, 100).as_slice(),
+        [Said::Stale { .. }]
+    ));
+}
+
+#[test]
+fn the_stamps_are_saved_and_restored() {
+    let mut original = plain();
+    said_at(&mut original, &hold(-5.0), 200);
+    let restored = restored_into(plain(), &saved_bytes(&original));
+    assert_eq!(restored, original);
+    let (mut original, mut restored) = (original, restored);
+    for stamp in [100, 200, 300] {
+        assert_eq!(
+            said_at(&mut restored, &hold(-1.0), stamp),
+            said_at(&mut original, &hold(-1.0), stamp)
+        );
+    }
+}
+
+#[test]
+fn bytes_of_the_earlier_layout_are_refused() {
+    let mut bytes = Vec::new();
+    let mut put = saved::Put::new(&mut bytes);
+    put.mark(u32::from_le_bytes(*b"vol1"));
+    put.f32(0.0);
+    put.bool(false);
+    put.f32(1.0);
+    put.f32(-50.0);
+    put.f32(-3.0);
+    put.f32(3.0);
+    let mut into = plain();
+    let mut take = saved::Take::new(&bytes);
+    assert!(matches!(
+        into.restore(&mut take),
+        Err(saved::Refused::Mark { .. })
+    ));
+    assert_eq!(into, plain());
 }

@@ -416,7 +416,7 @@ fn events_translate_with_their_facts() {
         seq: 5,
         dropped: 3,
     }));
-    let Event::Delivery(delivery) = event(text) else {
+    let Event::Delivery(delivery) = event(text, RECEIVED) else {
         panic!("a delivery stays a delivery");
     };
     let expected_ts = fixture_envelope(channel, "reply-1", MessageBody::text("hello"))
@@ -430,6 +430,8 @@ fn events_translate_with_their_facts() {
             message_id: message_id("reply-1").hyphenated().to_string(),
             sender: "fixture".to_string(),
             published_unix_ms: expected_ts,
+            released_unix_ms: None,
+            received_unix_ms: RECEIVED,
             seq: 5,
             dropped: 3,
         }
@@ -443,7 +445,7 @@ fn events_translate_with_their_facts() {
         seq: 1,
         dropped: 0,
     }));
-    let Event::Delivery(delivery) = event(other) else {
+    let Event::Delivery(delivery) = event(other, RECEIVED) else {
         panic!("a delivery stays a delivery");
     };
     assert_eq!(
@@ -455,13 +457,16 @@ fn events_translate_with_their_facts() {
     );
 
     assert_eq!(
-        event(Up::Resubscribed {
-            channel: channel.to_string(),
-            replay_count: 1,
-            gap: Some(GapInfo {
-                reason: GapReason::BeyondRetained
-            }),
-        }),
+        event(
+            Up::Resubscribed {
+                channel: channel.to_string(),
+                replay_count: 1,
+                gap: Some(GapInfo {
+                    reason: GapReason::BeyondRetained
+                }),
+            },
+            RECEIVED
+        ),
         Event::Resubscribed {
             channel: channel.to_string(),
             replay_count: 1,
@@ -469,26 +474,67 @@ fn events_translate_with_their_facts() {
         }
     );
     assert_eq!(
-        event(Up::SubscriptionDropped {
-            channel: channel.to_string()
-        }),
+        event(
+            Up::SubscriptionDropped {
+                channel: channel.to_string()
+            },
+            RECEIVED
+        ),
         Event::SubscriptionDropped {
             channel: channel.to_string()
         }
     );
     assert_eq!(
-        event(Up::Attached(up_facts())),
+        event(Up::Attached(up_facts()), RECEIVED),
         Event::Attached(our_facts())
     );
     assert_eq!(
-        event(Up::Detached {
-            reason: closed_1011(),
-            last_dial_failure: None,
-        }),
+        event(
+            Up::Detached {
+                reason: closed_1011(),
+                last_dial_failure: None,
+            },
+            RECEIVED
+        ),
         Event::Detached {
             detail: "closed with code 1011: bad frame".to_string()
         }
     );
+}
+
+/// A host reading handed to the translation, distinct from the fixture's
+/// publish stamp.
+const RECEIVED: i64 = 1_767_225_700_123;
+
+#[test]
+fn a_parked_message_carries_its_release_and_one_never_parked_none() {
+    let channel = "brenn:voice.announcements";
+    let mut envelope = fixture_envelope(channel, "parked-1", MessageBody::text("later"));
+    let published = envelope.publish_ts.timestamp_millis();
+    envelope.deferred_until = Some(envelope.publish_ts + std::time::Duration::from_secs(3600));
+    let parked = delivery(
+        &brenn_attach_blocking::Delivery {
+            channel: channel.to_string(),
+            envelope,
+            seq: 1,
+            dropped: 0,
+        },
+        RECEIVED,
+    );
+    assert_eq!(parked.published_unix_ms, published);
+    assert_eq!(parked.released_unix_ms, Some(published + 3_600_000));
+    assert_eq!(parked.received_unix_ms, RECEIVED);
+
+    let now = delivery(
+        &brenn_attach_blocking::Delivery {
+            channel: channel.to_string(),
+            envelope: fixture_envelope(channel, "now-1", MessageBody::text("now")),
+            seq: 2,
+            dropped: 0,
+        },
+        RECEIVED,
+    );
+    assert_eq!(now.released_unix_ms, None);
 }
 
 #[test]

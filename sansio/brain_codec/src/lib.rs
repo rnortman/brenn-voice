@@ -2,9 +2,12 @@
 //!
 //! The two directions are deliberately asymmetric. **Outbound** bodies are
 //! composed by code, so they are strict JSON built from serde structs:
-//! [`Utterance`], [`Wake`], [`Interruption`] and [`Command`], and the
-//! [`contract`] document
-//! that tells the brain what to send back. **Inbound** bodies are composed by
+//! [`Utterance`], [`Wake`], [`Interruption`] and [`Command`]; the reports of
+//! what became of the messages the brain sent, [`Dropped`], [`Missed`] and
+//! [`Restarted`]; and the [`contract`] document
+//! that tells the brain what to send back, how long a message it sends stays
+//! worth acting on, and, where its caller sends them, the three reports.
+//! **Inbound** bodies are composed by
 //! a language model with no harness code stamping envelopes, so strict parsing
 //! would fail routinely: a body is the speech itself, with control
 //! information in tag-shaped islands that [`read_reply`] lifts out and
@@ -13,7 +16,9 @@
 //! which names the turn it answers, and an announcement, speech nobody asked
 //! for, which [`read_reply`] reads as it reads a reply. In an announcement
 //! `<reply/>`, `<continued/>` and `<listen/>` are read as the marks they are;
-//! what follows from them is the caller's.
+//! what follows from them is the caller's. `<lifetime s="N"/>`, read as
+//! [`Mark::Lifetime`], states how long either kind stays worth acting on;
+//! measuring it is the caller's.
 //!
 //! No I/O, no transport and no turn: which turn is pending, whether a reply
 //! answers it and what is done with its marks are the caller's. Names such as
@@ -24,13 +29,22 @@
 //! [`Interrupted::heard_ms`], [`Interrupted::total_ms`] and [`Ambient::age_ms`]
 //! are durations in milliseconds as their caller states them; a caller that
 //! derives one from frames states the stream and its nominal rate where it
-//! does so. [`ContractTerms::continued_wait_s`] is a duration in whole seconds
-//! as its caller states it, written into the document as a promise; the codec
+//! does so. [`ContractTerms::continued_wait_s`],
+//! [`ContractTerms::lifetime_s`] and [`ContractTerms::most_lifetime_s`] are
+//! durations in whole seconds as their caller states them, written into the
+//! document as promises; the codec
 //! measures nothing against it and reads no clock. [`Placed::at`] is a byte
-//! offset into text.
+//! offset into text. [`Mark::Lifetime`]'s seconds are a duration as the brain
+//! states it. [`Origin`]'s readings and the instants a [`Dropped`] or a
+//! [`Missed`] names are the bus server's wall clock in milliseconds since the
+//! Unix epoch, written in UTC with milliseconds as `YYYY-MM-DDTHH:MM:SS.mmmZ`
+//! by the proleptic Gregorian calendar: RFC 3339 in the years 0000 to 9999,
+//! and outside them the same layout with the year written with its sign and
+//! all its digits, at least four. Every reading is written. A [`Dropped`]'s
+//! age and lifetime are durations as its caller states them.
 //!
-//! **Saved state.** [`TurnRef`], [`Interrupted`], [`BargeSpeech`] and
-//! [`Reply`] are values
+//! **Saved state.** [`TurnRef`], [`Interrupted`], [`BargeSpeech`], [`Reply`]
+//! and [`Origin`] are values
 //! other states hold, and each has a `save` that appends it to a
 //! `brenn_stage::saved::Put` and a `restore` that reads it back, refusing a
 //! value its constructor or [`read_reply`] would never give. They carry no
@@ -44,6 +58,7 @@ use serde::Serialize;
 mod contract;
 mod outbound;
 mod reply;
+mod reports;
 mod saving;
 
 pub use contract::{
@@ -56,6 +71,9 @@ pub use outbound::{
 pub use reply::{
     Answers, BargeMark, BargeSpeech, Cue, CueKind, Mark, Placed, Reply, UnknownBargeSpeech,
     VolumeMark, read_reply,
+};
+pub use reports::{
+    Dropped, DroppedReason, Kind, Missed, MissedCause, Origin, Restarted, lifetime_seconds,
 };
 
 #[cfg(test)]

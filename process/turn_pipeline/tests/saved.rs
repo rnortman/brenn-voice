@@ -36,6 +36,7 @@ struct Cut {
     next: u64,
     now: Duration,
     announced: u64,
+    listening: bool,
 }
 
 fn debug(said: &[Rec]) -> Vec<String> {
@@ -177,6 +178,7 @@ fn resumed(cut: &Cut, config: Config<'static>, models: Models) -> Run {
         now: cut.now,
         tee: None,
         announced: cut.announced,
+        listening: cut.listening,
     };
     run.epoch(EPOCH);
     assert_eq!(run.said.len(), cut.said.len(), "{}", cut.name);
@@ -201,6 +203,7 @@ fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
                     next: original.next,
                     now: original.now,
                     announced: original.announced,
+                    listening: original.listening,
                 },
             ));
         }
@@ -316,6 +319,7 @@ fn a_run_saved_with_requests_outstanding_says_the_same_after_restore() {
                     next: original.next,
                     now: original.now,
                     announced: original.announced,
+                    listening: original.listening,
                 },
             ));
         }
@@ -821,6 +825,7 @@ fn a_restore_under_the_same_layout_and_other_figures_is_taken() {
         next: quiet.next,
         now: quiet.now,
         announced: quiet.announced,
+        listening: quiet.listening,
     };
     let mut figures = config(Mode::Mute);
     figures.saying_frames /= 2;
@@ -882,6 +887,7 @@ fn a_run_saved_while_an_announcement_s_listen_waits_says_the_same_after_restore(
         next: original.next,
         now: original.now,
         announced: original.announced,
+        listening: original.listening,
     };
     until_the_announcement_s_window(&mut original);
     let mut resumed = resumed(&cut, long_quiet(), models());
@@ -905,7 +911,7 @@ fn a_restore_whose_place_is_off_the_beams_is_refused_naming_the_announcements() 
     let marks: Vec<usize> = bytes
         .windows(4)
         .enumerate()
-        .filter_map(|(at, w)| (w == b"ann2").then_some(at))
+        .filter_map(|(at, w)| (w == b"ann3").then_some(at))
         .collect();
     let [mark] = marks[..] else {
         panic!("one announcements mark: {marks:?}");
@@ -949,6 +955,7 @@ fn cut_of(run: &Run, name: &'static str) -> Cut {
         next: run.next,
         now: run.now,
         announced: run.announced,
+        listening: run.listening,
     }
 }
 

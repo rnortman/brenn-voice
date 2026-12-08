@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use brain_codec::Kind;
+
 /// The channels one route speaks on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteChannels {
@@ -17,13 +19,6 @@ pub struct RouteChannels {
     /// Where announcements arrive, speech the brain sends that answers no
     /// turn; the other channel the route holds. `None` subscribes none.
     pub announcements: Option<String>,
-}
-
-/// Which of a route's inbound channels a channel is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Inbound {
-    Replies,
-    Announcements,
 }
 
 impl RouteChannels {
@@ -160,15 +155,15 @@ impl Routes {
 
     /// The route one of whose inbound channels is `channel`, and which of
     /// them it is.
-    pub(crate) fn by_inbound(&self, channel: &str) -> Option<(usize, Inbound)> {
+    pub(crate) fn by_inbound(&self, channel: &str) -> Option<(usize, Kind)> {
         self.routes
             .iter()
             .enumerate()
             .find_map(|(index, (_, channels))| {
                 if channels.replies == channel {
-                    Some((index, Inbound::Replies))
+                    Some((index, Kind::Reply))
                 } else if channels.announcements.as_deref() == Some(channel) {
-                    Some((index, Inbound::Announcements))
+                    Some((index, Kind::Announcement))
                 } else {
                     None
                 }
@@ -176,11 +171,11 @@ impl Routes {
     }
 
     /// A route's inbound channel.
-    pub(crate) fn inbound(&self, index: usize, kind: Inbound) -> &str {
+    pub(crate) fn inbound(&self, index: usize, kind: Kind) -> &str {
         let channels = self.channels(index);
         match kind {
-            Inbound::Replies => &channels.replies,
-            Inbound::Announcements => channels
+            Kind::Reply => &channels.replies,
+            Kind::Announcement => channels
                 .announcements
                 .as_deref()
                 .expect("a hold exists only for a channel its route names"),

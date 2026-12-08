@@ -62,8 +62,42 @@ fn collect(call: impl FnOnce(&mut dyn FnMut(Said))) -> Vec<Said> {
     out
 }
 
+/// The lifetime every announcement here is given.
+const LIFETIME: Duration = Duration::from_secs(30);
+
+/// A life that ends `LIFETIME` after `NOW`.
+fn life() -> Life {
+    life_until(NOW + LIFETIME)
+}
+
+fn life_until(expires_at: Duration) -> Life {
+    Life {
+        lifetime: LIFETIME,
+        expires_at,
+    }
+}
+
+/// The message `body` came in, its id the body's.
+fn origin(body: &str) -> Origin {
+    Origin {
+        channel: "ephemeral:pod.announcements".to_owned(),
+        message_id: format!("id-{body}"),
+        published_unix_ms: 1_800_000_000_000,
+        released_unix_ms: None,
+        body: body.to_owned(),
+    }
+}
+
 fn take(stage: &mut Announcements, body: &str) -> Vec<Said> {
-    collect(|said| stage.taken(ROUTE, read_reply(body), &mut |s| said(s)))
+    take_living(stage, body, life())
+}
+
+fn take_living(stage: &mut Announcements, body: &str, life: Life) -> Vec<Said> {
+    collect(|said| {
+        stage.taken(ROUTE, read_reply(body), origin(body), life, &mut |s| {
+            said(s)
+        })
+    })
 }
 
 fn offer(stage: &mut Announcements, engaged: Engaged) -> Vec<Said> {
@@ -95,7 +129,6 @@ fn interrupted(stage: &mut Announcements, announcement: Id) -> Vec<Said> {
 fn began(count: u64) -> Said {
     Said::Began {
         announcement: id(count),
-        volume: None,
     }
 }
 
@@ -179,6 +212,8 @@ fn backlogged_at_the_bound_with_the_one_in_progress_not_counted() {
         vec![Said::Dropped {
             route: ROUTE.to_owned(),
             reply: read_reply("four"),
+            origin: origin("four"),
+            life: life(),
             reason: DropReason::Backlogged,
         }]
     );
@@ -190,6 +225,79 @@ fn backlogged_at_the_bound_with_the_one_in_progress_not_counted() {
         said.as_slice(),
         [Said::Taken { announcement, .. }] if *announcement == id(4)
     ));
+}
+
+fn expired(count: u64, body: &str, life: Life) -> [Said; 2] {
+    [
+        Said::Expired {
+            announcement: id(count),
+            route: ROUTE.to_owned(),
+            reply: read_reply(body),
+            origin: origin(body),
+            life,
+        },
+        ended(count, How::Expired),
+    ]
+}
+
+#[test]
+fn one_waiting_past_its_life_expires_at_the_next_offer_while_engaged() {
+    let mut s = stage(PORTED_WAITING);
+    let short = life_until(NOW + Duration::from_secs(5));
+    take_living(&mut s, "Short.", short);
+    take(&mut s, "Long.");
+    let engaged = Engaged { turn: true, ..IDLE };
+    assert_eq!(
+        offer_at(&mut s, engaged, NOW + Duration::from_secs(4)),
+        vec![]
+    );
+    // At its expiry exactly, it goes; the other waits on.
+    assert_eq!(
+        offer_at(&mut s, engaged, NOW + Duration::from_secs(5)),
+        expired(1, "Short.", short).to_vec()
+    );
+    assert_eq!(
+        offer_at(&mut s, IDLE, NOW + Duration::from_secs(6)),
+        vec![began(2), say(2, "Long.")]
+    );
+}
+
+#[test]
+fn expiry_drops_those_waiting_behind_one_in_progress_and_ahead_of_one_that_comes_up() {
+    let mut s = stage(PORTED_WAITING);
+    take(&mut s, "Now.");
+    assert_eq!(offer(&mut s, IDLE), vec![began(1), say(1, "Now.")]);
+    let short = life_until(NOW + Duration::from_secs(1));
+    take_living(&mut s, "Second.", short);
+    take(&mut s, "Third.");
+    take_living(&mut s, "Fourth.", short);
+    let later = NOW + Duration::from_secs(2);
+    // With one in progress: both short ones expire, oldest first, and the
+    // one in progress does not.
+    let mut want = expired(2, "Second.", short).to_vec();
+    want.extend(expired(4, "Fourth.", short));
+    assert_eq!(offer_at(&mut s, IDLE, later), want);
+    assert_eq!(s.in_progress(), Some(id(1)));
+    s.voice(id(1), Fate::Played, later, &mut |_| {}).unwrap();
+
+    // One expires ahead of one that then comes up, in the same call.
+    take_living(&mut s, "Fifth.", life_until(later));
+    let mut want = expired(5, "Fifth.", life_until(later)).to_vec();
+    want.extend([began(3), say(3, "Third.")]);
+    assert_eq!(offer_at(&mut s, IDLE, later), want);
+}
+
+#[test]
+fn one_in_progress_does_not_expire() {
+    let mut s = stage(PORTED_WAITING);
+    let short = life_until(NOW + Duration::from_secs(1));
+    take_living(&mut s, "Said.", short);
+    assert_eq!(offer(&mut s, IDLE), vec![began(1), say(1, "Said.")]);
+    assert_eq!(
+        offer_at(&mut s, IDLE, NOW + Duration::from_secs(60)),
+        vec![]
+    );
+    assert_eq!(s.in_progress(), Some(id(1)));
 }
 
 #[test]
@@ -256,21 +364,13 @@ fn say_carries_the_speech_untrimmed() {
 }
 
 #[test]
-fn began_carries_the_volume_mark_and_say_its_db() {
+fn began_carries_no_mark_and_say_carries_its_db() {
     let mut s = stage(1);
     take(&mut s, "<volume db=\"-3\" hold=\"-10\"/>Dinner is ready.");
-    let mark = VolumeMark {
-        db: Some(-3.0),
-        hold_db: Some(-10.0),
-        ..VolumeMark::default()
-    };
     assert_eq!(
         offer(&mut s, IDLE),
         vec![
-            Said::Began {
-                announcement: id(1),
-                volume: Some(mark),
-            },
+            began(1),
             Said::Say {
                 announcement: id(1),
                 text: "Dinner is ready.".to_owned(),
@@ -294,17 +394,10 @@ fn a_silent_body_ends_silent_and_the_next_comes_up_in_the_same_call() {
     take(&mut s, "<volume hold=\"-10\"/>");
     take(&mut s, "  <frobnicate/>  ");
     take(&mut s, "Dinner.");
-    let hold = VolumeMark {
-        hold_db: Some(-10.0),
-        ..VolumeMark::default()
-    };
     assert_eq!(
         offer(&mut s, IDLE),
         vec![
-            Said::Began {
-                announcement: id(1),
-                volume: Some(hold),
-            },
+            began(1),
             ended(1, How::Silent),
             began(2),
             ended(2, How::Silent),
@@ -540,12 +633,11 @@ fn a_restored_stage_continues_as_the_saved_one() {
     let mut original = original;
     let said = run_on(&mut original);
     assert_eq!(run_on(&mut restored), said);
-    assert!(said.contains(&Said::Began {
+    assert!(said.contains(&began(2)));
+    assert!(said.contains(&Said::Say {
         announcement: id(2),
-        volume: Some(VolumeMark {
-            db: Some(-6.0),
-            ..VolumeMark::default()
-        }),
+        text: "Second.".to_owned(),
+        db: Some(-6.0),
     }));
     assert!(said.contains(&say(3, "Third.")));
 
@@ -614,6 +706,31 @@ fn a_restore_refused_changes_nothing() {
             what: "announcement"
         }
     );
+}
+
+#[test]
+fn a_restored_waiting_announcement_keeps_its_deadline_and_ann2_bytes_are_refused() {
+    let mut original = stage(2);
+    let short = life_until(NOW + Duration::from_secs(3));
+    take_living(&mut original, "Soon gone.", short);
+    let bytes = saved_bytes(&original);
+    let mut restored = stage(2);
+    let mut take = saved::Take::new(&bytes);
+    restored.restore(&mut take).unwrap();
+    take.finish().unwrap();
+    assert_eq!(
+        offer_at(&mut restored, IDLE, NOW + Duration::from_secs(3)),
+        expired(1, "Soon gone.", short).to_vec()
+    );
+
+    let mut old = bytes.clone();
+    old[..4].copy_from_slice(b"ann2");
+    let mut fresh = stage(2);
+    let mut take = saved::Take::new(&old);
+    assert!(matches!(
+        fresh.restore(&mut take),
+        Err(saved::Refused::Mark { .. })
+    ));
 }
 
 #[test]
@@ -917,7 +1034,11 @@ fn a_stage_saved_while_a_request_waits_continues_as_the_saved_one() {
     // In progress, asking, with audio counted, and one waiting that also
     // asks, on another route.
     let mut original = asking();
-    collect(|said| original.taken("hall", read_reply(ASKS), &mut |s| said(s)));
+    collect(|said| {
+        original.taken("hall", read_reply(ASKS), origin(ASKS), life(), &mut |s| {
+            said(s)
+        })
+    });
     reference(&mut original, at(0, 800), true, IDLE);
     let mut copy = restored(&saved_bytes(&original));
     assert_eq!(copy, original);

@@ -42,7 +42,7 @@ use secret_file::{Posture, Secret};
 use serde_json::Value;
 use state_series::StateSeries;
 use synthesis::{Speech, Synthesiser, Text};
-use transcript::{Audio, Failure, FailureKind, Transcriber, Transcript};
+use transcript::{Audio, Failure, FailureKind, Phrase, Transcriber, Transcript};
 use turn_front_end::{
     CHECKPOINT_KIND, CHECKPOINT_REST_BYTES, CheckpointEvent, Checkpointer, Live, Notices, Replies,
     Served, Services, SpeechArgs, Spoken, Untranscribed, Workers, checkpoint_pruned,
@@ -102,16 +102,24 @@ impl Write for Breakable {
     }
 }
 
-/// A transcriber that reports each request's frames and rate, then waits
-/// for the test to release it, then hears `what time is it`.
+/// A transcriber that reports each request's frames, rate and phrase, then
+/// waits for the test to release it, then hears `what time is it`.
 struct GatedTranscriber {
-    asked: Sender<(usize, u32)>,
+    asked: Sender<(usize, u32, Option<String>)>,
     release: Receiver<()>,
 }
 
 impl Transcriber for GatedTranscriber {
-    fn transcribe(&mut self, audio: Audio<'_>) -> Result<Transcript, Failure> {
-        let _ = self.asked.send((audio.frames().len(), audio.rate_hz()));
+    fn transcribe(
+        &mut self,
+        audio: Audio<'_>,
+        phrase: Option<Phrase<'_>>,
+    ) -> Result<Transcript, Failure> {
+        let _ = self.asked.send((
+            audio.frames().len(),
+            audio.rate_hz(),
+            phrase.map(|p| p.as_str().to_owned()),
+        ));
         let _ = self.release.recv();
         Ok(spoken("what time is it"))
     }
@@ -124,7 +132,11 @@ struct Delayed {
 }
 
 impl Transcriber for Delayed {
-    fn transcribe(&mut self, _audio: Audio<'_>) -> Result<Transcript, Failure> {
+    fn transcribe(
+        &mut self,
+        _audio: Audio<'_>,
+        _phrase: Option<Phrase<'_>>,
+    ) -> Result<Transcript, Failure> {
         std::thread::sleep(self.delays.pop_front().unwrap_or_default());
         self.n += 1;
         Ok(spoken(&format!("{}", self.n - 1)))
@@ -598,13 +610,16 @@ fn a_whole_turn_asks_each_worker_and_writes_each_request_before_its_answer() {
         "{reads:?}"
     );
 
-    // The request is in the record while the transcriber holds it.
+    // The request is in the record while the transcriber holds it, and the
+    // wake word's phrase goes with it.
     let asked = rig.until("transcribe_asked");
-    let (frames, rate_hz) = transcriber_saw.recv_timeout(WAIT).unwrap();
+    let (frames, rate_hz, phrase) = transcriber_saw.recv_timeout(WAIT).unwrap();
     let span = asked["end_frame"].as_u64().unwrap() - asked["start_frame"].as_u64().unwrap();
     assert_eq!(frames as u64, span, "{asked}");
     assert_eq!(rate_hz, 16_000);
     assert_eq!(asked["gain"], 1.0);
+    assert_eq!(asked["hint_word"], turn_script::JARVIS.name, "{asked}");
+    assert_eq!(phrase.as_deref(), Some(turn_script::PHRASE));
     for _ in 0..10 {
         rig.block().unwrap();
     }
@@ -878,11 +893,11 @@ fn transcripts_come_back_in_the_order_asked_when_the_first_is_the_slower() {
     );
     served
         .asks
-        .transcribe(utterance(0), vec![1; 1_600], 16_000)
+        .transcribe(utterance(0), vec![1; 1_600], 16_000, None)
         .unwrap();
     served
         .asks
-        .transcribe(utterance(3_200), vec![1; 1_600], 16_000)
+        .transcribe(utterance(3_200), vec![1; 1_600], 16_000, None)
         .unwrap();
     let got = answers(&served.inbox, 2);
     let heard: Vec<_> = got
@@ -920,19 +935,26 @@ fn a_request_forgone_while_it_waits_is_never_sent_and_one_forgone_in_flight_is_a
     let (first, waiting, next) = (utterance(0), utterance(3_200), utterance(6_400));
     served
         .asks
-        .transcribe(first, vec![1; 1_600], 16_000)
+        .transcribe(first, vec![1; 1_600], 16_000, None)
         .unwrap();
-    assert_eq!(saw.recv_timeout(WAIT).unwrap(), (1_600, 16_000));
+    assert_eq!(saw.recv_timeout(WAIT).unwrap(), (1_600, 16_000, None));
+    let phrase = Phrase::new("hey jarvis").unwrap();
     served
         .asks
-        .transcribe(waiting, vec![1; 800], 16_000)
+        .transcribe(waiting, vec![1; 800], 16_000, None)
         .unwrap();
-    served.asks.transcribe(next, vec![1; 400], 16_000).unwrap();
+    served
+        .asks
+        .transcribe(next, vec![1; 400], 16_000, Some(phrase))
+        .unwrap();
     // The one waiting and the one in flight are both forgone.
     served.asks.forgo(waiting).unwrap();
     served.asks.forgo(first).unwrap();
     release.send(()).unwrap();
-    assert_eq!(saw.recv_timeout(WAIT).unwrap(), (400, 16_000));
+    assert_eq!(
+        saw.recv_timeout(WAIT).unwrap(),
+        (400, 16_000, Some("hey jarvis".to_owned()))
+    );
     release.send(()).unwrap();
     let got: Vec<Address> = answers(&served.inbox, 2)
         .iter()
@@ -1491,7 +1513,11 @@ fn announcements_the_server_replays_are_dropped_at_each_attachment_and_a_live_on
 struct Hears;
 
 impl Transcriber for Hears {
-    fn transcribe(&mut self, _audio: Audio<'_>) -> Result<Transcript, Failure> {
+    fn transcribe(
+        &mut self,
+        _audio: Audio<'_>,
+        _phrase: Option<Phrase<'_>>,
+    ) -> Result<Transcript, Failure> {
         Ok(spoken("what time is it"))
     }
 }

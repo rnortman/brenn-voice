@@ -1,0 +1,44 @@
+"""Wake hints: which configured word's phrase, if any, goes to the
+transcriber with an utterance. It is told every wake claim and answers, for
+an utterance of a grant's first window, the phrase of the one word whose
+saying holds the opening's wake end, where no second word fired on that
+sound.
+
+A sans-I/O library and not a brenn_stage stage: it reads no frame and no
+clock. It allocates when built and not after; nothing needs it in the
+constrained tier, and it is not in it.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "wake_hint",
+    srcs = [
+        "src/lib.rs",
+        "src/saving.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//sansio/transcript",
+        "//sansio/utterance_capture",
+        "//sansio/wake_claim",
+        "@brenn_acoustics//brenn_stage",
+    ],
+)
+
+rust_test(
+    name = "wake_hint_test",
+    size = "small",
+    crate = ":wake_hint",
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":wake_hint",
+        ":wake_hint_test",
+    ],
+)

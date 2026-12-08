@@ -11,23 +11,25 @@ use audio_input::StreamSpec;
 use block_relay::{Consumer, Handed};
 use brenn_stage::{Addressed, ClockSpec, EpochId, FrameSource, Message, StreamKey, Timing};
 use event_lines::Lines;
-use openai_transcription::Hints;
+use openai_transcription::PhraseAs;
 use openwakeword::{ChunkScore, OWW_SAMPLE_RATE_HZ, REFRACTORY_SAMPLES};
 use openwakeword_embeddings::EMBEDDING_TIMING;
 use silero_vad::{GRAPH, SILERO_SAMPLE_RATE, SILERO_TIMING, SileroError, SileroModel};
-use transcript::Transcriber;
+use transcript::{Phrase, Transcriber};
 use utterance_capture::{CaptureError, Route, Rule};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
+use wake_hint::{UnknownWord, WakeHints};
 use wake_policy::{Meaning, Pending, Policy, PolicyError, Said as PolicySaid, WordPolicy};
 use wake_scoring_pipeline::{
-    Clipped, Config, Crossing, Models, Reset, Said, Scored, Scoring, ScoringError, Word,
+    CLAIM_LAG_FRAMES, Clipped, Config, Crossing, Models, Reset, Said, Scored, Scoring,
+    ScoringError, Word,
 };
 
 use crate::listen::{Listening, Transcribe};
 use crate::settings::{
     DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, WordArgs,
-    checked_gain_db,
+    checked_gain_db, wake_phrase_value,
 };
 
 /// Claims the wake policy holds pending at most. [`build`] refuses a deciding
@@ -46,16 +48,20 @@ pub struct Transcribing {
     pub transcriber: Box<dyn Transcriber + Send>,
 }
 
-/// What `transcribing_started` states: the service, the model, the hints, the
+/// What `transcribing_started` states: the service, the model, the language,
+/// the parts a wake word's phrase is sent as, the wake hints' window, the
 /// rate the transcriber is handed frames at and the transcript gate's
 /// figures.
 ///
-/// **Clocks.** `rate_hz` is the nominal rate of the captured stream's clock.
+/// **Clocks.** `rate_hz` is the nominal rate of the captured stream's clock,
+/// and `hint_window_frames` frames of it.
 #[derive(Clone, Debug)]
 struct TranscribingStarted {
     url: String,
     model: String,
-    hints: Hints,
+    language: Option<String>,
+    wake_phrase: PhraseAs,
+    hint_window_frames: u64,
     rate_hz: u32,
     gate: transcript_gate::Figures,
 }
@@ -69,6 +75,8 @@ pub enum WakeError {
     Scoring(ScoringError),
     /// The wake policy refused a claim, a bound or a discontinuity.
     Policy(PolicyError),
+    /// The wake hints refused a claim.
+    Hint(UnknownWord),
     /// A block longer than the retention lets the scoring read whole:
     /// `frames` is its length and `least` the least `front_end.retain_frames` that
     /// takes a block of that length, frames of the captured stream's clock.
@@ -100,6 +108,7 @@ impl fmt::Display for WakeError {
             Self::Pipeline(error) => error.fmt(f),
             Self::Scoring(error) => write!(f, "the wake scoring: {error}"),
             Self::Policy(error) => write!(f, "the wake policy: {error}"),
+            Self::Hint(error) => write!(f, "the wake hints: {error}"),
             Self::BlockTooLong {
                 frames,
                 retain_frames,
@@ -156,8 +165,9 @@ impl std::error::Error for WakeError {}
 /// granted address opens a window of utterance capture on the granted beam,
 /// and the speech scorer, loaded from [`GRAPH`], reads it. With
 /// `transcribing` as well, each settled utterance is read back from the
-/// beams' ring, handed to its transcriber and decided on by the transcript
-/// gate's ported rule.
+/// beams' ring, handed to its transcriber with the phrase of the wake word
+/// that opened it, where `//sansio/wake_hint`'s state of the words' names and
+/// phrases answers one, and decided on by the transcript gate's ported rule.
 ///
 /// `Err` is a usage error's text, and nothing has been written: a
 /// transcribing without the listening; a
@@ -170,7 +180,8 @@ impl std::error::Error for WakeError {}
 /// ([`most_pending`]); the listening without the deciding or with no word
 /// an address, under which no window could open; a route utterance capture
 /// does not take, naming its word's key; a listening gain whose factor is
-/// not finite and above zero; and a rule capture refuses.
+/// not finite and above zero; a rule capture refuses; and a word's phrase or
+/// name the wake hints refuse, naming its key.
 pub fn build(
     front: &FrontArgs,
     wake: &WakeConfig,
@@ -201,23 +212,6 @@ pub fn build(
              stream is at {rate_hz} Hz"
         ));
     }
-    let transcribing = transcribing.map(|Transcribing { args, transcriber }| {
-        // TODO(transcript-gate-figures-fixed-in-glue): the gate's figures are the
-        // legacy host's, whatever model the transcriber is given; a run cannot set
-        // them.
-        let rule = transcript_gate::Rule::new(transcript_gate::Figures::PORTED)
-            .expect("the ported figures are a rule");
-        (
-            Transcribe::new(transcriber, rate_hz, rule),
-            TranscribingStarted {
-                url: args.url,
-                model: args.model,
-                hints: args.hints,
-                rate_hz,
-                gate: rule.figures(),
-            },
-        )
-    });
     let listen = listening
         .as_ref()
         .map(|l| Listen::of(l, deciding.as_ref(), &wake.words))
@@ -290,6 +284,38 @@ pub fn build(
             ));
         }
     }
+    let transcribing = transcribing
+        .map(|Transcribing { args, transcriber }| {
+            let saying_frames = deciding
+                .as_ref()
+                .expect("[listening] is refused without [deciding]")
+                .saying_frames;
+            let figures = listen
+                .as_ref()
+                .expect("[transcription] is refused without [listening]")
+                .rule
+                .figures();
+            let hints = hints(&wake.words, saying_frames, figures)?;
+            // TODO(transcript-gate-figures-fixed-in-glue): the gate's figures are the
+            // legacy host's, whatever model the transcriber is given; a run cannot set
+            // them.
+            let rule = transcript_gate::Rule::new(transcript_gate::Figures::PORTED)
+                .expect("the ported figures are a rule");
+            let hint_window_frames = hints.window_frames();
+            Ok::<_, String>((
+                Transcribe::new(transcriber, rate_hz, rule, hints),
+                TranscribingStarted {
+                    url: args.url,
+                    model: args.model,
+                    language: args.language,
+                    wake_phrase: args.wake_phrase,
+                    hint_window_frames,
+                    rate_hz,
+                    gate: rule.figures(),
+                },
+            ))
+        })
+        .transpose()?;
     Ok(Built {
         front: front_built,
         scoring,
@@ -317,6 +343,43 @@ fn scoring_refusal(error: &ScoringError) -> String {
         }
         _ => format!("the wake scoring: {error}"),
     }
+}
+
+/// The wake hints of `words`, their names and phrases in the order stated,
+/// under the policy's `saying_frames`, capture's `wake_tail_frames` and
+/// `release_frames` from `figures`, and the scorer's [`CLAIM_LAG_FRAMES`].
+/// `Err` is a usage error's text naming the word's key: a phrase
+/// [`Phrase::new`] refuses, a name empty or stated twice. The settings reader
+/// and the scoring refuse each before this is reached.
+///
+/// **Clocks.** `saying_frames` and the figures are frames of the beams'
+/// stream's clock, the captured stream's, and so is the claim lag.
+fn hints(
+    words: &[WordArgs],
+    saying_frames: u64,
+    figures: &utterance_capture::Figures,
+) -> Result<WakeHints, String> {
+    let words = words
+        .iter()
+        .enumerate()
+        .map(|(index, w)| {
+            Phrase::new(&w.phrase)
+                .map(|phrase| wake_hint::Word {
+                    name: &w.name,
+                    phrase,
+                })
+                .map_err(|e| format!("word[{index}].phrase: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    WakeHints::new(
+        &words,
+        wake_hint::Figures::new(saying_frames, figures, CLAIM_LAG_FRAMES),
+    )
+    .map_err(|e| match e {
+        wake_hint::Invalid::EmptyName { index } | wake_hint::Invalid::DuplicateName { index } => {
+            format!("word[{index}].name: the wake hints: {e}")
+        }
+    })
 }
 
 /// How far behind a showing's ring end a read reaches, in frames of the
@@ -699,9 +762,9 @@ impl Announcement {
                 &wake_lines::Transcribing {
                     url: &transcribing.url,
                     model: &transcribing.model,
-                    language: transcribing.hints.language.as_deref(),
-                    prompt: transcribing.hints.prompt.as_deref(),
-                    hotwords: transcribing.hints.hotwords.as_deref(),
+                    language: transcribing.language.as_deref(),
+                    wake_phrase: wake_phrase_value(transcribing.wake_phrase),
+                    hint_window_frames: transcribing.hint_window_frames,
                     rate_hz: transcribing.rate_hz,
                     gate: transcribing.gate,
                 },
@@ -774,6 +837,16 @@ impl Deciding {
 /// longer holds fails the consumer, naming the least `front_end.retain_frames`. A
 /// run that ends says nothing of a window still open.
 ///
+/// With the transcribing, every claim of the beams is handed to the wake
+/// hints before the policy, and each utterance capture says is decided on
+/// when it is said: the phrase of the wake word whose claim its opening
+/// is, or none, by the rule of `//sansio/wake_hint`'s crate documentation.
+/// That rule's properties hold where claims are handed in by their
+/// `wake_end`s to within its window; a block of at most one chunk of the
+/// scorer hands them in that order exactly, and a block completing `n`
+/// chunks hands them out of order by at most `n − 1` chunks. The consumer
+/// does not check it.
+///
 /// With the transcribing, each utterance capture settles is queued, and the
 /// queue is emptied at every showing of the rings, before the listening
 /// reads and again after the probabilities of the call are handed on, and
@@ -781,8 +854,9 @@ impl Deciding {
 /// Each utterance, in the order settled, is written `utterance_unread` when
 /// the beams' ring no longer holds its whole span, or its span starts before
 /// a break its window opened after; else its beam over its
-/// span is converted at the listening's gain and handed to the transcriber,
-/// `transcript` or `transcript_failed` written, and the transcript gate's
+/// span is converted at the listening's gain and handed to the transcriber
+/// with the phrase decided for it, `transcript` or `transcript_failed`
+/// written with the phrase's word as `hint_word`, and the transcript gate's
 /// `transcript_gate` after it. So the transcribing lines of an utterance that
 /// ended its window follow its `utterance_settled` and `listen_closed`
 /// directly; of one a grant or a discontinuity settled, they come at the next
@@ -1003,7 +1077,7 @@ fn score<F: Write>(
             say(lines, decider.as_deref_mut(), &mut refused, said)
         })
         .map_err(WakeError::Scoring)?;
-    refused.map_or(Ok(()), |error| Err(WakeError::Policy(error)))
+    refused.map_or(Ok(()), Err)
 }
 
 /// The deciding inside one call: the policy made of its words, the claims
@@ -1104,13 +1178,17 @@ impl Requests {
     }
 }
 
-/// One thing the scoring said, as [`said_line`] writes it; a claim is then
-/// handed to `decider` when one is given, unless an earlier claim was
-/// refused, and its refusal kept in `refused`.
+/// One thing the scoring said, as [`said_line`] writes it; with `decider`,
+/// unless an earlier claim was refused, a claim is then handed to its
+/// listening, which tells the wake hints, and after it to the policy, and a
+/// refusal of either is kept in `refused`.
+///
+/// **Clocks.** The listening is handed the claim addressed as said, epoch
+/// included; the policy, its address less the epoch.
 fn say<F: Write>(
     lines: &mut Lines<F>,
     decider: Option<&mut Decider<'_, '_>>,
-    refused: &mut Option<PolicyError>,
+    refused: &mut Option<WakeError>,
     said: Said<'_>,
 ) {
     said_line(lines, said);
@@ -1118,13 +1196,19 @@ fn say<F: Write>(
         && let Some(decider) = decider
         && refused.is_none()
     {
+        if let Some(listening) = decider.listening.as_deref_mut()
+            && let Err(error) = listening.claimed(&c)
+        {
+            *refused = Some(WakeError::Hint(error));
+            return;
+        }
         let claim = Message {
             stream: c.address.stream,
             span: c.address.span,
             body: c.body,
         };
         if let Err(error) = decider.claim(lines, claim) {
-            *refused = Some(error);
+            *refused = Some(WakeError::Policy(error));
         }
     }
 }
@@ -1270,7 +1354,10 @@ mod tests {
             // The second claim was never handed in, so no bound decides it.
             decider.heard_through(&mut lines, u64::MAX).unwrap();
         });
-        assert_eq!(refused, Some(PolicyError::UnknownWord));
+        assert!(matches!(
+            refused,
+            Some(WakeError::Policy(PolicyError::UnknownWord))
+        ));
         let events: Vec<Value> = out.lines().iter().map(|l| l["event"].clone()).collect();
         assert_eq!(events, ["wake_claim", "wake_claim"]);
         assert_eq!(

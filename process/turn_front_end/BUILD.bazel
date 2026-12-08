@@ -80,6 +80,7 @@ rust_library(
         "//sansio/transcript_gate",
         "//sansio/turn_ledger",
         "//sansio/wake_arbiter",
+        "//sansio/wake_hint",
         "//sansio/wake_policy",
         "//sansio/wav_frames",
         "@brenn_acoustics//brenn_stage",

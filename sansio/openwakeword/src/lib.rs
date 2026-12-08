@@ -118,7 +118,7 @@ pub const REFRACTORY_SAMPLES: u64 = 32_000;
 /// caller takes from that position on does not include the chunk whose
 /// scoring produced the fire. `first_arm_lands_inside_the_wake_phrase` pins
 /// the resulting position against the test phrase.
-const WAKE_END_LAG_SAMPLES: u64 = CHUNK_FRAMES;
+pub const WAKE_END_LAG_SAMPLES: u64 = CHUNK_FRAMES;
 
 /// Chunks after a start or a reset whose scores are suppressed. openWakeWord
 /// 0.6.0's `Model.predict` zeroes a model's first five predictions after

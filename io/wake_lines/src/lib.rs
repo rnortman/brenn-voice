@@ -1073,26 +1073,34 @@ pub fn listened<W: Write>(lines: &mut Lines<W>, epoch: EpochId, said: &Said) {
 ///
 /// `rate_hz` is the rate of the frames each transcriber call is handed, the
 /// nominal rate of the stream listened on's clock. The gate's figures are on
-/// no clock. `language`, `prompt` and `hotwords` are the hints that go with
-/// every request, each `None` where not stated.
+/// no clock. `language` goes with every request, `None` where not stated;
+/// `wake_phrase` is the value of the key that says which parts the phrase of
+/// the wake word that opened an utterance is sent as. `hint_window_frames`
+/// is the window, in frames of the clock of the stream listened on, within
+/// which a second word's claim of a wake word's end withholds that word's
+/// phrase.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transcribing<'a> {
     pub url: &'a str,
     pub model: &'a str,
     pub language: Option<&'a str>,
-    pub prompt: Option<&'a str>,
-    pub hotwords: Option<&'a str>,
+    pub wake_phrase: &'a str,
+    pub hint_window_frames: u64,
     pub rate_hz: u32,
     pub gate: transcript_gate::Figures,
 }
 
 /// What a transcriber made of a settled utterance's channel, as `transcript`
 /// or `transcript_failed` states it: the channel read, the samples the gain
-/// saturated in converting it, and the transcript or the failure.
+/// saturated in converting it, the name of the word the wake hints answered
+/// for the utterance, `None` where they answered none, and the transcript or
+/// the failure. The word's phrase is sent as `transcribing_started`'s
+/// `wake_phrase` says, and not at all under `none`.
 #[derive(Clone, Copy, Debug)]
 pub struct Heard<'a> {
     pub channel: usize,
     pub clipped_samples: u64,
+    pub hint_word: Option<&'a str>,
     pub heard: Result<&'a Transcript, &'a Failure>,
 }
 
@@ -1114,8 +1122,8 @@ struct TranscribingLine<'a> {
     url: &'a str,
     model: &'a str,
     language: Option<&'a str>,
-    prompt: Option<&'a str>,
-    hotwords: Option<&'a str>,
+    wake_phrase: &'a str,
+    hint_window_frames: u64,
     rate_hz: u32,
     #[serde(flatten)]
     gate: GateFiguresLine,
@@ -1135,6 +1143,7 @@ struct TranscriptLine<'a> {
     at: AddressLine,
     channel: usize,
     clipped_samples: u64,
+    hint_word: Option<&'a str>,
     text: &'a str,
     confidence: Option<ConfidenceLine>,
 }
@@ -1145,6 +1154,7 @@ struct FailedLine<'a> {
     at: AddressLine,
     channel: usize,
     clipped_samples: u64,
+    hint_word: Option<&'a str>,
     kind: &'static str,
     detail: &'a str,
 }
@@ -1203,9 +1213,10 @@ struct GateLine {
     avg_logprob: Option<f32>,
 }
 
-/// `transcribing_started`: the service and model transcribed with, the hints
-/// `language`, `prompt` and `hotwords`, each `null` when not stated, the rate
-/// of the frames handed to it, and the transcript gate's figures,
+/// `transcribing_started`: the service and model transcribed with, the
+/// `language`, `null` when not stated, the value of `wake_phrase`, the
+/// window of the wake word's phrase as `hint_window_frames`, the rate of the
+/// frames handed to it, and the transcript gate's figures,
 /// `avg_logprob_min` `null` when there is none, and `notice_failed_wake`.
 pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>) {
     lines.emit(
@@ -1214,8 +1225,8 @@ pub fn transcribing_started<W: Write>(lines: &mut Lines<W>, t: &Transcribing<'_>
             url: t.url,
             model: t.model,
             language: t.language,
-            prompt: t.prompt,
-            hotwords: t.hotwords,
+            wake_phrase: t.wake_phrase,
+            hint_window_frames: t.hint_window_frames,
             rate_hz: t.rate_hz,
             gate: GateFiguresLine {
                 no_speech_max: t.gate.no_speech_max,
@@ -1233,13 +1244,16 @@ pub fn utterance_unread<W: Write>(lines: &mut Lines<W>, unread: &Addressed<Unrea
 }
 
 /// `transcript` or `transcript_failed`: what a transcriber made of a settled
-/// utterance, under the utterance's address. The text and the detail are as
-/// given, untrimmed.
+/// utterance, under the utterance's address, with `hint_word`, the word the
+/// wake hints answered for the utterance or `null`; its phrase is sent as
+/// `transcribing_started`'s `wake_phrase` says, and not at all under `none`.
+/// The text and the detail are as given, untrimmed.
 pub fn transcribed<W: Write>(lines: &mut Lines<W>, heard: &Addressed<Heard<'_>>) {
     let at = AddressLine::of(&heard.address);
     let Heard {
         channel,
         clipped_samples,
+        hint_word,
         heard,
     } = heard.body;
     match heard {
@@ -1249,6 +1263,7 @@ pub fn transcribed<W: Write>(lines: &mut Lines<W>, heard: &Addressed<Heard<'_>>)
                 at,
                 channel,
                 clipped_samples,
+                hint_word,
                 text: &transcript.text,
                 confidence: transcript.confidence.map(|c| ConfidenceLine {
                     avg_logprob: c.avg_logprob(),
@@ -1264,6 +1279,7 @@ pub fn transcribed<W: Write>(lines: &mut Lines<W>, heard: &Addressed<Heard<'_>>)
                 at,
                 channel,
                 clipped_samples,
+                hint_word,
                 kind: failure.kind.name(),
                 detail: &failure.detail,
             },
@@ -2124,13 +2140,13 @@ mod tests {
 
     #[test]
     fn transcribing_started_states_the_service_the_rate_and_the_gate_s_figures() {
-        for (figures, max, floor, notice, hints) in [
+        for (figures, max, floor, notice, (language, wake_phrase, window)) in [
             (
                 transcript_gate::Figures::PORTED,
                 json!(0.2),
                 json!(null),
                 false,
-                [None, None, None],
+                (None, "none", 6_400),
             ),
             (
                 transcript_gate::Figures {
@@ -2141,15 +2157,15 @@ mod tests {
                 json!(0.5),
                 json!(-1.25),
                 true,
-                [Some("en"), Some("Hey Jarvis,"), Some("Jarvis")],
+                (Some("en"), "both", 7_616),
             ),
         ] {
             let t = Transcribing {
                 url: "http://127.0.0.1:8000",
                 model: "some-model",
-                language: hints[0],
-                prompt: hints[1],
-                hotwords: hints[2],
+                language,
+                wake_phrase,
+                hint_window_frames: window,
                 rate_hz: 16_000,
                 gate: figures,
             };
@@ -2159,9 +2175,9 @@ mod tests {
                     "event": "transcribing_started",
                     "url": "http://127.0.0.1:8000",
                     "model": "some-model",
-                    "language": hints[0],
-                    "prompt": hints[1],
-                    "hotwords": hints[2],
+                    "language": language,
+                    "wake_phrase": wake_phrase,
+                    "hint_window_frames": window,
                     "rate_hz": 16_000,
                     "no_speech_max": max,
                     "avg_logprob_min": floor,
@@ -2182,7 +2198,7 @@ mod tests {
     #[test]
     fn a_transcript_states_its_text_and_its_confidence_or_null() {
         let confidence = Confidence::new(-0.9375, 0.125, 1.5, 3).unwrap();
-        for (confidence, printed) in [
+        for (confidence, printed, hint_word) in [
             (
                 Some(confidence),
                 json!({
@@ -2191,8 +2207,9 @@ mod tests {
                     "compression_ratio": 1.5,
                     "segments": 3,
                 }),
+                Some("hey_jarvis"),
             ),
-            (None, json!(null)),
+            (None, json!(null), None),
         ] {
             let transcript = Transcript {
                 text: " Turn on the \"lights\".\n".to_owned(),
@@ -2201,6 +2218,7 @@ mod tests {
             let heard = Heard {
                 channel: 2,
                 clipped_samples: 7,
+                hint_word,
                 heard: Ok(&transcript),
             };
             assert_eq!(
@@ -2212,6 +2230,7 @@ mod tests {
                     json!({
                         "channel": 2,
                         "clipped_samples": 7,
+                        "hint_word": hint_word,
                         "text": " Turn on the \"lights\".\n",
                         "confidence": printed,
                     })
@@ -2222,11 +2241,11 @@ mod tests {
 
     #[test]
     fn a_failed_transcription_states_its_kind_and_detail() {
-        for (kind, name) in [
-            (FailureKind::Unreachable, "unreachable"),
-            (FailureKind::TimedOut, "timed_out"),
-            (FailureKind::Refused, "refused"),
-            (FailureKind::Unreadable, "unreadable"),
+        for (kind, name, hint_word) in [
+            (FailureKind::Unreachable, "unreachable", None),
+            (FailureKind::TimedOut, "timed_out", Some("alexa")),
+            (FailureKind::Refused, "refused", None),
+            (FailureKind::Unreadable, "unreadable", Some("hey_jarvis")),
         ] {
             let failure = Failure {
                 kind,
@@ -2235,6 +2254,7 @@ mod tests {
             let heard = Heard {
                 channel: 0,
                 clipped_samples: 0,
+                hint_word,
                 heard: Err(&failure),
             };
             assert_eq!(
@@ -2246,6 +2266,7 @@ mod tests {
                     json!({
                         "channel": 0,
                         "clipped_samples": 0,
+                        "hint_word": hint_word,
                         "kind": name,
                         "detail": "status 404: {\"detail\":\"no\nmodel\"}",
                     })
@@ -2320,8 +2341,8 @@ mod tests {
                 url: "http://127.0.0.1:1",
                 model: "m",
                 language: None,
-                prompt: None,
-                hotwords: None,
+                wake_phrase: "prompt",
+                hint_window_frames: 6_400,
                 rate_hz: 16_000,
                 gate: transcript_gate::Figures::PORTED,
             },
@@ -2339,6 +2360,7 @@ mod tests {
             let body = Heard {
                 channel: 0,
                 clipped_samples: 0,
+                hint_word: None,
                 heard,
             };
             transcribed(&mut lines, &at(0, 1, body));

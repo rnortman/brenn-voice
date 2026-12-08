@@ -1,9 +1,11 @@
 //! The request and the reply of an OpenAI-compatible
 //! `/v1/audio/transcriptions`, as speaches serves it, as bytes.
 //!
-//! - [`Form`] holds what every request of one transcriber carries: the model
-//!   and the [`Hints`]. [`Form::request`] builds one request's
-//!   `multipart/form-data` body round an [`Audio`].
+//! - [`Form`] holds what every request of one transcriber carries, the model
+//!   and the language, and the parts a request's [`Phrase`] is written to,
+//!   its [`PhraseAs`]. [`Form::request`] builds one request's
+//!   `multipart/form-data` body round an [`Audio`] and the phrase it is
+//!   believed to hold, if any.
 //! - [`reply`] reads a `verbose_json` reply into a [`Transcript`], or into a
 //!   [`Failure`] of kind [`FailureKind::Unreadable`].
 //!
@@ -34,7 +36,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use serde::Deserialize;
-use transcript::{Audio, Confidence, Failure, FailureKind, Transcript};
+use transcript::{Audio, Confidence, Failure, FailureKind, Phrase, Transcript};
 
 /// The endpoint's path, joined to a service's base URL.
 pub const PATH: &str = "v1/audio/transcriptions";
@@ -46,76 +48,31 @@ pub const MAX_BODY_BYTES: u64 = 256 * 1024;
 /// The largest transcript text [`reply`] takes, in bytes.
 pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 
-/// The largest `prompt` or `hotwords` hint, in bytes.
-pub const MAX_HINT_BYTES: usize = 1024;
-
-/// The optional text fields of a request, each sent only when given and as
-/// given, with every request of one transcriber.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Hints {
-    /// The language spoken, as the service names it.
-    pub language: Option<String>,
-    /// Text the decoder reads as what preceded the audio. It goes with every
-    /// request, whatever the utterance holds, and a decoder may echo it as
-    /// the transcript of a clip with little speech in it.
-    pub prompt: Option<String>,
-    /// Words the decoder is biased towards. The part is not OpenAI's:
-    /// speaches takes it and, for a Whisper model, hands it to
+/// The parts a request's phrase is written to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhraseAs {
+    /// None: the phrase is not sent.
+    Unsent,
+    /// `prompt`: text the decoder reads as what preceded the audio. A
+    /// decoder may echo it as the transcript of a clip with little speech in
+    /// it.
+    Prompt,
+    /// `hotwords`: words the decoder is biased towards. The part is not
+    /// OpenAI's: speaches takes it and, for a Whisper model, hands it to
     /// faster-whisper. A service or a model that does not know the part
     /// ignores it or refuses the request, as that service decides.
-    pub hotwords: Option<String>,
+    Hotwords,
+    /// Both `prompt` and `hotwords`.
+    Both,
 }
 
-/// Why [`Hints::check`] refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HintError {
-    /// The hint named is given and holds nothing but white space.
-    Empty(&'static str),
-    /// The hint named is `len` bytes, more than [`MAX_HINT_BYTES`].
-    TooLong { name: &'static str, len: usize },
-}
-
-impl fmt::Display for HintError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HintError::Empty(name) => {
-                write!(
-                    f,
-                    "the {name} hint is given and holds nothing but white space"
-                )
-            }
-            HintError::TooLong { name, len } => write!(
-                f,
-                "the {name} hint is {len} bytes, more than {MAX_HINT_BYTES}"
-            ),
-        }
+impl PhraseAs {
+    fn prompt(self) -> bool {
+        matches!(self, PhraseAs::Prompt | PhraseAs::Both)
     }
-}
 
-impl std::error::Error for HintError {}
-
-impl Hints {
-    /// Refuses, in the order `language`, `prompt`, `hotwords`, a hint given
-    /// that trims to nothing, and a `prompt` or `hotwords` of more than
-    /// [`MAX_HINT_BYTES`]. Emptiness is checked before length.
-    pub fn check(&self) -> Result<(), HintError> {
-        for (name, value, bounded) in [
-            ("language", &self.language, false),
-            ("prompt", &self.prompt, true),
-            ("hotwords", &self.hotwords, true),
-        ] {
-            let Some(value) = value else { continue };
-            if value.trim().is_empty() {
-                return Err(HintError::Empty(name));
-            }
-            if bounded && value.len() > MAX_HINT_BYTES {
-                return Err(HintError::TooLong {
-                    name,
-                    len: value.len(),
-                });
-            }
-        }
-        Ok(())
+    fn hotwords(self) -> bool {
+        matches!(self, PhraseAs::Hotwords | PhraseAs::Both)
     }
 }
 
@@ -124,32 +81,30 @@ impl Hints {
 pub enum FormError {
     /// The model is the empty string.
     EmptyModel,
-    /// [`Hints::check`] refused the hints.
-    Hint(HintError),
-}
-
-impl From<HintError> for FormError {
-    fn from(error: HintError) -> FormError {
-        FormError::Hint(error)
-    }
+    /// The language is given and holds nothing but white space.
+    EmptyLanguage,
 }
 
 impl fmt::Display for FormError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FormError::EmptyModel => write!(f, "the model is empty"),
-            FormError::Hint(error) => error.fmt(f),
+            FormError::EmptyLanguage => {
+                write!(f, "the language is given and holds nothing but white space")
+            }
         }
     }
 }
 
 impl std::error::Error for FormError {}
 
-/// What every request of one transcriber carries.
+/// What every request of one transcriber carries, and where a request's
+/// phrase goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
     model: String,
-    hints: Hints,
+    language: Option<String>,
+    phrase_as: PhraseAs,
 }
 
 /// One request: its content type and its body.
@@ -161,26 +116,46 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+/// Refuses `language`, as [`Form::new`] does, where it holds nothing but
+/// white space.
+pub fn check_language(language: &str) -> Result<(), FormError> {
+    if language.trim().is_empty() {
+        return Err(FormError::EmptyLanguage);
+    }
+    Ok(())
+}
+
 impl Form {
-    /// The form for `model`, as the service names it, with `hints`. Refuses
-    /// an empty model, and hints [`Hints::check`] refuses.
-    pub fn new(model: &str, hints: Hints) -> Result<Form, FormError> {
+    /// The form for `model`, as the service names it; `language`, the
+    /// language spoken as the service names it, sent with every request when
+    /// given; and `phrase_as`, the parts a request's phrase is written to.
+    /// Refuses an empty model and a language of nothing but white space.
+    pub fn new(
+        model: &str,
+        language: Option<String>,
+        phrase_as: PhraseAs,
+    ) -> Result<Form, FormError> {
         if model.is_empty() {
             return Err(FormError::EmptyModel);
         }
-        hints.check()?;
+        if let Some(language) = &language {
+            check_language(language)?;
+        }
         Ok(Form {
             model: model.to_owned(),
-            hints,
+            language,
+            phrase_as,
         })
     }
 
-    /// The request for `audio`. The body is `multipart/form-data` with the
-    /// boundary `brenn-voice-` followed by `boundary` as 32 hex digits, and
-    /// these parts in this order: `file` (`segment.wav`, `audio/wav`, the
-    /// audio as a mono 16-bit WAV at its rate), `model`, `response_format`
-    /// (`verbose_json`), `temperature` (`0`), then `language`, `prompt` and
-    /// `hotwords`, each only when given.
+    /// The request for `audio`, believed to hold `phrase` when one is given.
+    /// The body is `multipart/form-data` with the boundary `brenn-voice-`
+    /// followed by `boundary` as 32 hex digits, and these parts in this
+    /// order: `file` (`segment.wav`, `audio/wav`, the audio as a mono 16-bit
+    /// WAV at its rate), `model`, `response_format` (`verbose_json`),
+    /// `temperature` (`0`), `language` when given, then `prompt` and
+    /// `hotwords`, each when a phrase is given and the form's [`PhraseAs`]
+    /// names the part. The phrase's bytes are written as given.
     ///
     /// The boundary is the caller's, minted from a random source; the body
     /// is not searched for it.
@@ -189,7 +164,7 @@ impl Form {
     ///
     /// On audio of more than `u32::MAX` bytes as a WAV, which no WAV can
     /// hold.
-    pub fn request(&self, audio: Audio<'_>, boundary: u128) -> Request {
+    pub fn request(&self, audio: Audio<'_>, phrase: Option<Phrase<'_>>, boundary: u128) -> Request {
         let boundary = format!("brenn-voice-{boundary:032x}");
         let wav = wav(audio);
         let mut body = Vec::with_capacity(wav.len() + 1024);
@@ -204,13 +179,14 @@ impl Form {
         body.extend_from_slice(b"; filename=\"segment.wav\"\r\nContent-Type: audio/wav\r\n\r\n");
         body.extend_from_slice(&wav);
         body.extend_from_slice(b"\r\n");
+        let phrase = phrase.map(|p| p.as_str());
         let fields = [
             ("model", Some(self.model.as_str())),
             ("response_format", Some("verbose_json")),
             ("temperature", Some("0")),
-            ("language", self.hints.language.as_deref()),
-            ("prompt", self.hints.prompt.as_deref()),
-            ("hotwords", self.hints.hotwords.as_deref()),
+            ("language", self.language.as_deref()),
+            ("prompt", phrase.filter(|_| self.phrase_as.prompt())),
+            ("hotwords", phrase.filter(|_| self.phrase_as.hotwords())),
         ];
         for (name, value) in fields {
             let Some(value) = value else { continue };

@@ -492,7 +492,8 @@ impl Clients {
         let transcriber = HttpTranscriber::new(TranscribeParams {
             url: settings.transcribing.url.clone(),
             model: settings.transcribing.model.clone(),
-            hints: settings.transcribing.hints.clone(),
+            language: settings.transcribing.language.clone(),
+            phrase_as: settings.transcribing.wake_phrase,
             budgets: HttpBudgets::PORTED,
         })
         .map_err(|e| format!("the transcriber: {e}"))?;
@@ -724,6 +725,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         tag: tag.to_owned(),
         longest_block: run.longest_block,
         least_retain_frames: pipeline.least_retain_frames(),
+        hint_window_frames: pipeline.hint_window_frames(),
     };
     let room = usize::try_from(checkpoint_room(&pipeline))
         .map_err(|_| "a checkpoint's room does not fit this host's memory")?;
@@ -810,6 +812,7 @@ struct Announcement {
     tag: String,
     longest_block: u64,
     least_retain_frames: u64,
+    hint_window_frames: u64,
 }
 
 impl Announce for Announcement {
@@ -827,6 +830,7 @@ impl Announce for Announcement {
                 resume: None,
             },
             self.least_retain_frames,
+            self.hint_window_frames,
             queue_blocks,
         );
     }

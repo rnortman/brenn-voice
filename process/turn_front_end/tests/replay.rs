@@ -631,6 +631,7 @@ fn commanding() -> (turn_pipeline::Config<'static>, turn_pipeline::Models) {
         turn_pipeline::Word {
             name: COMMAND_WORD,
             meaning: wake_policy::Meaning::Command,
+            phrase: "alexa",
             ..turn_script::JARVIS
         },
     ];
@@ -643,17 +644,6 @@ fn commanding() -> (turn_pipeline::Config<'static>, turn_pipeline::Models) {
     config.routes =
         brain_link::Routes::new(routes, vec![(COMMAND_WORD.to_owned(), COMMANDS.to_owned())])
             .unwrap();
-    config.barge = barge::Config::new(&[
-        barge::Phrase {
-            word: turn_script::JARVIS.name,
-            phrase: turn_script::PHRASE,
-        },
-        barge::Phrase {
-            word: COMMAND_WORD,
-            phrase: "alexa",
-        },
-    ])
-    .unwrap();
     let models = turn_pipeline::Models {
         wake: oww_test_data::models_of(&[turn_script::JARVIS.name, COMMAND_WORD]).into(),
         ..turn_script::models()

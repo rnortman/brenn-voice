@@ -92,18 +92,29 @@ fn with(mut base: Value, more: Value) -> Value {
 }
 
 #[test]
-fn transcribe_asked_states_the_utterance_gain_and_rate_and_no_frames() {
+fn transcribe_asked_states_the_utterance_gain_rate_and_hint_word_and_no_frames() {
     let granted = utterance(grant(), utterance_capture::End::Speech);
     assert_eq!(
-        body(&written(|l| transcribe_asked(l, &granted, 2.5, 16_000))),
+        body(&written(|l| transcribe_asked(
+            l,
+            &granted,
+            2.5,
+            16_000,
+            Some("hey_jarvis")
+        ))),
         with(
             granted_utterance_fields(),
-            json!({"event": "transcribe_asked", "gain": 2.5, "rate_hz": 16000}),
+            json!({
+                "event": "transcribe_asked", "gain": 2.5, "rate_hz": 16000,
+                "hint_word": "hey_jarvis",
+            }),
         )
     );
     let listened = utterance(Opening::Listen, utterance_capture::End::Capped);
     assert_eq!(
-        body(&written(|l| transcribe_asked(l, &listened, 1.0, 16_000))),
+        body(&written(|l| transcribe_asked(
+            l, &listened, 1.0, 16_000, None
+        ))),
         json!({
             "event": "transcribe_asked",
             "stream_key": 2,
@@ -118,6 +129,7 @@ fn transcribe_asked_states_the_utterance_gain_and_rate_and_no_frames() {
             "over_playback": null,
             "gain": 1.0,
             "rate_hz": 16000,
+            "hint_word": null,
         })
     );
 }
@@ -322,8 +334,8 @@ fn configured() -> PipelineStarted<'static> {
         transcribe_url: "http://speech.test:8000/v1",
         transcribe_model: "whisper",
         transcribe_language: Some("en"),
-        transcribe_prompt: Some("Hey Jarvis,"),
-        transcribe_hotwords: None,
+        transcribe_wake_phrase: "prompt",
+        transcribe_hint_window_frames: 7_616,
         gate_no_speech_max: 0.25,
         gate_avg_logprob_min: Some(-1.5),
         room: "kitchen",
@@ -425,8 +437,8 @@ fn the_pipeline_s_start_states_every_figure() {
         "listen_command_wait_frames": 48_000, "listen_end_silence_frames": 19_968,
         "transcribe_url": "http://speech.test:8000/v1",
         "transcribe_model": "whisper",
-        "transcribe_language": "en", "transcribe_prompt": "Hey Jarvis,",
-        "transcribe_hotwords": null,
+        "transcribe_language": "en", "transcribe_wake_phrase": "prompt",
+        "transcribe_hint_window_frames": 7_616,
     });
     let turn = json!({
         "gate_no_speech_max": 0.25, "gate_avg_logprob_min": -1.5,

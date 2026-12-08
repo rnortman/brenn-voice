@@ -13,8 +13,10 @@
 //! `silero_vad`'s speech scorer reads from the beams' ring, and what capture
 //! says is written among the rest. With `[transcription]` and a
 //! `transcript::Transcriber` its caller built from it, each settled
-//! utterance is read back from the beams' ring, transcribed, and decided on
-//! by `transcript_gate`, and those lines are written among the rest; an
+//! utterance is read back from the beams' ring, transcribed with the phrase
+//! of the wake word that opened it where `wake_hint` answers one, and
+//! decided on by `transcript_gate`, and those lines are written among the
+//! rest; an
 //! utterance the ring no longer holds whole, or whose span starts before a
 //! break its window opened after, is written `utterance_unread`.
 //! With a transcriber, a call of the consumer, its finish included, may
@@ -51,7 +53,9 @@ mod wake;
 pub use self::settings::{
     DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, WordArgs,
     gain_factor, model_key, model_paths, parse_gain_db, parse_threshold, read, read_transcribing,
+    wake_phrase_value,
 };
+pub use openai_transcription::PhraseAs;
 pub use wake::{Announcement, Built, Transcribing, WakeError, WakeFrontEnd, build, said_line};
 
 #[cfg(test)]

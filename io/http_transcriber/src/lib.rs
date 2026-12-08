@@ -33,8 +33,8 @@ use std::fmt;
 
 pub use http_post::Budgets;
 use http_post::{Endpoint, EndpointError};
-use openai_transcription::{Form, FormError, Hints, MAX_BODY_BYTES, PATH, reply};
-use transcript::{Audio, Failure, FailureKind, Transcriber, Transcript};
+use openai_transcription::{Form, FormError, MAX_BODY_BYTES, PATH, PhraseAs, reply};
+use transcript::{Audio, Failure, FailureKind, Phrase, Transcriber, Transcript};
 
 /// What an [`HttpTranscriber`] is built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,8 +44,11 @@ pub struct Params {
     pub url: String,
     /// The model, as the service names it.
     pub model: String,
-    /// The request's optional fields.
-    pub hints: Hints,
+    /// The language spoken, as the service names it, sent with every request
+    /// when given.
+    pub language: Option<String>,
+    /// The parts a request's phrase is written to.
+    pub phrase_as: PhraseAs,
     /// How long a call may take.
     pub budgets: Budgets,
 }
@@ -56,7 +59,7 @@ pub struct Params {
 pub enum BuildError {
     /// The URL or the budgets were refused.
     Endpoint(EndpointError),
-    /// The model or a hint was refused.
+    /// The model or the language was refused.
     Form(FormError),
 }
 
@@ -86,24 +89,32 @@ impl HttpTranscriber {
         let Params {
             url,
             model,
-            hints,
+            language,
+            phrase_as,
             budgets,
         } = params;
         let endpoint = Endpoint::new(&url, PATH, budgets).map_err(BuildError::Endpoint)?;
-        let form = Form::new(&model, hints).map_err(BuildError::Form)?;
+        let form = Form::new(&model, language, phrase_as).map_err(BuildError::Form)?;
         Ok(HttpTranscriber { endpoint, form })
     }
 }
 
 impl Transcriber for HttpTranscriber {
-    /// Posts `audio` and reads the reply, within the budgets.
-    fn transcribe(&mut self, audio: Audio<'_>) -> Result<Transcript, Failure> {
+    /// Posts `audio`, with `phrase` written to the parts the form's
+    /// [`PhraseAs`] names, and reads the reply, within the budgets.
+    fn transcribe(
+        &mut self,
+        audio: Audio<'_>,
+        phrase: Option<Phrase<'_>>,
+    ) -> Result<Transcript, Failure> {
         let mut boundary = [0u8; 16];
         getrandom::fill(&mut boundary).map_err(|e| Failure {
             kind: FailureKind::Unreachable,
             detail: format!("no request made: the random source failed: {e}"),
         })?;
-        let request = self.form.request(audio, u128::from_ne_bytes(boundary));
+        let request = self
+            .form
+            .request(audio, phrase, u128::from_ne_bytes(boundary));
         let bytes = self
             .endpoint
             .post(&request.content_type, &request.body, MAX_BODY_BYTES)?;

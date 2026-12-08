@@ -51,6 +51,7 @@ rust_library(
         "//sansio/utterance_capture",
         "//sansio/wake_arbiter",
         "//sansio/wake_claim",
+        "//sansio/wake_hint",
         "//sansio/wake_policy",
         "@brenn_acoustics",
         "@brenn_acoustics//brenn_stage",

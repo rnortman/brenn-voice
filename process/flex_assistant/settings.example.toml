@@ -103,9 +103,10 @@ name = "hey_jarvis"
 # answers one score; relative to the working directory. It is read and checked at start. Two words may name one
 # file.
 model = "models/hey_jarvis_v0.1.onnx"
-# What a person says for the word, as text, holding a letter or a digit: a
-# grant of the word over a reply in progress cuts the reply, unless the
-# reply's own words have said the phrase.
+# What a person says for the word, as text, holding a letter or a digit and
+# at most 1024 bytes: a grant of the word over a reply in progress cuts the
+# reply, unless the reply's own words have said the phrase; and it is sent
+# with an utterance the word opened, as `wake_phrase` says.
 phrase = "hey jarvis"
 # The detection threshold, inside (0, 1).
 threshold = 0.5
@@ -167,18 +168,18 @@ end_silence_frames = 19968
 # information, and the model as the service names it.
 url = "http://127.0.0.1:9"
 model = "whisper"
-# Optional hints, each sent with every request, wake turns and listen and
-# barge utterances alike; none may be empty or white space alone.
-# The language spoken, as the service names it.
+# Optional: the language spoken, as the service names it, sent with every
+# request; not empty or white space alone.
 # language = "en"
-# Text the model reads as what preceded the audio, at most 1024 bytes. A
-# model may echo it on a clip with little speech; a shorter prompt is the
-# remedy.
-# prompt = "Hey Jarvis,"
-# Words the model is biased towards, at most 1024 bytes. Not an OpenAI
-# field: speaches hands it to a Whisper model, and a service or model that
-# does not know it ignores it or refuses every request.
-# hotwords = "Jarvis"
+# How the phrase of the wake word that opened an utterance is sent: "prompt",
+# text the model reads as what preceded the audio; "hotwords", words the
+# model is biased towards, not an OpenAI field (speaches hands it to a
+# Whisper model, and a service or model that does not know it ignores it or
+# refuses the request); "both"; or "none". The phrase is sent only with an
+# utterance a wake word opened, as that word's `phrase`, and not where a
+# second word's scorer also fired on that word's sound; never with a listen
+# window's, a barge's or a follow-up's utterance.
+wake_phrase = "prompt"
 
 [gate]
 # The no_speech_prob above which a transcript is declined.

@@ -9,8 +9,10 @@ use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, Planar, Spa
 use event_lines::Lines;
 use silero_vad::{SILERO_TIMING, SileroModel, SileroVad};
 use speech_probability::SpeechProbability;
-use transcript::{Audio, Transcriber};
+use transcript::{Audio, PhraseBuf, Transcriber};
 use utterance_capture::{Capture, Heard, Rule, Said, Utterance};
+use wake_claim::WakeClaim;
+use wake_hint::{UnknownWord, WakeHints};
 use wake_policy::WakeRequest;
 use wake_scoring_pipeline::channel_to_s16;
 
@@ -49,8 +51,9 @@ impl Follow {
     /// One thing the capture said, as its line. An opening sets where to
     /// read: its span's start less the speech scorer's context, saturating,
     /// raised to the floor. A closing stops the reading. With a transcriber,
-    /// an utterance is kept with the floor, its window's, a withdrawal drops
-    /// it, and a settling queues it.
+    /// an utterance is kept with the floor, its window's, and the wake hint
+    /// decided for it against the claims in hand, a withdrawal drops it, and
+    /// a settling queues it.
     fn said<F: Write>(&mut self, lines: &mut Lines<F>, said: Said) {
         wake_lines::listened(lines, self.epoch, &said);
         if let Some(transcribe) = &mut self.transcribe {
@@ -59,7 +62,19 @@ impl Follow {
                     let floor = self
                         .floor
                         .expect("an utterance is heard in a window, which opens after a showing");
-                    transcribe.said = Some(Kept { utterance, floor });
+                    let hint =
+                        transcribe
+                            .hints
+                            .hint(&utterance.addressed(self.epoch))
+                            .map(|hint| KeptHint {
+                                word: hint.word.to_owned(),
+                                phrase: hint.phrase.into(),
+                            });
+                    transcribe.said = Some(Kept {
+                        utterance,
+                        floor,
+                        hint,
+                    });
                 }
                 Said::Withdrawn(_) => transcribe.said = None,
                 Said::Settled(settled) => {
@@ -97,7 +112,8 @@ impl Follow {
     }
 }
 
-/// An utterance capture said, with the floor when it was said.
+/// An utterance capture said, with the floor when it was said and the wake
+/// hint decided for it then.
 ///
 /// **Clocks.** The envelope is the beams' stream and a span of its clock in
 /// the consumer's one epoch, as capture said it. `floor` is an index of that
@@ -105,23 +121,36 @@ impl Follow {
 /// utterance's window opened, or the first frame the ring held. A
 /// discontinuity closes a window, so no frame from `floor` to the window's
 /// end is missing, and the window's speech was scored from `floor` at the
-/// earliest; a frame before it may lie on the far side of a break.
+/// earliest; a frame before it may lie on the far side of a break. The hint
+/// is on no clock.
 struct Kept {
     utterance: Message<Utterance>,
     floor: u64,
+    hint: Option<KeptHint>,
+}
+
+/// A wake hint, owned: the word the wake hints answered for the utterance,
+/// and its phrase. On no clock.
+struct KeptHint {
+    word: String,
+    phrase: PhraseBuf,
 }
 
 /// The transcribing behind the listening: the transcriber, the rate of the
-/// frames it is handed, the transcript gate's rule, the buffer its frames
-/// are converted into, and the utterances capture said: the one said last
-/// and neither withdrawn nor settled, and those settled and not yet read.
+/// frames it is handed, the transcript gate's rule, the wake hints told
+/// every claim of the beams, the buffer its frames are converted into, and
+/// the utterances capture said: the one said last and neither withdrawn nor
+/// settled, and those settled and not yet read.
 ///
 /// **Clocks.** `rate_hz` is the nominal rate of the beams' stream's clock.
-/// Each utterance is as [`Kept`] has it.
+/// The hints are told claims of the beams' stream alone, in the consumer's
+/// one epoch, so one state is for one stream as theirs must be. Each
+/// utterance is as [`Kept`] has it.
 pub(crate) struct Transcribe {
     transcriber: Box<dyn Transcriber + Send>,
     rate_hz: u32,
     rule: transcript_gate::Rule,
+    hints: WakeHints,
     samples: Vec<i16>,
     said: Option<Kept>,
     settled: Vec<Kept>,
@@ -129,17 +158,20 @@ pub(crate) struct Transcribe {
 
 impl Transcribe {
     /// Transcribing with `transcriber`, handed frames at `rate_hz`, the
-    /// nominal rate of the beams' stream's clock, and deciding by `rule`;
-    /// nothing said yet.
+    /// nominal rate of the beams' stream's clock, deciding by `rule` and
+    /// sending each utterance with the phrase `hints` answers; nothing said
+    /// yet.
     pub(crate) fn new(
         transcriber: Box<dyn Transcriber + Send>,
         rate_hz: u32,
         rule: transcript_gate::Rule,
+        hints: WakeHints,
     ) -> Self {
         Self {
             transcriber,
             rate_hz,
             rule,
+            hints,
             samples: Vec::new(),
             said: None,
             settled: Vec::new(),
@@ -205,7 +237,9 @@ impl Listening {
     /// holds whole, or that starts before its window's floor, is written
     /// `utterance_unread`; else its channel over its span is converted at
     /// the gain and handed to the transcriber, what it made of it is
-    /// written, and the transcript gate's decision after it.
+    /// written, and the transcript gate's decision after it. The transcriber
+    /// is handed the phrase of the wake hint decided when the utterance was
+    /// said, and its line names the hint's word.
     /// A sample that is not finite fails before the transcriber is called,
     /// and the utterances after it are dropped unread with the consumer.
     ///
@@ -224,7 +258,12 @@ impl Listening {
             return Ok(());
         };
         let held = beams.held();
-        for Kept { utterance, floor } in std::mem::take(&mut transcribe.settled) {
+        for Kept {
+            utterance,
+            floor,
+            hint,
+        } in std::mem::take(&mut transcribe.settled)
+        {
             assert_eq!(
                 utterance.stream,
                 beams.stream(),
@@ -261,7 +300,8 @@ impl Listening {
             };
             let audio = Audio::new(&transcribe.samples, transcribe.rate_hz)
                 .expect("an utterance's span is not empty and the rate is not zero");
-            let heard = transcribe.transcriber.transcribe(audio);
+            let phrase = hint.as_ref().map(|h| h.phrase.as_phrase());
+            let heard = transcribe.transcriber.transcribe(audio, phrase);
             wake_lines::transcribed(
                 lines,
                 &Addressed {
@@ -269,6 +309,7 @@ impl Listening {
                     body: wake_lines::Heard {
                         channel,
                         clipped_samples,
+                        hint_word: hint.as_ref().map(|h| h.word.as_str()),
                         heard: heard.as_ref(),
                     },
                 },
@@ -277,6 +318,18 @@ impl Listening {
             wake_lines::transcript_gate(lines, &decision.addressed(epoch));
         }
         Ok(())
+    }
+
+    /// A claim of the beams, handed to the wake hints with a transcriber and
+    /// to nothing without one. Refuses a word the hints were not built with.
+    ///
+    /// **Clocks.** The claim is of the beams' stream in the consumer's one
+    /// epoch, the stream and epoch every utterance is said in.
+    pub(crate) fn claimed(&mut self, claim: &Addressed<WakeClaim<'_>>) -> Result<(), UnknownWord> {
+        match &mut self.follow.transcribe {
+            Some(transcribe) => transcribe.hints.claimed(claim),
+            None => Ok(()),
+        }
     }
 
     /// The beams' ring shown: the first showing sets the floor to the first

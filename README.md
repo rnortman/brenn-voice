@@ -398,6 +398,53 @@ The libraries and the processes:
   reading of the host's clock. It compares addresses for equality only,
   reads no frame and no clock, and allocates. `//process/turn_pipeline`
   runs it.
+- `//sansio/wake_hint`, a sans-I/O library: which configured word's phrase
+  goes to the speech-to-text service with an utterance, or none. It is told
+  every claim of the wake scorer and keeps each word's latest saying, its
+  first and last claims' ends no more than `saying_frames` apart, and
+  whether another word was claimed near it. An utterance is sent with a
+  phrase when its opening is a grant and its span starts at or before the
+  grant's wake end (the utterances of a grant's first window: never a listen
+  window's, a barge's or a window given back after a decline); exactly one
+  word's latest saying holds that wake end, and that is the opening word;
+  no other word was claimed within the contest distance of that saying
+  while it was the word's latest; and no other word's latest saying lies
+  within the window of the wake end, either side. The phrase is the
+  opening word's, as configured. The window is
+  `min(saying_frames, wake_tail_frames + release_frames − claim_lag_frames)`,
+  the frames after a wake end up to which every claim is in hand when
+  capture says the utterance, and the contest distance
+  `max(window, ⌈saying_frames / 2⌉)`; `claim_lag_frames` is the wake
+  scorer's 1 280. Under the two example files:
+
+  | Example settings | `saying_frames` | `wake_tail_frames` | bound | window | contest distance |
+  |---|---|---|---|---|---|
+  | `flex_assistant` | 8 000 | 4 800 | 7 616 | 7 616 (0.476 s) | 7 616 |
+  | `aec_beams_replay` | 6 400 | 8 000 | 10 816 | 6 400 (0.4 s) | 6 400 |
+
+  The bound is `wake_tail_frames + release_frames − claim_lag_frames`, with
+  `release_frames` 4 096 in both.
+
+  So a command word run together with the wake word, ending within the
+  window of its end, withholds the phrase, and one said later in the
+  command does not. It holds two things: it never answers with a word
+  other than the one whose claim the opening's wake end is, and it answers
+  no phrase for a grant's first window where a second word's claim ending
+  within the window of the wake end was handed in before the question.
+  Both hold under one assumption, that claims of one stream are handed in
+  by their wake ends to within the window: a showing of at most one of the
+  scorer's chunks hands them in order exactly, and one of `n` chunks out of
+  order by at most `n − 1`. Its known limits are all on the side of no
+  phrase: the opening word claimed again more than `saying_frames` after
+  its saying began, before the utterance is said, replaces the saying and
+  no phrase is sent; a second word's claim near some claim of the opening
+  word's saying and not near the kept one withholds the phrase; and where
+  the window is below half of `saying_frames`, a second word's claim beyond
+  the window and within the contest distance, in hand when the utterance is
+  said, withholds it. It reads no frame and no clock, compares stream and
+  epoch only, saves and restores its state, and allocates when built and
+  not after. `//process/turn_pipeline` and
+  `//process/wake_scoring_front_end` run it.
 - `//sansio/alert_policy`, a sans-I/O library: which of a process's
   troubles is an operator alert, at what severity, with what title and
   body. Each kind of trouble alerts on its first failure and again no sooner
@@ -471,10 +518,13 @@ The libraries and the processes:
   request (`wake_request`), each claim not acted on with its reason
   (`wake_dropped`), each grant (`wake_grant`) and each refusal
   (`wake_refusal`); and what the transcribing said: its configuration,
-  the hints `language`, `prompt` and `hotwords` among it, each `null` when
-  not stated (`transcribing_started`), a settled utterance the ring no longer held
+  `language`, `null` when not stated, `wake_phrase` and the wake hints'
+  window, `hint_window_frames`, among it
+  (`transcribing_started`), a settled utterance the ring no longer held
   (`utterance_unread`), each transcript with its confidence (`transcript`)
-  or failure with its kind (`transcript_failed`), and the transcript gate's
+  or failure with its kind (`transcript_failed`), each with `hint_word`, the
+  word the wake hints answered for the utterance or `null`, whose phrase is
+  sent as `wake_phrase` says and not at all under `none`, and the transcript gate's
   decision (`transcript_gate`). Every line about frames carries stream,
   epoch and span, taken from the message's envelope. It states which of its
   lines two runs that cut the same frames differently agree on.
@@ -827,11 +877,13 @@ The libraries and the processes:
   with `[deciding]`, it listens after
   each granted address as `flex_capture` does, `listening_started` follows
   `wake_deciding_started`, and the listening's lines go among the rest. With
-  `[transcription]` too, `url` (an `http` URL) and `model`, and optionally
-  the hints `language`, `prompt` and `hotwords`, which go with every
-  request, only with `[listening]`, each
+  `[transcription]` too, `url` (an `http` URL), `model` and `wake_phrase`,
+  and optionally `language`, which goes with every request, only with
+  `[listening]`, each
   settled utterance is read back from the beams' ring and sent to the
-  speech-to-text service they name through `//io/http_transcriber`, and
+  speech-to-text service they name through `//io/http_transcriber`, with
+  the phrase of the wake word that opened it where `//sansio/wake_hint`
+  answers one, and
   ends in a transcript and the transcript gate's verdict:
   `transcribing_started` follows `listening_started`, and `utterance_unread`,
   `transcript`, `transcript_failed` and `transcript_gate` go among the rest.
@@ -1012,12 +1064,16 @@ The libraries and the processes:
   of 16 embeddings, 1 280 more for each embedding more) plus the frames of
   the longest block handed; a retention that takes no block is refused when it
   is built, and a block too long for the retention when it is handed.
-  `[transcription]`, `url` and `model` and the optional hints `language`,
-  `prompt` and `hotwords`, only with `[listening]`, has its reader here; a
-  hint of nothing but white space, or a `prompt` or `hotwords` of more than
-  1024 bytes, is refused naming its key; given a `//sansio/transcript` transcriber its caller built,
+  `[transcription]`, `url`, `model`, `wake_phrase` (`"prompt"`,
+  `"hotwords"`, `"both"` or `"none"`: the parts the phrase of the wake word
+  that opened an utterance is sent as) and the optional `language`, only
+  with `[listening]`, has its reader here; a `language` of nothing but white
+  space, or a `wake_phrase` of another string, is refused naming its key, and
+  so is a word's `phrase` with no letter or digit or of more than 1024
+  bytes; given a `//sansio/transcript` transcriber its caller built,
   the consumer transcribes each settled utterance's beam, at the listening's
-  gain, once, passes the transcript or the failure through
+  gain, once, with the phrase `//sansio/wake_hint` answered when capture
+  said the utterance, passes the transcript or the failure through
   `//sansio/transcript_gate`, and writes both, a settled utterance still
   waiting at the consumer's finish included. A call of the consumer then
   blocks for as long as the transcriber takes.
@@ -1043,9 +1099,10 @@ The libraries and the processes:
   the ledger as a wake's is, and opens capture's barge window from the run
   that cut, whose utterance the gate gives the provenance `barge` and the
   ledger dispatches with `via` `barge`. A reply's `<barge/>` mark goes to
-  Barge when its message is taken, before its speech. Every word needs a phrase in Barge's configuration, and a route
-  with an announcements channel a name capture takes, or the pipeline is
-  refused when built. The reference's blocks go to the ledger and the
+  Barge when its message is taken, before its speech. Barge's phrases are
+  the words' own `phrase`s. Every word's phrase must be one
+  `transcript::Phrase::new` takes, and a route with an announcements channel needs a name capture
+  takes, or the pipeline is refused when built. The reference's blocks go to the ledger and the
   announcements stage, then to the wake policy and capture, both handed
   the one own-playback rule made from its configuration; a window is read
   no further than those blocks reach. It takes the capture's blocks, gaps and epochs, and from outside,
@@ -1194,7 +1251,7 @@ The rules of the statement, the same for every section:
 | `[[word]]`, one or more | `name` `model` (a head's file) `phrase` `threshold` `meaning` (`"command"` or `"address"`) `route` (beside `"address"` only) `channel` (beside `"command"` only) `level_floor_db` (`"none"` or dB) | `//process/wake_scoring_front_end` |
 | `[deciding]` | `saying_frames` `source` | `//process/wake_scoring_front_end` |
 | `[listening]` | `gain_db` `wake_tail_frames` `command_wait_frames` `end_silence_frames` (frames from the end of speech to the cut, above 4096) | `//process/wake_scoring_front_end` |
-| `[transcription]` | `url` `model` `[language]` `[prompt]` `[hotwords]` (each sent with every request) | `//process/wake_scoring_front_end` |
+| `[transcription]` | `url` `model` `wake_phrase` (`prompt`, `hotwords`, `both` or `none`: how a wake word's phrase is sent) `[language]` (sent with every request) | `//process/wake_scoring_front_end` |
 | `[gate]` | `no_speech_max` `avg_logprob_min` (`"none"` or a number) | `//process/turn_front_end` |
 | `[turn]` | `room` `response_wait_ms` `continuation_wait_s` `quiet_frames` `audible_wait_ms` `interruption_wait_s` `listen_wait_frames` | `//process/turn_front_end` |
 | `[own_playback]` | `mode` (`"wake"` or `"mute"`) `speech` (`"off"` or `"cut"`) `speech_threshold` `speech_sustain_frames` | `//process/turn_front_end` |
@@ -1234,8 +1291,10 @@ transcription's share of that time depends on the service.
 long a window opened by a reply's or an announcement's `<listen/>` waits for
 speech to begin.
 A word's `phrase` is what a person says for the word, as text, and holds
-a letter or a digit: a grant of the word over a reply in progress cuts the
-reply, unless the reply's own words have said the phrase.
+a letter or a digit and at most 1024 bytes: a grant of the word over a reply
+in progress cuts the reply, unless the reply's own words have said the
+phrase; and it is sent to the speech-to-text service with an utterance the
+word opened, as `transcription.wake_phrase` says.
 `front_end.reference_block_frames` above the wake scorer's lag plus the
 beams' lag plus one, 1 299 with four microphones, is refused.
 
@@ -1419,7 +1478,8 @@ What it writes, and where:
 
 - stdout, one JSON line each: the capture's lines and the routing's, as
   `flex_capture` writes them; `turn_pipeline_started`, every figure the
-  pipeline was built from, the transcription's hints among them, and the
+  pipeline was built from, the transcription's `language` and
+  `wake_phrase` and the wake hints' window among them, and the
   relay's queue length;
   `front_end_failed` and `front_end_stopped`; the
   playback's lines, `speech_synthesised`, `speech_not_synthesised`,

@@ -26,7 +26,10 @@
 //! Written only:
 //!
 //! - `transcribe_asked`: a request to transcribe an utterance: its address,
-//!   its body as `utterance` states one, `gain` and `rate_hz`. No frames.
+//!   its body as `utterance` states one, `gain`, `rate_hz` and `hint_word`,
+//!   the word the wake hints answered for the utterance or `null`; its
+//!   phrase is sent as `turn_pipeline_started`'s `transcribe_wake_phrase`
+//!   says, and not at all under `none`. No frames.
 //! - `subscribe_asked`: a request to subscribe: the hold, every field.
 //! - `publish_asked`: a request to publish: the publish and its purpose.
 //! - `transcribe_forgo_asked`: a request that an utterance's transcript,
@@ -448,6 +451,7 @@ struct TranscribeLine<'r> {
     utterance: UtteranceFields<'r>,
     gain: f64,
     rate_hz: u32,
+    hint_word: Option<&'r str>,
 }
 
 #[derive(Serialize)]
@@ -609,12 +613,17 @@ pub fn input<W: Write>(lines: &mut Lines<W>, placed: &Placed, input: &Input) {
 }
 
 /// `transcribe_asked`: a request to transcribe `utterance`, whose frames
-/// were converted at `gain`, of a clock at nominal rate `rate_hz`.
+/// were converted at `gain`, of a clock at nominal rate `rate_hz`, with
+/// `hint_word`, the word the wake hints answered for it, or `None`. The
+/// word's phrase is sent as `turn_pipeline_started`'s
+/// `transcribe_wake_phrase` says, and not at all under `none`. The phrase's
+/// text is not written: the started line states each word's.
 pub fn transcribe_asked<W: Write>(
     lines: &mut Lines<W>,
     utterance: &Addressed<Utterance>,
     gain: f64,
     rate_hz: u32,
+    hint_word: Option<&str>,
 ) {
     lines.emit(
         "transcribe_asked",
@@ -622,6 +631,7 @@ pub fn transcribe_asked<W: Write>(
             utterance: utterance_fields(utterance),
             gain,
             rate_hz,
+            hint_word,
         },
     );
 }
@@ -1023,9 +1033,10 @@ pub fn level<W: Write>(lines: &mut Lines<W>, utterance: &Address, level: &Level)
 /// `routes`, in the order stated, each table's keys under their own names
 /// ([`StartedWord`], [`StartedRoute`]); `[deciding]`'s keys as
 /// `wake_saying_frames` and `wake_source`; `[listening]`'s as `listen_` and
-/// the key; `[transcription]`'s as `transcribe_` and the key, its hints
-/// `transcribe_language`, `transcribe_prompt` and `transcribe_hotwords` each
-/// `null` when not stated;
+/// the key; `[transcription]`'s as `transcribe_` and the key,
+/// `transcribe_language` `null` when not stated, and
+/// `transcribe_hint_window_frames`, a figure no key states: the wake hints'
+/// window the pipeline derived;
 /// `own_playback.mode` as `own_playback`, and `[own_playback]`'s other keys
 /// under its section's name and their own. `own_playback_tail_frames` is a
 /// fixed figure of the mode.
@@ -1070,8 +1081,8 @@ pub struct PipelineStarted<'a> {
     pub transcribe_url: &'a str,
     pub transcribe_model: &'a str,
     pub transcribe_language: Option<&'a str>,
-    pub transcribe_prompt: Option<&'a str>,
-    pub transcribe_hotwords: Option<&'a str>,
+    pub transcribe_wake_phrase: &'a str,
+    pub transcribe_hint_window_frames: u64,
     pub gate_no_speech_max: f32,
     pub gate_avg_logprob_min: Option<f32>,
     pub room: &'a str,

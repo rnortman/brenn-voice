@@ -342,12 +342,13 @@ fn sink<'r, F: Write>(
                 frames,
                 gain,
                 rate_hz,
+                hint,
             } => {
                 let channel = utterance.body.channel;
                 let mut samples = Vec::new();
                 channel_to_s16(frames, channel, utterance.address.span, gain, &mut samples)
                     .expect("the pipeline lends frames all finite, at a gain it took");
-                asks.transcribe(utterance.address, samples, rate_hz)
+                asks.transcribe(utterance.address, samples, rate_hz, hint.map(|h| h.phrase))
             }
             Said::Subscribe(hold) => {
                 asks.call(Action::Subscribe(hold));

@@ -28,17 +28,23 @@ fn barge_of(mode: Mode, unmarked: BargeSpeech) -> Barge<u32, Ear> {
     Barge::new(config(), rule(mode), speech_of(unmarked)).unwrap()
 }
 
-const JARVIS: Phrase<'static> = Phrase {
-    word: "hey_jarvis",
-    phrase: "hey jarvis",
-};
-const REACHY: Phrase<'static> = Phrase {
-    word: "hey_reachy",
-    phrase: "Hey, Reachy!",
-};
+fn phrase(word: &'static str, phrase: &'static str) -> Phrase<'static> {
+    Phrase {
+        word,
+        phrase: transcript::Phrase::new(phrase).unwrap(),
+    }
+}
+
+fn jarvis() -> Phrase<'static> {
+    phrase("hey_jarvis", "hey jarvis")
+}
+
+fn reachy() -> Phrase<'static> {
+    phrase("hey_reachy", "Hey, Reachy!")
+}
 
 fn config() -> Config {
-    Config::new(&[JARVIS, REACHY]).unwrap()
+    Config::new(&[jarvis(), reachy()]).unwrap()
 }
 
 fn barge() -> Barge<u32, Ear> {
@@ -341,33 +347,12 @@ fn over_of_another_owner_changes_nothing() {
 }
 
 #[test]
-fn config_refuses_no_words_a_word_twice_and_a_phrase_with_no_word() {
+fn config_refuses_no_words_and_a_word_twice() {
     assert_eq!(Config::new(&[]), Err(InvalidConfig::NoWords));
     assert_eq!(
-        Config::new(&[
-            JARVIS,
-            Phrase {
-                word: "hey_jarvis",
-                phrase: "jarvis"
-            }
-        ]),
+        Config::new(&[jarvis(), phrase("hey_jarvis", "jarvis")]),
         Err(InvalidConfig::DuplicateWord { index: 1 })
     );
-    for phrase in ["", "---", " , ! "] {
-        assert_eq!(
-            Config::new(&[
-                REACHY,
-                Phrase {
-                    word: "hey_jarvis",
-                    phrase
-                }
-            ]),
-            Err(InvalidConfig::NoWordInPhrase { index: 1 }),
-            "{phrase:?}"
-        );
-        assert!(!holds_a_word(phrase), "{phrase:?}");
-    }
-    assert!(holds_a_word("hey jarvis"));
     let config = config();
     assert!(config.knows("hey_jarvis"));
     assert!(config.knows("hey_reachy"));
@@ -474,7 +459,7 @@ fn a_floor_refused_changes_nothing() {
     let refused = |into: &mut Barge<u32, Ear>, bytes: &[u8]| refused_into(into, bytes);
 
     let mut one_word = Barge::<u32, Ear>::new(
-        Config::new(&[JARVIS]).unwrap(),
+        Config::new(&[jarvis()]).unwrap(),
         rule(Mode::Wake),
         speech_of(BargeSpeech::Off),
     )
@@ -519,17 +504,17 @@ fn a_floor_refused_changes_nothing() {
 fn the_words_are_given_in_the_configuration_s_order() {
     assert_eq!(
         barge().words().collect::<Vec<_>>(),
-        [JARVIS.word, REACHY.word]
+        [jarvis().word, reachy().word]
     );
     let swapped = Barge::<u32, Ear>::new(
-        Config::new(&[REACHY, JARVIS]).unwrap(),
+        Config::new(&[reachy(), jarvis()]).unwrap(),
         rule(Mode::Wake),
         speech_of(BargeSpeech::Off),
     )
     .unwrap();
     assert_eq!(
         swapped.words().collect::<Vec<_>>(),
-        [REACHY.word, JARVIS.word]
+        [reachy().word, jarvis().word]
     );
 }
 

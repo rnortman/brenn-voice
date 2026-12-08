@@ -160,6 +160,7 @@ fn speech_over_a_reply_under_cut_cuts_it_and_is_dispatched_as_a_barge() {
     let lent = run.lent();
     assert_eq!(lent.body.opening, Opening::Barge);
     assert_eq!(lent.body.over_playback, Some(true));
+    assert_eq!(run.hint(), None, "a barge's utterance has no phrase");
     let decided = run.said.len();
     run.now += s(1);
     run.transcript("stop");

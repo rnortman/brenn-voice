@@ -93,6 +93,7 @@ pub const JARVIS: Word<'static> = Word {
     threshold: 0.5,
     meaning: Meaning::Address { route: ROUTE },
     level_floor: None,
+    phrase: PHRASE,
 };
 static WORDS: [Word<'static>; 1] = [JARVIS];
 
@@ -164,11 +165,6 @@ pub fn configured(retain_frames: usize, mode: Mode) -> Config<'static> {
         room_mic: 0,
         room: room_level::Figures::PORTED,
         routes: routes(),
-        barge: barge::Config::new(&[barge::Phrase {
-            word: JARVIS.name,
-            phrase: PHRASE,
-        }])
-        .unwrap(),
         speech: barge::Speech {
             unmarked: brain_codec::BargeSpeech::Off,
             sustain: barge::Sustain::PORTED,
@@ -293,6 +289,7 @@ end_silence_frames = 19968
 [transcription]
 url = "http://127.0.0.1:9/"
 model = "whisper"
+wake_phrase = "prompt"
 
 [gate]
 no_speech_max = 0.2
@@ -590,6 +587,8 @@ pub enum Rec {
         frames: Vec<f32>,
         gain: f64,
         rate_hz: u32,
+        /// The hint's word and phrase.
+        hint: Option<(String, String)>,
     },
     Subscribe(Hold),
     Publish {
@@ -671,6 +670,7 @@ impl Rec {
                 frames,
                 gain,
                 rate_hz,
+                hint,
             } => {
                 let span = utterance.address.span;
                 assert_eq!(frames.stream(), utterance.address.stream);
@@ -687,6 +687,7 @@ impl Rec {
                     frames: copied,
                     gain,
                     rate_hz,
+                    hint: hint.map(|h| (h.word.to_owned(), h.phrase.as_str().to_owned())),
                 }
             }
             Said::Subscribe(hold) => Rec::Subscribe(hold),
@@ -1079,6 +1080,16 @@ impl Run {
     pub fn lent(&self) -> Addressed<Utterance> {
         match self.said.iter().rev().find(|r| r.is_transcribe()) {
             Some(Rec::Transcribe { utterance, .. }) => *utterance,
+            _ => panic!("nothing lent: {:?}", self.said),
+        }
+    }
+
+    /// The hint of the last [`Said::Transcribe`]: its word and phrase.
+    pub fn hint(&self) -> Option<(&str, &str)> {
+        match self.said.iter().rev().find(|r| r.is_transcribe()) {
+            Some(Rec::Transcribe { hint, .. }) => {
+                hint.as_ref().map(|(w, p)| (w.as_str(), p.as_str()))
+            }
             _ => panic!("nothing lent: {:?}", self.said),
         }
     }

@@ -16,11 +16,12 @@ use reply_volume::Resolution;
 use room_level::RoomError;
 use silero_vad::SileroError;
 use speech_probability::SpeechProbability;
-use transcript::{Failure, Transcript};
+use transcript::{Failure, PhraseError, Transcript};
 use transcript_gate::Decision;
 use turn_ledger::{Misuse, Voice, What};
 use utterance_capture::{CaptureError, Ear, Utterance};
 use wake_arbiter::Ruling;
+use wake_hint::{Hint, UnknownWord};
 use wake_policy::PolicyError;
 use wake_scoring_pipeline::{Clipped, ScoringError};
 
@@ -135,11 +136,19 @@ pub enum Said<'a> {
     /// `rate_hz` is the nominal rate of the listened stream's clock: a reader
     /// that makes a `transcript::Audio` converts the span at `gain`, as
     /// `wake_scoring_pipeline::channel_to_s16` does, and states `rate_hz`.
+    ///
+    /// `hint` is the wake hints' answer when the utterance is asked for: for
+    /// an utterance of a grant's first window, the word whose saying holds
+    /// the grant's wake end and its phrase, where no second word was claimed
+    /// within the hints' window of that sound; `None` otherwise. A reader
+    /// hands `hint`'s phrase to the transcriber with the audio, as a
+    /// statement that the audio holds those words. On no clock.
     Transcribe {
         utterance: Addressed<Utterance>,
         frames: &'a dyn FrameSource<f32>,
         gain: f64,
         rate_hz: u32,
+        hint: Option<Hint<'a>>,
     },
     /// A request: the transcript of `utterance`, asked by an earlier
     /// [`Said::Transcribe`] and not answered, is no longer wanted: capture
@@ -234,6 +243,7 @@ impl fmt::Debug for Said<'_> {
                 frames,
                 gain,
                 rate_hz,
+                hint,
             } => f
                 .debug_struct("Transcribe")
                 .field("utterance", utterance)
@@ -243,6 +253,7 @@ impl fmt::Debug for Said<'_> {
                 )
                 .field("gain", gain)
                 .field("rate_hz", rate_hz)
+                .field("hint", hint)
                 .finish(),
             Self::Subscribe(s) => f.debug_tuple("Subscribe").field(s).finish(),
             Self::Publish { publish, purpose } => f
@@ -394,8 +405,12 @@ pub enum BuildError {
     NoCommandChannel { word: String },
     /// A command in the link's table that is no command word of the words.
     NotACommand { word: String },
-    /// A word Barge's configuration has no phrase for.
-    NoPhrase { word: String },
+    /// Barge's phrases refused the words.
+    Barge(barge::InvalidConfig),
+    /// The phrase of the word at `index` of the words, refused.
+    Phrase { index: usize, error: PhraseError },
+    /// The wake hints refused the words.
+    Hints(wake_hint::Invalid),
     /// `ledger.continuation_wait` is not a whole number of seconds.
     ContinuationWait { wait: Duration },
     /// More claims could pend than the policy holds: `most`, counted for
@@ -472,9 +487,9 @@ impl fmt::Display for BuildError {
                 f,
                 "the link's table has a channel for {word:?}, which is no command word"
             ),
-            Self::NoPhrase { word } => {
-                write!(f, "word {word:?} has no phrase in barge's configuration")
-            }
+            Self::Barge(e) => write!(f, "barge's phrases: {e}"),
+            Self::Phrase { index, error } => write!(f, "word {index}'s phrase {error}"),
+            Self::Hints(e) => write!(f, "the wake hints: {e}"),
             Self::ContinuationWait { wait } => write!(
                 f,
                 "ledger.continuation_wait {wait:?} is not a whole number of seconds"
@@ -549,6 +564,8 @@ pub enum PipelineError {
     Ledger(Misuse),
     /// The transcript requests refused what capture said.
     Requests(transcript_requests::Misuse),
+    /// The wake hints refused a claim of a word they were not built with.
+    Hint(UnknownWord),
     /// The table of clocks refused.
     Clock(ClockError),
     /// The room's meter refused the microphones' ring.
@@ -594,6 +611,7 @@ impl fmt::Display for PipelineError {
             Self::BargePlayback(e) => write!(f, "barge's playback statement: {e}"),
             Self::Ledger(e) => write!(f, "the turn ledger: {e}"),
             Self::Requests(e) => write!(f, "the transcript requests: {e}"),
+            Self::Hint(e) => write!(f, "the wake hints: {e}"),
             Self::Clock(e) => write!(f, "the table of clocks: {e}"),
             Self::Meter(e) => write!(f, "the room's meter: {e}"),
             Self::Room(e) => write!(f, "the room stage: {e}"),
@@ -651,6 +669,8 @@ pub enum Part {
     Listening,
     /// The transcript requests.
     Requests,
+    /// The wake hints: each word's latest saying.
+    Hints,
     /// Barge: its floor, the ear, the reply's mark, the run of speech and the
     /// playback statement.
     Barge,
@@ -681,6 +701,7 @@ impl fmt::Display for Part {
             Self::Capture => f.write_str("utterance capture"),
             Self::Listening => f.write_str("the listening"),
             Self::Requests => f.write_str("the transcript requests"),
+            Self::Hints => f.write_str("the wake hints"),
             Self::Barge => f.write_str("barge"),
             Self::Ledger => f.write_str("the turn ledger"),
             Self::Announcements => f.write_str("the announcements"),
@@ -699,8 +720,6 @@ impl fmt::Display for Part {
 pub enum Layout {
     /// The words, in the order of [`crate::Config::words`].
     Words,
-    /// Barge's words, in the order of its configuration.
-    BargeWords,
     /// The routes, in their order, each with whether it has an
     /// announcements channel and a contract channel.
     Routes,
@@ -720,7 +739,6 @@ impl fmt::Display for Layout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Words => "the words",
-            Self::BargeWords => "barge's words",
             Self::Routes => "the routes",
             Self::Streams => "the streams' keys",
             Self::Clock => "the capture's clock",

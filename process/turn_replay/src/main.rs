@@ -69,7 +69,8 @@
 //! record it writes. Read, checked as a live run checks it, and used by
 //! nothing, since a replay asks no service and opens no device:
 //! `[transcription]`'s and `[speech]`'s URLs, models and voice, and
-//! `[transcription]`'s hints, which the started line states; the notices'
+//! `[transcription]`'s `language` and `wake_phrase`, which the started line
+//! states; the notices'
 //! texts, of which only whether a failed wake's notice is stated reaches the
 //! pipeline; `[bus]`; `[alerts]`; `turn_record.budget_bytes` and
 //! `file_bytes`. No file the statement names is opened but the words'

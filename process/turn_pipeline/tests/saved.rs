@@ -221,6 +221,16 @@ fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
             .iter()
             .any(|r| matches!(r.announcements(), Some(announcements::Said::Ended { .. })))
     );
+    // The utterance is asked with the wake word's phrase after the cut
+    // between the claim and the utterance, so a restore there must say the
+    // same hint from the wake hints it restored.
+    let lent = at(&Rec::is_transcribe);
+    assert!(cuts[1].1.said.len() <= lent && lent < cuts[2].1.said.len());
+    assert!(
+        matches!(&said[lent], Rec::Transcribe { hint: Some((word, _)), .. } if word == JARVIS.name),
+        "{:?}",
+        said[lent]
+    );
 
     for (from, cut) in &cuts {
         let mut resumed = resumed(cut, config(Mode::Wake), models());
@@ -351,7 +361,7 @@ fn a_restore_whose_request_is_off_the_beams_or_of_an_earlier_layout_is_refused()
         out
     };
     let fresh = saved_of(&Pipeline::new(base(), spec(), models_for(base().words)).unwrap());
-    for mark in [b"tpl4", b"tpl5", b"tpl6"] {
+    for mark in [b"tpl4", b"tpl5", b"tpl6", b"tpl7"] {
         let mut earlier = bytes.clone();
         earlier[..4].copy_from_slice(mark);
         let mut offered = Pipeline::new(base(), spec(), models_for(base().words)).unwrap();
@@ -412,6 +422,7 @@ const ALEXA: Word<'static> = Word {
     threshold: 0.5,
     meaning: Meaning::Address { route: SECOND },
     level_floor: None,
+    phrase: "alexa",
 };
 const SECOND: &str = "second";
 const RENAMED: &str = "other";
@@ -472,8 +483,8 @@ fn routes(routes: Vec<(String, RouteChannels)>) -> Routes {
 }
 
 /// The layout every saved state of these tests is of: [`JARVIS`] then
-/// [`ALEXA`], Barge's phrases in that order, the first route with an
-/// announcements channel and the second with a contract.
+/// [`ALEXA`], the first route with an announcements channel and the second
+/// with a contract.
 fn two_routes() -> Routes {
     routes(vec![
         first_route(true, false),
@@ -481,32 +492,11 @@ fn two_routes() -> Routes {
     ])
 }
 
-fn barge_of(words: &[&'static str]) -> barge::Config {
-    let phrases: Vec<barge::Phrase<'_>> = words
-        .iter()
-        .map(|&word| barge::Phrase {
-            word,
-            phrase: if word == ALEXA.name {
-                "alexa"
-            } else {
-                turn_script::PHRASE
-            },
-        })
-        .collect();
-    barge::Config::new(&phrases).unwrap()
-}
-
-/// [`config`] under [`Mode::Wake`] with `words`, `routes` and Barge's
-/// phrases for `barge` in that order.
-fn laid_out(
-    words: &'static [Word<'static>],
-    routes: Routes,
-    barge: &[&'static str],
-) -> Config<'static> {
+/// [`config`] under [`Mode::Wake`] with `words` and `routes`.
+fn laid_out(words: &'static [Word<'static>], routes: Routes) -> Config<'static> {
     let mut c = config(Mode::Wake);
     c.words = words;
     c.routes = routes;
-    c.barge = barge_of(barge);
     c
 }
 
@@ -519,7 +509,7 @@ fn models_for(words: &[Word<'_>]) -> Models {
 }
 
 fn base() -> Config<'static> {
-    laid_out(&JARVIS_ALEXA, two_routes(), &[JARVIS.name, ALEXA.name])
+    laid_out(&JARVIS_ALEXA, two_routes())
 }
 
 /// A run of `config` through the phrase and the command, its utterance lent:
@@ -551,22 +541,16 @@ fn refused_and_as_built(bytes: &[u8], config: Config<'static>, refused: RestoreE
 #[test]
 fn a_restore_under_words_or_routes_laid_out_otherwise_is_refused_naming_them() {
     let bytes = saved_mid_turn(base());
-    let both = [JARVIS.name, ALEXA.name];
     let cases = [
         (
             "two words exchanged",
-            laid_out(&ALEXA_JARVIS, two_routes(), &both),
+            laid_out(&ALEXA_JARVIS, two_routes()),
             Layout::Words,
         ),
         (
             "another word count",
-            laid_out(&JARVIS_ONLY, two_routes(), &both),
+            laid_out(&JARVIS_ONLY, two_routes()),
             Layout::Words,
-        ),
-        (
-            "two phrases exchanged",
-            laid_out(&JARVIS_ALEXA, two_routes(), &[ALEXA.name, JARVIS.name]),
-            Layout::BargeWords,
         ),
         (
             "two routes exchanged",
@@ -576,7 +560,6 @@ fn a_restore_under_words_or_routes_laid_out_otherwise_is_refused_naming_them() {
                     second_route(SECOND, "brenn:pod2.replies", false, true),
                     first_route(true, false),
                 ]),
-                &both,
             ),
             Layout::Routes,
         ),
@@ -588,7 +571,6 @@ fn a_restore_under_words_or_routes_laid_out_otherwise_is_refused_naming_them() {
                     first_route(true, false),
                     second_route(RENAMED, "brenn:pod2.replies", false, true),
                 ]),
-                &both,
             ),
             Layout::Routes,
         ),
@@ -600,7 +582,6 @@ fn a_restore_under_words_or_routes_laid_out_otherwise_is_refused_naming_them() {
                     first_route(false, false),
                     second_route(SECOND, "brenn:pod2.replies", true, true),
                 ]),
-                &both,
             ),
             Layout::Routes,
         ),
@@ -612,7 +593,6 @@ fn a_restore_under_words_or_routes_laid_out_otherwise_is_refused_naming_them() {
                     first_route(true, true),
                     second_route(SECOND, "brenn:pod2.replies", false, false),
                 ]),
-                &both,
             ),
             Layout::Routes,
         ),
@@ -803,7 +783,6 @@ fn a_restore_under_the_same_layout_and_other_figures_is_taken() {
             first_route(true, false),
             second_route(SECOND, "brenn:pod2.answers", false, true),
         ]),
-        &[JARVIS.name, ALEXA.name],
     );
     let mut offered = Pipeline::new(figures, spec(), models_for(&JARVIS_ALEXA_HIGHER)).unwrap();
     offered.restore(&bytes).unwrap_or_else(|e| panic!("{e}"));

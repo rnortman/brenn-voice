@@ -6,9 +6,9 @@ statement, [wake], the word's table, [deciding], [listening] and
 beams' claims with //sansio/wake_policy, rules on its requests with
 //sansio/wake_arbiter, listens after each granted address with
 //sansio/utterance_capture and //sansio/silero_vad, with a transcriber
-of //sansio/transcript's seam reads each settled utterance back and has
-//sansio/transcript_gate decide on it, and writes their lines among the
-front end's.
+of //sansio/transcript's seam reads each settled utterance back, with the
+phrase //sansio/wake_hint answers for it, and has //sansio/transcript_gate
+decide on it, and writes their lines among the front end's.
 
 Glue, as a library: it names libraries under io/ for the lines and the
 relay's consumer seam, and none that opens a device or a file; the lines'
@@ -50,6 +50,7 @@ rust_library(
         "//sansio/utterance_capture",
         "//sansio/wake_arbiter",
         "//sansio/wake_claim",
+        "//sansio/wake_hint",
         "//sansio/wake_policy",
         "@brenn_acoustics//brenn_stage",
     ],

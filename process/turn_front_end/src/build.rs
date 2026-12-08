@@ -14,7 +14,7 @@ use turn_lines::{StartedRoute, StartedWord};
 use turn_pipeline::{BuildError, Config, Laxer, Models, Pipeline, Word};
 use wake_arbiter::SourceId;
 use wake_policy::{InvalidPolicy, Meaning};
-use wake_scoring_front_end::MeaningArg;
+use wake_scoring_front_end::{MeaningArg, wake_phrase_value};
 use wake_scoring_pipeline::ScoringError;
 
 use crate::settings::{Settings, Untranscribed};
@@ -63,16 +63,18 @@ pub fn build(
     let front = aec_beams_front_end::pipeline_config(&settings.front, captured, clock, &angles)?;
     let keys = Keys(settings);
     let words = &settings.wake.words;
-    let phrases: Vec<barge::Phrase<'_>> = words
-        .iter()
-        .map(|w| barge::Phrase {
-            word: &w.name,
-            phrase: &w.phrase,
-        })
-        .collect();
-    // Barge refuses a name stated twice among all the words, so every name
+    // A name stated twice among all the words is refused here, so every name
     // the link's table refuses is one word's.
-    let barge = barge::Config::new(&phrases).map_err(|e| keys.barge_refusal(&e))?;
+    if let Some((index, word)) = words
+        .iter()
+        .enumerate()
+        .find(|(index, w)| words[..*index].iter().any(|earlier| earlier.name == w.name))
+    {
+        return Err(format!(
+            "word[{index}].name: an earlier word is named {:?} too",
+            word.name
+        ));
+    }
     let routes = Routes::new(
         settings
             .routes
@@ -98,6 +100,7 @@ pub fn build(
                 MeaningArg::Address(route) => Meaning::Address { route },
             },
             level_floor: w.level_floor(),
+            phrase: &w.phrase,
         })
         .collect();
     let turn = &settings.turn;
@@ -132,7 +135,6 @@ pub fn build(
         room_mic: settings.room_mic,
         room: room_level::Figures::PORTED,
         routes,
-        barge,
         speech: turn.speech,
         announcements_waiting: announcements::PORTED_WAITING,
     };
@@ -224,8 +226,15 @@ impl Keys<'_> {
                 None => return error.to_string(),
             },
             BuildError::Policy(InvalidPolicy::DuplicateWord { index })
-            | BuildError::Scoring(ScoringError::DuplicateWord { index }) => {
+            | BuildError::Scoring(ScoringError::DuplicateWord { index })
+            | BuildError::Hints(wake_hint::Invalid::DuplicateName { index })
+            | BuildError::Hints(wake_hint::Invalid::EmptyName { index })
+            | BuildError::Barge(barge::InvalidConfig::DuplicateWord { index }) => {
                 format!("word[{index}].name")
+            }
+            BuildError::Barge(barge::InvalidConfig::NoWords) => "[[word]]".to_owned(),
+            BuildError::Phrase { index, error } => {
+                return format!("word[{index}].phrase: {error}");
             }
             BuildError::Speech(barge::InvalidSpeech::Deaf) => "own_playback.speech".to_owned(),
             BuildError::Speech(barge::InvalidSpeech::Threshold)
@@ -289,23 +298,12 @@ impl Keys<'_> {
             None => format!("[[route]]: {error}"),
         }
     }
-
-    /// `error`, Barge's refusal of the words' phrases, as a usage error's
-    /// text naming the word's key.
-    fn barge_refusal(&self, error: &barge::InvalidConfig) -> String {
-        match error {
-            barge::InvalidConfig::DuplicateWord { index } => format!("word[{index}].name: {error}"),
-            barge::InvalidConfig::NoWordInPhrase { index } => {
-                format!("word[{index}].phrase: {error}")
-            }
-            barge::InvalidConfig::NoWords => format!("[[word]]: {error}"),
-        }
-    }
 }
 
 /// `turn_pipeline_started` on `lines`: every figure of `settings`, the
 /// captured stream's key and clock, `run`'s three, `least_retain_frames`,
-/// the least retention of the pipeline built from them, and `queue_blocks`,
+/// the least retention of the pipeline built from them, `hint_window_frames`,
+/// its wake hints' window, and `queue_blocks`,
 /// the length in blocks of the queue the pipeline is handed blocks through.
 /// `model_sha256` holds the SHA-256 of each word's head as read, one per
 /// word in word order; another count is the caller's bug and panics.
@@ -322,6 +320,7 @@ pub fn pipeline_started<W: Write>(
     clock: ClockSpec,
     run: &Run<'_>,
     least_retain_frames: u64,
+    hint_window_frames: u64,
     queue_blocks: usize,
 ) {
     let Settings {
@@ -410,9 +409,9 @@ pub fn pipeline_started<W: Write>(
             listen_end_silence_frames: listening.end_silence_frames,
             transcribe_url: &transcribing.url,
             transcribe_model: &transcribing.model,
-            transcribe_language: transcribing.hints.language.as_deref(),
-            transcribe_prompt: transcribing.hints.prompt.as_deref(),
-            transcribe_hotwords: transcribing.hints.hotwords.as_deref(),
+            transcribe_language: transcribing.language.as_deref(),
+            transcribe_wake_phrase: wake_phrase_value(transcribing.wake_phrase),
+            transcribe_hint_window_frames: hint_window_frames,
             gate_no_speech_max: gate.no_speech_max,
             gate_avg_logprob_min: gate.avg_logprob_min,
             room: &turn.room,

@@ -12,7 +12,7 @@ use turn_front_end::{Run, Settings, Untranscribed, build, pipeline_started};
 use turn_pipeline::Pipeline;
 use turn_script::{CAPTURED, CLOCK, EPOCH, ROUTE, Rec, Taken, models, spec};
 use utterance_capture::Opening;
-use wake_scoring_front_end::MeaningArg;
+use wake_scoring_front_end::{MeaningArg, PhraseAs};
 
 /// The settings of `turn_script`'s configuration, read out of a statement as
 /// a process reads them, the retention at `retain_frames`.
@@ -443,7 +443,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
     let least = least();
     let mut settings = settings(least as usize);
     settings.room_mic = 1;
-    settings.transcribing.hints.prompt = Some("Hey Jarvis,".to_owned());
+    settings.transcribing.wake_phrase = PhraseAs::Hotwords;
     let pipeline = built(&settings).unwrap();
     let mut lines = Lines::new("test", Vec::new());
     let jarvis_sha256 = "a".repeat(64);
@@ -455,6 +455,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         CLOCK,
         &RUN,
         pipeline.least_retain_frames(),
+        pipeline.hint_window_frames(),
         48,
     );
     let out = String::from_utf8(lines.into_inner()).unwrap();
@@ -487,8 +488,9 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
         ("listen_end_silence_frames", json!(19_968)),
         ("transcribe_url", json!("http://127.0.0.1:9/")),
         ("transcribe_language", Value::Null),
-        ("transcribe_prompt", json!("Hey Jarvis,")),
-        ("transcribe_hotwords", Value::Null),
+        ("transcribe_wake_phrase", json!("hotwords")),
+        // saying_frames 6 400 is below wake_tail_frames 8 000 + 4 096 − 1 280.
+        ("transcribe_hint_window_frames", json!(6_400)),
         ("gate_no_speech_max", json!(0.2)),
         ("gate_avg_logprob_min", Value::Null),
         ("room", json!("kitchen")),
@@ -545,7 +547,7 @@ fn the_started_line_states_what_the_pipeline_was_built_from() {
     let mut lines = Lines::new("test", Vec::new());
     let digests = ["a", "b", "c"].map(|d| d.repeat(64));
     pipeline_started(
-        &mut lines, &several, &digests, CAPTURED, CLOCK, &RUN, least, 48,
+        &mut lines, &several, &digests, CAPTURED, CLOCK, &RUN, least, 7_616, 48,
     );
     let out = String::from_utf8(lines.into_inner()).unwrap();
     let line: Value = serde_json::from_str(out.trim_end()).unwrap();
@@ -628,6 +630,7 @@ fn the_started_line_states_a_failed_wake_s_text_or_clip() {
             CLOCK,
             &RUN,
             least(),
+            7_616,
             48,
         );
         let out = String::from_utf8(lines.into_inner()).unwrap();

@@ -318,6 +318,13 @@ fn every_message_is_its_line_and_decisions_leaves_out_exactly_four() {
     ] {
         assert!(reached.contains(want), "{want} not written: {reached:?}");
     }
+    // The wake-opened utterance is asked with the wake word's phrase, named
+    // by its word.
+    let asked = everything[1..]
+        .iter()
+        .find(|l| event_of(l) == "transcribe_asked")
+        .unwrap();
+    assert_eq!(asked["hint_word"], turn_script::JARVIS.name, "{asked}");
 
     // Under `decisions`, the same lines less the four, and a discontinuity
     // of every cause said, the new epoch's ending included.

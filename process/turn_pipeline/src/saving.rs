@@ -9,14 +9,14 @@ use crate::Pipeline;
 use crate::said::{Layout, Part, PipelineError, RestoreError};
 
 /// [`Pipeline`]'s mark in saved bytes.
-const MARK: u32 = u32::from_le_bytes(*b"tpl7");
+const MARK: u32 = u32::from_le_bytes(*b"tpl8");
 
 impl Pipeline {
     /// Appends the pipeline's whole state to `out`, as `brenn_stage::saved`
     /// states. Behind the pipeline's mark, the layout: what says which thing
     /// a saved value belongs to, which [`Pipeline::restore`] compares first.
-    /// It is the words in the order of [`crate::Config::words`], Barge's
-    /// words in the order of its configuration, the routes in their order,
+    /// It is the words in the order of [`crate::Config::words`], which are
+    /// Barge's words in the same order, the routes in their order,
     /// each with whether it has an announcements channel and a contract
     /// channel, the keys of the capture's stream, the cancelled microphones'
     /// and the beams', the identity of the capture's clock, the channel of
@@ -24,7 +24,7 @@ impl Pipeline {
     /// from. Then, in this order: the front end, the wake scoring, the
     /// policy's claims pending, the listening (the speech scorer, capture,
     /// the floor and where a window or a watch is read), the transcript
-    /// requests, Barge (its floor, the ear, the reply's mark, the
+    /// requests, the wake hints (each word's latest saying), Barge (its floor, the ear, the reply's mark, the
     /// run of speech and its playback statement), the ledger, the announcements, the volume state,
     /// the room's meter with where it reads next, the room stage, the link,
     /// and the epochs with the beams' position. Figures, the models and the table of clocks are
@@ -43,8 +43,6 @@ impl Pipeline {
         put.mark(MARK);
         let words: Vec<&str> = self.deciding.words.iter().map(|w| &*w.word).collect();
         save_names(&mut put, &words);
-        let barge: Vec<&str> = self.turn.barge.words().collect();
-        save_names(&mut put, &barge);
         let routes = self.turn.link.routes();
         put.usize(routes.iter().count());
         for (name, channels) in routes.iter() {
@@ -70,6 +68,7 @@ impl Pipeline {
         let turn = &self.turn;
         turn.listening.save(&mut put);
         turn.requests.save(&mut put);
+        turn.hints.save(&mut put);
         turn.barge
             .save(&mut put, |owner, put| owner.save(put), Ear::save);
         turn.ledger.save(&mut put);
@@ -170,6 +169,7 @@ impl Pipeline {
                 },
             });
         }
+        turn.hints.restore(&mut take).map_err(part(Part::Hints))?;
         let beams_key = turn.beams;
         turn.barge
             .restore(&mut take, Owner::restore, |take| {
@@ -223,9 +223,6 @@ impl Pipeline {
         let words = self.deciding.words.iter().map(|w| &*w.word);
         if !same_names(take, words).map_err(own)? {
             return Err(RestoreError::Layout(Layout::Words));
-        }
-        if !same_names(take, self.turn.barge.words()).map_err(own)? {
-            return Err(RestoreError::Layout(Layout::BargeWords));
         }
         let routes = self.turn.link.routes();
         if take.usize("count of routes").map_err(own)? != routes.iter().count() {

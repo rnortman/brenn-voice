@@ -1,3 +1,5 @@
+use transcript::MAX_PHRASE_BYTES;
+
 use super::*;
 
 const FRAMES: [i16; 6] = [1, -2, 3, -4, 100, -100];
@@ -7,15 +9,22 @@ fn audio() -> Audio<'static> {
     Audio::new(&FRAMES, 16_000).expect("audio")
 }
 
-fn form(hints: Hints) -> Form {
-    Form::new("faster-whisper-small", hints).expect("form")
+fn form(language: Option<&str>, phrase_as: PhraseAs) -> Form {
+    Form::new(
+        "faster-whisper-small",
+        language.map(str::to_owned),
+        phrase_as,
+    )
+    .expect("form")
 }
 
-fn language() -> Hints {
-    Hints {
-        language: Some("en".into()),
-        ..Hints::default()
-    }
+/// A form with the language `en` that sends no phrase.
+fn english() -> Form {
+    form(Some("en"), PhraseAs::Unsent)
+}
+
+fn phrase(text: &str) -> Phrase<'_> {
+    Phrase::new(text).expect("a phrase")
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -247,7 +256,7 @@ fn the_services_replies_parse_to_their_text_and_figures() {
 
 #[test]
 fn wav_round_trips() {
-    let request = form(language()).request(audio(), BOUNDARY);
+    let request = english().request(audio(), None, BOUNDARY);
     let parts = parts(&request);
     let (headers, wav) = &parts[0];
     assert_eq!(
@@ -267,7 +276,7 @@ fn wav_round_trips() {
 #[test]
 fn the_wav_rate_is_the_audios() {
     let audio = Audio::new(&FRAMES, 48_000).unwrap();
-    let request = form(Hints::default()).request(audio, BOUNDARY);
+    let request = form(None, PhraseAs::Unsent).request(audio, None, BOUNDARY);
     let wav = parts(&request).remove(0).1;
     let reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
     assert_eq!(reader.spec().sample_rate, 48_000);
@@ -275,7 +284,7 @@ fn the_wav_rate_is_the_audios() {
 
 #[test]
 fn the_request_is_the_shape_speaches_expects() {
-    let request = form(language()).request(audio(), BOUNDARY);
+    let request = english().request(audio(), None, BOUNDARY);
     assert_eq!(
         names(&request),
         [
@@ -302,7 +311,7 @@ fn the_request_is_the_shape_speaches_expects() {
 
 #[test]
 fn the_content_type_names_the_boundary_the_body_uses() {
-    let request = form(language()).request(audio(), BOUNDARY);
+    let request = english().request(audio(), None, BOUNDARY);
     let boundary = "brenn-voice-0123456789abcdef0011223344556677";
     assert_eq!(
         request.content_type,
@@ -318,7 +327,7 @@ fn the_content_type_names_the_boundary_the_body_uses() {
             .body
             .ends_with(format!("\r\n--{boundary}--\r\n").as_bytes())
     );
-    let short = form(language()).request(audio(), 1);
+    let short = english().request(audio(), None, 1);
     assert!(
         short
             .content_type
@@ -328,7 +337,7 @@ fn the_content_type_names_the_boundary_the_body_uses() {
 
 #[test]
 fn language_omitted_when_absent() {
-    let request = form(Hints::default()).request(audio(), BOUNDARY);
+    let request = form(None, PhraseAs::Both).request(audio(), None, BOUNDARY);
     assert!(!contains(&request.body, "name=\"language\""));
     assert_eq!(
         names(&request),
@@ -337,174 +346,124 @@ fn language_omitted_when_absent() {
 }
 
 #[test]
-fn prompt_and_hotwords_sent_when_set() {
-    let hints = Hints {
-        language: Some("en".into()),
-        prompt: Some("Hey Jarvis.".into()),
-        hotwords: Some("Jarvis".into()),
-    };
-    let request = form(hints).request(audio(), BOUNDARY);
-    assert!(contains(
-        &request.body,
-        "name=\"prompt\"\r\n\r\nHey Jarvis.\r\n"
-    ));
-    assert!(contains(
-        &request.body,
-        "name=\"hotwords\"\r\n\r\nJarvis\r\n"
-    ));
-    assert_eq!(
-        names(&request),
-        [
-            "file",
-            "model",
-            "response_format",
-            "temperature",
-            "language",
-            "prompt",
-            "hotwords"
-        ]
-    );
-}
-
-#[test]
-fn prompt_and_hotwords_omitted_when_absent() {
-    let request = form(language()).request(audio(), BOUNDARY);
-    assert!(!contains(&request.body, "name=\"prompt\""));
-    assert!(!contains(&request.body, "name=\"hotwords\""));
-}
-
-#[test]
-fn the_form_refuses_an_empty_model_an_empty_hint_and_a_long_one() {
-    assert_eq!(Form::new("", Hints::default()), Err(FormError::EmptyModel));
-    let empty = |hints: Hints| Form::new("m", hints).unwrap_err();
-    assert_eq!(
-        empty(Hints {
-            language: Some(String::new()),
-            ..Hints::default()
-        }),
-        FormError::Hint(HintError::Empty("language"))
-    );
-    assert_eq!(
-        empty(Hints {
-            prompt: Some(String::new()),
-            ..Hints::default()
-        }),
-        FormError::Hint(HintError::Empty("prompt"))
-    );
-    assert_eq!(
-        empty(Hints {
-            hotwords: Some(String::new()),
-            ..Hints::default()
-        }),
-        FormError::Hint(HintError::Empty("hotwords"))
-    );
-    for name in ["language", "prompt", "hotwords"] {
-        assert_eq!(
-            empty(only(name, " \t\r\n")),
-            FormError::Hint(HintError::Empty(name))
-        );
-    }
-    let at_cap = "a".repeat(MAX_HINT_BYTES);
-    let over = "a".repeat(MAX_HINT_BYTES + 1);
-    for name in ["prompt", "hotwords"] {
-        let hints = |value: &str| Hints {
-            prompt: (name == "prompt").then(|| value.to_owned()),
-            hotwords: (name == "hotwords").then(|| value.to_owned()),
-            ..Hints::default()
-        };
-        assert!(Form::new("m", hints(&at_cap)).is_ok(), "{name}");
-        assert_eq!(
-            Form::new("m", hints(&over)),
-            Err(FormError::Hint(HintError::TooLong {
-                name,
-                len: MAX_HINT_BYTES + 1
-            }))
-        );
-    }
-}
-
-/// Hints with only the field `name` given, as `value`.
-fn only(name: &str, value: &str) -> Hints {
-    let given = |field: &str| (field == name).then(|| value.to_owned());
-    Hints {
-        language: given("language"),
-        prompt: given("prompt"),
-        hotwords: given("hotwords"),
-    }
-}
-
-#[test]
-fn the_hints_check_refuses_white_space_and_a_long_prompt_or_hotwords() {
-    assert_eq!(Hints::default().check(), Ok(()));
-    for name in ["language", "prompt", "hotwords"] {
-        for value in ["", " ", " \t\r\n"] {
-            assert_eq!(
-                only(name, value).check(),
-                Err(HintError::Empty(name)),
-                "{name} {value:?}"
+fn the_language_goes_with_every_request_whatever_the_phrase() {
+    for phrase_as in [
+        PhraseAs::Unsent,
+        PhraseAs::Prompt,
+        PhraseAs::Hotwords,
+        PhraseAs::Both,
+    ] {
+        let form = form(Some("en"), phrase_as);
+        for given in [None, Some(phrase("Hey Jarvis,"))] {
+            let request = form.request(audio(), given, BOUNDARY);
+            assert!(
+                contains(&request.body, "name=\"language\"\r\n\r\nen\r\n"),
+                "{phrase_as:?} {given:?}"
             );
         }
-        assert_eq!(only(name, " Hey Jarvis, ").check(), Ok(()), "{name}");
     }
-    let at_cap = "a".repeat(MAX_HINT_BYTES);
-    let over = "a".repeat(MAX_HINT_BYTES + 1);
-    for name in ["prompt", "hotwords"] {
-        assert_eq!(only(name, &at_cap).check(), Ok(()), "{name}");
-        assert_eq!(
-            only(name, &over).check(),
-            Err(HintError::TooLong {
-                name,
-                len: MAX_HINT_BYTES + 1
-            })
-        );
-    }
-    assert_eq!(only("language", &over).check(), Ok(()));
-    let white_and_long = " ".repeat(MAX_HINT_BYTES + 1);
-    assert_eq!(
-        only("prompt", &white_and_long).check(),
-        Err(HintError::Empty("prompt"))
-    );
-    let both = Hints {
-        language: Some(" ".into()),
-        prompt: Some(over.clone()),
-        hotwords: None,
-    };
-    assert_eq!(both.check(), Err(HintError::Empty("language")));
 }
 
 #[test]
-fn a_hint_refusal_reads_as_the_hint_error() {
-    for error in [
-        HintError::Empty("prompt"),
-        HintError::TooLong {
-            name: "hotwords",
-            len: 1025,
-        },
+fn the_phrase_goes_to_the_parts_its_phrase_as_names() {
+    let base = [
+        "file",
+        "model",
+        "response_format",
+        "temperature",
+        "language",
+    ];
+    for (phrase_as, extra) in [
+        (PhraseAs::Unsent, &[][..]),
+        (PhraseAs::Prompt, &["prompt"][..]),
+        (PhraseAs::Hotwords, &["hotwords"][..]),
+        (PhraseAs::Both, &["prompt", "hotwords"][..]),
     ] {
+        let request =
+            form(Some("en"), phrase_as).request(audio(), Some(phrase("Hey Jarvis.")), BOUNDARY);
+        let expected: Vec<&str> = base.iter().chain(extra).copied().collect();
+        assert_eq!(names(&request), expected, "{phrase_as:?}");
+        for name in extra {
+            assert!(
+                contains(
+                    &request.body,
+                    &format!("name=\"{name}\"\r\n\r\nHey Jarvis.\r\n")
+                ),
+                "{phrase_as:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prompt_and_hotwords_omitted_without_a_phrase() {
+    for phrase_as in [
+        PhraseAs::Unsent,
+        PhraseAs::Prompt,
+        PhraseAs::Hotwords,
+        PhraseAs::Both,
+    ] {
+        let request = form(Some("en"), phrase_as).request(audio(), None, BOUNDARY);
+        assert!(!contains(&request.body, "name=\"prompt\""), "{phrase_as:?}");
+        assert!(
+            !contains(&request.body, "name=\"hotwords\""),
+            "{phrase_as:?}"
+        );
         assert_eq!(
-            FormError::from(error.clone()).to_string(),
-            error.to_string()
+            names(&request),
+            [
+                "file",
+                "model",
+                "response_format",
+                "temperature",
+                "language"
+            ],
+            "{phrase_as:?}"
         );
     }
+}
+
+#[test]
+fn the_form_refuses_an_empty_model_and_a_language_of_white_space() {
     assert_eq!(
-        HintError::Empty("prompt").to_string(),
-        "the prompt hint is given and holds nothing but white space"
+        Form::new("", None, PhraseAs::Both),
+        Err(FormError::EmptyModel)
     );
+    for value in ["", " ", " \t\r\n"] {
+        assert_eq!(
+            Form::new("m", Some(value.into()), PhraseAs::Unsent),
+            Err(FormError::EmptyLanguage),
+            "{value:?}"
+        );
+        assert_eq!(
+            check_language(value),
+            Err(FormError::EmptyLanguage),
+            "{value:?}"
+        );
+    }
+    assert_eq!(check_language(" en "), Ok(()));
+    let long = "a".repeat(MAX_PHRASE_BYTES + 1);
+    assert!(Form::new("m", Some(long), PhraseAs::Prompt).is_ok());
+    assert!(Form::new("m", Some(" en ".into()), PhraseAs::Hotwords).is_ok());
+    assert_eq!(FormError::EmptyModel.to_string(), "the model is empty");
     assert_eq!(
-        HintError::TooLong {
-            name: "hotwords",
-            len: 1025
-        }
-        .to_string(),
-        "the hotwords hint is 1025 bytes, more than 1024"
+        FormError::EmptyLanguage.to_string(),
+        "the language is given and holds nothing but white space"
     );
 }
 
 #[test]
-fn a_hint_is_sent_as_given() {
-    let request = form(only("prompt", " Hey Jarvis,\n")).request(audio(), BOUNDARY);
+fn a_phrase_is_sent_as_given() {
+    let request =
+        form(None, PhraseAs::Prompt).request(audio(), Some(phrase(" Hey Jarvis,\n")), BOUNDARY);
     assert!(contains(
         &request.body,
         "name=\"prompt\"\r\n\r\n Hey Jarvis,\n\r\n"
+    ));
+    let most = "a".repeat(MAX_PHRASE_BYTES);
+    let request = form(None, PhraseAs::Hotwords).request(audio(), Some(phrase(&most)), BOUNDARY);
+    assert!(contains(
+        &request.body,
+        &format!("name=\"hotwords\"\r\n\r\n{most}\r\n")
     ));
 }

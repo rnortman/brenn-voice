@@ -20,9 +20,10 @@
 //! utterance capture says what was heard in it. With `[transcription]` too
 //! each settled utterance's beam is read back from the beams' ring, sent to
 //! the speech-to-text service at `transcription.url` for model
-//! `transcription.model` through `http_transcriber`, with the hints
-//! `transcription.language`, `prompt` and `hotwords` where stated and its
-//! ported budgets (2 s to connect, 15 s in all), and the transcript or the
+//! `transcription.model` through `http_transcriber`, with
+//! `transcription.language` where stated, the phrase of the wake word that
+//! opened the utterance as `transcription.wake_phrase` says, and its ported
+//! budgets (2 s to connect, 15 s in all), and the transcript or the
 //! failure is passed through the transcript gate. A URL the transcriber
 //! refuses (one that does not parse, has a query or a fragment, or is not
 //! `http`) or a model it refuses is a usage error, before anything is
@@ -223,7 +224,8 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         Some(transcribe) => match HttpTranscriber::new(Params {
             url: transcribe.url.clone(),
             model: transcribe.model.clone(),
-            hints: transcribe.hints.clone(),
+            language: transcribe.language.clone(),
+            phrase_as: transcribe.wake_phrase,
             budgets: Budgets::PORTED,
         }) {
             Ok(transcriber) => Some(Transcribing {

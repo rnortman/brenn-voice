@@ -18,7 +18,7 @@ use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, Span, StreamKey};
 use bus::{CallFailure, End, Event, Facts, Subscribed};
 use reply_volume::{AutoStatus, Resolution};
-use silero_vad::{SILERO_TIMING, SileroModel};
+use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use transcript::{Confidence, Failure, FailureKind, Transcript};
 use transcript_gate::{Decision, Provenance, Reason, Verdict};
 use turn_ledger::{Answer, Notice, Voice, What};
@@ -33,7 +33,7 @@ use turn_script::{
 };
 use utterance_capture::{Closing, Opened, Opening, Utterance};
 use wake_policy::Meaning;
-use wake_scoring_pipeline::ScoringError;
+use wake_scoring_pipeline::{CLAIM_LAG_FRAMES, ScoringError};
 
 #[test]
 fn a_whole_turn() {
@@ -88,10 +88,16 @@ fn a_whole_turn() {
         frames,
         gain,
         rate_hz,
+        hint,
     } = &said[lent_at]
     else {
         unreachable!()
     };
+    assert_eq!(
+        hint.as_ref(),
+        Some(&(JARVIS.name.to_owned(), turn_script::PHRASE.to_owned())),
+        "a wake-opened utterance is asked with the word's phrase"
+    );
     let lent = *utterance;
     assert_eq!(utterance.address.stream, BEAMS);
     assert_eq!(utterance.address.epoch, EPOCH);
@@ -285,6 +291,11 @@ fn listening_again() -> Run {
             .all(|r| !matches!(r, Rec::Unread { .. }))
     );
     assert_eq!(run.lent().body.opening, Opening::Listen);
+    assert_eq!(
+        run.hint(),
+        None,
+        "a listen window's utterance has no phrase"
+    );
     run.now += s(1);
     run.transcript("and the date");
     run.decided();
@@ -468,6 +479,9 @@ fn dispatched_as_the_wake_s(run: &mut Run, opened: &Message<Opened>) {
     let retry = run.lent();
     assert_eq!(retry.body.opening, opened.body.opening);
     assert!(retry.address.span.start() >= opened.span.start());
+    // The window given back starts after the wake word's end: its audio
+    // holds no wake word, and it is asked with no phrase.
+    assert_eq!(run.hint(), None);
     run.transcript("what time is it");
     let said = run.decided();
     assert!(said.iter().any(|r| matches!(
@@ -530,6 +544,8 @@ fn a_declined_wake_gives_its_wait_back_and_the_command_after_it_is_the_wake_s() 
 fn said_again() -> (Run, Addressed<Utterance>, Addressed<Utterance>) {
     let mut run = lent(Mode::Wake);
     let forgone = run.lent();
+    let hint = Some((JARVIS.name, turn_script::PHRASE));
+    assert_eq!(run.hint(), hint);
     run.say(2_000, oww_test_data::command_s16());
     let withdrawn =
         run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Withdrawn(_))));
@@ -544,6 +560,8 @@ fn said_again() -> (Run, Addressed<Utterance>, Addressed<Utterance>) {
     );
     run.until(Rec::is_transcribe);
     let wanted = run.lent();
+    // A new request, decided again against the claims in hand.
+    assert_eq!(run.hint(), hint);
     assert_eq!(wanted.address.span.start(), forgone.address.span.start());
     assert!(wanted.address.span.end() > forgone.address.span.end());
     (run, forgone, wanted)
@@ -1524,19 +1542,18 @@ fn a_reply_that_says_the_wake_phrase_is_not_cut_by_its_own_words() {
 }
 
 #[test]
-fn a_word_barge_has_no_phrase_for_is_refused_at_build() {
+fn no_words_are_refused_by_barge_s_phrases_at_build() {
     let mut c = config(Mode::Wake);
-    c.barge = barge::Config::new(&[barge::Phrase {
-        word: "hey_reachy",
-        phrase: "hey reachy",
-    }])
-    .unwrap();
+    c.words = &[];
     let got = refusal(c);
     assert!(
-        matches!(&got, BuildError::NoPhrase { word } if word == JARVIS.name),
+        matches!(&got, BuildError::Barge(barge::InvalidConfig::NoWords)),
         "{got:?}"
     );
-    assert!(got.to_string().contains("hey_jarvis"));
+    assert_eq!(
+        got.to_string(),
+        "barge's phrases: no wake word has a phrase"
+    );
 }
 
 /// [`played_unheard`] after its audible wait, broken at the index the
@@ -2121,6 +2138,7 @@ fn a_head_of_22_raises_the_least_retention_by_7_680_frames() {
         JARVIS,
         Word {
             name: "of_22",
+            phrase: "of twenty two",
             ..JARVIS
         },
     ];
@@ -2129,17 +2147,6 @@ fn a_head_of_22_raises_the_least_retention_by_7_680_frames() {
         .unwrap()
         .least_retain_frames();
     c.words = &TWO;
-    c.barge = barge::Config::new(&[
-        barge::Phrase {
-            word: JARVIS.name,
-            phrase: turn_script::PHRASE,
-        },
-        barge::Phrase {
-            word: "of_22",
-            phrase: "of twenty two",
-        },
-    ])
-    .unwrap();
     let with_22 = || Models {
         wake: oww_test_data::models_beside_a_head_of_22().into(),
         ..models()
@@ -2315,22 +2322,12 @@ fn claims_pending_are_counted_for_every_word() {
         JARVIS,
         Word {
             name: "alexa",
+            phrase: "alexa",
             ..JARVIS
         },
     ];
     let two_words = |mut c: Config<'static>| {
         c.words = &TWO;
-        c.barge = barge::Config::new(&[
-            barge::Phrase {
-                word: JARVIS.name,
-                phrase: turn_script::PHRASE,
-            },
-            barge::Phrase {
-                word: "alexa",
-                phrase: "alexa",
-            },
-        ])
-        .unwrap();
         c
     };
     let two_models = || Models {
@@ -2397,23 +2394,13 @@ fn a_granted_command_is_published_and_opens_no_window_and_an_address_after_it_op
         Word {
             name: ALEXA,
             meaning: Meaning::Command,
+            phrase: "alexa",
             ..JARVIS
         },
     ];
     let mut c = config(Mode::Wake);
     c.words = &WORDS;
     c.routes = commanding_routes(ALEXA);
-    c.barge = barge::Config::new(&[
-        barge::Phrase {
-            word: JARVIS.name,
-            phrase: turn_script::PHRASE,
-        },
-        barge::Phrase {
-            word: ALEXA,
-            phrase: "alexa",
-        },
-    ])
-    .unwrap();
     let models = Models {
         wake: oww_test_data::models_of(&[JARVIS.name, ALEXA]).into(),
         ..models()
@@ -2502,28 +2489,355 @@ fn a_granted_command_is_published_and_opens_no_window_and_an_address_after_it_op
 }
 
 /// A run under [`Mode::Wake`] of `words`, [`JARVIS`] first and `alexa`
-/// second, on `routes`, each word with its phrase for Barge, both heads
-/// loaded.
+/// second, on `routes`, both heads loaded.
 fn jarvis_and_alexa(words: &'static [Word<'static>; 2], routes: Routes) -> Run {
     let mut c = config(Mode::Wake);
     c.words = words;
     c.routes = routes;
-    c.barge = barge::Config::new(&[
-        barge::Phrase {
-            word: JARVIS.name,
-            phrase: turn_script::PHRASE,
-        },
-        barge::Phrase {
-            word: "alexa",
-            phrase: "alexa",
-        },
-    ])
-    .unwrap();
     let models = Models {
         wake: oww_test_data::models_of(&[JARVIS.name, "alexa"]).into(),
         ..models()
     };
     Run::built(c, models)
+}
+
+/// The `wake_end`s of the claims said in `said`, in order: each claim's span
+/// ends [`CLAIM_LAG_FRAMES`] after it.
+fn claim_ends(said: &[Rec]) -> Vec<u64> {
+    said.iter()
+        .filter_map(|r| match r {
+            Rec::Wake {
+                what: "claim",
+                address,
+            } => Some(address.span.end() - CLAIM_LAG_FRAMES),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two words whose heads are both `hey_jarvis`, the second armed higher so
+/// that it crosses in a later chunk: one sound fires both. The utterance is
+/// asked with no phrase.
+#[test]
+fn two_words_fired_on_one_sound_in_different_chunks_ask_with_no_phrase() {
+    static WORDS: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: "hey_jarvis_higher",
+            threshold: 0.9,
+            phrase: "hey jarvis again",
+            ..JARVIS
+        },
+    ];
+    let mut c = config(Mode::Wake);
+    c.words = &WORDS;
+    let models = Models {
+        wake: oww_test_data::models_of(&[JARVIS.name, JARVIS.name]).into(),
+        ..models()
+    };
+    let mut run = Run::built(c, models);
+    run.phrase_and_command();
+    let lent = run.until(Rec::is_transcribe);
+    assert!(matches!(run.lent().body.opening, Opening::Grant { .. }));
+    let mut ends = claim_ends(&run.said[..lent]);
+    ends.dedup();
+    assert!(ends.len() >= 2, "claims in more than one chunk: {ends:?}");
+    assert_eq!(run.hint(), None);
+}
+
+/// A command word said after the wake word, beyond the hints' window of its
+/// end, is another sound: the utterance the wake word opened is asked with
+/// the wake word's phrase.
+#[test]
+fn a_command_word_said_later_in_the_command_leaves_the_wake_word_s_phrase() {
+    const ALEXA: &str = "alexa";
+    static WORDS: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: ALEXA,
+            meaning: Meaning::Command,
+            phrase: "alexa",
+            ..JARVIS
+        },
+    ];
+    let mut c = config(Mode::Wake);
+    c.words = &WORDS;
+    c.routes = commanding_routes(ALEXA);
+    let models = Models {
+        wake: oww_test_data::models_of(&[JARVIS.name, ALEXA]).into(),
+        ..models()
+    };
+    let mut run = Run::built(c, models);
+    let phrase = oww_test_data::phrase_s16();
+    let alexa = oww_test_data::alexa_s16();
+    let alexa_at = BEFORE + phrase.len() + PAUSE;
+    run.say(BEFORE, phrase);
+    run.say(alexa_at, alexa);
+    run.say(alexa_at + alexa.len(), oww_test_data::command_s16());
+    run.until(Rec::is_transcribe);
+    let Opening::Grant { wake_end, .. } = run.lent().body.opening else {
+        panic!("{:?}", run.lent());
+    };
+    let window = run.pipeline.hint_window_frames();
+    let later: Vec<u64> = claim_ends(&run.said)
+        .into_iter()
+        .filter(|&end| end > wake_end + window)
+        .collect();
+    assert!(!later.is_empty(), "alexa is claimed beyond the window");
+    assert_eq!(run.hint(), Some((JARVIS.name, turn_script::PHRASE)));
+}
+
+/// A pair of the saying's and the wake tail's figures, the frames of the
+/// command laid after the wake phrase so that capture says the utterance at
+/// the earliest probability it can, and the hints' window the pair gives.
+struct Timed {
+    saying_frames: u64,
+    wake_tail_frames: u64,
+    command_frames: usize,
+    window: u64,
+}
+
+/// `flex_assistant`'s example pair: the saying and a claim's lag reach past
+/// the wake tail and the release, and the window is the bound.
+const FLEX_PAIR: Timed = Timed {
+    saying_frames: 8_000,
+    wake_tail_frames: 4_800,
+    command_frames: 3_600,
+    window: 7_616,
+};
+
+/// `aec_beams_replay`'s example pair: the window is the saying.
+const AEC_PAIR: Timed = Timed {
+    saying_frames: 6_400,
+    wake_tail_frames: 8_000,
+    command_frames: 8_000,
+    window: 6_400,
+};
+
+/// Where the command is laid: over the wake phrase's trailing silence,
+/// just after its speech ends.
+const COMMAND_ON: usize = 55_200;
+
+/// The timing the hints' window rests on, under `flex_assistant`'s pair,
+/// whose window is the bound, and `aec_beams_replay`'s, whose window is the
+/// saying. [`JARVIS`] is said, then the first frames of the command, so
+/// that capture says the utterance at the earliest probability it can, the
+/// first ending at or after the opening's `wake_end` + `wake_tail_frames` +
+/// `release_frames`. By then every chunk of the beams whose claim's
+/// `wake_end` is within the window has been scored, and every claim whose
+/// span ends by then is said before the utterance: a claim within the
+/// window is in hand when the utterance is said. The request carries the
+/// word's phrase.
+#[test]
+fn a_claim_within_the_hints_window_is_in_hand_when_the_utterance_is_said_at_the_earliest() {
+    let release = utterance_capture::Figures::PORTED.release_frames;
+    assert!(
+        FLEX_PAIR.saying_frames + CLAIM_LAG_FRAMES > FLEX_PAIR.wake_tail_frames + release,
+        "flex_assistant's pair is one where the bound is the window"
+    );
+    assert_eq!(
+        FLEX_PAIR.window,
+        FLEX_PAIR.wake_tail_frames + release - CLAIM_LAG_FRAMES
+    );
+    assert!(AEC_PAIR.saying_frames + CLAIM_LAG_FRAMES <= AEC_PAIR.wake_tail_frames + release);
+    assert_eq!(AEC_PAIR.window, AEC_PAIR.saying_frames);
+    for timed in [&FLEX_PAIR, &AEC_PAIR] {
+        let mut run = Run::with(timed_config(timed));
+        run.say(BEFORE, oww_test_data::phrase_s16());
+        run.say(
+            COMMAND_ON,
+            &oww_test_data::command_s16()[..timed.command_frames],
+        );
+        let ask = run.until(Rec::is_transcribe);
+        let (wake_end, said) = said_at_the_earliest(&run, ask, timed);
+        let window = timed.window;
+        let scored = run.said[..said]
+            .iter()
+            .filter_map(|r| match r {
+                Rec::Wake {
+                    what: "score",
+                    address,
+                } if address.stream == BEAMS => Some(address.span.end()),
+                _ => None,
+            })
+            .max()
+            .expect("the beams are scored");
+        assert!(
+            scored >= wake_end + window + CLAIM_LAG_FRAMES,
+            "scored through {scored}, the window's last claim ends at {}",
+            wake_end + window + CLAIM_LAG_FRAMES
+        );
+        assert_eq!(run.hint(), Some((JARVIS.name, turn_script::PHRASE)));
+    }
+}
+
+/// The pipeline's configuration under `timed`'s saying and wake tail.
+fn timed_config(timed: &Timed) -> Config<'static> {
+    let mut c = config(Mode::Wake);
+    c.saying_frames = timed.saying_frames;
+    c.capture.wake_tail_frames = timed.wake_tail_frames;
+    c.front.retain_frames = least(&c) as usize;
+    c
+}
+
+/// Of `run`, whose last request, at `ask`, is of a grant's utterance under
+/// `timed`: asserts that the pipeline's window is `timed`'s, that the
+/// probability saying the utterance is the earliest capture can say it at,
+/// the first ending at or after the opening's `wake_end` +
+/// `wake_tail_frames` + `release_frames`, and that every claim whose span
+/// ends by then is said before the utterance. Gives the opening's
+/// `wake_end` and where the utterance is said.
+fn said_at_the_earliest(run: &Run, ask: usize, timed: &Timed) -> (u64, usize) {
+    let Opening::Grant { wake_end, .. } = run.lent().body.opening else {
+        panic!("{:?}", run.lent());
+    };
+    assert_eq!(run.pipeline.hint_window_frames(), timed.window);
+    let release = utterance_capture::Figures::PORTED.release_frames;
+    let earliest = wake_end + timed.wake_tail_frames + release;
+    let said = run.said[..ask]
+        .iter()
+        .rposition(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))))
+        .expect("the utterance is said before it is asked");
+    let read = run.said[..said]
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Rec::Speech(p) => Some(p.address.span.end()),
+            _ => None,
+        })
+        .expect("a probability says the utterance");
+    assert!(
+        (earliest..earliest + SILERO_CHUNK as u64).contains(&read),
+        "said at {read}, the earliest {earliest}"
+    );
+    for (at, r) in run.said.iter().enumerate() {
+        if let Rec::Wake {
+            what: "claim",
+            address,
+        } = r
+            && address.span.end() <= read
+        {
+            assert!(
+                at < said,
+                "a claim ending at {} said after",
+                address.span.end()
+            );
+        }
+    }
+    (wake_end, said)
+}
+
+/// The Alexa clip from where its speech starts.
+const ALEXA_FROM: usize = 700;
+
+/// A second word's claim placed against the hints' window under a pair of
+/// figures: the Alexa clip's first `alexa_frames` from [`ALEXA_FROM`], laid
+/// at `alexa_at` over the end of [`JARVIS`]'s phrase, which the pinned
+/// `alexa` head claims `after` frames after the opening's `wake_end`, with
+/// the utterance said at the earliest. `hinted` is whether the request
+/// carries the opening word's phrase.
+struct Placed {
+    timed: &'static Timed,
+    alexa_at: usize,
+    alexa_frames: usize,
+    after: u64,
+    hinted: bool,
+}
+
+/// A second address word claimed at a chosen chunk against the hints'
+/// window, the utterance said at the earliest probability capture can say
+/// it at. Under `flex_assistant`'s pair: a claim in the last chunk whose
+/// `wake_end` is within the window gives no phrase; one a chunk later
+/// leaves the opening word's, though it is in hand when the utterance is
+/// said. Under `aec_beams_replay`'s: a claim at the window's last chunk
+/// gives no phrase. In each, the second word's grant comes after the ask,
+/// so the request is decided before the grant is.
+///
+/// Under `flex_assistant`'s pair a claim a chunk beyond the window is in
+/// hand at the earliest saying: its span ends 64 frames after the earliest
+/// end, and the first probability at or after it ends later still. The
+/// order where that claim comes after the utterance is said does not arise
+/// at the earliest saying; the stage's answer does not depend on it.
+#[test]
+fn a_second_word_claimed_at_the_window_s_edge_withholds_the_phrase_and_beyond_it_does_not() {
+    const ALEXA: &str = "alexa";
+    static WORDS: [Word<'static>; 2] = [
+        JARVIS,
+        Word {
+            name: ALEXA,
+            phrase: "alexa",
+            ..JARVIS
+        },
+    ];
+    let chunk = CLAIM_LAG_FRAMES;
+    let placed = [
+        Placed {
+            timed: &FLEX_PAIR,
+            alexa_at: 54_300,
+            alexa_frames: 6_000,
+            after: 6_400,
+            hinted: false,
+        },
+        Placed {
+            timed: &FLEX_PAIR,
+            alexa_at: 55_196,
+            alexa_frames: 5_000,
+            after: 7_680,
+            hinted: true,
+        },
+        Placed {
+            timed: &AEC_PAIR,
+            alexa_at: 54_300,
+            alexa_frames: 9_000,
+            after: 6_400,
+            hinted: false,
+        },
+    ];
+    for p in &placed {
+        let window = p.timed.window;
+        if p.hinted {
+            assert!(p.after > window && p.after - chunk <= window);
+        } else {
+            assert!(p.after <= window && p.after + chunk > window);
+        }
+        let mut c = timed_config(p.timed);
+        c.words = &WORDS;
+        let models = Models {
+            wake: oww_test_data::models_of(&[JARVIS.name, ALEXA]).into(),
+            ..models()
+        };
+        let mut run = Run::built(c, models);
+        run.say(BEFORE, oww_test_data::phrase_s16());
+        run.say(
+            p.alexa_at,
+            &oww_test_data::alexa_s16()[ALEXA_FROM..ALEXA_FROM + p.alexa_frames],
+        );
+        let ask = run.until(Rec::is_transcribe);
+        let (wake_end, _) = said_at_the_earliest(&run, ask, p.timed);
+        let ends = claim_ends(&run.said[..ask]);
+        let second = ends.iter().find(|&&end| end != wake_end);
+        assert_eq!(
+            second,
+            Some(&(wake_end + p.after)),
+            "the second word's first claim: {ends:?}"
+        );
+        let expected = p.hinted.then_some((JARVIS.name, turn_script::PHRASE));
+        assert_eq!(run.hint(), expected);
+        let granted = |r: &Rec| matches!(r, Rec::Ruling { granted: true });
+        assert_eq!(
+            run.said[..ask].iter().filter(|r| granted(r)).count(),
+            1,
+            "the opening word's grant alone before the ask"
+        );
+        let second_grant = match run.said[ask..].iter().position(granted) {
+            Some(at) => ask + at,
+            None => run.until(granted),
+        };
+        assert!(
+            second_grant > ask,
+            "the second word's grant at {second_grant}, the ask at {ask}"
+        );
+    }
 }
 
 /// A command word said over the reply of a turn: Barge cuts the reply, and
@@ -2535,6 +2849,7 @@ fn a_command_said_over_a_reply_cuts_it_and_is_published() {
         Word {
             name: "alexa",
             meaning: Meaning::Command,
+            phrase: "alexa",
             ..JARVIS
         },
     ];
@@ -2679,6 +2994,7 @@ fn two_addresses_on_two_routes_each_dispatch_and_hear_only_their_own() {
         Word {
             name: "alexa",
             meaning: Meaning::Address { route: SECOND },
+            phrase: "alexa",
             ..JARVIS
         },
     ];
@@ -2719,6 +3035,8 @@ fn two_addresses_on_two_routes_each_dispatch_and_hear_only_their_own() {
     run.say(BEFORE, alexa);
     run.say(BEFORE + alexa.len() + PAUSE, oww_test_data::command_s16());
     run.until(Rec::is_transcribe);
+    // Each word's utterance is asked with its own phrase.
+    assert_eq!(run.hint(), Some(("alexa", "alexa")));
     run.transcript("what time is it");
     run.decided();
     assert_eq!(nudged_on(&run.said), [SECOND]);
@@ -2733,6 +3051,7 @@ fn two_addresses_on_two_routes_each_dispatch_and_hear_only_their_own() {
     let from = run.said.len();
     run.phrase_and_command();
     run.until(Rec::is_transcribe);
+    assert_eq!(run.hint(), Some((JARVIS.name, turn_script::PHRASE)));
     run.transcript("what time is it");
     run.decided();
     assert_eq!(nudged_on(&run.said[from..]), [ROUTE]);

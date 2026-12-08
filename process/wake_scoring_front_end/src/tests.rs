@@ -9,17 +9,18 @@ use aec_beams_front_end::replay::Replayed;
 use aec_beams_front_end::{FrontArgs, LinesArgs, PipelineArgs};
 use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use block_relay::{Consumer, Handed};
-use brenn_stage::{ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
+use brenn_stage::{Addressed, ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
 use event_lines::Lines;
 use front_end_lines::Detail;
-use openai_transcription::Hints;
+use openai_transcription::PhraseAs;
 use openwakeword::{REFRACTORY_SAMPLES, heard_frames};
 use openwakeword_embeddings::EMBEDDING_TIMING;
 use oww_test_data::{models, models_failing_at_the_first_score};
 use recorded_series::Shared;
 use serde_json::Value;
-use transcript::{Audio, Confidence, Failure, FailureKind, Transcriber, Transcript};
+use transcript::{Audio, Confidence, Failure, FailureKind, Phrase, Transcriber, Transcript};
 use wake_claim::{Direction, WakeClaim};
+use wake_hint::WakeHints;
 use wake_policy::{Meaning, WakeRequest};
 use wake_scoring_pipeline::{Models, ScoringError};
 
@@ -1572,13 +1573,20 @@ fn without_the_listening_nothing_is_listened_to() {
 }
 
 /// What a [`Scripted`] transcriber was handed: per call, the frames and the
-/// rate.
+/// rate, and apart, the phrase's text.
 #[derive(Clone, Default)]
-struct Calls(Arc<Mutex<Vec<(usize, u32)>>>);
+struct Calls {
+    taken: Arc<Mutex<Vec<(usize, u32)>>>,
+    phrases: Arc<Mutex<Vec<Option<String>>>>,
+}
 
 impl Calls {
     fn taken(&self) -> Vec<(usize, u32)> {
-        self.0.lock().unwrap().clone()
+        self.taken.lock().unwrap().clone()
+    }
+
+    fn phrases(&self) -> Vec<Option<String>> {
+        self.phrases.lock().unwrap().clone()
     }
 }
 
@@ -1589,14 +1597,45 @@ struct Scripted {
 }
 
 impl Transcriber for Scripted {
-    fn transcribe(&mut self, audio: Audio<'_>) -> Result<Transcript, Failure> {
+    fn transcribe(
+        &mut self,
+        audio: Audio<'_>,
+        phrase: Option<Phrase<'_>>,
+    ) -> Result<Transcript, Failure> {
         self.calls
-            .0
+            .taken
             .lock()
             .unwrap()
             .push((audio.frames().len(), audio.rate_hz()));
+        self.calls
+            .phrases
+            .lock()
+            .unwrap()
+            .push(phrase.map(|p| p.as_str().to_owned()));
         self.answer.clone()
     }
+}
+
+/// The wake hints of `words`, each a name and its phrase, under the saying
+/// of [`deciding`], the tail of [`listening`] and the ported release.
+fn hints_of(words: &[(&str, &str)]) -> WakeHints {
+    let words: Vec<wake_hint::Word<'_>> = words
+        .iter()
+        .map(|&(name, phrase)| wake_hint::Word {
+            name,
+            phrase: Phrase::new(phrase).unwrap(),
+        })
+        .collect();
+    WakeHints::new(
+        &words,
+        wake_hint::Figures {
+            saying_frames: deciding(None).saying_frames,
+            wake_tail_frames: listening(16_000).wake_tail_frames,
+            release_frames: utterance_capture::Figures::PORTED.release_frames,
+            claim_lag_frames: wake_scoring_pipeline::CLAIM_LAG_FRAMES,
+        },
+    )
+    .unwrap()
 }
 
 /// The command's text with a confidence inside the ported bound.
@@ -1613,7 +1652,8 @@ fn transcribing(answer: Result<Transcript, Failure>, calls: &Calls) -> Transcrib
         args: TranscribeArgs {
             url: "http://127.0.0.1:9".to_owned(),
             model: "scripted".to_owned(),
-            hints: Hints::default(),
+            language: None,
+            wake_phrase: PhraseAs::Unsent,
         },
         transcriber: Box::new(Scripted {
             calls: calls.clone(),
@@ -1660,17 +1700,22 @@ fn transcribed_lines(
     run: &Run,
     answer: Result<Transcript, Failure>,
 ) -> (Vec<Value>, Vec<(usize, u32)>) {
-    let front = spaced(run.retain_frames);
     let calls = Calls::default();
-    let out = Shared::default();
-    let mut consumer = build_transcribing(
-        &front,
+    let consumer = build_transcribing(
+        &spaced(run.retain_frames),
         Some(&deciding(None)),
         Some(&listening(128_000)),
         Some(transcribing(answer, &calls)),
     )
-    .unwrap_or_else(|e| panic!("{e}"))
-    .start(EPOCH, Lines::new("test", out.clone()));
+    .unwrap_or_else(|e| panic!("{e}"));
+    (handed_and_finished(consumer, wave, run), calls.taken())
+}
+
+/// `wave` handed as `run` says to the consumer `built` makes, then
+/// finished: every line it wrote.
+fn handed_and_finished(built: Built, wave: &[i16], run: &Run) -> Vec<Value> {
+    let out = Shared::default();
+    let mut consumer = built.start(EPOCH, Lines::new("test", out.clone()));
     let mut skipped = 0;
     for (k, samples) in wave.chunks(run.block * ROLES.len()).enumerate() {
         let at = k * run.block;
@@ -1699,7 +1744,443 @@ fn transcribed_lines(
             .unwrap_or_else(|e| panic!("{e}"));
     }
     consumer.finish().unwrap_or_else(|e| panic!("{e}"));
-    (out.lines(), calls.taken())
+    out.lines()
+}
+
+/// `wave` handed in blocks of [`PHRASE_BLOCK`] to the consumer deciding
+/// `words`, each scored by the head of its `heads` entry, with a saying of
+/// 6 400 frames, listening by `listening(128_000)` and transcribing with
+/// [`heard_well`], then finished: every line it wrote, and the transcriber's
+/// calls.
+fn hinted_lines(words: Vec<WordArgs>, heads: &[&str], wave: &[i16]) -> (Vec<Value>, Calls) {
+    let decided = Decided {
+        words,
+        ..deciding(None)
+    };
+    hinted_lines_under(&decided, &listening(128_000), heads, wave)
+}
+
+/// [`hinted_lines`] deciding as `decided` says and listening as `listen`
+/// says.
+fn hinted_lines_under(
+    decided: &Decided,
+    listen: &ListenArgs,
+    heads: &[&str],
+    wave: &[i16],
+) -> (Vec<Value>, Calls) {
+    let calls = Calls::default();
+    let built = build(
+        &spaced(LISTEN_RETAIN),
+        &decided.config(Some(listen)),
+        oww_test_data::models_of(heads).into(),
+        CAPTURED,
+        clock(16_000),
+        spec(16_000),
+        Some(transcribing(heard_well(), &calls)),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let lines = handed_and_finished(built, wave, &Run::whole(PHRASE_BLOCK));
+    (lines, calls)
+}
+
+/// The `wake_end_frame`s of `word`'s claims among `lines`.
+fn claim_ends(lines: &[Value], word: &str) -> Vec<u64> {
+    recorded_series::of(lines, "wake_claim")
+        .into_iter()
+        .filter(|l| l["word"] == word)
+        .map(|l| l["wake_end_frame"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_wake_opened_utterance_is_sent_with_its_word_s_phrase() {
+    let (wave, _) = phrase_then(true);
+    let (lines, calls) = hinted_lines(wake().words, &["hey_jarvis"], &wave);
+    assert_eq!(calls.phrases(), [Some("hey jarvis".to_owned())]);
+    let transcript = recorded_series::of(&lines, "transcript");
+    assert_eq!(transcript.len(), 1, "{lines:?}");
+    assert_eq!(transcript[0]["hint_word"], "hey_jarvis");
+}
+
+/// Two words whose heads are both `hey_jarvis`, the second armed higher:
+/// one sound fires both, and the utterance is sent with no phrase.
+#[test]
+fn two_words_fired_on_one_sound_send_no_phrase() {
+    let (wave, _) = phrase_then(true);
+    let mut higher = word("hey_jarvis_higher", command("pod.higher"));
+    higher.threshold = 0.9;
+    let (lines, calls) = hinted_lines(
+        vec![word("hey_jarvis", address("assistant")), higher],
+        &["hey_jarvis", "hey_jarvis"],
+        &wave,
+    );
+    assert!(!claim_ends(&lines, "hey_jarvis").is_empty());
+    assert!(!claim_ends(&lines, "hey_jarvis_higher").is_empty());
+    assert_eq!(calls.phrases(), [None]);
+    let transcript = recorded_series::of(&lines, "transcript");
+    assert_eq!(transcript.len(), 1, "{lines:?}");
+    assert_eq!(transcript[0]["hint_word"], Value::Null);
+}
+
+/// A command word said after the wake word, beyond the hints' window of its
+/// end, is another sound: the utterance is sent with the wake word's phrase.
+#[test]
+fn a_command_word_said_later_leaves_the_wake_word_s_phrase() {
+    let phrase = oww_test_data::phrase_s16();
+    let alexa = oww_test_data::alexa_s16();
+    let clip = oww_test_data::command_s16();
+    let alexa_at = BEFORE + phrase.len() + PAUSE;
+    let clip_at = alexa_at + alexa.len();
+    let wave = oww_test_data::across_two_mics(
+        &[(BEFORE, phrase), (alexa_at, alexa), (clip_at, clip)],
+        ACROSS,
+        clip_at + clip.len() + AFTER_LAST,
+    );
+    let (lines, calls) = hinted_lines(
+        vec![
+            word("hey_jarvis", address("assistant")),
+            word("alexa", command("pod.alexa")),
+        ],
+        &["hey_jarvis", "alexa"],
+        &wave,
+    );
+    let opened = recorded_series::of(&lines, "listen_opened");
+    assert_eq!(opened.len(), 1, "{lines:?}");
+    let wake_end = opened[0]["wake_end_frame"].as_u64().unwrap();
+    let window = hints_of(&[("hey_jarvis", "hey jarvis")]).window_frames();
+    let alexa_ends = claim_ends(&lines, "alexa");
+    assert!(!alexa_ends.is_empty(), "alexa is claimed");
+    assert!(
+        alexa_ends.iter().all(|&end| end > wake_end + window),
+        "alexa is claimed beyond the window: {alexa_ends:?} against {wake_end} + {window}"
+    );
+    assert_eq!(calls.phrases(), [Some("hey jarvis".to_owned())]);
+    assert_eq!(
+        recorded_series::of(&lines, "transcript")[0]["hint_word"],
+        "hey_jarvis"
+    );
+}
+
+/// A pair of the saying's and the wake tail's figures, the frames of the
+/// command laid after the wake phrase so that capture says the utterance at
+/// the earliest probability it can, and the hints' window the pair gives.
+struct Timed {
+    saying_frames: u64,
+    wake_tail_frames: u64,
+    command_frames: usize,
+    window: u64,
+}
+
+impl Timed {
+    /// The deciding of `words` under the pair's saying.
+    fn decided(&self, words: Vec<WordArgs>) -> Decided {
+        Decided {
+            words,
+            saying_frames: self.saying_frames,
+            ..deciding(None)
+        }
+    }
+
+    /// `listening(128_000)` under the pair's wake tail.
+    fn listen(&self) -> ListenArgs {
+        ListenArgs {
+            wake_tail_frames: self.wake_tail_frames,
+            ..listening(128_000)
+        }
+    }
+}
+
+/// `aec_beams_replay`'s example pair: the window is the saying.
+const AEC_PAIR: Timed = Timed {
+    saying_frames: 6_400,
+    wake_tail_frames: 8_000,
+    command_frames: 8_000,
+    window: 6_400,
+};
+
+/// A pair whose window is the bound: the saying and a claim's lag reach past
+/// the wake tail and the release.
+const BOUND_PAIR: Timed = Timed {
+    saying_frames: 8_000,
+    wake_tail_frames: 4_800,
+    command_frames: 3_600,
+    window: 7_616,
+};
+
+/// Where the command is laid: over the wake phrase's trailing silence,
+/// just after its speech ends.
+const COMMAND_ON: usize = 55_200;
+
+/// The timing the hints' window rests on, under `aec_beams_replay`'s example
+/// pair, whose window is the saying, and under a pair whose window is the
+/// bound: capture says the utterance at the earliest probability it can, the
+/// first ending at or after the opening's `wake_end` + `wake_tail_frames` +
+/// `release_frames`; by then every chunk of the beams whose claim's
+/// `wake_end` is within the window has been scored; every claim whose span
+/// ends by then is written before the utterance; and the transcriber is
+/// handed the word's phrase.
+#[test]
+fn a_claim_within_the_hints_window_is_in_hand_when_the_utterance_is_said_at_the_earliest() {
+    let release = utterance_capture::Figures::PORTED.release_frames;
+    let lag = wake_scoring_pipeline::CLAIM_LAG_FRAMES;
+    assert!(AEC_PAIR.saying_frames + lag <= AEC_PAIR.wake_tail_frames + release);
+    assert_eq!(AEC_PAIR.window, AEC_PAIR.saying_frames);
+    assert!(BOUND_PAIR.saying_frames + lag > BOUND_PAIR.wake_tail_frames + release);
+    assert_eq!(
+        BOUND_PAIR.window,
+        BOUND_PAIR.wake_tail_frames + release - lag
+    );
+    let phrase = oww_test_data::phrase_s16();
+    for timed in [&AEC_PAIR, &BOUND_PAIR] {
+        let command = &oww_test_data::command_s16()[..timed.command_frames];
+        let wave = oww_test_data::across_two_mics(
+            &[(BEFORE, phrase), (COMMAND_ON, command)],
+            ACROSS,
+            COMMAND_ON + command.len() + AFTER_LAST,
+        );
+        let calls = Calls::default();
+        let built = build_transcribing(
+            &spaced(LISTEN_RETAIN),
+            Some(&timed.decided(wake().words)),
+            Some(&timed.listen()),
+            Some(transcribing(heard_well(), &calls)),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let lines = handed_and_finished(built, &wave, &Run::whole(PHRASE_BLOCK));
+        let (wake_end, said) = said_at_the_earliest(&lines, timed);
+        let scored = lines[..said]
+            .iter()
+            .filter(|l| l["event"] == "wake_score" && l["stream_key"] == BEAMS.0)
+            .map(|l| l["end_frame"].as_u64().unwrap())
+            .max()
+            .expect("the beams are scored");
+        assert!(
+            scored >= wake_end + timed.window + lag,
+            "scored through {scored}, the window's last claim ends at {}",
+            wake_end + timed.window + lag
+        );
+        assert_eq!(calls.phrases(), [Some("hey jarvis".to_owned())]);
+    }
+}
+
+/// Of `lines`, written under `timed` with one utterance opened by a grant:
+/// asserts that the probability saying the utterance is the earliest capture
+/// can say it at, the first ending at or after the opening's `wake_end` +
+/// `wake_tail_frames` + `release_frames`, and that every claim whose span
+/// ends by then is written before the utterance. Gives the opening's
+/// `wake_end` and where the utterance is written.
+fn said_at_the_earliest(lines: &[Value], timed: &Timed) -> (u64, usize) {
+    let release = utterance_capture::Figures::PORTED.release_frames;
+    let opened = recorded_series::of(lines, "listen_opened");
+    let wake_end = opened[0]["wake_end_frame"].as_u64().unwrap();
+    let earliest = wake_end + timed.wake_tail_frames + release;
+    let said = lines
+        .iter()
+        .position(|l| l["event"] == "utterance")
+        .unwrap_or_else(|| panic!("no utterance: {lines:?}"));
+    let read = lines[..said]
+        .iter()
+        .rev()
+        .find(|l| l["event"] == "speech_probability")
+        .map(|l| l["end_frame"].as_u64().unwrap())
+        .expect("a probability says the utterance");
+    assert!(
+        (earliest..earliest + silero_vad::SILERO_CHUNK as u64).contains(&read),
+        "said at {read}, the earliest {earliest}"
+    );
+    for (at, line) in lines.iter().enumerate() {
+        if line["event"] == "wake_claim" && line["end_frame"].as_u64().unwrap() <= read {
+            assert!(at < said, "{line} written after the utterance");
+        }
+    }
+    (wake_end, said)
+}
+
+/// The Alexa clip from where its speech starts.
+const ALEXA_FROM: usize = 700;
+
+/// A second address word claimed at a chosen chunk against the hints'
+/// window, the utterance said at the earliest probability capture can say
+/// it at: the Alexa clip's first frames from [`ALEXA_FROM`], laid over the
+/// end of the wake phrase. Under the pair whose window is the bound, a claim
+/// in the last chunk whose `wake_end` is within the window sends no phrase,
+/// and one a chunk later leaves the opening word's, though it is written
+/// before the utterance. Under `aec_beams_replay`'s pair a claim at the
+/// window's last chunk sends no phrase. In each, the second word's grant is
+/// written after the utterance is said, so the phrase is decided before the
+/// grant is.
+#[test]
+fn a_second_word_claimed_at_the_window_s_edge_withholds_the_phrase_and_beyond_it_does_not() {
+    let chunk = wake_scoring_pipeline::CLAIM_LAG_FRAMES;
+    // The pair, where the Alexa clip is laid, how many of its frames, how
+    // far after the opening's `wake_end` it is first claimed, and whether
+    // the phrase is sent.
+    let placed: [(&Timed, usize, usize, u64, bool); 3] = [
+        (&BOUND_PAIR, 54_300, 6_000, 6_400, false),
+        (&BOUND_PAIR, 55_196, 5_000, 7_680, true),
+        (&AEC_PAIR, 54_300, 9_000, 6_400, false),
+    ];
+    let phrase = oww_test_data::phrase_s16();
+    for (timed, alexa_at, alexa_frames, after, hinted) in placed {
+        if hinted {
+            assert!(after > timed.window && after - chunk <= timed.window);
+        } else {
+            assert!(after <= timed.window && after + chunk > timed.window);
+        }
+        let alexa = &oww_test_data::alexa_s16()[ALEXA_FROM..ALEXA_FROM + alexa_frames];
+        let wave = oww_test_data::across_two_mics(
+            &[(BEFORE, phrase), (alexa_at, alexa)],
+            ACROSS,
+            alexa_at + alexa.len() + AFTER_LAST,
+        );
+        let (lines, calls) = hinted_lines_under(
+            &timed.decided(vec![
+                word("hey_jarvis", address("assistant")),
+                word("alexa", address("assistant")),
+            ]),
+            &timed.listen(),
+            &["hey_jarvis", "alexa"],
+            &wave,
+        );
+        let (wake_end, said) = said_at_the_earliest(&lines, timed);
+        let alexa_ends = claim_ends(&lines, "alexa");
+        assert_eq!(
+            alexa_ends.first(),
+            Some(&(wake_end + after)),
+            "alexa's first claim: {alexa_ends:?}"
+        );
+        let expected = hinted.then(|| "hey jarvis".to_owned());
+        assert_eq!(calls.phrases(), [expected]);
+        let granted = |word: &str| {
+            lines
+                .iter()
+                .position(|l| l["event"] == "wake_grant" && l["word"] == word)
+                .unwrap_or_else(|| panic!("{word} is not granted: {lines:?}"))
+        };
+        assert!(granted("hey_jarvis") < said);
+        assert!(
+            granted("alexa") > said,
+            "alexa's grant at {}, the utterance at {said}",
+            granted("alexa")
+        );
+    }
+}
+
+/// The wake hints' routing inside the listening: a claim of a second word
+/// within the window of the opening's `wake_end`, handed to the listening
+/// before the utterance is said, sends it with no phrase; one beyond the
+/// window leaves the opening word's phrase; a claim of a word the hints were
+/// not built with is refused.
+#[test]
+fn the_listening_hands_each_claim_to_the_hints_and_sends_what_they_answer() {
+    let window = hints_of(&[("hey_jarvis", "hey jarvis")]).window_frames();
+    let claim = |word: &'static str, wake_end: u64| Addressed {
+        address: brenn_stage::Address {
+            stream: BEAMS,
+            epoch: EPOCH,
+            span: Span::new((wake_end + 1_280).saturating_sub(HEARD), wake_end + 1_280).unwrap(),
+        },
+        body: WakeClaim {
+            word,
+            channel: 1,
+            score: 0.9,
+            level: 1e-3,
+            direction: Direction::FixedBeam { angle: 0.0 },
+            wake_end,
+        },
+    };
+    let command_at = LISTEN_WAKE_END as usize + 2_000;
+    let mut beam = vec![0.0f32; command_at + oww_test_data::command_s16().len() + AFTER_LAST];
+    for (b, s) in beam[command_at..]
+        .iter_mut()
+        .zip(oww_test_data::command_s16())
+    {
+        *b = f32::from(*s) / 32_768.0;
+    }
+    let quiet = vec![0.0f32; beam.len()];
+    for (second_at, phrase, hint_word) in [
+        (None, Some("hey jarvis"), Value::from("hey_jarvis")),
+        (Some(LISTEN_WAKE_END + window), None, Value::Null),
+        (Some(LISTEN_WAKE_END - window), None, Value::Null),
+        (
+            Some(LISTEN_WAKE_END + window + 1),
+            Some("hey jarvis"),
+            Value::from("hey_jarvis"),
+        ),
+    ] {
+        let calls = Calls::default();
+        let out = Shared::default();
+        let mut lines = Lines::new("test", out.clone());
+        let rule = utterance_capture::Rule::new(listening(16_000).figures(), None).unwrap();
+        let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
+        let mut listen = Listening::new(
+            model,
+            rule,
+            1.0,
+            200_000,
+            EPOCH,
+            Some(Transcribe::new(
+                Box::new(Scripted {
+                    calls: calls.clone(),
+                    answer: heard_well(),
+                }),
+                16_000,
+                transcript_gate::Rule::new(transcript_gate::Figures::PORTED).unwrap(),
+                hints_of(&[("hey_jarvis", "hey jarvis"), ("alexa", "alexa")]),
+            )),
+        );
+        let first: [&[f32]; 1] = [&[0.0]];
+        listen.shown(&Planar::new(BEAMS, 0, &first).unwrap());
+        listen
+            .claimed(&claim("hey_jarvis", LISTEN_WAKE_END))
+            .unwrap();
+        if let Some(at) = second_at {
+            listen.claimed(&claim("alexa", at)).unwrap();
+        }
+        listen.granted(&mut lines, request_ending(LISTEN_WAKE_END));
+        let all: [&[f32]; 2] = [&quiet, &beam];
+        listen
+            .read(&Planar::new(BEAMS, 0, &all).unwrap(), &mut lines)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let lines = out.lines();
+        assert_eq!(
+            calls.phrases(),
+            [phrase.map(str::to_owned)],
+            "second word at {second_at:?}: {lines:?}"
+        );
+        assert_eq!(
+            recorded_series::of(&lines, "transcript")[0]["hint_word"],
+            hint_word,
+            "second word at {second_at:?}"
+        );
+        assert_eq!(
+            listen.claimed(&claim("hey_mycroft", LISTEN_WAKE_END)),
+            Err(wake_hint::UnknownWord)
+        );
+    }
+}
+
+#[test]
+fn a_listening_without_a_transcriber_takes_every_claim() {
+    let rule = utterance_capture::Rule::new(listening(16_000).figures(), None).unwrap();
+    let model = silero_vad::SileroModel::from_bytes(silero_vad::GRAPH).unwrap();
+    let mut listen = Listening::new(model, rule, 1.0, 200_000, EPOCH, None);
+    let claim = Addressed {
+        address: brenn_stage::Address {
+            stream: BEAMS,
+            epoch: EPOCH,
+            span: Span::new(0, HEARD).unwrap(),
+        },
+        body: WakeClaim {
+            word: "any_word",
+            channel: 0,
+            score: 0.9,
+            level: 1e-3,
+            direction: Direction::FixedBeam { angle: 0.0 },
+            wake_end: HEARD - 1_280,
+        },
+    };
+    assert_eq!(listen.claimed(&claim), Ok(()));
 }
 
 /// The events of `lines`, in order.
@@ -2002,27 +2483,18 @@ fn the_transcribing_lines_do_not_depend_on_the_block_length() {
 
 #[test]
 fn with_the_transcribing_the_opening_lines_end_with_transcribing_started() {
-    let stated = Hints {
-        language: Some("en".to_owned()),
-        prompt: Some("Hey Jarvis,".to_owned()),
-        hotwords: Some("Jarvis".to_owned()),
-    };
-    for (hints, language, prompt, hotwords) in [
+    for (stated_language, phrase_as, language, wake_phrase) in [
+        (None, PhraseAs::Unsent, serde_json::Value::Null, "none"),
         (
-            Hints::default(),
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-        ),
-        (
-            stated,
+            Some("en".to_owned()),
+            PhraseAs::Both,
             serde_json::json!("en"),
-            serde_json::json!("Hey Jarvis,"),
-            serde_json::json!("Jarvis"),
+            "both",
         ),
     ] {
         let mut given = transcribing(heard_well(), &Calls::default());
-        given.args.hints = hints;
+        given.args.language = stated_language;
+        given.args.wake_phrase = phrase_as;
         let consumer = build_transcribing(
             &front(160_000),
             Some(&deciding(None)),
@@ -2053,8 +2525,10 @@ fn with_the_transcribing_the_opening_lines_end_with_transcribing_started() {
                 "url": "http://127.0.0.1:9",
                 "model": "scripted",
                 "language": language,
-                "prompt": prompt,
-                "hotwords": hotwords,
+                "wake_phrase": wake_phrase,
+                // deciding.saying_frames 6 400 against the tail of 8 000
+                // and the release of 4 096 less the claim lag of 1 280.
+                "hint_window_frames": 6_400,
                 "rate_hz": 16_000,
                 "no_speech_max": 0.2,
                 "avg_logprob_min": null,
@@ -2128,6 +2602,7 @@ fn an_utterance_a_second_grant_settles_is_transcribed_at_the_next_read() {
             }),
             16_000,
             transcript_gate::Rule::new(transcript_gate::Figures::PORTED).unwrap(),
+            hints_of(&[("hey_jarvis", "hey jarvis")]),
         )),
     );
     // The command on beam 1 from 2 000 frames after the wake's end, read
@@ -2220,6 +2695,7 @@ fn an_utterance_whose_window_starts_before_a_break_is_unread() {
                 }),
                 16_000,
                 transcript_gate::Rule::new(transcript_gate::Figures::PORTED).unwrap(),
+                hints_of(&[("hey_jarvis", "hey jarvis")]),
             )),
         );
         let first: [&[f32]; 1] = [&[0.0]];

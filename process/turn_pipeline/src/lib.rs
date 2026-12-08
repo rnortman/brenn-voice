@@ -67,6 +67,23 @@
 //! showing; capture gives back the wait the declined utterance spent. A
 //! dispatch and a notice are handed to capture as nothing.
 //!
+//! Every claim the wake scoring says is handed to the wake hints,
+//! `wake_hint`, before the policy, whatever the policy then does with it.
+//! When an utterance is asked for, the hints are asked which word's phrase,
+//! if any, its audio opens with, and the answer goes with the request as
+//! [`Said::Transcribe`]'s `hint`: the phrase of the one word whose saying
+//! holds a grant's wake end, for an utterance of the grant's first window,
+//! where no second word was claimed on that sound. The hints are built from
+//! [`Config::words`]' names and phrases, [`Config::saying_frames`],
+//! [`Config::capture`]'s `wake_tail_frames` and `release_frames`, and the
+//! scorer's claim lag; their window is [`Pipeline::hint_window_frames`]. What
+//! they hold rests on claims being handed in by their wake ends to within
+//! that window, which holds where a block completes few enough chunks of
+//! the wake scorer: a block of [`Config::longest_block`] frames completing
+//! `n` chunks hands claims out of order by at most `n − 1` chunks, and a
+//! `longest_block` under which that is more than the window breaks it. The
+//! pipeline does not check it.
+//!
 //! The room's level is read from one channel of the captured microphones,
 //! [`Config::room_mic`]: at each showing, after the one microphone is
 //! scored, a meter reads that channel in blocks of [`Config::room`]'s
@@ -200,10 +217,9 @@
 //!    [`RestoreError::Layout`], naming the list, changing nothing. This is the
 //!    layout [`Pipeline::save`] writes behind the pipeline's mark:
 //!    - the words, each name in the order of [`Config::words`], by which a
-//!      pending claim's word, each scorer's refractory marks and the policy's
-//!      word count are placed;
-//!    - Barge's words, each name in the order of its configuration, by which
-//!      a floor's phrases said are placed;
+//!      pending claim's word, each scorer's refractory marks, the policy's
+//!      word count, the wake hints' sayings and a floor's phrases said are
+//!      placed;
 //!    - the routes in their order, each with its name, whether it has an
 //!      announcements channel and whether it has a contract channel, by which
 //!      the link's holds and contracts are placed, and whose names windows,
@@ -277,12 +293,13 @@ use openwakeword::{OWW_SAMPLE_RATE_HZ, REFRACTORY_SAMPLES};
 use reply_volume::Volume;
 use room_level::Room;
 use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
-use transcript::{Failure, Transcript};
+use transcript::{Failure, Phrase, Transcript};
 use turn_ledger::{Ledger, Voice};
 use wake_arbiter::{OneSource, SourceId};
 use wake_claim::Direction;
+use wake_hint::WakeHints;
 use wake_policy::{Meaning, Pending, Policy};
-use wake_scoring_pipeline::Scoring;
+use wake_scoring_pipeline::{CLAIM_LAG_FRAMES, Scoring};
 
 mod listening;
 mod said;
@@ -310,6 +327,11 @@ pub struct Word<'a> {
     pub meaning: Meaning<'a>,
     /// The lowest level a claim of it is acted on at; `None` for none.
     pub level_floor: Option<f32>,
+    /// What a person says to say it, as configured: sent with an utterance
+    /// it opened, as [`Said::Transcribe`] states, and what Barge finds in a
+    /// reply's texts to spare the reply a grant of it. Refused where
+    /// `transcript::Phrase::new` refuses it.
+    pub phrase: &'a str,
 }
 
 /// How a [`Pipeline`] is built. No field has a default.
@@ -362,8 +384,6 @@ pub struct Config<'a> {
     /// The brain link's table: its routes, and a channel for every command
     /// word of `words` and for nothing else.
     pub routes: Routes,
-    /// Barge's phrases: one for every word of `words`.
-    pub barge: barge::Config,
     /// Barge's speech rule: what sustained speech over a reply that carries
     /// no `<barge/>` mark does, and the rule's two figures.
     pub speech: barge::Speech,
@@ -436,9 +456,11 @@ impl Pipeline {
     /// microphones and a `wake_gain` whose factor is not finite and above
     /// zero; a capture clock not at the scorers' 16 kHz; a `listen_gain`
     /// whose factor is not finite and above zero; a word whose route `routes` does not hold or capture does
-    /// not take; a route of `routes` with an announcements channel whose
-    /// name capture does not take; a command word `routes` holds no channel for, and a command
-    /// of `routes` that is no command word; a word `barge` has no phrase for; a `ledger.continuation_wait` that is not whole seconds; a
+    /// not take; a word whose phrase `transcript::Phrase::new` refuses, or
+    /// whose name the wake hints refuse; words Barge's phrases refuse, none
+    /// among them; a route of `routes` with an
+    /// announcements channel whose name capture does not take; a command word `routes` holds no channel for, and a command
+    /// of `routes` that is no command word; a `ledger.continuation_wait` that is not whole seconds; a
     /// configuration under which more claims could pend than the policy
     /// holds; an `own_playback` the rule refuses; a `room_mic` not below the
     /// array's microphones; `room` figures the room stage refuses, or whose
@@ -471,8 +493,33 @@ impl Pipeline {
         let front =
             aec_beams_pipeline::Pipeline::new(config.front, spec).map_err(BuildError::Front)?;
         let own = own_playback::Rule::new(config.own_playback).map_err(BuildError::OwnPlayback)?;
-        let barge =
-            Barge::new(config.barge.clone(), own, config.speech).map_err(BuildError::Speech)?;
+        let phrased = config
+            .words
+            .iter()
+            .enumerate()
+            .map(|(index, w)| {
+                Phrase::new(w.phrase)
+                    .map(|phrase| wake_hint::Word {
+                        name: w.name,
+                        phrase,
+                    })
+                    .map_err(|error| BuildError::Phrase { index, error })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let hints = WakeHints::new(
+            &phrased,
+            wake_hint::Figures::new(config.saying_frames, &config.capture, CLAIM_LAG_FRAMES),
+        )
+        .map_err(BuildError::Hints)?;
+        let phrases: Vec<barge::Phrase<'_>> = phrased
+            .iter()
+            .map(|w| barge::Phrase {
+                word: w.name,
+                phrase: w.phrase,
+            })
+            .collect();
+        let phrases = barge::Config::new(&phrases).map_err(BuildError::Barge)?;
+        let barge = Barge::new(phrases, own, config.speech).map_err(BuildError::Speech)?;
         let rule =
             utterance_capture::Rule::new(config.capture, Some(own)).map_err(BuildError::Capture)?;
         let sustain = config.speech.sustain;
@@ -610,11 +657,6 @@ impl Pipeline {
                 word: word.to_owned(),
             });
         }
-        if let Some(word) = config.words.iter().find(|w| !config.barge.knows(w.name)) {
-            return Err(BuildError::NoPhrase {
-                word: word.name.to_owned(),
-            });
-        }
         let continuation_wait = config.ledger.continuation_wait;
         if continuation_wait.subsec_nanos() != 0 {
             return Err(BuildError::ContinuationWait {
@@ -702,6 +744,7 @@ impl Pipeline {
             turn: Turn {
                 listening: Listening::new(models.speech, rule, config.listen_gain),
                 requests: transcript_requests::Requests::new(),
+                hints,
                 gate,
                 pod: config.ledger.pod.clone(),
                 barge,
@@ -746,6 +789,14 @@ impl Pipeline {
     /// holds every frame of an utterance at the showing after it settles.
     pub fn least_retain_frames(&self) -> u64 {
         self.least_retain_frames
+    }
+
+    /// The wake hints' window, frames of the capture's clock:
+    /// `min(saying_frames, wake_tail_frames + release_frames − the scorer's
+    /// claim lag)`, the subtraction saturating. A second word's claim
+    /// within it of a grant's wake end withholds the hint.
+    pub fn hint_window_frames(&self) -> u64 {
+        self.turn.hints.window_frames()
     }
 
     /// States the epoch of the capture's clock: the front end's

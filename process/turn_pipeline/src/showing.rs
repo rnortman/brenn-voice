@@ -26,6 +26,7 @@ use turn_ledger::{Ledger, What};
 use utterance_capture::{Barged, Decline, Ear, Heard, Listen, Opening, Utterance};
 use wake_arbiter::{OneSource, Ruling, SourceId, Sourced};
 use wake_claim::Direction;
+use wake_hint::WakeHints;
 use wake_policy::{Meaning, Pending, Policy, WordPolicy};
 use wake_scoring_pipeline::Scoring;
 
@@ -127,6 +128,8 @@ impl LinkOuts {
 pub(crate) struct Turn {
     pub(crate) listening: Listening,
     pub(crate) requests: Requests,
+    /// Every claim of the beams, for the phrase an utterance is asked with.
+    pub(crate) hints: WakeHints,
     pub(crate) gate: transcript_gate::Rule,
     /// Barge's floor, of the ledger's turns and the announcements, and its
     /// speech rule, whose ear is where a turn's talker was heard.
@@ -551,6 +554,7 @@ impl Turn {
                             frames: ring,
                             gain: self.listening.gain(),
                             rate_hz: self.rate_hz,
+                            hint: self.hints.hint(&utterance),
                         }),
                         Some(why) => said.emit(Said::Unread { utterance, why }),
                     }
@@ -1051,8 +1055,9 @@ impl<S: Sink> Showing<'_, S> {
         Ok(())
     }
 
-    /// The beams scored, each claim handed to the policy as it is said, then
-    /// the policy told its bound: the ring's end less the wake scorer's lag.
+    /// The beams scored, each claim handed to the wake hints and then the
+    /// policy as it is said, then the policy told its bound: the ring's end
+    /// less the wake scorer's lag.
     fn score_beams(&mut self, beams: &dyn FrameSource<f32>) -> Result<(), PipelineError> {
         let Self {
             scoring,
@@ -1075,19 +1080,26 @@ impl<S: Sink> Showing<'_, S> {
                     return;
                 }
                 let claim = match &s {
-                    wake_scoring_pipeline::Said::Claim(c) => Some(Message {
-                        stream: c.address.stream,
-                        span: c.address.span,
-                        body: c.body,
-                    }),
+                    wake_scoring_pipeline::Said::Claim(c) => Some(*c),
                     _ => None,
                 };
                 said.emit(Said::Wake(s));
                 if let Some(claim) = claim {
                     let mut out = Vec::new();
-                    let decided = pending
-                        .claim(policy, claim, &mut |p| out.push(p))
-                        .map_err(PipelineError::Policy)
+                    let decided = turn
+                        .hints
+                        .claimed(&claim)
+                        .map_err(PipelineError::Hint)
+                        .and_then(|()| {
+                            let message = Message {
+                                stream: claim.address.stream,
+                                span: claim.address.span,
+                                body: claim.body,
+                            };
+                            pending
+                                .claim(policy, message, &mut |p| out.push(p))
+                                .map_err(PipelineError::Policy)
+                        })
                         .and_then(|()| decided(turn, arbiter, source, epoch, out, &mut **said));
                     if let Err(error) = decided {
                         failed = Some(error);

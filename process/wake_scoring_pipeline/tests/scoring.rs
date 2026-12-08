@@ -15,7 +15,8 @@ use openwakeword_embeddings::EmbeddingStream;
 use oww_test_data::{alexa_s16, models, models_beside_a_head_of_22, models_of, phrase_f32};
 use wake_claim::Direction;
 use wake_scoring_pipeline::{
-    ChannelError, ChannelScorer, Config, Models, Said, Scoring, ScoringError, Word, channel_to_s16,
+    CLAIM_LAG_FRAMES, ChannelError, ChannelScorer, Config, Models, Said, Scoring, ScoringError,
+    Word, channel_to_s16,
 };
 
 const WORD: &str = "hey_jarvis";
@@ -1182,6 +1183,7 @@ fn a_claim_s_span_is_the_firing_head_s_reach() {
         let heard = m.address.span;
         assert_eq!(heard.start(), heard.end().saturating_sub(reach), "{m:?}");
         assert_eq!(heard.end() % 1_280, 0, "a chunk's end");
+        assert_eq!(heard.end() - m.body.wake_end, CLAIM_LAG_FRAMES, "{m:?}");
         assert_eq!(
             m.body.level.to_bits(),
             mean_square(&source, m.body.channel, heard)

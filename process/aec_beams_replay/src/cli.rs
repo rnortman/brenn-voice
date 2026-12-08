@@ -129,7 +129,9 @@ fn read(
 pub(crate) mod tests {
     use settings::quoted;
     use statement_text::{added, cut, restated, without, written};
-    use wake_scoring_front_end::{DecideArgs, ListenArgs, MeaningArg, WakeArgs, WordArgs};
+    use wake_scoring_front_end::{
+        DecideArgs, ListenArgs, MeaningArg, PhraseAs, WakeArgs, WordArgs,
+    };
 
     use super::*;
 
@@ -319,7 +321,8 @@ pub(crate) mod tests {
             Some(TranscribeArgs {
                 url: "http://127.0.0.1:9".to_owned(),
                 model: "small".to_owned(),
-                hints: Default::default(),
+                language: None,
+                wake_phrase: PhraseAs::Prompt,
             })
         );
         assert_eq!(args.front.pipeline.retain_frames, 160_000);

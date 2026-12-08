@@ -7,15 +7,16 @@
 //! `model`, the path of the head it is scored by, and its `threshold`, which
 //! the scoring takes; its `meaning`, `route`, `channel`
 //! and `level_floor_db`, which the deciding takes; and its `phrase`, which a
-//! turn takes and this package reads as a string. A command's `channel` is
-//! likewise read as a string this package does not use. Each is read and
+//! turn and a transcriber take, checked as a [`Phrase`]. A command's
+//! `channel` is read as a string this package does not use. Each is read and
 //! checked whichever sections are stated beside it. `[wake]` holds the
 //! scoring's gain and microphone, `[deciding]` the saying's length and the
 //! source, `[listening]` its four figures, `[transcription]` the service's
-//! `url` and `model` and the hints `language`, `prompt` and `hotwords`, which
-//! go with every request.
+//! `url` and `model`, the `language`, which goes with every request, and
+//! `wake_phrase`, the parts the phrase of the wake word that opened an
+//! utterance is sent as.
 //!
-//! Every key of a stated section is required but the three hints, which are
+//! Every key of a stated section is required but `language`, which is
 //! optional; a word's `route`, which is required beside
 //! `meaning = "address"` and refused beside `meaning = "command"`; and its
 //! `channel`, required beside `"command"` and refused beside `"address"`.
@@ -28,13 +29,14 @@
 //! **Clocks.** `deciding.saying_frames`, `listening.wake_tail_frames`,
 //! `listening.command_wait_frames` and `listening.end_silence_frames` are
 //! frames of the captured stream's clock; a gain, a threshold, a level floor, a microphone, a source, a
-//! hint, a URL and a name are on no clock.
+//! phrase, a language, a URL and a name are on no clock.
 
 use std::path::Path;
 
 use ::settings::{Section, Statement, quoted};
 use aec_beams_front_end::holds_user_information;
-use openai_transcription::{HintError, Hints, MAX_HINT_BYTES};
+use openai_transcription::{PhraseAs, check_language};
+use transcript::{Phrase, PhraseError};
 use utterance_capture::Figures;
 
 /// How the wake scoring is configured: what `[wake]` and the words' tables
@@ -69,8 +71,8 @@ pub struct WordArgs {
     /// [`WordArgs::level_floor`], is finite; `None` for no floor. On no
     /// clock.
     pub level_floor_db: Option<f64>,
-    /// What a person says for the word, as stated. Its reader checks what
-    /// it must hold.
+    /// What a person says for the word, as stated: text [`Phrase::new`]
+    /// takes.
     pub phrase: String,
 }
 
@@ -232,18 +234,20 @@ impl ListenArgs {
 }
 
 /// How the transcribing is configured: what `[transcription]` could state,
-/// its `url`, `model`, `language`, `prompt` and `hotwords`. The transcriber
-/// its caller builds from it refuses what it cannot take.
+/// its `url`, `model`, `language` and `wake_phrase`. The transcriber its
+/// caller builds from it refuses what it cannot take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscribeArgs {
     /// The service's base URL, as given.
     pub url: String,
     /// The model, as the service names it.
     pub model: String,
-    /// `language`, `prompt` and `hotwords`, each as given or `None` where
-    /// not stated, passed by [`Hints::check`]. They go with every request,
-    /// whatever kind of utterance it carries.
-    pub hints: Hints,
+    /// The language spoken, as given, or `None` where not stated. It goes
+    /// with every request, whatever kind of utterance it carries.
+    pub language: Option<String>,
+    /// The parts the phrase of the wake word that opened an utterance is
+    /// sent as: `"prompt"`, `"hotwords"`, `"both"` or `"none"`.
+    pub wake_phrase: PhraseAs,
 }
 
 /// `[wake]`, every `[[word]]`, `[deciding]` and `[listening]`, read: `None`
@@ -303,13 +307,13 @@ pub fn read(statement: &mut Statement) -> Result<Option<WakeConfig>, String> {
 }
 
 /// `[transcription]`, read: `None` when it is not stated. `url` and `model`
-/// are required strings; `language`, `prompt` and `hotwords` are optional
-/// strings, none with a default. `listening` is whether `[listening]` was.
-/// `Err` names `[transcription]` stated without `[listening]`, or the key at
-/// fault: a URL whose authority holds user information is refused, and so is
-/// a hint [`Hints::check`] refuses, one of nothing but white space or a
-/// `prompt` or `hotwords` of more than [`MAX_HINT_BYTES`]. The transcriber
-/// its caller builds refuses what it cannot take.
+/// are required strings; `language` is an optional string, with no default;
+/// `wake_phrase` is required, one of `"prompt"`, `"hotwords"`, `"both"` and
+/// `"none"`. `listening` is whether `[listening]` was. `Err` names
+/// `[transcription]` stated without `[listening]`, or the key at fault: a URL
+/// whose authority holds user information is refused, and so is a `language`
+/// of nothing but white space and a `wake_phrase` of another string. The
+/// transcriber its caller builds refuses what it cannot take.
 pub fn read_transcribing(
     statement: &mut Statement,
     listening: bool,
@@ -326,25 +330,43 @@ pub fn read_transcribing(
             ));
         }
         let model = transcription.text("model")?;
-        let hints = Hints {
-            language: transcription.optional_text("language")?,
-            prompt: transcription.optional_text("prompt")?,
-            hotwords: transcription.optional_text("hotwords")?,
-        };
-        if let Err(error) = hints.check() {
-            return Err(match error {
-                HintError::Empty(name) => format!(
-                    "{} has nothing but white space to say",
-                    transcription.name(name)
-                ),
-                HintError::TooLong { name, len } => format!(
-                    "{} is {len} bytes, more than {MAX_HINT_BYTES}",
-                    transcription.name(name)
-                ),
-            });
+        let language = transcription.optional_text("language")?;
+        if let Some(language) = &language {
+            check_language(language)
+                .map_err(|e| format!("{}: {e}", transcription.name("language")))?;
         }
-        Ok(TranscribeArgs { url, model, hints })
+        let wake_phrase = transcription.text("wake_phrase")?;
+        let wake_phrase = match wake_phrase.as_str() {
+            "prompt" => PhraseAs::Prompt,
+            "hotwords" => PhraseAs::Hotwords,
+            "both" => PhraseAs::Both,
+            "none" => PhraseAs::Unsent,
+            _ => {
+                return Err(format!(
+                    "{} {} is not prompt, hotwords, both or none",
+                    transcription.name("wake_phrase"),
+                    quoted(&wake_phrase)
+                ));
+            }
+        };
+        Ok(TranscribeArgs {
+            url,
+            model,
+            language,
+            wake_phrase,
+        })
     })
+}
+
+/// The value `wake_phrase` states for `phrase_as`, as a settings file states
+/// it. On no clock.
+pub fn wake_phrase_value(phrase_as: PhraseAs) -> &'static str {
+    match phrase_as {
+        PhraseAs::Prompt => "prompt",
+        PhraseAs::Hotwords => "hotwords",
+        PhraseAs::Both => "both",
+        PhraseAs::Unsent => "none",
+    }
 }
 
 /// The paths of `words`' heads, as stated and unopened: path `i` is word
@@ -362,7 +384,7 @@ pub fn model_key(index: usize) -> String {
 /// One `[[word]]`: `name`, not empty; `model`, not empty; `threshold`,
 /// inside (0, 1); `meaning`
 /// with `route` or `channel`; `level_floor_db`, `"none"` or decibels whose
-/// floor is finite; `phrase`, a string.
+/// floor is finite; `phrase`, a string [`Phrase::new`] takes.
 fn read_word(word: &mut Section) -> Result<WordArgs, String> {
     let name = word.text("name")?;
     if name.is_empty() {
@@ -378,13 +400,27 @@ fn read_word(word: &mut Section) -> Result<WordArgs, String> {
         .finite_or_none("level_floor_db")?
         .map(|db| checked_level_floor(db, &word.name("level_floor_db")))
         .transpose()?;
+    let phrase = word.text("phrase")?;
+    match Phrase::new(&phrase) {
+        Ok(_) => {}
+        Err(error @ PhraseError::NoWord) => {
+            return Err(format!(
+                "{} {} {error}",
+                word.name("phrase"),
+                quoted(&phrase)
+            ));
+        }
+        Err(error @ PhraseError::TooLong { .. }) => {
+            return Err(format!("{} {error}", word.name("phrase")));
+        }
+    }
     Ok(WordArgs {
         name,
         model,
         threshold,
         meaning,
         level_floor_db,
-        phrase: word.text("phrase")?,
+        phrase,
     })
 }
 
@@ -483,6 +519,7 @@ end_silence_frames = 19968
 [transcription]
 url = "http://127.0.0.1:8000"
 model = "Systran/faster-whisper-small"
+wake_phrase = "prompt"
 "#;
 
     /// What a process that takes the wake sections and `[transcription]`
@@ -560,7 +597,8 @@ model = "Systran/faster-whisper-small"
             Some(TranscribeArgs {
                 url: "http://127.0.0.1:8000".to_owned(),
                 model: "Systran/faster-whisper-small".to_owned(),
-                hints: Hints::default(),
+                language: None,
+                wake_phrase: PhraseAs::Prompt,
             })
         );
         let whole = read;
@@ -683,6 +721,18 @@ model = "Systran/faster-whisper-small"
                 "phrase",
                 "7",
                 "word[0].phrase 7 is not a string",
+            ),
+            (
+                "[[word]]",
+                "phrase",
+                "\"\"",
+                "word[0].phrase \"\" holds no letter or digit",
+            ),
+            (
+                "[[word]]",
+                "phrase",
+                "\" ,!\"",
+                "word[0].phrase \" ,!\" holds no letter or digit",
             ),
             (
                 "[wake]",
@@ -975,6 +1025,7 @@ model = "Systran/faster-whisper-small"
             ("[listening]", "end_silence_frames"),
             ("[transcription]", "url"),
             ("[transcription]", "model"),
+            ("[transcription]", "wake_phrase"),
         ] {
             let section = header.trim_matches(['[', ']']);
             let path = if section == "word" {
@@ -1042,58 +1093,91 @@ model = "Systran/faster-whisper-small"
     }
 
     #[test]
-    fn the_hints_are_read_where_stated() {
-        assert_eq!(transcription_with(&[]).unwrap().hints, Hints::default());
-        let all = transcription_with(&[
-            "language = \"en\"",
-            "prompt = \"Hey Jarvis,\"",
-            "hotwords = \"Jarvis\"",
-        ])
-        .unwrap();
+    fn the_language_is_read_where_stated() {
+        assert_eq!(transcription_with(&[]).unwrap().language, None);
+        let en = transcription_with(&["language = \"en\""]).unwrap();
+        assert_eq!(en.language.as_deref(), Some("en"));
+        let long = format!("language = \"{}\"", "a".repeat(2_000));
+        assert!(transcription_with(&[&long]).is_ok());
+        for value in ["\"\"", "\" \\t \""] {
+            assert_eq!(
+                transcription_with(&[&format!("language = {value}")]).unwrap_err(),
+                "transcription.language: the language is given and holds nothing but white space",
+                "{value}"
+            );
+        }
         assert_eq!(
-            all.hints,
-            Hints {
-                language: Some("en".to_owned()),
-                prompt: Some("Hey Jarvis,".to_owned()),
-                hotwords: Some("Jarvis".to_owned()),
-            }
+            transcription_with(&["language = 1"]).unwrap_err(),
+            "transcription.language 1 is not a string"
         );
-        let prompt = transcription_with(&["prompt = \" Hey Jarvis,\\n\""]).unwrap();
-        assert_eq!(
-            prompt.hints,
-            Hints {
-                prompt: Some(" Hey Jarvis,\n".to_owned()),
-                ..Hints::default()
-            }
-        );
-        let at_cap = format!("prompt = \"{}\"", "a".repeat(MAX_HINT_BYTES));
-        assert!(transcription_with(&[&at_cap]).is_ok());
-        let long_language = format!("language = \"{}\"", "a".repeat(MAX_HINT_BYTES + 1));
-        assert!(transcription_with(&[&long_language]).is_ok());
     }
 
     #[test]
-    fn a_hint_is_refused_naming_its_key() {
-        let over = "a".repeat(MAX_HINT_BYTES + 1);
-        for key in ["language", "prompt", "hotwords"] {
-            for value in ["\"\"", "\" \\t \""] {
-                assert_eq!(
-                    transcription_with(&[&format!("{key} = {value}")]).unwrap_err(),
-                    format!("transcription.{key} has nothing but white space to say"),
-                    "{key} {value}"
-                );
-            }
+    fn each_wake_phrase_reads_and_another_is_refused() {
+        for (value, phrase_as) in [
+            ("prompt", PhraseAs::Prompt),
+            ("hotwords", PhraseAs::Hotwords),
+            ("both", PhraseAs::Both),
+            ("none", PhraseAs::Unsent),
+        ] {
+            let read = wake(&restated(
+                WAKE,
+                "[transcription]",
+                "wake_phrase",
+                &format!("\"{value}\""),
+            ))
+            .unwrap()
+            .1
+            .unwrap();
+            assert_eq!(read.wake_phrase, phrase_as, "{value}");
+            assert_eq!(wake_phrase_value(phrase_as), value);
+        }
+        for (value, why) in [
+            (
+                "\"Prompt\"",
+                "transcription.wake_phrase \"Prompt\" is not prompt, hotwords, both or none",
+            ),
+            (
+                "\"\"",
+                "transcription.wake_phrase \"\" is not prompt, hotwords, both or none",
+            ),
+            ("1", "transcription.wake_phrase 1 is not a string"),
+        ] {
             assert_eq!(
-                transcription_with(&[&format!("{key} = 1")]).unwrap_err(),
-                format!("transcription.{key} 1 is not a string")
+                wake(&restated(WAKE, "[transcription]", "wake_phrase", value)).unwrap_err(),
+                why,
+                "{value}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_and_hotwords_are_refused_as_keys_it_does_not_have() {
         for key in ["prompt", "hotwords"] {
             assert_eq!(
-                transcription_with(&[&format!("{key} = \"{over}\"")]).unwrap_err(),
-                format!("transcription.{key} is 1025 bytes, more than 1024")
+                transcription_with(&[&format!("{key} = \"Hey Jarvis,\"")]).unwrap_err(),
+                format!("transcription.{key} is not a key this understands")
             );
         }
+    }
+
+    #[test]
+    fn a_phrase_too_long_is_refused_naming_its_key() {
+        let most = "a".repeat(1_024);
+        let at_cap = with("[[word]]", "phrase", &format!("\"{most}\"")).unwrap();
+        assert_eq!(at_cap.scoring.words[0].phrase, most);
+        let over = "a".repeat(1_025);
+        assert_eq!(
+            with("[[word]]", "phrase", &format!("\"{over}\"")).unwrap_err(),
+            "word[0].phrase is 1025 bytes, more than 1024"
+        );
+        let mute = word_table()
+            .replace("hey_jarvis", "alexa")
+            .replace("\"hey jarvis\"", "\"?\"");
+        assert_eq!(
+            wake(&and_words(&[mute])).unwrap_err(),
+            "word[1].phrase \"?\" holds no letter or digit"
+        );
     }
 
     #[test]

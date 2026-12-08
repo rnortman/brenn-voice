@@ -26,10 +26,8 @@ fn params(url: String) -> Params {
     Params {
         url,
         model: "faster-whisper-small".into(),
-        hints: Hints {
-            language: Some("en".into()),
-            ..Hints::default()
-        },
+        language: Some("en".into()),
+        phrase_as: PhraseAs::Both,
         budgets: Budgets {
             connect: Duration::from_secs(2),
             total: Duration::from_secs(5),
@@ -50,7 +48,9 @@ fn only_request(server: Server) -> Vec<u8> {
 #[test]
 fn success_yields_one_final_event() {
     let (url, server) = serve(Behavior::Ok(r#"{"text":"hey jarvis what time is it"}"#));
-    let heard = transcriber(url).transcribe(audio()).expect("a transcript");
+    let heard = transcriber(url)
+        .transcribe(audio(), None)
+        .expect("a transcript");
     assert_eq!(heard.text, "hey jarvis what time is it");
     assert_eq!(heard.confidence, None);
 
@@ -64,6 +64,8 @@ fn success_yields_one_final_event() {
     assert!(text.contains(r#"name="model""#), "{text}");
     assert!(text.contains("faster-whisper-small"), "{text}");
     assert!(text.contains(r#"name="language""#), "{text}");
+    assert!(!text.contains(r#"name="prompt""#), "{text}");
+    assert!(!text.contains(r#"name="hotwords""#), "{text}");
     assert!(
         req.windows(4).any(|w| w == b"RIFF"),
         "carries the WAV bytes"
@@ -71,19 +73,15 @@ fn success_yields_one_final_event() {
 }
 
 #[test]
-fn the_prompt_and_the_hotwords_go_with_the_request() {
+fn the_phrase_handed_in_goes_with_the_request() {
     let (url, server) = serve(Behavior::Ok(r#"{"text":"hey jarvis"}"#));
     let params = Params {
-        hints: Hints {
-            language: None,
-            prompt: Some("Hey Jarvis,".into()),
-            hotwords: Some("Jarvis".into()),
-        },
+        language: None,
         ..params(url)
     };
     HttpTranscriber::new(params)
         .expect("built")
-        .transcribe(audio())
+        .transcribe(audio(), Some(Phrase::new("Hey Jarvis,").expect("a phrase")))
         .expect("a transcript");
     let req = only_request(server);
     let text = String::from_utf8_lossy(&req);
@@ -92,7 +90,7 @@ fn the_prompt_and_the_hotwords_go_with_the_request() {
         "{text}"
     );
     assert!(
-        text.contains("name=\"hotwords\"\r\n\r\nJarvis\r\n"),
+        text.contains("name=\"hotwords\"\r\n\r\nHey Jarvis,\r\n"),
         "{text}"
     );
     assert!(!text.contains(r#"name="language""#), "{text}");
@@ -101,7 +99,9 @@ fn the_prompt_and_the_hotwords_go_with_the_request() {
 #[test]
 fn the_content_type_names_the_body_boundary() {
     let (url, server) = serve(Behavior::Ok(r#"{"text":"ok"}"#));
-    transcriber(url).transcribe(audio()).expect("a transcript");
+    transcriber(url)
+        .transcribe(audio(), None)
+        .expect("a transcript");
     let req = only_request(server);
     let text = String::from_utf8_lossy(&req);
     let boundary = text
@@ -121,7 +121,9 @@ fn the_content_type_names_the_body_boundary() {
 fn verbose_json_confidence_rides_the_final_event() {
     let body = r#"{"text":"ok","segments":[{"start":0.0,"end":1.0,"avg_logprob":-0.15,"no_speech_prob":0.03,"compression_ratio":1.1}]}"#;
     let (url, server) = serve(Behavior::Ok(body));
-    let heard = transcriber(url).transcribe(audio()).expect("a transcript");
+    let heard = transcriber(url)
+        .transcribe(audio(), None)
+        .expect("a transcript");
     let confidence = heard.confidence.expect("verbose_json carries confidence");
     assert!((confidence.avg_logprob() - (-0.15)).abs() < 1e-5);
     assert_eq!(confidence.segments(), 1);
@@ -134,7 +136,9 @@ fn verbose_json_confidence_rides_the_final_event() {
 #[test]
 fn non_2xx_is_status_error() {
     let (url, _server) = serve(Behavior::Status(500, "boom"));
-    let failure = transcriber(url).transcribe(audio()).expect_err("refused");
+    let failure = transcriber(url)
+        .transcribe(audio(), None)
+        .expect_err("refused");
     assert_eq!(failure.kind, FailureKind::Refused);
     assert_eq!(failure.detail, "status 500: boom");
 }
@@ -143,7 +147,7 @@ fn non_2xx_is_status_error() {
 fn garbage_json_is_decode_error() {
     let (url, _server) = serve(Behavior::Ok("not json at all{"));
     let failure = transcriber(url)
-        .transcribe(audio())
+        .transcribe(audio(), None)
         .expect_err("unreadable");
     assert_eq!(failure.kind, FailureKind::Unreadable);
 }
@@ -156,7 +160,7 @@ fn oversized_content_length_is_rejected() {
         .to_vec();
     let (url, _server) = serve(Behavior::Raw(raw));
     let failure = transcriber(url)
-        .transcribe(audio())
+        .transcribe(audio(), None)
         .expect_err("unreadable");
     assert_eq!(failure.kind, FailureKind::Unreadable);
     assert!(failure.detail.contains("1073741824"), "{}", failure.detail);
@@ -167,7 +171,10 @@ fn two_calls_on_one_transcriber_both_succeed() {
     let (url, server) = serve(Behavior::Ok(r#"{"text":"again"}"#));
     let mut t = transcriber(url);
     for _ in 0..2 {
-        assert_eq!(t.transcribe(audio()).expect("a transcript").text, "again");
+        assert_eq!(
+            t.transcribe(audio(), None).expect("a transcript").text,
+            "again"
+        );
     }
     let requests = server.requests();
     assert_eq!(requests.len(), 2);

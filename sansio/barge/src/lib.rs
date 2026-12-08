@@ -109,14 +109,9 @@ const RUNS: usize = 16;
 pub struct Phrase<'a> {
     /// The wake word: the name its scorer claims it by.
     pub word: &'a str,
-    /// What a person says for it, as text (`hey jarvis` for `hey_jarvis`).
-    pub phrase: &'a str,
-}
-
-/// Whether `phrase` holds a letter or a digit, as [`Config::new`] requires
-/// of every phrase.
-pub fn holds_a_word(phrase: &str) -> bool {
-    phrase.chars().any(char::is_alphanumeric)
+    /// What a person says for it (`hey jarvis` for `hey_jarvis`): it holds
+    /// a letter or a digit, so it matches no text that says no word.
+    pub phrase: transcript::Phrase<'a>,
 }
 
 /// Each grantable word's phrase, normalised. Made by [`Config::new`].
@@ -133,9 +128,6 @@ pub enum InvalidConfig {
     NoWords,
     /// A word named by an earlier entry too.
     DuplicateWord { index: usize },
-    /// A phrase with no letter or digit: it would match every text, and no
-    /// grant would ever cut a reply.
-    NoWordInPhrase { index: usize },
 }
 
 impl fmt::Display for InvalidConfig {
@@ -144,9 +136,6 @@ impl fmt::Display for InvalidConfig {
             Self::NoWords => write!(f, "no wake word has a phrase"),
             Self::DuplicateWord { index } => {
                 write!(f, "phrase {index} names a word an earlier one names")
-            }
-            Self::NoWordInPhrase { index } => {
-                write!(f, "phrase {index} holds no letter or digit")
             }
         }
     }
@@ -157,8 +146,7 @@ impl std::error::Error for InvalidConfig {}
 impl Config {
     /// The phrases of `phrases`, each normalised: lowercased, every run of
     /// characters that are not letters or digits made one space, and a space
-    /// at each end. Refuses no word, a word named twice, and a phrase with no
-    /// letter or digit.
+    /// at each end. Refuses no word and a word named twice.
     pub fn new(phrases: &[Phrase<'_>]) -> Result<Self, InvalidConfig> {
         if phrases.is_empty() {
             return Err(InvalidConfig::NoWords);
@@ -168,10 +156,10 @@ impl Config {
             if words.iter().any(|(word, _)| word == phrase.word) {
                 return Err(InvalidConfig::DuplicateWord { index });
             }
-            if !holds_a_word(phrase.phrase) {
-                return Err(InvalidConfig::NoWordInPhrase { index });
-            }
-            words.push((phrase.word.to_owned(), normalise_words(phrase.phrase)));
+            words.push((
+                phrase.word.to_owned(),
+                normalise_words(phrase.phrase.as_str()),
+            ));
         }
         Ok(Self { words })
     }

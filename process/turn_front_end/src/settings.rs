@@ -190,7 +190,7 @@ pub struct Settings {
 impl Settings {
     /// Every section a live turn pipeline runs, read. `Err` names the
     /// section missing or the key at fault, in the order `[front_end]`, the
-    /// wake scoring's sections, each word's `phrase`, `[gate]`,
+    /// wake scoring's sections, `[transcription]`, `[gate]`,
     /// `[own_playback]`, `[turn]`, `[[route]]`, `[bus]`, `[speech]`,
     /// `[volume]`, `[turn_record]`, `[alerts]`; no route is refused. The
     /// caller calls [`Statement::finish`] after its own sections. The
@@ -208,14 +208,6 @@ impl Settings {
         let listening = listening.ok_or("[listening] is required")?;
         let transcribing = wake_scoring_front_end::read_transcribing(statement, true)?
             .ok_or("[transcription] is required")?;
-        for (index, word) in scoring.words.iter().enumerate() {
-            if !barge::holds_a_word(&word.phrase) {
-                return Err(format!(
-                    "word[{index}].phrase {} holds no letter or digit",
-                    quoted(&word.phrase)
-                ));
-            }
-        }
         let gate = statement.section("gate", read_gate)?;
         let (own_playback, speech) = statement.section("own_playback", read_own_playback)?;
         let turn = statement.section("turn", |turn| read_turn(turn, own_playback, speech))?;
@@ -496,7 +488,7 @@ fn read_alerts(alerts: &mut Section) -> Result<AlertArgs, String> {
 #[cfg(test)]
 mod tests {
     use statement_text::{added, cut, restated, without};
-    use wake_scoring_front_end::{MeaningArg, WordArgs};
+    use wake_scoring_front_end::{MeaningArg, PhraseAs, WordArgs};
 
     use super::*;
 
@@ -540,6 +532,7 @@ end_silence_frames = 19968
 [transcription]
 url = "http://127.0.0.1:8000"
 model = "Systran/faster-whisper-small"
+wake_phrase = "prompt"
 
 [gate]
 no_speech_max = 0.5
@@ -667,7 +660,8 @@ repeat_after_ms = 900000
                 transcribing: TranscribeArgs {
                     url: "http://127.0.0.1:8000".to_owned(),
                     model: "Systran/faster-whisper-small".to_owned(),
-                    hints: Default::default(),
+                    language: None,
+                    wake_phrase: PhraseAs::Prompt,
                 },
                 gate: transcript_gate::Figures {
                     no_speech_max: 0.5,

@@ -16,7 +16,7 @@ use bus_attachment::Attachment;
 use playback_lines::Unsynthesised;
 use reply_playback::{Clip, Gain, Shape};
 use synthesis::{Synthesiser, Text};
-use transcript::{Audio, Transcriber};
+use transcript::{Audio, Phrase, PhraseBuf, Transcriber};
 use turn_ledger::{Notice, Voice, What};
 use turn_lines::Input;
 
@@ -71,7 +71,8 @@ pub struct Asks {
 }
 
 impl Asks {
-    /// Transcribe `samples`, at `rate_hz`, of the utterance at `utterance`;
+    /// Transcribe `samples`, at `rate_hz`, of the utterance at `utterance`,
+    /// handing the transcriber `phrase`, words the samples hold, or none;
     /// its transcript reaches the inbox after every one asked before it.
     /// `Err` where the transcriber's thread has ended. Does not wait.
     ///
@@ -82,12 +83,14 @@ impl Asks {
         utterance: Address,
         samples: Vec<i16>,
         rate_hz: u32,
+        phrase: Option<Phrase<'_>>,
     ) -> Result<(), String> {
         self.transcribe
             .send(Transcribing::Request(Transcription {
                 utterance,
                 samples,
                 rate_hz,
+                phrase: phrase.map(PhraseBuf::from),
             }))
             .map_err(|_| "the transcriber's thread has ended".to_owned())
     }
@@ -163,6 +166,7 @@ struct Transcription {
     utterance: Address,
     samples: Vec<i16>,
     rate_hz: u32,
+    phrase: Option<PhraseBuf>,
 }
 
 /// What the synthesiser's thread is handed, in the order asked.
@@ -374,6 +378,7 @@ fn transcribing(
             utterance,
             samples,
             rate_hz,
+            phrase,
         }) = queued.pop_front().expect("one is queued")
         else {
             continue;
@@ -387,7 +392,7 @@ fn transcribing(
         }
         let audio = Audio::new(&samples, rate_hz)
             .expect("an utterance's span is not empty and its rate is not zero");
-        let heard = transcriber.transcribe(audio);
+        let heard = transcriber.transcribe(audio, phrase.as_ref().map(PhraseBuf::as_phrase));
         let _ = answers.send(Input::Transcript { utterance, heard });
     }
 }

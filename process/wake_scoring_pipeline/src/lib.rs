@@ -87,6 +87,12 @@ use openwakeword_embeddings::{
 };
 use wake_claim::{Direction, WakeClaim};
 
+/// Frames from a [`WakeClaim`]'s `wake_end` to the end of its envelope's
+/// span, the end of the chunk that fired, at which it is said: frames of the
+/// scored stream's clock. No claim this glue says ends, as a span, further
+/// after its `wake_end`.
+pub const CLAIM_LAG_FRAMES: u64 = openwakeword::WAKE_END_LAG_SAMPLES;
+
 /// Channel `channel` of `span` of `source`, converted by [`f32_to_s16`] at
 /// `gain` into `out`, which is resized to the span's length: `out[i]` is
 /// frame `span.start() + i`. Returns how many samples saturated. Refuses as

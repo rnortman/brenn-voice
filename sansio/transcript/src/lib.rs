@@ -4,7 +4,11 @@
 //!
 //! - [`Audio`] is the audio of one request: frames of one channel and their
 //!   rate.
-//! - [`Transcriber`] is a source: one call, one request, answered with a
+//! - A [`Phrase`] is words an audio is believed to hold, as text, checked to
+//!   hold a word and to be no longer than [`MAX_PHRASE_BYTES`]; a
+//!   [`PhraseBuf`] is one owned.
+//! - [`Transcriber`] is a source: one call, one request, of an [`Audio`] and
+//!   the [`Phrase`] it is believed to hold if any, answered with a
 //!   [`Transcript`] or a [`Failure`].
 //! - A [`Transcript`] is the text the source heard, untrimmed, and the
 //!   [`Confidence`] the source gives, if it gives one. Empty text is a
@@ -59,6 +63,82 @@ impl<'a> Audio<'a> {
         self.rate_hz
     }
 }
+
+/// The most bytes a [`Phrase`] holds.
+pub const MAX_PHRASE_BYTES: usize = 1_024;
+
+/// Words an audio is believed to hold, as text: at least one letter or
+/// digit, at most [`MAX_PHRASE_BYTES`] bytes, kept as given. On no clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phrase<'a> {
+    text: &'a str,
+}
+
+impl<'a> Phrase<'a> {
+    /// `text` as a phrase. Refuses text with no letter or digit and text
+    /// longer than [`MAX_PHRASE_BYTES`] bytes.
+    pub fn new(text: &'a str) -> Result<Phrase<'a>, PhraseError> {
+        if text.len() > MAX_PHRASE_BYTES {
+            return Err(PhraseError::TooLong { len: text.len() });
+        }
+        if !text.chars().any(char::is_alphanumeric) {
+            return Err(PhraseError::NoWord);
+        }
+        Ok(Phrase { text })
+    }
+
+    /// The text, unchanged.
+    pub fn as_str(&self) -> &'a str {
+        self.text
+    }
+}
+
+/// A [`Phrase`], owned: what holds one beyond the text it was made from.
+/// On no clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhraseBuf {
+    text: String,
+}
+
+impl PhraseBuf {
+    /// The phrase, lent.
+    pub fn as_phrase(&self) -> Phrase<'_> {
+        Phrase { text: &self.text }
+    }
+}
+
+impl From<Phrase<'_>> for PhraseBuf {
+    fn from(phrase: Phrase<'_>) -> PhraseBuf {
+        PhraseBuf {
+            text: phrase.text.to_owned(),
+        }
+    }
+}
+
+/// Why [`Phrase::new`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhraseError {
+    /// The text holds no letter or digit.
+    NoWord,
+    /// The text is longer than [`MAX_PHRASE_BYTES`] bytes.
+    TooLong {
+        /// Its length in bytes.
+        len: usize,
+    },
+}
+
+impl std::fmt::Display for PhraseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PhraseError::NoWord => write!(f, "holds no letter or digit"),
+            PhraseError::TooLong { len } => {
+                write!(f, "is {len} bytes, more than {MAX_PHRASE_BYTES}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PhraseError {}
 
 /// What a source heard in an [`Audio`].
 #[derive(Clone, Debug, PartialEq)]
@@ -132,7 +212,15 @@ pub trait Transcriber {
     /// The transcript of `audio`, or why there is none. Blocks until the
     /// source has answered or failed. One call is one request; a source may
     /// keep a connection between calls.
-    fn transcribe(&mut self, audio: Audio<'_>) -> Result<Transcript, Failure>;
+    ///
+    /// `phrase` is a statement about `audio`: that a person says these words
+    /// in it. A source uses it as it is configured to, or not at all. `None`
+    /// states nothing.
+    fn transcribe(
+        &mut self,
+        audio: Audio<'_>,
+        phrase: Option<Phrase<'_>>,
+    ) -> Result<Transcript, Failure>;
 }
 
 #[cfg(test)]
@@ -146,6 +234,38 @@ mod tests {
         let audio = Audio::new(&[1, -2, 3], 16_000).expect("taken");
         assert_eq!(audio.frames(), &[1, -2, 3]);
         assert_eq!(audio.rate_hz(), 16_000);
+    }
+
+    #[test]
+    fn phrase_refuses_no_word_and_too_long_and_keeps_text_as_given() {
+        for none in ["", " ", ", !", "\t-\n"] {
+            assert_eq!(Phrase::new(none), Err(PhraseError::NoWord), "{none:?}");
+        }
+        for some in ["a", "7", " Hey Jarvis, ", "é"] {
+            assert_eq!(Phrase::new(some).expect("taken").as_str(), some);
+        }
+        let most = "a".repeat(MAX_PHRASE_BYTES);
+        assert_eq!(Phrase::new(&most).expect("taken").as_str(), most);
+        let over = "a".repeat(MAX_PHRASE_BYTES + 1);
+        assert_eq!(
+            Phrase::new(&over),
+            Err(PhraseError::TooLong {
+                len: MAX_PHRASE_BYTES + 1
+            })
+        );
+        assert_eq!(
+            PhraseError::TooLong { len: 1_025 }.to_string(),
+            "is 1025 bytes, more than 1024"
+        );
+        assert_eq!(PhraseError::NoWord.to_string(), "holds no letter or digit");
+    }
+
+    #[test]
+    fn an_owned_phrase_lends_the_phrase_it_was_made_from() {
+        let phrase = Phrase::new(" Hey Jarvis, ").expect("taken");
+        let owned = PhraseBuf::from(phrase);
+        assert_eq!(owned.as_phrase(), phrase);
+        assert_eq!(owned.as_phrase().as_str(), " Hey Jarvis, ");
     }
 
     #[test]

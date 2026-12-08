@@ -12,8 +12,9 @@
 //! pipeline has been handed every block before it, so the relay takes every
 //! block, and the recorder's writer is paced likewise
 //! ([`Scripted::pace_writer`](scripted_card::Scripted::pace_writer)). In the
-//! silence after the command each turn waits a millisecond, so the services
-//! and the bus answer within a bounded count of blocks.
+//! silence after the command, from its first end where it is said twice,
+//! each turn waits a millisecond, so the services and the bus answer within
+//! a bounded count of blocks.
 //!
 //! **Clocks.** Every frame index is of the scripted capture's clock, stream
 //! `scripted_card::STREAM_KEY` and clock `scripted_card::CLOCK_ID` at
@@ -122,7 +123,16 @@ enum Ending {
     /// The test raises the run's panic flag once the turn has ended, as a
     /// panic's hook would.
     Panicked,
+    /// The reply asks to listen, and the stream says the command again
+    /// [`LISTENED_AFTER`] frames after it first ends; the test raises the
+    /// stop once the record holds two transcripts.
+    Listened,
 }
+
+/// The frames from the command's end to its second saying under
+/// [`Ending::Listened`]: room for the reply to be played and the window it
+/// asks for to open, at a millisecond a period.
+const LISTENED_AFTER: usize = 96_000;
 
 /// The command word of a run that ends [`Ending::Commanded`], the channel
 /// its grant is published on, and the silence between its clip and the
@@ -175,28 +185,43 @@ fn wav(sample: i16, frames: usize) -> Vec<u8> {
 
 /// The phrase, then the command [`PAUSE`] frames after it, from 60 degrees,
 /// with [`BEFORE`] and [`AFTER`] around them, in whole periods: interleaved
-/// frames of [`ROLES`], the reference and the chip's beam silent. With `word_first`, the
-/// "Alexa" clip from the same angle at [`BEFORE`] and the phrase [`GAP`]
-/// frames after it.
-fn phrase_and_command(word_first: bool) -> Vec<i16> {
+/// frames of [`ROLES`], the reference and the chip's beam silent. Under
+/// [`Ending::Commanded`], the "Alexa" clip from the same angle at
+/// [`BEFORE`] and the phrase [`GAP`] frames after it; under
+/// [`Ending::Listened`], the command again [`LISTENED_AFTER`] frames after
+/// its end. The wave, and the frame from which the test watches the run:
+/// the command's first end under [`Ending::Listened`], the wave's end
+/// otherwise.
+fn phrase_and_command(ending: Ending) -> (Vec<i16>, usize) {
     let phrase = oww_test_data::phrase_s16();
     let command = oww_test_data::command_s16();
     let word = oww_test_data::alexa_s16();
     let mut clips = Vec::new();
     let mut phrase_at = BEFORE;
-    if word_first {
+    if ending == Ending::Commanded {
         clips.push((BEFORE, word));
         phrase_at += word.len() + GAP;
     }
     let at = phrase_at + phrase.len() + PAUSE;
     clips.extend([(phrase_at, phrase), (at, command)]);
-    let frames = (at + command.len() + ACROSS + AFTER).div_ceil(PERIOD as usize) * PERIOD as usize;
-    oww_test_data::across_two_mics(&clips, ACROSS, frames)
+    let mut last = at + command.len();
+    let ended = last;
+    if ending == Ending::Listened {
+        clips.push((last + LISTENED_AFTER, command));
+        last += LISTENED_AFTER + command.len();
+    }
+    let frames = (last + ACROSS + AFTER).div_ceil(PERIOD as usize) * PERIOD as usize;
+    let wave = oww_test_data::across_two_mics(&clips, ACROSS, frames)
         .as_chunks::<3>()
         .0
         .iter()
         .flat_map(|&[reference, mic0, mic1]| [reference, 0, mic0, mic1])
-        .collect()
+        .collect();
+    let watched = match ending {
+        Ending::Listened => ended,
+        _ => frames,
+    };
+    (wave, watched)
 }
 
 /// The turn record's writer: every line to the series and to a copy the
@@ -272,6 +297,8 @@ struct Ran {
     bus: Arc<BusServer>,
     record: Vec<Value>,
     played: Vec<i16>,
+    /// Every request the transcription service read, in order.
+    transcribed: Vec<Vec<u8>>,
     args: Args,
     dir: tempfile::TempDir,
     run: u32,
@@ -401,7 +428,10 @@ impl Watch {
             return;
         }
         let record = self.record.lines();
-        if self.ending == Ending::StopOnceHeard && record.iter().any(input("transcript")) {
+        let heard = record.iter().filter(|l| input("transcript")(l)).count();
+        if (self.ending == Ending::StopOnceHeard && heard > 0)
+            || (self.ending == Ending::Listened && heard >= 2)
+        {
             self.ended = true;
             self.stop.store(true, Ordering::Release);
             return;
@@ -429,6 +459,7 @@ impl Watch {
                 Ending::Announce => self.ended = self.announce(&record),
                 Ending::Panicked => self.panicked.store(true, Ordering::SeqCst),
                 Ending::RecordFailsAfter(_) | Ending::StopOnceHeard => {}
+                Ending::Listened => self.ended = false,
             }
         }
     }
@@ -517,8 +548,9 @@ fn run_over(
     let stop = stop_flag();
     let panicked = stop_flag();
     let pace = Pace::open();
-    let wave = phrase_and_command(ending == Ending::Commanded);
+    let (wave, watched) = phrase_and_command(ending);
     let periods = wave.len() / ROLES.len() / PERIOD as usize;
+    let watched = watched / PERIOD as usize;
     let copy = Shared::default();
     let written = copy.clone();
     let watch = Rc::new(RefCell::new(Watch {
@@ -536,7 +568,7 @@ fn run_over(
     let mut script: Vec<Turn> = Vec::new();
     for block in 0..periods + MOST_SILENCE {
         script.push(pace.handed(block as u64));
-        if block >= periods {
+        if block >= watched {
             let watch = Rc::clone(&watch);
             script.push(act(move || {
                 watch.borrow_mut().turn();
@@ -569,7 +601,8 @@ fn run_over(
             | Ending::StopOnceHeard
             | Ending::Announce
             | Ending::Commanded
-            | Ending::Panicked => None,
+            | Ending::Panicked
+            | Ending::Listened => None,
         },
     };
     let out = SharedOut::default();
@@ -660,6 +693,7 @@ fn run_over(
         bus,
         record,
         played,
+        transcribed: transcriber.requests(),
         args,
         dir,
         run: run_number,
@@ -837,6 +871,22 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
     let say = first(record, "turn_say").unwrap();
     assert!(say.to_string().contains(REPLY), "{say}");
 
+    // The wake turn's request holds the wake word's phrase as `prompt`, as
+    // the statement's `wake_phrase` says, and names its word in the record.
+    let asked = first(record, "transcribe_asked").unwrap();
+    assert_eq!(asked["hint_word"], "hey_jarvis", "{asked}");
+    assert_eq!(ran.transcribed.len(), 1);
+    let request = String::from_utf8_lossy(&ran.transcribed[0]);
+    assert!(
+        request.contains("name=\"prompt\"\r\n\r\nhey jarvis\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains("name=\"hotwords\""), "{request}");
+    let started = of(&ran.out, "turn_pipeline_started")[0];
+    // The statement's saying_frames 6 400 is below its wake_tail_frames
+    // 8 000 + 4 096 − 1 280.
+    assert_eq!(started["transcribe_hint_window_frames"], 6_400, "{started}");
+
     // The reply's frames, on both channels, at the gain given.
     assert_eq!(ran.played.len(), REPLY_FRAMES * 2);
     assert!(
@@ -888,6 +938,36 @@ fn a_spoken_request_is_answered_aloud_and_its_record_replays() {
     assert_eq!(view.state(Item::Stop), State::Ok, "{block}");
 
     assert_replays(&ran);
+}
+
+/// A reply that asks to listen: the wake turn's request holds the wake
+/// word's phrase, and the request of the command said in the window the
+/// reply opens holds none.
+#[test]
+fn a_listen_window_s_request_holds_no_phrase_where_the_wake_turn_s_does() {
+    let ran = run_over(
+        Ending::Listened,
+        Record::Kept,
+        "<listen/>",
+        Behavior::Ok(TRANSCRIPT),
+        Script::default(),
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    let asked = of(&ran.record, "transcribe_asked");
+    assert_eq!(asked.len(), 2, "{asked:#?}");
+    assert_eq!(asked[0]["opening"], "grant", "{}", asked[0]);
+    assert_eq!(asked[1]["opening"], "listen", "{}", asked[1]);
+    assert_eq!(asked[0]["hint_word"], "hey_jarvis", "{}", asked[0]);
+    assert_eq!(asked[1]["hint_word"], Value::Null, "{}", asked[1]);
+    assert_eq!(ran.transcribed.len(), 2);
+    let wake = String::from_utf8_lossy(&ran.transcribed[0]);
+    assert!(
+        wake.contains("name=\"prompt\"\r\n\r\nhey jarvis\r\n"),
+        "{wake}"
+    );
+    let listened = String::from_utf8_lossy(&ran.transcribed[1]);
+    assert!(!listened.contains("name=\"prompt\""), "{listened}");
+    assert!(!listened.contains("name=\"hotwords\""), "{listened}");
 }
 
 #[test]
@@ -1372,7 +1452,7 @@ fn a_transcriber_that_fails_on_a_bus_that_grants_no_alert_is_not_handed_off() {
 }
 
 #[test]
-fn the_stated_prompt_goes_with_every_request_of_the_transcriber() {
+fn the_transcriber_sends_a_phrase_it_is_handed_as_wake_phrase_says() {
     let dir = tempfile::tempdir().unwrap();
     let (_token_dir, token) = token_file();
     let service = HttpServer::start(Behavior::Ok(TRANSCRIPT));
@@ -1382,20 +1462,23 @@ fn the_stated_prompt_goes_with_every_request_of_the_transcriber() {
         token.to_str().unwrap(),
     );
     let text = restated(&text, "[transcription]", "url", &quoted(service.url()));
-    let text = added(&text, "[transcription]", "prompt = \"Hey Jarvis,\"");
+    let text = restated(&text, "[transcription]", "wake_phrase", "\"prompt\"");
     let mut clients = Clients::new(&parsed_args(&text)).unwrap();
     let frames = [0_i16; 1_600];
-    clients
-        .transcriber
-        .transcribe(transcript::Audio::new(&frames, RATE).unwrap())
-        .unwrap();
+    let audio = transcript::Audio::new(&frames, RATE).unwrap();
+    let phrase = transcript::Phrase::new("Hey Jarvis,").unwrap();
+    clients.transcriber.transcribe(audio, Some(phrase)).unwrap();
+    clients.transcriber.transcribe(audio, None).unwrap();
     let requests = service.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let request = String::from_utf8_lossy(&requests[0]);
     assert!(
         request.contains("name=\"prompt\"\r\n\r\nHey Jarvis,\r\n"),
         "{request}"
     );
+    assert!(!request.contains("name=\"hotwords\""), "{request}");
+    let request = String::from_utf8_lossy(&requests[1]);
+    assert!(!request.contains("name=\"prompt\""), "{request}");
     assert!(!request.contains("name=\"hotwords\""), "{request}");
 }
 

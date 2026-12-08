@@ -21,7 +21,7 @@ use loopback_http::{Behavior, Server};
 use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
 use serde_json::Value;
 use settings::quoted;
-use statement_text::{added, cut, restated};
+use statement_text::{cut, restated};
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
 use wire_frames::wide::LossCause;
 
@@ -435,32 +435,50 @@ fn a_replay_with_transcription_transcribes_the_command_and_dispatches_it() {
 }
 
 #[test]
-fn a_replay_with_a_prompt_sends_it_and_states_it() {
-    let service = Server::start(Behavior::Ok(COMMAND_REPLY));
+fn a_replay_sends_the_wake_word_s_phrase_as_wake_phrase_says_and_states_it() {
     let dir = written(&phrase_then_command());
-    let text = restated(
-        &statement(&[], 160_000),
-        "[transcription]",
-        "url",
-        &quoted(service.url()),
-    );
-    let text = added(&text, "[transcription]", "prompt = \"Hey Jarvis,\"");
-    let r = replay_given(&text, &[&dir.path()]);
-    let requests = service.requests();
-    assert_eq!(r.code, 0, "{}", r.err);
+    for (wake_phrase, sent) in [
+        ("prompt", Some("prompt")),
+        ("hotwords", Some("hotwords")),
+        ("none", None),
+    ] {
+        let service = Server::start(Behavior::Ok(COMMAND_REPLY));
+        let text = restated(
+            &statement(&[], 160_000),
+            "[transcription]",
+            "url",
+            &quoted(service.url()),
+        );
+        let text = restated(
+            &text,
+            "[transcription]",
+            "wake_phrase",
+            &quoted(wake_phrase),
+        );
+        let r = replay_given(&text, &[&dir.path()]);
+        let requests = service.requests();
+        assert_eq!(r.code, 0, "{wake_phrase}: {}", r.err);
 
-    let started = r.out_of("transcribing_started")[0];
-    assert_eq!(started["prompt"], "Hey Jarvis,");
-    assert_eq!(started["language"], Value::Null);
-    assert_eq!(started["hotwords"], Value::Null);
+        let started = r.out_of("transcribing_started")[0];
+        assert_eq!(started["wake_phrase"], wake_phrase);
+        assert_eq!(started["hint_window_frames"], 6_400);
+        assert_eq!(started["language"], Value::Null);
+        assert_eq!(started.get("prompt"), None);
+        assert_eq!(started.get("hotwords"), None);
+        assert_eq!(of(r.front(), "transcript")[0]["hint_word"], "hey_jarvis");
 
-    assert_eq!(requests.len(), 1, "one request for the one utterance");
-    let request = String::from_utf8_lossy(&requests[0]);
-    assert!(
-        request.contains("name=\"prompt\"\r\n\r\nHey Jarvis,\r\n"),
-        "{request}"
-    );
-    assert!(!request.contains("name=\"language\""), "{request}");
+        assert_eq!(requests.len(), 1, "one request for the one utterance");
+        let request = String::from_utf8_lossy(&requests[0]);
+        assert!(!request.contains("name=\"language\""), "{request}");
+        for part in ["prompt", "hotwords"] {
+            let named = format!("name=\"{part}\"\r\n\r\nhey jarvis\r\n");
+            assert_eq!(
+                request.contains(&named),
+                sent == Some(part),
+                "{wake_phrase}, part {part}: {request}"
+            );
+        }
+    }
 }
 
 #[test]

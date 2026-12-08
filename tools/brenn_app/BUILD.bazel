@@ -1,6 +1,6 @@
 """The payload rule for brenn-os's app slot, and the test of its tuning check.
 
-defs.bzl holds `brenn_app_payload`, `brenn_app_tree`, `brenn_app_files` and
+defs.bzl holds `brenn_app_payload`, `brenn_app_tree`, `brenn_app_tar` and
 the tuning aspect. A payload fails analysis when its binary links a compile
 built for another target, another CPU or below full optimisation.
 
@@ -11,7 +11,7 @@ Its analysis fails; it is `manual`, which `//...` skips, and
 `:planted_tuning_test` holds that it fails and names every planted flag and
 not the clean targets. `:planted_copt_test` analyses it with
 --copt=-mcpu=generic and holds that the Rust toolchain's allocator library is
-named. `:planted_paths`, also `manual`, adds through its `extra` a file at
+named. `:planted_paths`, also `manual`, gives in its `files` a file at
 each kind of bad path, and `:planted_paths_test` holds that each is named.
 The planted Rust but the build script is built for the host in `//...`; in
 the aarch64 configuration it is only analysed.
@@ -20,7 +20,7 @@ the aarch64 configuration it is only analysed.
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rustfmt_test")
-load(":defs.bzl", "brenn_app_files", "brenn_app_tree")
+load(":defs.bzl", "brenn_app_tree")
 load(":planted_test.bzl", "planted_copt_test", "planted_failure_test")
 
 rust_binary(
@@ -110,13 +110,10 @@ rust_library(
     edition = "2024",
 )
 
-brenn_app_files(name = "planted_extra")
-
 brenn_app_tree(
     name = "planted",
     binary = ":planted_binary",
     cpu = "cortex-a72",
-    extra = ":planted_extra",
     mcpu = "cortex-a72+nocrypto",
     platform = "//payload/reachy:cm4",
     run = "planted/run",
@@ -158,8 +155,10 @@ planted_copt_test(
 )
 
 # Each file lands at a bad path; two land at one.
-brenn_app_files(
-    name = "planted_bad_paths",
+brenn_app_tree(
+    name = "planted_paths",
+    binary = ":planted_clean_binary",
+    cpu = "cortex-a72",
     files = {
         "planted/build.rs": "dir/file",
         "planted/clean.rs": "dir",
@@ -170,13 +169,6 @@ brenn_app_files(
         "planted/unoptimised.rs": "a/../b",
         "planted/untuned.rs": "/abs",
     },
-)
-
-brenn_app_tree(
-    name = "planted_paths",
-    binary = ":planted_clean_binary",
-    cpu = "cortex-a72",
-    extra = ":planted_bad_paths",
     mcpu = "cortex-a72+nocrypto",
     platform = "//payload/reachy:cm4",
     run = "planted/run",

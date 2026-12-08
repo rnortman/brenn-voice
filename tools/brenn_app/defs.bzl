@@ -16,16 +16,11 @@ optimisation level the rule requires: Rust at opt-level 3, C at -O2 or -O3.
 Flags a build script emits at run time are written at execution and are not
 seen.
 
-`brenn_app_files` maps files to payload paths for a tree's `extra`: the seam
-through which a build adds files the public tree does not hold.
+`brenn_app_tar` gives the bsdtar of the toolchain the archive is written
+with, for a test of a script that runs `tar`.
 """
 
 load("@tar.bzl", "tar")
-
-BrennAppFilesInfo = provider(
-    doc = "Files to add to a payload, by their path in it.",
-    fields = {"entries": "list of (payload path, File) pairs, a path given twice included"},
-)
 
 def _single_file(target, what):
     """The one file a target provides, or a failure naming it."""
@@ -33,27 +28,6 @@ def _single_file(target, what):
     if len(files) != 1:
         fail("{}: {} provides {} files, not one".format(what, target.label, len(files)))
     return files[0]
-
-def _brenn_app_files_impl(ctx):
-    entries = [
-        (path, _single_file(target, ctx.label))
-        for target, path in ctx.attr.files.items()
-    ]
-    return [
-        BrennAppFilesInfo(entries = entries),
-        DefaultInfo(files = depset([file for _, file in entries])),
-    ]
-
-brenn_app_files = rule(
-    implementation = _brenn_app_files_impl,
-    attrs = {
-        "files": attr.label_keyed_string_dict(
-            allow_files = True,
-            doc = "Each label a single file, its value the file's path in the payload.",
-        ),
-    },
-    doc = "Files to add to a payload through a tree's `extra`. The tree checks their paths.",
-)
 
 # --- The tuning aspect ----------------------------------------------------
 
@@ -228,6 +202,8 @@ _payload_transition = transition(
 )
 
 # Characters a path in the mtree spec may hold without escaping.
+# payload/reachy/push.sh applies these characters and _check_path's rules to
+# the device's files it adds, in bash; a change here changes there too.
 _PATH_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+/"
 
 def _check_path(path, problems):
@@ -266,9 +242,6 @@ def _brenn_app_tree_impl(ctx):
     for target, path in ctx.attr.files.items():
         _check_path(path, problems)
         entries.append((path, _single_file(target, payload), "0644"))
-    for path, file in ctx.attr.extra[BrennAppFilesInfo].entries:
-        _check_path(path, problems)
-        entries.append((path, file, "0644"))
 
     seen = {}
     for path, _, _ in entries:
@@ -331,11 +304,6 @@ brenn_app_tree = rule(
             doc = "The CPU every Rust compile must be tuned for, as rustc's target-cpu names it.",
             mandatory = True,
         ),
-        "extra": attr.label(
-            doc = "A brenn_app_files whose entries join `files` at mode 0644.",
-            mandatory = True,
-            providers = [BrennAppFilesInfo],
-        ),
         "target_features": attr.string_list(
             doc = "rustc target features, each `+name` or `-name`, that every Rust compile must end with.",
         ),
@@ -368,7 +336,19 @@ brenn_app_tree = rule(
           "`mcpu` and full optimisation. Output group: `mtree`.",
 )
 
-def brenn_app_payload(name, platform, triple, cpu, target_features, mcpu, run, binary, extra, files = {}, **kwargs):
+_TAR_TOOLCHAIN = "@tar.bzl//tar/toolchain:type"
+
+def _brenn_app_tar_impl(ctx):
+    return [DefaultInfo(files = depset([ctx.toolchains[_TAR_TOOLCHAIN].tarinfo.binary]))]
+
+brenn_app_tar = rule(
+    implementation = _brenn_app_tar_impl,
+    toolchains = [_TAR_TOOLCHAIN],
+    doc = "The bsdtar binary of the toolchain `brenn_app_payload`'s archive is written with, " +
+          "resolved for the execution platform.",
+)
+
+def brenn_app_payload(name, platform, triple, cpu, target_features, mcpu, run, binary, files = {}, **kwargs):
     """A payload for brenn-os's app slot: `<name>.tar.gz`, gzip, `run` at its root.
 
     Declares `<name>_tree` (a brenn_app_tree), `<name>_mtree` (its mtree spec)
@@ -383,7 +363,6 @@ def brenn_app_payload(name, platform, triple, cpu, target_features, mcpu, run, b
         mcpu: the -mcpu for every C compile and build-script run.
         run: the script brenn-os executes.
         binary: the program `run` starts.
-        extra: a brenn_app_files of further entries.
         files: a dict of single-file label to payload path.
         **kwargs: common attributes, passed to every target.
     """
@@ -396,7 +375,6 @@ def brenn_app_payload(name, platform, triple, cpu, target_features, mcpu, run, b
         mcpu = mcpu,
         run = run,
         binary = binary,
-        extra = extra,
         files = files,
         **kwargs
     )

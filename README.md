@@ -1286,8 +1286,8 @@ The libraries and the processes:
 `//payload/reachy`, a payload for brenn-os's app slot on the Reachy Mini:
 `//process/flex_assistant` built for linux aarch64 and tuned for the CM4's
 Cortex-A72, without its absent Cryptography Extension, with ONNX Runtime, the wake heads, the licences and a `run`
-that starts the assistant on the payload's `settings.toml`, which a private
-build adds through `//payload/reachy:extra`. `//tools/brenn_app` holds the
+that starts the assistant on the payload's `settings.toml`, the device's own,
+which `payload/reachy/push.sh` adds. `//tools/brenn_app` holds the
 rule that builds a payload and fails it at analysis when its binary links a
 compile built for another CPU or below full optimisation; see Building.
 
@@ -2050,47 +2050,39 @@ optimisation. Any other target is built for the Reachy with
 `--platforms=//payload/reachy:cm4`.
 
 The archive built so carries no settings, and its `run` exits naming
-`settings.toml`. A private build adds the settings, and any other file the
-public tree must not hold, from a directory outside this tree and outside
-`/tmp` (the build's sandbox hides `/tmp`), whose `BUILD.bazel` declares a
-public `brenn_app_files` mapping its files to payload paths (the starting
-point of its `settings.toml` is
+`settings.toml`. The device's settings, and any other file the public tree
+must not hold, such as the bus token or a site wake head, are added by
+`payload/reachy/push.sh`, a plain script run from a checkout, which takes
+each as an argument `<payload path>=<file>` (the starting point of a
+device's `settings.toml` is
 `process/flex_assistant/settings.reachy.example.toml`, with the device's
 own endpoints, token path, channels and room figures):
 
-```starlark
-load("@@//tools/brenn_app:defs.bzl", "brenn_app_files")
-
-brenn_app_files(
-    name = "reachy",
-    files = {"settings.toml": "settings.toml"},
-    visibility = ["//visibility:public"],
-)
-```
-
-The directory also holds an empty `REPO.bazel`. The payload is then built
-with
-
 ```sh
-bazel build //payload/reachy --inject_repository=<name>=<dir> \
-    --//payload/reachy:extra=@<name>//:reachy
+payload/reachy/push.sh <host> settings.toml=<file> [<payload path>=<file>...]
+payload/reachy/push.sh -o <archive> settings.toml=<file> [<payload path>=<file>...]
 ```
 
-Every file added so lands at mode `0644`; a path given twice, `run`, an
-absolute path or one holding `..` fails the build.
+The script runs `bazel build //payload/reachy` in its own checkout, unpacks
+the public archive into a temporary directory on the workstation, adds each
+named file at its path at mode `0644`, whatever its mode on the workstation,
+and packs the complete payload again. Relative file and archive paths are
+taken from the directory the script is run in. It refuses, before anything
+is built, a payload path that is absolute, holds an empty, `.` or `..`
+segment or a character other than an ASCII letter or digit or one of
+`._-+/`, whatever the locale, is `run` or is given twice; a file that is not
+a regular file (a symlink to one is read through); an `-o` archive path that
+is a directory or whose directory does not exist; and arguments without
+`settings.toml`, since the payload without it is the public one. After the build it refuses a path the public archive
+already holds, or one under a file there. With `-o <archive>` in place of
+the host it writes the complete archive to `<archive>`, mode `0600` since it
+holds the device's secrets, replacing any archive there only once the pack
+has succeeded, and contacts no unit. The workstation needs `bash`, the
+coreutils, `ssh`, `bazel` and `tar`.
 
-In development, a payload goes to a unit by push, built and sent in one
-step:
-
-```sh
-bazel run //payload/reachy:push -- <host>
-bazel run --inject_repository=<name>=<dir> --//payload/reachy:extra=@<name>//:reachy \
-    //payload/reachy:push -- <host>
-```
-
-The push refuses an archive without `settings.toml`, which is the public
-one, before anything is sent. It runs the workstation's `ssh` as root on
-`<host>` once, the archive on its standard input, and on the unit takes the
+In development, the complete payload goes to a unit by push. It runs the
+workstation's `ssh` as root on `<host>` once, the archive on its standard
+input, and on the unit takes the
 release store's lock, `/run/brenn-app/.lock`, the one brenn-os's fetch and
 `brenn-app-activate` take. Under it, it makes
 `/run/brenn-app/releases/dev-<UTC time>` and unpacks the archive there as

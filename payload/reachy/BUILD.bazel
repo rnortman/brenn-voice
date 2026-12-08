@@ -4,23 +4,24 @@
 `flex_assistant` beside ONNX Runtime, the wake heads under `models/` and the
 licences under `licences/`, built for `:cm4`. brenn-os executes `run`, which
 starts the assistant on `settings.toml` at the payload's root; the archive
-this package builds holds none, and a build adds it through `:extra`, a
-`brenn_app_files` named on the command line.
+this package builds holds none.
 
 `:cm4` is the Reachy's platform, linux on aarch64. Every linux aarch64 build
 in this repository is tuned for the CM4's Cortex-A72, which has no
 Cryptography Extension, by the toolchains, so any target is built for the
 Reachy with `bazel build --platforms=//payload/reachy:cm4 <target>`.
 
-`:push` sends the archive to a unit's release store with the workstation's
-`ssh` and prints how to run it: `bazel run //payload/reachy:push -- <host>`,
-with a private build's flags on the same command line.
+`push.sh`, a plain script run from a checkout and not a target, builds
+`:reachy`, adds the device's files named as `<payload path>=<file>`
+arguments, `settings.toml` among them, and sends the result to a unit's
+release store with the workstation's `ssh`, printing how to run it, or with
+`-o <archive>` writes it to a file. `:push_test` runs it with stub `bazel`
+and `ssh` and the pinned `tar` of `:tar`.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_test", "rustfmt_test")
-load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
-load("//tools/brenn_app:defs.bzl", "brenn_app_files", "brenn_app_payload")
-load(":extra_test.bzl", "extra_test", "fastbuild_test")
+load("//tools/brenn_app:defs.bzl", "brenn_app_payload", "brenn_app_tar")
+load(":fastbuild_test.bzl", "fastbuild_test")
 
 platform(
     name = "cm4",
@@ -31,21 +32,10 @@ platform(
     visibility = ["//visibility:public"],
 )
 
-brenn_app_files(name = "no_extra")
-
-# The files a build adds to the payload: a brenn_app_files, which a private
-# build names with --//payload/reachy:extra=<label>.
-label_flag(
-    name = "extra",
-    build_setting_default = ":no_extra",
-    visibility = ["//visibility:public"],
-)
-
 brenn_app_payload(
     name = "reachy",
     binary = "//process/flex_assistant",
     cpu = "cortex-a72",
-    extra = ":extra",
     files = {
         "//:LICENSE": "licences/LICENSE",
         "//:NOTICE": "licences/NOTICE",
@@ -66,20 +56,6 @@ brenn_app_payload(
     ],
     triple = "aarch64-unknown-linux-gnu",
     visibility = ["//visibility:public"],
-)
-
-brenn_app_files(
-    name = "test_extra",
-    files = {
-        "testdata/extra.txt": "extra/extra.txt",
-        "testdata/settings.toml": "settings.toml",
-    },
-)
-
-extra_test(
-    name = "extra_test",
-    size = "small",
-    target_under_test = ":reachy_tree",
 )
 
 fastbuild_test(
@@ -113,26 +89,21 @@ rust_test(
     deps = ["@brenn_voice_crates//:tempfile"],
 )
 
-sh_binary(
-    name = "push",
-    srcs = ["push.sh"],
-    args = [
-        "$(rootpath :reachy)",
-        "$(rootpath :reachy_mtree)",
-    ],
-    data = [
-        ":reachy",
-        ":reachy_mtree",
-    ],
-)
+brenn_app_tar(name = "tar")
 
 rust_test(
     name = "push_test",
     size = "small",
     srcs = ["push_test.rs"],
-    data = ["push.sh"],
+    data = [
+        "push.sh",
+        ":tar",
+    ],
     edition = "2024",
-    env = {"REACHY_PUSH": "$(rootpath push.sh)"},
+    env = {
+        "REACHY_PUSH": "$(rootpath push.sh)",
+        "REACHY_TAR": "$(rootpath :tar)",
+    },
     deps = ["@brenn_voice_crates//:tempfile"],
 )
 

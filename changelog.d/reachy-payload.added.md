@@ -6,9 +6,9 @@
   `licences/`. `run` makes `$TMPDIR/recordings` as the recording directory
   in RAM and starts the assistant on `settings.toml` at the payload's root.
   - The archive the public tree builds carries no settings, and its `run`
-    exits saying so. A private build adds the settings, and any other file
-    that must not be public, through the `//payload/reachy:extra` flag; the
-    README's "The Reachy payload" shows how.
+    exits saying so. `payload/reachy/push.sh` adds the device's settings,
+    and any other file that must not be public, from files named as its
+    arguments; the README's "The Reachy payload" shows how.
   - The aarch64 build is hermetic, like the x86_64 one: its compilers,
     sysroot and ONNX Runtime library are pinned and fetched by Bazel. It is
     optimised and tuned for the CM4's Cortex-A72, leaving out the

@@ -269,7 +269,8 @@ The libraries and the processes:
   given in part refused, and a value read as a decimal. A flag the caller
   names as one that may be given more than once is taken any number of
   times, its values kept in the order given, and is not refused as given
-  twice.
+  twice. A flag the caller names as a switch takes no value and is given at
+  most once.
   `//process/flex_capture` scans its own flags and `--settings` through it,
   and `//process/flex_assistant` its `--settings`.
 - `//sansio/settings`, a sans-I/O library: a statement of a run's settings,
@@ -587,7 +588,7 @@ The libraries and the processes:
   another kind, and one writer per directory and kind is the caller's to
   keep. The whole-file write and the deletion of what a cut-short write
   left are public on their own, without a budget, for a kind kept beside a
-  recording under another extension; `//io/run_settings` writes through
+  recording under another extension; `//io/run_file` writes through
   them.
 - `//io/block_relay`, an I/O library: hands a capture's blocks and gaps to a
   consumer on a thread of its own and never waits for it. A block the bounded
@@ -615,19 +616,38 @@ The libraries and the processes:
   file whole, as UTF-8, and parsed by `//sansio/settings`; every refusal
   names the path. The text it was parsed from is handed back beside it on
   request, from the same read.
+- `//io/run_file`, an I/O library: one whole file a run keeps beside its
+  recording, of a kind and an extension its caller names, saved once as
+  `<run>-<record_id>-0000000000.<kind><extension>` and found again by the
+  recording's run and `record_id`. The bytes are written by
+  `//io/state_series`' whole-file write, under a temporary name and renamed
+  into place, so a file under that name is whole; a file
+  already there is refused, and so is a run with no recording file in the
+  directory, before anything is written. A file lives as long as some file of its
+  recording: each save deletes every other file of its kind whose run and
+  `record_id` have no recording file left in the directory, and the
+  temporary files of its kind a cut-short save left. It parses nothing, is
+  under no byte budget, touches no file of another name or kind, and one
+  writer per directory and kind is the caller's to keep.
 - `//io/run_settings`, an I/O library: the text of the statement a run was
   given, saved once beside its recording as
-  `<run>-<record_id>-0000000000.settings.toml` and found again by the
-  recording's run and `record_id`. The text is written by
-  `//io/state_series`' whole-file write, under a temporary name and renamed
-  into place, so a file under that name is whole; a copy
-  already there is refused, and so is a run with no recording file in the
-  directory, before anything is written. A copy lives as long as some file of its
-  recording: each save deletes every other copy whose run and `record_id`
-  have no recording file left in the directory, and the temporary files a
-  cut-short save left. It parses nothing, is under no byte budget, touches
-  no file of another name, and one writer per directory is the caller's to
-  keep.
+  `<run>-<record_id>-0000000000.settings.toml` through `//io/run_file`, and
+  found again by the recording's run and `record_id`. It moves the text and
+  parses nothing; a copy it finds that is not UTF-8 is refused.
+- `//io/run_heads`, an I/O library: the statement of the wake heads a run
+  scored with, saved once beside its recording as
+  `<run>-<record_id>-0000000000.heads.json` through `//io/run_file`. One
+  JSON document: for each word, in the order stated, its `name`, its head's
+  `model` as the statement wrote it, the `path` the run read it from (that
+  made absolute against the working directory, no link resolved) and the
+  `sha256` of the bytes that scored; an empty list where the run scored no
+  wake word. A file that is not that document is refused naming its path. It
+  joins a run's words with their digests, and checks a run's statement
+  against the heads a later scoring of its recording uses: the same where
+  every name and digest is equal, `model` and `path` not compared; a
+  difference naming the first word that differs, or the two counts; no
+  statement at all; or a run that scored nothing, which nothing differs
+  from.
 - `//io/wake_head_files`, an I/O library: openWakeWord wake heads read from
   files, each whole and once, with each file's SHA-256, and the front of
   the two graphs from `//sansio/openwakeword_graphs` with those heads built
@@ -748,7 +768,15 @@ The libraries and the processes:
   each was said; `front_end_time` then includes the scorers. A wake
   configuration that cannot run, a retention that cannot take one 20 ms
   period among them, is a usage error, exit 2. A scoring failure
-  fails the front end as any failure does. Given `[deciding]` of
+  fails the front end as any failure does. Every run saves beside its
+  recording the heads it scores with, `<run>-<record_id>-0000000000.heads.json`
+  through `//io/run_heads`, once the recording's series is open and before
+  the front end starts: each word's name, its `model` as stated, the
+  absolute path the head was read from and the SHA-256 of the bytes read,
+  or, without the wake sections, an empty list, as the run scores no wake
+  word. It is under no budget and is deleted by a later run's save once no
+  recording file of its run is left; a run that cannot save it is
+  `capture_failed`, reason `open`. Given `[deciding]` of
   `//process/wake_scoring_front_end` too, only with `[wake]`, it decides the beams' claims into wake requests and has each
   ruled on by the arbiter for its one source: `wake_deciding_started`
   follows `wake_scoring_started` on stdout, and `wake_request`,
@@ -834,11 +862,15 @@ The libraries and the processes:
   whose factor is not finite and above zero is refused, and its samples are
   gained by `//sansio/audio_input`. It embeds openWakeWord's front, its
   two graphs, through `//sansio/openwakeword_graphs`, and reads the head
-  through `//io/wake_head_files`.
+  through `//io/wake_head_files`. It finds no run and compares the head with
+  nothing: the heads a run scored with are stated in its heads file,
+  `<run>-<record_id>-0000000000.heads.json` beside the recording, each
+  word's name, `model`, absolute path and SHA-256, which say where the head
+  to give `--head` is found and whether the file found is it.
 - `//process/aec_beams_replay`, a process: replays a recording
   `flex_capture` made through the front end, given a statement with
-  `--settings <FILE>`, `[--run <N>]` and the recording as
-  `frame_log_summary --recording` names one. `[front_end]` and
+  `--settings <FILE>`, `[--run <N>]`, `[--unchecked-heads]` and the
+  recording as `frame_log_summary --recording` names one. `[front_end]` and
   `[front_end_lines]`, `//process/aec_beams_front_end`'s, are required; a
   section it does not read, `[card]`, `[recording]` and `[relay]` among
   them, is refused, exit 2. `process/aec_beams_replay/settings.example.toml`
@@ -869,7 +901,22 @@ The libraries and the processes:
   `//process/wake_scoring_front_end`, given together, it scores every beam
   and one captured microphone for each word, by the head in the file the
   word's `model` names (a head that cannot be read or is refused exits 1,
-  naming `word[<i>].model` and the path): `wake_scoring_started`
+  naming `word[<i>].model` and the path). The heads read are checked
+  against the run's heads file, through `//io/run_heads`, once the
+  recording is selected and before it is walked, as `turn_replay` checks
+  them: by each word's name and digest in word order and not by path. The
+  heads file is looked for beside the selection's first file, under the run
+  and `record_id` its name states. Heads that differ, in count, name or
+  digest, are exit 2, naming the word and both heads' paths and digests; a
+  recording with no heads file, as every one made before the file was saved
+  is, is exit 2, naming the run and the file; one file whose name is no
+  series name states no run, and is exit 2; a heads file that cannot be read
+  or is malformed is exit 1. A heads file stating no word, as a
+  `flex_capture` run without the wake sections saves, is no difference: the
+  replay scores and says once on stderr that the run's heads were none.
+  `--unchecked-heads` skips the check, and the heads file is not opened;
+  without the wake sections nothing is checked and the flag changes
+  nothing. `wake_scoring_started`
   follows `front_end_started` on stdout, and the wake lines go among the
   front end's, each `front_end_discontinuity` followed by one `wake_reset`
   per scored stream. A beam's fire is a `wake_claim`, the microphone's a
@@ -907,10 +954,10 @@ The libraries and the processes:
 - `//process/turn_replay`, a process: replays a recording
   `flex_assistant` made, with its turn record, through a fresh turn
   pipeline, given `--recording <DIR>`, `--record-out <FILE>`,
-  `[--settings <FILE>]`, `[--set <KEY>=<VALUE>]...`, `[--run <N>]` and
-  `[--from-frame <INDEX>]`. The directory holds the recording and, beside
-  it, the turn record, the checkpoints and the run's saved settings of the
-  same run and `record_id`. It starts at the run's start or at a
+  `[--settings <FILE>]`, `[--set <KEY>=<VALUE>]...`, `[--run <N>]`,
+  `[--from-frame <INDEX>]` and `[--unchecked-heads]`. The directory holds
+  the recording and, beside it, the turn record, the checkpoints, the run's
+  saved settings and its heads file of the same run and `record_id`. It starts at the run's start or at a
   checkpoint, with the pipeline restored from its state, as the paragraph
   on replaying a run below says; `--from-frame` asks for the latest usable
   checkpoint at or before a frame of the recording's clock. Its statement
@@ -938,6 +985,11 @@ The libraries and the processes:
   `--record-out` that exists; a statement the checkpoint's state does not
   take is exit 2. A word's head that cannot be read or is refused is exit
   1, naming `word[<i>].model` and the path, before the recording is read.
+  The heads read are then checked against the run's heads file, through
+  `//io/run_heads`, before the recording is walked, as the paragraph on
+  replaying a run below says: a recording with no heads file and heads that
+  differ from the run's are exit 2, a heads file that cannot be read is exit
+  1, and `--unchecked-heads` skips the check.
   It embeds openWakeWord's front, its two graphs, reads each word's head
   from the file its `model` names, and links ONNX Runtime.
 - `//process/turn_watch`, a process: shows a person what
@@ -1512,10 +1564,17 @@ What it writes, and where:
   once the recording's series is open, through `//io/run_settings`; a run
   that cannot save it does not start. A copy is under no budget: at each
   start, every earlier run's copy whose run has no recording file left in
-  the directory is deleted. Neither the copy nor its deletion has a line:
-  its name follows from `capture_started`'s `record_id` and `file`, and a
-  copy goes at the first start after the `capture_pruned` lines have named
-  every recording file of its run.
+  the directory is deleted. And the heads the run scores with,
+  `<run>-<record_id>-0000000000.heads.json`, saved after the copy through
+  `//io/run_heads`: for each word in order its `name`, its `model` as the
+  statement wrote it, `path`, where the run read the head, `model` made
+  absolute against the working directory, and `sha256`, the SHA-256 of the
+  bytes read, the bytes the run's models are built from and the digest its
+  `turn_pipeline_started` line states. It has the copy's lifetime, and a run
+  that cannot save it does not start. Neither file nor a deletion of either
+  has a line: their names follow from `capture_started`'s `record_id` and
+  `file`, and each goes at the first start after the `capture_pruned` lines
+  have named every recording file of its run.
 - stderr, prose: a command line or a statement not understood, a bus that would not attach,
   a stop while attaching, a state the chip would not give, a routing not
   put back, and a panic's message.
@@ -1604,16 +1663,22 @@ record line for line, and under a changed one it is what the changed
 pipeline would have said, from where the two part. A replay scores with
 the heads its statement's words name, at paths relative to the directory
 it is started in; a replay started elsewhere than the run is given a
-head's path with `--set 'word[0].model="/path/to/head.onnx"'`. The run's
-saved statement names each head's path and not its bytes: a replay under
-it scores with whatever is at those paths now, and says nothing if a
-head differs from the run's. The recording does not state
-which heads the run scored with: the run's `turn_pipeline_started` line,
-on the process's output and not in the recording, states each word's
-`model`, the path as stated, and `model_sha256`, the SHA-256 of the file as
-the run read it, so a head handed to a replay is checked against the run's
-with `sha256sum` for as long as that output is kept beside the recording
-(tracked as `recording-does-not-state-wake-head-digests`).
+head's path with `--set 'word[0].model="/path/to/head.onnx"'`. The
+recording states which heads the run scored with, in its heads file,
+`<run>-<record_id>-0000000000.heads.json`: each word's name, its head's
+`model` as stated and `path` as read, and the SHA-256 of the bytes that
+scored. Before it walks the recording, a replay checks the heads it read
+against that file, by name and digest in word order and not by path, so the
+same head read from another directory is the run's. Heads that differ, in
+count, name or digest, are refused, exit 2, naming the word and both heads'
+paths and digests; a recording with no heads file, as every one made before
+the file was saved is, is refused, exit 2, naming the run and the file; a
+heads file that cannot be read or is malformed is exit 1. A heads file
+stating no word, as a `flex_capture` run without the wake sections saves,
+is no difference: the replay goes on and says once on stderr that the
+run's heads were none. `--unchecked-heads` skips the check: the replay
+scores with the heads its statement names and the heads file is not
+opened.
 
 A replay starts at the run's start or at a checkpoint the run took: a
 `turn_checkpoint` line in the record and the `.turn.state` file it names.

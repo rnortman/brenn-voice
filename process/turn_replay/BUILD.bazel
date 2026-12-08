@@ -16,8 +16,9 @@ device.
 
 A process: it wires //io/frame_log_file's selection and walk of a recording
 and //io/line_series' selection of its turn record, with //io/state_series'
-listing and reading of its checkpoints and //io/run_settings' finding of
-the run's statement, to //process/turn_front_end's choice
+listing and reading of its checkpoints, //io/run_settings' finding of
+the run's statement and //io/run_heads' check of the heads it reads against
+the run's (skipped with --unchecked-heads), to //process/turn_front_end's choice
 of a start and its replay, and owns the command line. It embeds
 openWakeWord's front, its two graphs, through //io/wake_head_files and
 //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
@@ -47,6 +48,7 @@ rust_binary(
         "//io/event_lines",
         "//io/frame_log_file",
         "//io/line_series",
+        "//io/run_heads",
         "//io/run_settings",
         "//io/settings_file",
         "//io/state_series",

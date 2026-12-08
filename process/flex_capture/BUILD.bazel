@@ -28,8 +28,10 @@ A process: it wires //io/alsa_pcm, //io/capture_lines, //io/stop_signal,
 //sansio/xvf_routing, //sansio/audio_output, //sansio/wav_frames,
 //sansio/synthesis, //sansio/reply_playback, //io/http_synthesiser,
 //io/playback_lines, //io/block_relay, //process/aec_beams_front_end,
-//process/wake_scoring_front_end, //sansio/openwakeword, //io/wake_head_files
-and //io/front_end_lines together, its session on the card (the order of
+//process/wake_scoring_front_end, //sansio/openwakeword, //io/wake_head_files,
+//io/run_heads, which keeps beside every run's recording the heads it scored
+with (an empty list without the wake sections), and //io/front_end_lines
+together, its session on the card (the order of
 opening the record's directory, the card, its playback device and the
 chip's routing, the capture loop, the recording header) and card sections
 //process/flex_card's, and owns the command line and the statement, but for the front
@@ -81,6 +83,7 @@ rust_binary(
         "//io/front_end_lines",
         "//io/http_synthesiser",
         "//io/playback_lines",
+        "//io/run_heads",
         "//io/settings_file",
         "//io/stop_signal",
         "//io/wake_head_files",

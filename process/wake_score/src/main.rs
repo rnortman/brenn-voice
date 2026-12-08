@@ -19,6 +19,12 @@
 //! head through `//io/wake_head_files`, and scores with the front and that
 //! head.
 //!
+//! It finds no run and compares the head with nothing. The heads a run
+//! scored with are stated beside its recording, in
+//! `<run>-<record_id>-0000000000.heads.json`: each word's name, its `model`
+//! as stated, the absolute path it was read from and the SHA-256 of the
+//! bytes that scored.
+//!
 //! The recording's header must state its `timebase`: the scored channel is
 //! keyed with the recorded stream's key, and its frames keep the recording's
 //! indices, which count the recorded clock in the header's epoch.

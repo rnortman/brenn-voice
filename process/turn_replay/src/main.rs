@@ -4,11 +4,11 @@
 //!
 //! ```text
 //! turn_replay --recording <DIR> --record-out <FILE> [--settings <FILE>] [--set <KEY>=<VALUE>]...
-//!             [--run <N>] [--from-frame <INDEX>]
+//!             [--run <N>] [--from-frame <INDEX>] [--unchecked-heads]
 //! ```
 //!
 //! Every word is a flag or a flag's value, each flag but `--set` at most
-//! once, in any order. `--recording` names the directory that holds the recording and,
+//! once, in any order; `--unchecked-heads` takes no value. `--recording` names the directory that holds the recording and,
 //! beside it, its turn record and its checkpoints, never a file: the record
 //! and the checkpoints are found by the recording's run and `record_id`.
 //! `--run` chooses the run of a directory holding several. `--from-frame`
@@ -85,12 +85,24 @@
 //! or not `--settings` was given. Where no `--settings` was given, the
 //! selected run's saved copy is loaded and read. The models are loaded: openWakeWord's
 //! front and, for each `[[word]]` in order, the head in the file its
-//! `model` names, read and checked, and Silero's graph. The recording does
-//! not state which heads the run scored with: a replay scores with the heads
-//! its statement names, the run's own copy too, whatever is at those paths
-//! now, relative to the replay's working directory, and says nothing if a
-//! head differs from the run's; a head elsewhere is given with `--set
-//! 'word[0].model="…"'`. The recording is walked. Where the replay may
+//! `model` names, read and checked, and Silero's graph; a path is relative
+//! to the replay's working directory, and a head elsewhere is given with
+//! `--set 'word[0].model="…"'`. Without `--unchecked-heads`, the heads read
+//! are checked against the run's heads file,
+//! `<run>-<record_id>-0000000000.heads.json`, which the recorder saves
+//! beside its recording, found through `//io/run_heads` by the run and
+//! `record_id` the recording's selection gives: word `i`'s name and the
+//! SHA-256 of the bytes read are compared with the file's entry `i`, and the
+//! paths are not, so the same head read from another directory is the
+//! run's. The same in count, name and digest, the replay goes on and says
+//! nothing; a file stating no word, the run having scored none, the replay
+//! goes on and says so once on stderr, naming the file. Any other count,
+//! name or digest, no heads file, and a heads file that cannot be read or is
+//! malformed are refused, as **Exit status** states. With
+//! `--unchecked-heads` the heads file is not opened and the replay scores
+//! with the heads its statement names. The check is made whichever way the
+//! statement was chosen and from a checkpoint as from the run's start. The
+//! recording is walked. Where the replay may
 //! start elsewhere than the run's start, the recording's first surviving
 //! index is read, the run's checkpoint files are listed and the record's
 //! checkpoints read, the start is chosen, and a chosen checkpoint's file is
@@ -120,7 +132,7 @@
 //! ends refused at the first recorded end of a play whose announcement its
 //! pipeline is not saying. A replay given no `--settings` and no `--set`
 //! runs under the run's own statement; one given a statement is not checked
-//! against the run's. From a checkpoint, the statement, a `--set` of a key
+//! against the run's, but for its words' heads. From a checkpoint, the statement, a `--set` of a key
 //! the saved state fixes among it, is held to the checkpoint's state as `turn_pipeline`'s
 //! **Saved state** section states: a statement that state does not take is
 //! refused before `--record-out` is created, exit 2; a statement it takes
@@ -133,7 +145,12 @@
 //! statement this does not understand (a `--set` refused, and a run's saved
 //! copy this build does not take, behind the copy's path, among them), no
 //! `--settings` for a run with no saved copy, as every run recorded before
-//! runs saved one is (naming the run and the copy's name), a pipeline the
+//! runs saved one is (naming the run and the copy's name), no heads file of
+//! the run without `--unchecked-heads`, as every run recorded before runs
+//! saved one is (naming the run, the file's name and `--unchecked-heads`),
+//! heads that differ from those the run's heads file states without
+//! `--unchecked-heads` (naming the word's index, both heads' names, paths
+//! and digests, or both counts), a pipeline the
 //! statement configures that the recorded stream refuses, and one that does
 //! not take the chosen checkpoint's state; 2, with the reason and no usage line,
 //! for a selection of the recording not understood (several runs and no
@@ -141,7 +158,9 @@
 //! reason on stderr, for a word's head that cannot be read or is refused
 //! (naming `word[<i>].model` and the path), graphs that will not load, a
 //! run's saved copy that cannot be read or is not UTF-8 (naming its path), a
-//! directory that cannot
+//! heads file that cannot be read or is malformed (naming its path), a
+//! working directory that cannot be read to make a relative head's path
+//! absolute for the check, a directory that cannot
 //! be listed, a file that will not open, a turn record that cannot be
 //! selected (none of the run and recording, as for a `flex_capture`
 //! recording, a file missing between two present), nothing to start at (the
@@ -178,12 +197,14 @@ use std::process::ExitCode;
 use aec_beams_front_end::replay::ReplayEnd;
 use event_lines::Lines;
 use frame_log_file::RecordingWalk;
+use run_heads::Checked;
 use settings::Statement;
 use silero_vad::SileroModel;
 use turn_front_end::{Run, Settings};
 use turn_lines::Checkpoint;
 use turn_pipeline::Models;
-use wake_scoring_front_end::{WordArgs, model_key, model_paths};
+use wake_head_files::Heads;
+use wake_scoring_front_end::{WordArgs, model_key, model_paths, names_and_models};
 
 const PROGRAM: &str = "turn_replay";
 /// The names the two writers of lines give in a note of a failed write.
@@ -200,19 +221,64 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-/// The two scorers' models: openWakeWord's front and, for word `i` of
-/// `words`, the head in the file its `model` names, read and checked;
-/// Silero's own. `Err` is the reason, naming the word's key and the path
-/// where a head cannot be read or is refused.
-fn models(words: &[WordArgs]) -> Result<Models, String> {
-    let wake = wake_head_files::read(&model_paths(words))
-        .and_then(|heads| heads.models())
-        .map_err(|e| e.keyed(model_key))?;
+/// The files of `words`' heads read, head `i` the file word `i`'s `model`
+/// names. `Err` names the word's key and the path.
+fn read_heads(words: &[WordArgs]) -> Result<Heads, String> {
+    wake_head_files::read(&model_paths(words)).map_err(|e| e.keyed(model_key))
+}
+
+/// The two scorers' models: openWakeWord's front and `heads`, loaded and
+/// checked; Silero's own. `Err` is the reason, naming the word's key and the
+/// path where a head is refused.
+fn models(heads: &Heads) -> Result<Models, String> {
     Ok(Models {
-        wake: wake.into(),
+        wake: heads.models().map_err(|e| e.keyed(model_key))?.into(),
         speech: SileroModel::from_bytes(silero_vad::GRAPH)
             .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
     })
+}
+
+/// Run `run`'s heads file in `dir`, of the recording `record_id`, checked
+/// against `words` scored by `heads`, word `i` by head `i`. `None` where the
+/// replay goes on: the heads are the run's, or the run scored no wake word,
+/// which is said on `err`. Else the exit status, its reason written on `err`:
+/// [`EXIT_USAGE`] with the usage line for no heads file and for heads that
+/// differ from the run's, [`EXIT_FAILED`] for a heads file that cannot be
+/// read or is malformed and for a working directory that cannot be read.
+fn checked_heads(
+    (dir, run, record_id): (&Path, u32, &str),
+    words: &[WordArgs],
+    heads: &Heads,
+    err: &mut impl Write,
+) -> Option<u8> {
+    let flag = cli::UNCHECKED_HEADS_FLAG;
+    // Nothing is left to report a failed write to `err` on.
+    let scoring = match run_heads::stated(&names_and_models(words), heads.sha256()) {
+        Ok(scoring) => scoring,
+        Err(e) => {
+            let _ = writeln!(err, "{PROGRAM}: the heads: {e}");
+            return Some(EXIT_FAILED);
+        }
+    };
+    match run_heads::check(dir, run, record_id, &scoring) {
+        Ok(Checked::Same) => None,
+        Ok(said @ Checked::ScoredNothing { .. }) => {
+            let _ = writeln!(err, "{PROGRAM}: {said}");
+            None
+        }
+        Err(why) if why.is_refusal() => {
+            let _ = writeln!(
+                err,
+                "{PROGRAM}: {why}: give {flag} to replay with the heads the statement names\n{}",
+                cli::usage()
+            );
+            Some(EXIT_USAGE)
+        }
+        Err(why) => {
+            let _ = writeln!(err, "{PROGRAM}: {why}");
+            Some(EXIT_FAILED)
+        }
+    }
 }
 
 /// Why the run's saved settings were not read.
@@ -334,13 +400,27 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
             }
         },
     };
-    let models = match models(&settings.wake.words) {
+    let words = &settings.wake.words;
+    let heads = match read_heads(words) {
+        Ok(heads) => heads,
+        Err(why) => {
+            let _ = writeln!(err, "{PROGRAM}: {why}");
+            return EXIT_FAILED;
+        }
+    };
+    let models = match models(&heads) {
         Ok(models) => models,
         Err(why) => {
             let _ = writeln!(err, "{PROGRAM}: {why}");
             return EXIT_FAILED;
         }
     };
+    let at = (dir, run, record_id);
+    if !args.unchecked_heads
+        && let Some(code) = checked_heads(at, words, &heads, err)
+    {
+        return code;
+    }
     let walk = match frame_log_file::walk_recording(&selected) {
         Ok(walk) => walk,
         Err(e) => {
@@ -348,7 +428,6 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
             return EXIT_FAILED;
         }
     };
-    let at = (dir, run, record_id);
     let (from, resume) = match start(at, &selected, &walk, &record, args.from_frame) {
         Ok(start) => start.unzip(),
         Err(why) => {

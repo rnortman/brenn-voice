@@ -375,6 +375,14 @@ pub fn model_paths(words: &[WordArgs]) -> Vec<&Path> {
     words.iter().map(|word| Path::new(&word.model)).collect()
 }
 
+/// Each of `words`' name and `model`, as stated: entry `i` is word `i`'s.
+pub fn names_and_models(words: &[WordArgs]) -> Vec<(&str, &str)> {
+    words
+        .iter()
+        .map(|word| (word.name.as_str(), word.model.as_str()))
+        .collect()
+}
+
 /// The key of the `model` of the word at `index` in the order stated,
 /// `word[<index>].model`, as every refusal of this reader names it.
 pub fn model_key(index: usize) -> String {
@@ -998,6 +1006,13 @@ wake_phrase = "prompt"
         assert_eq!(
             model_paths(words),
             [Path::new(&words[0].model), Path::new("/heads/alexa.onnx")]
+        );
+        assert_eq!(
+            names_and_models(words),
+            [
+                (words[0].name.as_str(), words[0].model.as_str()),
+                ("alexa", "/heads/alexa.onnx")
+            ]
         );
         let empty = restated(&named, "[[word]]", "model", "\"\"");
         assert_eq!(

@@ -253,7 +253,25 @@ fn write_recording(dir: &Path, calls: &[turn_script::Call]) -> usize {
         }
     });
     write_files(dir, &files);
+    save_heads(dir, 1);
     files.len()
+}
+
+/// The heads of [`statement`]'s words as a replay reads them.
+fn scoring() -> Vec<run_heads::Head> {
+    let settings = settings_of(&statement());
+    let words = &settings.wake.words;
+    run_heads::stated(
+        &names_and_models(words),
+        read_heads(words).unwrap().sha256(),
+    )
+    .unwrap()
+}
+
+/// [`scoring`] saved as run `run`'s heads file beside the recording in
+/// `dir`, as `flex_assistant` saves it.
+fn save_heads(dir: &Path, run: u32) {
+    run_heads::save(dir, run, recorded_series::ID, &scoring()).unwrap();
 }
 
 /// A capture of `recorded_series`' stream in `turn_script`'s blocks.
@@ -272,6 +290,7 @@ fn short_run(dir: &Path, blocks: u64, rolls: &[u64]) {
         c.blocks(1);
     }
     write_files(dir, &c.end());
+    save_heads(dir, 1);
     let record = Record::start(Lines::new("test", record_series(dir)), &header()).unwrap();
     assert!(!record.failed());
 }
@@ -414,6 +433,7 @@ fn the_longest_block_is_the_recording_s_granted_period() {
     let mut c = Capture::with_block(&ROLES, 2 * BLOCK as u64);
     c.blocks(2);
     write_files(dir.path(), &c.end());
+    save_heads(dir.path(), 1);
     Record::start(Lines::new("test", record_series(dir.path())), &header()).unwrap();
     let record_out = dir.path().join("out.jsonl");
     let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
@@ -570,6 +590,7 @@ fn a_record_whose_rate_is_not_the_recording_s_is_exit_1_and_writes_nothing() {
     let mut c = capture();
     c.blocks(2);
     write_files(dir.path(), &c.end());
+    save_heads(dir.path(), 1);
     let other_rate = Started {
         nominal_rate_hz: 16_001,
         ..header()
@@ -1207,6 +1228,7 @@ fn each_run_is_replayed_under_its_own_saved_settings() {
     )
     .unwrap();
     save_copy(dir.path(), 1, &live(&statement()));
+    save_heads(dir.path(), 2);
     let everything = restated(
         &live(&statement()),
         "[turn_record]",
@@ -1223,5 +1245,194 @@ fn each_run_is_replayed_under_its_own_saved_settings() {
             detail,
             "{run}"
         );
+    }
+}
+
+/// The path of run 1's heads file in `dir`.
+fn heads_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(
+        run_heads::Name::first(run_heads::KIND, 1, recorded_series::ID)
+            .unwrap()
+            .to_string(),
+    )
+}
+
+/// Run 1's heads file in `dir` replaced by one stating `heads`.
+fn restate_heads(dir: &Path, heads: &[run_heads::Head]) {
+    std::fs::remove_file(heads_path(dir)).unwrap();
+    run_heads::save(dir, 1, recorded_series::ID, heads).unwrap();
+}
+
+/// The replay of a short run in `dir` under [`statement`], refused for its
+/// heads: exit `code`, nothing on stdout and no `--record-out`; then the
+/// same replay with `--unchecked-heads`, exit 0. The refusal's text.
+fn refused_for_heads(dir: &Path, code: u8) -> String {
+    let record_out = dir.join("refused.jsonl");
+    let exit = replay_in(&statement(), dir, &record_out, &[]);
+    assert_eq!(exit.code, code, "{}", exit.err);
+    assert_eq!(exit.shows_usage(), code == EXIT_USAGE, "{}", exit.err);
+    assert!(exit.out.is_empty(), "{:?}", exit.out);
+    assert!(!record_out.exists());
+
+    let record_out = dir.join("unchecked.jsonl");
+    let _ = std::fs::remove_file(&record_out);
+    let unchecked = replay_in(
+        &statement(),
+        dir,
+        &record_out,
+        &[&word("--unchecked-heads")],
+    );
+    assert_eq!(unchecked.code, EXIT_OK, "{}", unchecked.err);
+    assert_eq!(unchecked.err, "");
+    exit.err
+}
+
+#[test]
+fn a_recording_with_no_heads_file_is_exit_2_naming_the_run_the_file_and_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    std::fs::remove_file(heads_path(dir.path())).unwrap();
+    let why = refused_for_heads(dir.path(), EXIT_USAGE);
+    let name = run_heads::Name::first(run_heads::KIND, 1, recorded_series::ID).unwrap();
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: run 1 of {}: no {name} beside the recording: the recording has no \
+             statement of its heads: give --unchecked-heads to replay with the heads the \
+             statement names\n",
+            dir.path().display()
+        )),
+        "{why}"
+    );
+}
+
+#[test]
+fn heads_that_differ_from_the_run_s_are_exit_2_naming_where_they_part() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let ours = scoring();
+    let mut theirs = ours.clone();
+    theirs[0].sha256 = "0".repeat(64);
+    theirs[0].path = "/elsewhere/hey_jarvis.onnx".to_owned();
+    restate_heads(dir.path(), &theirs);
+    let why = refused_for_heads(dir.path(), EXIT_USAGE);
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: {}: word 0: the run scored hey_jarvis with the head read from \
+             /elsewhere/hey_jarvis.onnx, SHA-256 {}, and this scoring has hey_jarvis with the \
+             head read from {}, SHA-256 {}: give --unchecked-heads to replay with the heads \
+             the statement names\n",
+            heads_path(dir.path()).display(),
+            theirs[0].sha256,
+            ours[0].path,
+            ours[0].sha256
+        )),
+        "{why}"
+    );
+
+    let mut renamed = ours.clone();
+    renamed[0].name = "alexa".to_owned();
+    restate_heads(dir.path(), &renamed);
+    let why = refused_for_heads(dir.path(), EXIT_USAGE);
+    assert!(why.contains("word 0: the run scored alexa "), "{why}");
+
+    let two = [ours.clone(), ours.clone()].concat();
+    restate_heads(dir.path(), &two);
+    let why = refused_for_heads(dir.path(), EXIT_USAGE);
+    assert!(
+        why.contains("the run scored 2 word(s) and this scoring has 1"),
+        "{why}"
+    );
+}
+
+#[test]
+fn the_same_head_read_from_another_path_is_the_run_s() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let mut moved = scoring();
+    moved[0].model = "models/hey_jarvis_v0.1.onnx".to_owned();
+    moved[0].path = "/home/pod/voice/models/hey_jarvis_v0.1.onnx".to_owned();
+    restate_heads(dir.path(), &moved);
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(exit.err, "");
+}
+
+#[test]
+fn a_run_that_scored_no_wake_word_is_replayed_with_one_line_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    restate_heads(dir.path(), &[]);
+    let record_out = dir.path().join("out.jsonl");
+    let exit = replay_in(&statement(), dir.path(), &record_out, &[]);
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        exit.err,
+        format!(
+            "{PROGRAM}: {} states that the run scored no wake word: this replay's heads are \
+             compared with nothing\n",
+            heads_path(dir.path()).display()
+        )
+    );
+    assert!(record_out.exists());
+}
+
+#[test]
+fn a_malformed_heads_file_is_exit_1_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    std::fs::write(heads_path(dir.path()), "{\"heads\": [}\n").unwrap();
+    let why = refused_for_heads(dir.path(), EXIT_FAILED);
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: {} is not a heads file: ",
+            heads_path(dir.path()).display()
+        )),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_replay_from_a_checkpoint_is_checked_against_the_run_s_heads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, [_, second]) = checkpointed_run(dir.path());
+    delete_first_files(dir.path());
+    let from = second.to_string();
+    let mut theirs = scoring();
+    theirs[0].sha256 = "0".repeat(64);
+    restate_heads(dir.path(), &theirs);
+
+    let record_out = dir.path().join("refused.jsonl");
+    let from_frame = [&word("--from-frame"), &word(&from)];
+    let exit = replay_in(&statement(), dir.path(), &record_out, &from_frame);
+    assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+    assert!(exit.err.contains("word 0: "), "{}", exit.err);
+    assert!(!record_out.exists());
+
+    let record_out = dir.path().join("unchecked.jsonl");
+    let exit = replay_in(
+        &statement(),
+        dir.path(),
+        &record_out,
+        &[from_frame[0], from_frame[1], &word("--unchecked-heads")],
+    );
+    assert_eq!(exit.code, EXIT_OK, "{}", exit.err);
+    assert_eq!(
+        of(&exit.out, "turn_replay_started")[0]["checkpoint"]["seq"],
+        1
+    );
+}
+
+#[test]
+fn unchecked_heads_twice_or_with_a_value_is_exit_2_with_the_usage_line() {
+    let dir = tempfile::tempdir().unwrap();
+    short_run(dir.path(), 2, &[]);
+    let record_out = dir.path().join("out.jsonl");
+    let flag = word("--unchecked-heads");
+    for extra in [vec![&flag, &flag], vec![&flag, &word("yes")]] {
+        let exit = replay_in(&statement(), dir.path(), &record_out, &extra);
+        assert_eq!(exit.code, EXIT_USAGE, "{}", exit.err);
+        assert!(exit.shows_usage(), "{}", exit.err);
+        assert!(!record_out.exists());
     }
 }

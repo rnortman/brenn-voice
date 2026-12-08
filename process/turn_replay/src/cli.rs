@@ -1,7 +1,8 @@
 //! The command line: `--recording <DIR>` and `--record-out <FILE>`,
 //! required; `--settings <FILE>`, `--run <N>` and `--from-frame <INDEX>`,
-//! optional, each at most once; and `--set <KEY>=<VALUE>`, any number of
-//! times; in any order, scanned by `flag_words`. No positional word.
+//! optional, each at most once; `--unchecked-heads`, a switch taking no
+//! value, at most once; and `--set <KEY>=<VALUE>`, any number of times; in
+//! any order, scanned by `flag_words`. No positional word.
 //!
 //! A statement, the file `--settings` names or the run's saved copy, is read
 //! by [`read`]: each `--set` laid over it in the order given, `[card]`,
@@ -32,13 +33,16 @@ const RECORD_OUT_FLAG: &str = "--record-out";
 const RUN_FLAG: &str = "--run";
 /// Asks for the latest checkpoint at or before a frame.
 const FROM_FRAME_FLAG: &str = "--from-frame";
+/// Scores with the heads the statement names without checking them against
+/// the run's.
+pub const UNCHECKED_HEADS_FLAG: &str = "--unchecked-heads";
 
 /// The usage text: one line.
 pub fn usage() -> String {
     format!(
         "usage: turn_replay {RECORDING_FLAG} <DIR> {RECORD_OUT_FLAG} <FILE> \
          [{SETTINGS_FLAG} <FILE>] [{SET_FLAG} <KEY>=<VALUE>]... [{RUN_FLAG} <N>] \
-         [{FROM_FRAME_FLAG} <INDEX>]"
+         [{FROM_FRAME_FLAG} <INDEX>] [{UNCHECKED_HEADS_FLAG}]"
     )
 }
 
@@ -80,19 +84,23 @@ pub struct Args {
     pub from_frame: Option<u64>,
     /// Where the replay's own turn record is written, as a new file.
     pub record_out: PathBuf,
+    /// Whether the heads the statement names are scored with unchecked
+    /// against the run's.
+    pub unchecked_heads: bool,
 }
 
 /// Read the flags out of the arguments, which the caller has already
 /// stripped of the program name, and the statement `--settings` names,
 /// where it is given. `Err` says what was not understood: a word that is no
-/// flag of these, a flag but `--set` given twice, a flag without a value,
-/// `--recording` or `--record-out` not given; a `--set` that is not
+/// flag of these, a flag but `--set` given twice, a flag but
+/// `--unchecked-heads` without a value, `--recording` or `--record-out` not
+/// given; a `--set` that is not
 /// `<KEY>=<VALUE>` or names a key of a section set aside; a `--run` that is
 /// not a decimal `u32`; a `--from-frame` that is not a decimal `u64`; a
 /// `--recording` that is not a directory; and, of `--settings`, what
 /// [`read`] refuses and a file that cannot be read or is not a statement.
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
-    let mut slots = flag_words::scan_with(
+    let mut slots = flag_words::scan_switches(
         args,
         &[
             SETTINGS_FLAG,
@@ -102,7 +110,9 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
             FROM_FRAME_FLAG,
         ],
         &[SET_FLAG],
+        &[UNCHECKED_HEADS_FLAG],
     )?;
+    let unchecked_heads = slots.switch(UNCHECKED_HEADS_FLAG);
     let settings = slots.one(SETTINGS_FLAG);
     let sets = slots
         .many(SET_FLAG)
@@ -154,6 +164,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         run,
         from_frame,
         record_out,
+        unchecked_heads,
     })
 }
 
@@ -421,6 +432,27 @@ pub(crate) mod tests {
                 &word("2")
             ]),
             "--from-frame is given more than once"
+        );
+    }
+
+    #[test]
+    fn unchecked_heads_takes_no_value_and_is_given_at_most_once() {
+        let (_dir, line) = required();
+        assert!(!parse(&line).unwrap().unchecked_heads);
+        let flag = word("--unchecked-heads");
+        let with = |extra: &[&OsString]| {
+            let mut all = line.clone();
+            all.extend(extra.iter().copied().cloned());
+            parse(&all)
+        };
+        assert!(with(&[&flag]).unwrap().unchecked_heads);
+        assert_eq!(
+            with(&[&flag, &flag]).unwrap_err(),
+            "--unchecked-heads is given more than once"
+        );
+        assert_eq!(
+            with(&[&flag, &word("yes")]).unwrap_err(),
+            "\"yes\" is not a flag this understands"
         );
     }
 

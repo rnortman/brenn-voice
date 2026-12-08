@@ -480,6 +480,110 @@ fn settings_saved_before_the_recording_s_first_file_are_refused() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+/// The SHA-256 of the pinned `hey_jarvis` head, as `//sansio/openwakeword`'s
+/// README states it.
+const HEY_JARVIS_SHA256: &str = "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb";
+
+/// A directory holding run 4's first recording file.
+fn recording_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = format!("0000000004-{}-0000000000.flog", scripted_card::RECORD_ID);
+    std::fs::write(dir.path().join(recording), b"frames").unwrap();
+    dir
+}
+
+/// The example statement with its word's head in the file `model`, parsed.
+fn scored_by(model: &Path) -> Args {
+    let text = restated(
+        &example(),
+        "[[word]]",
+        "model",
+        &settings::quoted(model.to_str().unwrap()),
+    );
+    cli::parse(&written(&text).line).unwrap()
+}
+
+/// The heads saved as the open closure saves them, the head's file replaced
+/// after it was read and before the models were built: the file states the
+/// bytes that scored, not what is at the path.
+#[test]
+fn the_run_s_heads_are_saved_beside_its_recording_as_the_bytes_that_scored() {
+    let dir = recording_dir();
+    let heads_dir = tempfile::tempdir().unwrap();
+    let head = heads_dir.path().join("head.onnx");
+    std::fs::copy(oww_test_data::head_path("hey_jarvis"), &head).unwrap();
+    let args = scored_by(&head);
+    let heads = read_heads(&args.settings.wake.words).unwrap();
+    std::fs::copy(oww_test_data::head_path("alexa"), &head).unwrap();
+    models(&heads).unwrap();
+    save_heads(
+        dir.path(),
+        4,
+        scripted_card::RECORD_ID,
+        &args.settings.wake.words,
+        &heads,
+    )
+    .unwrap();
+
+    let loaded = run_heads::load(dir.path(), 4, scripted_card::RECORD_ID)
+        .unwrap()
+        .unwrap();
+    let word = &args.settings.wake.words[0];
+    assert_eq!(
+        loaded.heads,
+        [run_heads::Head {
+            name: word.name.clone(),
+            model: head.to_str().unwrap().to_owned(),
+            path: head.to_str().unwrap().to_owned(),
+            sha256: HEY_JARVIS_SHA256.to_owned(),
+        }]
+    );
+    let name = format!(
+        "0000000004-{}-0000000000.heads.json",
+        scripted_card::RECORD_ID
+    );
+    assert_eq!(loaded.path, dir.path().join(name));
+}
+
+#[test]
+fn heads_that_cannot_be_saved_are_refused_naming_them() {
+    let args = scored_by(&oww_test_data::head_path("hey_jarvis"));
+    let words = &args.settings.wake.words;
+    let heads = read_heads(words).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("file");
+    std::fs::write(&not_a_dir, b"").unwrap();
+    let why = save_heads(&not_a_dir, 4, scripted_card::RECORD_ID, words, &heads).unwrap_err();
+    assert!(why.starts_with("the heads: "), "{why}");
+    let why = save_heads(dir.path(), 4, "not an id", words, &heads).unwrap_err();
+    assert!(why.starts_with("the heads: "), "{why}");
+
+    let dir = recording_dir();
+    save_heads(dir.path(), 4, scripted_card::RECORD_ID, words, &heads).unwrap();
+    let why = save_heads(dir.path(), 4, scripted_card::RECORD_ID, words, &heads).unwrap_err();
+    assert!(why.starts_with("the heads: "), "{why}");
+}
+
+/// A save made before the recording's first file is in the directory is
+/// refused, so the heads file is never saved and then deleted as describing
+/// no recording.
+#[test]
+fn heads_saved_before_the_recording_s_first_file_are_refused() {
+    let args = scored_by(&oww_test_data::head_path("hey_jarvis"));
+    let words = &args.settings.wake.words;
+    let heads = read_heads(words).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let why = save_heads(dir.path(), 4, scripted_card::RECORD_ID, words, &heads).unwrap_err();
+    assert!(
+        why.starts_with(&format!(
+            "the heads: {}: no recording file of run 4",
+            dir.path().display()
+        )),
+        "{why}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn a_token_file_others_can_read_exits_1_before_the_bus_is_dialled() {
     let dirs = Dirs::new();

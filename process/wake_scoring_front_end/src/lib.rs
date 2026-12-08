@@ -51,8 +51,8 @@ mod wake;
 
 pub use self::settings::{
     DecideArgs, ListenArgs, MeaningArg, TranscribeArgs, WakeArgs, WakeConfig, WordArgs,
-    gain_factor, model_key, model_paths, parse_gain_db, parse_threshold, read, read_transcribing,
-    wake_phrase_value,
+    gain_factor, model_key, model_paths, names_and_models, parse_gain_db, parse_threshold, read,
+    read_transcribing, wake_phrase_value,
 };
 pub use openai_transcription::PhraseAs;
 pub use wake::{Announcement, Built, Transcribing, WakeError, WakeFrontEnd, build, said_line};

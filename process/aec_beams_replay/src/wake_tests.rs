@@ -15,10 +15,11 @@
 //! listening gain, a tail of 8 000 frames and a wait of 128 000, so the
 //! window the phrase opens is still open at the loss after it.
 
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use loopback_http::{Behavior, Server};
-use recorded_series::{BLOCK, Capture, EPOCH, ROLES, STREAM_KEY, of};
+use recorded_series::{BLOCK, Capture, EPOCH, ID, ROLES, STREAM_KEY, name, of};
 use serde_json::Value;
 use settings::quoted;
 use statement_text::{cut, restated};
@@ -90,10 +91,38 @@ fn given_statement(given: Given) -> String {
 }
 
 /// Replay `files` with the sections `given` names, the lines in a fresh
-/// file.
+/// file; with the wake sections, beside the heads file of their heads.
 fn replay(files: &[(String, Vec<u8>)], given: Given) -> Ran {
     let dir = written(files);
-    replay_given(&given_statement(given), &[&dir.path()])
+    let text = given_statement(given);
+    if given != Given::FrontOnly {
+        save_heads(dir.path(), &scoring_of(&text));
+    }
+    replay_given(&text, &[&dir.path()])
+}
+
+/// The heads of the words of `text`, a statement with the wake sections, as
+/// a replay reads them.
+pub(crate) fn scoring_of(text: &str) -> Vec<run_heads::Head> {
+    let args = cli::parse(&statement_text::written(text).with(["/rec"]).line).unwrap();
+    let words = args.wake.expect("the wake sections").scoring.words;
+    run_heads::stated(
+        &names_and_models(&words),
+        read_heads(&words).unwrap().sha256(),
+    )
+    .unwrap()
+}
+
+/// `heads` saved as run 1's heads file in `dir`, which holds run 1's
+/// recording, as `flex_capture` saves it.
+pub(crate) fn save_heads(dir: &Path, heads: &[run_heads::Head]) {
+    run_heads::save(dir, 1, ID, heads).unwrap();
+}
+
+/// Run 1's heads file in `dir`.
+fn heads_path(dir: &Path) -> PathBuf {
+    let name = run_heads::Name::first(run_heads::KIND, 1, ID).unwrap();
+    dir.join(name.to_string())
 }
 
 /// The two ways the recording is rolled, before the items each names.
@@ -385,6 +414,7 @@ fn replay_transcribing(files: &[(String, Vec<u8>)], url: &str) -> Ran {
         "url",
         &quoted(url),
     );
+    save_heads(dir.path(), &scoring_of(&text));
     replay_given(&text, &[&dir.path()])
 }
 
@@ -437,6 +467,7 @@ fn a_replay_with_transcription_transcribes_the_command_and_dispatches_it() {
 #[test]
 fn a_replay_sends_the_wake_word_s_phrase_as_wake_phrase_says_and_states_it() {
     let dir = written(&phrase_then_command());
+    save_heads(dir.path(), &scoring_of(&statement(&[], 160_000)));
     for (wake_phrase, sent) in [
         ("prompt", Some("prompt")),
         ("hotwords", Some("hotwords")),
@@ -582,6 +613,7 @@ fn each_word_is_scored_by_the_head_its_model_names() {
         given_statement(Given::Wake),
         second_word("alexa", &oww_test_data::head_path("alexa"))
     );
+    save_heads(dir.path(), &scoring_of(&text));
     let r = replay_given(&text, &[&dir.path()]);
     assert_eq!(r.code, 0, "{}", r.err);
     let started = r.out_of("wake_scoring_started")[0];
@@ -610,6 +642,7 @@ fn a_retention_that_takes_no_block_with_the_wake_sections_is_a_usage_error() {
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
     let text = statement(&WAKE_ON, 16_000);
+    save_heads(dir.path(), &scoring_of(&text));
     let r = run_args(&command(&text, &lines_out, &[&dir.path()]).line, &lines_out);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.out.is_empty());
@@ -647,4 +680,190 @@ fn a_block_too_long_for_the_retention_mid_replay_exits_1_as_refused() {
         r.err
     );
     assert!(r.err.contains(detail), "{}", r.err);
+}
+
+/// A short recording of run 1, four blocks of signal, rolled after the
+/// second where `rolled`.
+fn short(rolled: bool) -> Files {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(2);
+    if rolled {
+        c.roll();
+    }
+    c.blocks(2);
+    c.end()
+}
+
+/// `heads` as run 1's heads file in `dir`, in place of any there.
+fn restate_heads(dir: &Path, heads: &[run_heads::Head]) {
+    let path = heads_path(dir);
+    if path.exists() {
+        std::fs::remove_file(path).unwrap();
+    }
+    save_heads(dir, heads);
+}
+
+/// The replay of `paths` with the wake sections, refused for its heads:
+/// exit `code`, the usage line where it is 2, nothing on stdout and no lines
+/// file; then the same replay with `--unchecked-heads`, exit 0 with the wake
+/// scoring started. The refusal's text.
+fn refused_for_heads(paths: &[&dyn AsRef<std::ffi::OsStr>], code: u8) -> String {
+    let text = given_statement(Given::Wake);
+    let r = replay_given(&text, paths);
+    assert_eq!(r.code, code, "{}", r.err);
+    assert_eq!(
+        r.err.ends_with(&format!("{}\n", cli::usage())),
+        code == EXIT_USAGE,
+        "{}",
+        r.err
+    );
+    assert!(r.out.is_empty(), "{:?}", r.out);
+    assert!(r.front.is_none());
+
+    let flag = OsString::from(cli::UNCHECKED_HEADS_FLAG);
+    let mut unchecked: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&flag];
+    unchecked.extend_from_slice(paths);
+    let unchecked = replay_given(&text, &unchecked);
+    assert_eq!(unchecked.code, EXIT_OK, "{}", unchecked.err);
+    assert_eq!(unchecked.err, "");
+    assert_eq!(unchecked.out_of("wake_scoring_started").len(), 1);
+    r.err
+}
+
+#[test]
+fn a_recording_with_no_heads_file_is_exit_2_naming_the_run_the_file_and_the_flag() {
+    let dir = written(&short(false));
+    let why = refused_for_heads(&[&dir.path()], EXIT_USAGE);
+    let name = run_heads::Name::first(run_heads::KIND, 1, ID).unwrap();
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: run 1 of {}: no {name} beside the recording: the recording has no \
+             statement of its heads: give --unchecked-heads to replay with the heads the \
+             statement names\n",
+            dir.path().display()
+        )),
+        "{why}"
+    );
+}
+
+#[test]
+fn heads_that_differ_from_the_run_s_are_exit_2_naming_where_they_part() {
+    let dir = written(&short(false));
+    let ours = scoring_of(&given_statement(Given::Wake));
+    let mut theirs = ours.clone();
+    theirs[0].sha256 = "0".repeat(64);
+    theirs[0].path = "/elsewhere/hey_jarvis.onnx".to_owned();
+    restate_heads(dir.path(), &theirs);
+    let why = refused_for_heads(&[&dir.path()], EXIT_USAGE);
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: {}: word 0: the run scored hey_jarvis with the head read from \
+             /elsewhere/hey_jarvis.onnx, SHA-256 {}, and this scoring has hey_jarvis with the \
+             head read from {}, SHA-256 {}: give --unchecked-heads to replay with the heads \
+             the statement names\n",
+            heads_path(dir.path()).display(),
+            theirs[0].sha256,
+            ours[0].path,
+            ours[0].sha256
+        )),
+        "{why}"
+    );
+
+    let two = [ours.clone(), ours].concat();
+    restate_heads(dir.path(), &two);
+    let why = refused_for_heads(&[&dir.path()], EXIT_USAGE);
+    assert!(
+        why.contains("the run scored 2 word(s) and this scoring has 1"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_malformed_heads_file_is_exit_1_naming_it() {
+    let dir = written(&short(false));
+    std::fs::write(heads_path(dir.path()), "{\"heads\": [}\n").unwrap();
+    let why = refused_for_heads(&[&dir.path()], EXIT_FAILED);
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: {} is not a heads file: ",
+            heads_path(dir.path()).display()
+        )),
+        "{why}"
+    );
+}
+
+#[test]
+fn files_handed_by_name_are_checked_against_the_heads_file_beside_the_first() {
+    let files = short(true);
+    assert_eq!(files.len(), 2);
+    let text = given_statement(Given::Wake);
+    let dir = written(&files);
+    save_heads(dir.path(), &scoring_of(&text));
+    let (first, second) = (dir.path().join(name(0)), dir.path().join(name(1)));
+    let r = replay_given(&text, &[&second, &first]);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    assert_eq!(r.err, "");
+
+    // The first file in one directory and the second in another: the heads
+    // file is looked for beside the first.
+    let (a, b) = (written(&files[..1]), written(&files[1..]));
+    let (first, second) = (a.path().join(name(0)), b.path().join(name(1)));
+    save_heads(b.path(), &scoring_of(&text));
+    let why = refused_for_heads(&[&first, &second], EXIT_USAGE);
+    assert!(
+        why.starts_with(&format!("{PROGRAM}: run 1 of {}: no ", a.path().display())),
+        "{why}"
+    );
+    save_heads(a.path(), &scoring_of(&text));
+    let r = replay_given(&text, &[&second, &first]);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+}
+
+#[test]
+fn one_file_whose_name_states_no_run_is_exit_2_with_the_wake_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("capture.flog");
+    std::fs::write(&file, &short(false)[0].1).unwrap();
+    let why = refused_for_heads(&[&file], EXIT_USAGE);
+    assert!(
+        why.starts_with(&format!(
+            "{PROGRAM}: {}: the file's name states no run, so no statement of the run's heads \
+             is found: give --unchecked-heads to replay with the heads the statement names\n",
+            file.display()
+        )),
+        "{why}"
+    );
+    let r = replay_given(&given_statement(Given::FrontOnly), &[&file]);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+}
+
+#[test]
+fn a_run_that_scored_no_wake_word_is_scored_with_one_line_on_stderr() {
+    let dir = written(&script(&[]));
+    save_heads(dir.path(), &[]);
+    let r = replay_given(&given_statement(Given::Wake), &[&dir.path()]);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    assert_eq!(
+        r.err,
+        format!(
+            "{PROGRAM}: {} states that the run scored no wake word: this replay's heads are \
+             compared with nothing\n",
+            heads_path(dir.path()).display()
+        )
+    );
+    let wake_lines = |r: &Ran| recorded_series::reproducible(r.front(), &WAKE_EVENTS);
+    assert_eq!(wake_lines(&r), wake_lines(scored()));
+}
+
+#[test]
+fn without_the_wake_sections_no_heads_file_is_looked_for() {
+    let dir = written(&short(false));
+    let (flag, path) = (OsString::from(cli::UNCHECKED_HEADS_FLAG), dir.path());
+    let text = given_statement(Given::FrontOnly);
+    let lines: [&[&dyn AsRef<std::ffi::OsStr>]; 2] = [&[&path], &[&flag, &path]];
+    for rest in lines {
+        let r = replay_given(&text, rest);
+        assert_eq!(r.code, EXIT_OK, "{}", r.err);
+        assert_eq!(r.err, "");
+    }
 }

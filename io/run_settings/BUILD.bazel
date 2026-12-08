@@ -3,8 +3,10 @@ its recording as `<run>-<record_id>-0000000000.settings.toml`, found again by
 the recording's run and `record_id`, and deleted once no recording file of
 its run is left.
 
-An I/O library: it lists directories, creates, renames, reads and deletes
-files. It holds no lock and starts no thread. It is on no clock.
+An I/O library: it saves and finds the copy through //io/run_file, which
+lists directories, creates, renames, reads and deletes files, and checks the
+text it finds to be UTF-8. It holds no lock and starts no thread. It is on no
+clock.
 """
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
@@ -18,8 +20,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "//io/frame_log_file",
-        "//io/state_series",
+        "//io/run_file",
         "//sansio/frame_log",
     ],
 )

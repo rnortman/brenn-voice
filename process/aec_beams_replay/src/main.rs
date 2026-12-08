@@ -3,7 +3,7 @@
 //! live front end wrote them.
 //!
 //! ```text
-//! aec_beams_replay --settings <FILE> [--run <N>] <dir | log...>
+//! aec_beams_replay --settings <FILE> [--run <N>] [--unchecked-heads] <dir | log...>
 //! ```
 //!
 //! The statement `--settings` names holds `[front_end]` and
@@ -43,6 +43,24 @@
 //! `//sansio/openwakeword`'s `README.md`), and scores each `[[word]]` with
 //! the front and the head in the file its `model` names, read and checked
 //! through `//io/wake_head_files` before any recording is opened.
+//!
+//! **The run's heads.** With the wake sections and without
+//! `--unchecked-heads`, once the recording is selected and before it is
+//! walked, the heads read are checked against the run's heads file,
+//! `<run>-<record_id>-0000000000.heads.json`, which `flex_capture` saves
+//! beside its recording, found through `//io/run_heads` in the directory of
+//! the selection's first file by the run and `record_id` the selection
+//! gives: word `i`'s name and the SHA-256 of the bytes read are compared
+//! with the file's entry `i`, and the paths are not, so the same head read
+//! from another directory is the run's. The same in count, name and digest,
+//! the replay goes on and says nothing; a file stating no word, the run
+//! having scored none, the replay goes on and says so once on stderr,
+//! naming the file. Any other count, name or digest, no heads file, one file
+//! whose name is no series name and so states no run, and a heads file that
+//! cannot be read or is malformed are refused, as **Exit status** states.
+//! With `--unchecked-heads` the heads file is not opened and the replay
+//! scores with the heads its statement names. Without the wake sections
+//! nothing is checked and `--unchecked-heads` changes nothing.
 //!
 //! **Wake lines.** With the wake sections, `wake_scoring_started` follows
 //! `front_end_started` on stdout, and `front_end_lines.out` carries
@@ -147,7 +165,10 @@
 //! (files absent between, no `timebase`, channels that are not roles), a
 //! file that would not open, a lines file that will not open or stops taking
 //! writes, a word's head that cannot be read or is refused (naming
-//! `word[<i>].model` and the path), graphs that will not load, and a replay that stopped short
+//! `word[<i>].model` and the path), graphs that will not load, a heads file
+//! that cannot be read or is malformed (naming its path), a working
+//! directory that cannot be read where a word's `model` is relative, and a
+//! replay that stopped short
 //! (`refused`, a wake scoring failure among them, `series_refused`,
 //! `read_failed`) or reached a corrupt record. A failed write is noted on
 //! stderr as `aec_beams_replay: stdout: …` or
@@ -155,8 +176,12 @@
 //! lines stop there. 2 for a command line, a statement or a
 //! selection of files this does not understand, for a transcriber
 //! `[transcription]` does not build, for a front end the
-//! pipeline refuses over the recorded stream, and for a wake configuration
-//! the scoring or the policy refuses over it. A transcription that failed is
+//! pipeline refuses over the recorded stream, for a wake configuration
+//! the scoring or the policy refuses over it, and, with the wake sections
+//! and without `--unchecked-heads`, for a recording with no heads file
+//! (naming the run and the file), heads that differ from the ones it states
+//! (naming the word, both paths and both digests) and one file whose name
+//! states no run, each with the usage line. A transcription that failed is
 //! a `transcript_failed` line and does not change the status.
 //!
 //! **Clocks.** One invocation replays one recording: one stream on one clock
@@ -173,23 +198,91 @@ mod cli;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
 use aec_beams_front_end::replay::{ReplayEnd, replay, replay_with};
 use event_lines::Lines;
+use frame_log_file::Selected;
 use http_transcriber::{Budgets, HttpTranscriber, Params};
-use wake_scoring_front_end::{Transcribing, WordArgs, model_key, model_paths};
+use run_heads::Checked;
+use wake_head_files::Heads;
+use wake_scoring_front_end::{Transcribing, WordArgs, model_key, model_paths, names_and_models};
 use wake_scoring_pipeline::Models;
 
-/// openWakeWord's front and, for word `i` of `words`, the head in the file
-/// its `model` names, read and checked: loaded only with the wake sections.
-/// `Err` is the reason, naming the word's key and the path where a head
-/// cannot be read or is refused.
-fn wake_models(words: &[WordArgs]) -> Result<Models, String> {
-    wake_head_files::read(&model_paths(words))
-        .and_then(|heads| heads.models())
+/// The files of `words`' heads read, head `i` the file word `i`'s `model`
+/// names: read only with the wake sections. `Err` names the word's key and
+/// the path.
+fn read_heads(words: &[WordArgs]) -> Result<Heads, String> {
+    wake_head_files::read(&model_paths(words)).map_err(|e| e.keyed(model_key))
+}
+
+/// openWakeWord's front and `heads`, loaded and checked. `Err` is the
+/// reason, naming the word's key and the path where a head is refused.
+fn wake_models(heads: &Heads) -> Result<Models, String> {
+    heads
+        .models()
         .map(Models::from)
         .map_err(|e| e.keyed(model_key))
+}
+
+/// The heads file of the run `selected` is of, beside its first file,
+/// checked against `words` scored by `heads`, word `i` by head `i`. `None`
+/// where the replay goes on: the heads are the run's, or the run scored no
+/// wake word, which is said on `err`. Else the exit status, its reason
+/// written on `err`: [`EXIT_USAGE`] with the usage line for a selection
+/// whose name states no run, no heads file and heads that differ from the
+/// run's, [`EXIT_FAILED`] for a heads file that cannot be read or is
+/// malformed and for a working directory that cannot be read.
+fn checked_heads(
+    selected: &Selected,
+    words: &[WordArgs],
+    heads: &Heads,
+    err: &mut impl Write,
+) -> Option<u8> {
+    let flag = cli::UNCHECKED_HEADS_FLAG;
+    // Nothing is left to report a failed write to `err` on.
+    let first = &selected.files[0];
+    let Some((run, record_id)) = selected.selection.run() else {
+        let _ = writeln!(
+            err,
+            "{PROGRAM}: {}: the file's name states no run, so no statement of the run's heads \
+             is found: give {flag} to replay with the heads the statement names\n{}",
+            first.display(),
+            cli::usage()
+        );
+        return Some(EXIT_USAGE);
+    };
+    let dir = match first.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let scoring = match run_heads::stated(&names_and_models(words), heads.sha256()) {
+        Ok(scoring) => scoring,
+        Err(e) => {
+            let _ = writeln!(err, "{PROGRAM}: the heads: {e}");
+            return Some(EXIT_FAILED);
+        }
+    };
+    match run_heads::check(dir, run, record_id, &scoring) {
+        Ok(Checked::Same) => None,
+        Ok(said @ Checked::ScoredNothing { .. }) => {
+            let _ = writeln!(err, "{PROGRAM}: {said}");
+            None
+        }
+        Err(why) if why.is_refusal() => {
+            let _ = writeln!(
+                err,
+                "{PROGRAM}: {why}: give {flag} to replay with the heads the statement names\n{}",
+                cli::usage()
+            );
+            Some(EXIT_USAGE)
+        }
+        Err(why) => {
+            let _ = writeln!(err, "{PROGRAM}: {why}");
+            Some(EXIT_FAILED)
+        }
+    }
 }
 
 const PROGRAM: &str = "aec_beams_replay";
@@ -239,8 +332,10 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
     };
     let wake = match args.wake {
         None => None,
-        Some(wake) => match wake_models(&wake.scoring.words) {
-            Ok(models) => Some((wake, models)),
+        Some(wake) => match read_heads(&wake.scoring.words)
+            .and_then(|heads| wake_models(&heads).map(|models| (heads, models)))
+        {
+            Ok((heads, models)) => Some((wake, heads, models)),
             Err(why) => {
                 let _ = writeln!(err, "{PROGRAM}: {why}");
                 return EXIT_FAILED;
@@ -252,6 +347,17 @@ fn main_with<W: Write>(args: &[OsString], out: W, err: &mut impl Write) -> u8 {
         Err(e) => {
             let _ = writeln!(err, "{PROGRAM}: {e}");
             return if e.is_io() { EXIT_FAILED } else { EXIT_USAGE };
+        }
+    };
+    let wake = match wake {
+        None => None,
+        Some((wake, heads, models)) => {
+            if !args.unchecked_heads
+                && let Some(code) = checked_heads(&selected, &wake.scoring.words, &heads, err)
+            {
+                return code;
+            }
+            Some((wake, models))
         }
     };
     let walk = match frame_log_file::walk_recording(&selected) {

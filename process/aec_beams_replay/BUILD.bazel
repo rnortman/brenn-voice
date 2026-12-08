@@ -23,7 +23,9 @@ the command line. It embeds openWakeWord's front, its two graphs, through
 //io/wake_head_files and //sansio/openwakeword_graphs, which are under
 CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the built binary
 carries them. Each word's head is read, through //io/wake_head_files, from
-the file the word's model names. Started with `bazel run //process/aec_beams_replay -- <args>`
+the file the word's model names, and the heads read are checked, through
+//io/run_heads, against the heads file the run saved beside its recording;
+--unchecked-heads skips the check. Started with `bazel run //process/aec_beams_replay -- <args>`
 or from bazel-bin.
 """
 
@@ -45,6 +47,7 @@ rust_binary(
         "//io/frame_log_file",
         "//io/front_end_lines",
         "//io/http_transcriber",
+        "//io/run_heads",
         "//io/settings_file",
         "//io/wake_head_files",
         "//process/aec_beams_front_end",

@@ -166,6 +166,17 @@
 //! a block the writer could not take in time is dropped into a
 //! `writer_backlog` gap, announced as `capture_gap`.
 //!
+//! Every run saves beside its recording the heads it scores with,
+//! `<run>-<record_id>-0000000000.heads.json` through `//io/run_heads`, once
+//! the series is open and before the front end starts: for each `[[word]]`
+//! in order its `name`, its `model` as stated, the path the head was read
+//! from made absolute against the working directory, and the SHA-256 of the
+//! bytes read, the bytes the run's models are built from; without the wake
+//! sections an empty list, as the run scores no wake word. The save deletes
+//! every earlier run's heads file whose run has no recording file left in
+//! the directory; neither has a line. A run that cannot save its heads is
+//! `capture_failed`, reason `open`, before the capture starts.
+//!
 //! Each file's header also states the captured stream's address apart from
 //! its indices, as `timebase`: `recording.stream_key` and
 //! `recording.clock_id`, as the stream's key and its sample clock's identity; the epoch of
@@ -262,7 +273,8 @@ use flex_card::{Running, Session};
 use http_synthesiser::{Budgets, HttpSynthesiser, Params as SynthParams};
 use play::{Plays, Schedule};
 use playback_lines::FailReason as PlaybackFail;
-use wake_scoring_front_end::{WordArgs, model_key, model_paths};
+use wake_head_files::Heads;
+use wake_scoring_front_end::{WordArgs, model_key, model_paths, names_and_models};
 use wake_scoring_pipeline::Models;
 use xvf_routing::NotRestored;
 
@@ -287,13 +299,23 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
             return USAGE_ERROR;
         }
     };
+    let scored = match args.front.as_ref().and_then(|f| f.wake.as_ref()) {
+        None => None,
+        Some(wake) => match read_heads(&wake.scoring.words) {
+            Ok(heads) => Some((wake, heads)),
+            Err(why) => {
+                note(PROGRAM, format_args!("{why}"));
+                return flex_card::FAILED;
+            }
+        },
+    };
     let built = match &args.front {
         None => None,
         Some(f) => {
-            let wake = match &f.wake {
+            let wake = match &scored {
                 None => None,
-                Some(wake) => match wake_models(&wake.scoring.words) {
-                    Ok(models) => Some((wake, models)),
+                Some((wake, heads)) => match wake_models(heads) {
+                    Ok(models) => Some((*wake, models)),
                     Err(why) => {
                         note(PROGRAM, format_args!("{why}"));
                         return flex_card::FAILED;
@@ -363,6 +385,14 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     };
     let relay = args.front.as_ref().map(|front| front.relay);
     flex_card::session(&session, &mut lines, |opening| {
+        save_heads(
+            opening.dir,
+            opening.run,
+            opening.record_id,
+            scored
+                .as_ref()
+                .map(|(wake, heads)| (&wake.scoring.words[..], heads)),
+        )?;
         let front = built
             .zip(front_lines)
             .zip(relay)
@@ -377,14 +407,41 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
     })
 }
 
-/// openWakeWord's front and, for word `i` of `words`, the head in the file
-/// its `model` names, read and checked. `Err` is the reason, naming the
-/// word's key and the path where a head cannot be read or is refused.
-fn wake_models(words: &[WordArgs]) -> Result<Models, String> {
-    wake_head_files::read(&model_paths(words))
-        .and_then(|heads| heads.models())
+/// The files of `words`' heads read, head `i` the file word `i`'s `model`
+/// names. `Err` names the word's key and the path.
+fn read_heads(words: &[WordArgs]) -> Result<Heads, String> {
+    wake_head_files::read(&model_paths(words)).map_err(|e| e.keyed(model_key))
+}
+
+/// openWakeWord's front and `heads`, loaded and checked. `Err` is the
+/// reason, naming the word's key and the path where a head is refused.
+fn wake_models(heads: &Heads) -> Result<Models, String> {
+    heads
+        .models()
         .map(Models::from)
         .map_err(|e| e.keyed(model_key))
+}
+
+/// The heads the run scores with saved in `dir` as run `run`'s heads file
+/// for the recording `record_id`, through `//io/run_heads`, which deletes
+/// every other heads file whose run has no recording file left in `dir`:
+/// with `scored`, each of its words with its head's digest, word `i` with
+/// digest `i`; without, the empty list, as the run scores no wake word.
+/// `Err` names what was refused, a working directory that cannot be read, a
+/// heads file of this run already there and a run with no recording file in
+/// `dir` among them.
+fn save_heads(
+    dir: &Path,
+    run: u32,
+    record_id: &str,
+    scored: Option<(&[WordArgs], &Heads)>,
+) -> Result<(), String> {
+    let stated = match scored {
+        None => Vec::new(),
+        Some((words, heads)) => run_heads::stated(&names_and_models(words), heads.sha256())
+            .map_err(|e| format!("the heads: {e}"))?,
+    };
+    run_heads::save(dir, run, record_id, &stated).map_err(|e| format!("the heads: {e}"))
 }
 
 /// `playback_failed` for a file or a text refused before the capture
@@ -1114,7 +1171,7 @@ mod tests {
 
             let args = cli::parse(&stated.line).unwrap();
             let words = &args.front.unwrap().wake.unwrap().scoring.words;
-            let Err(why) = wake_models(words) else {
+            let Err(why) = read_heads(words).and_then(|heads| wake_models(&heads)) else {
                 panic!("{head:?} loaded");
             };
             assert!(why.starts_with("word[1].model: "), "{why}");
@@ -1136,10 +1193,141 @@ mod tests {
         let args = cli::parse(&stated.line).unwrap();
         let front = args.front.as_ref().unwrap();
         let wake = front.wake.as_ref().unwrap();
-        let models = wake_models(&wake.scoring.words).unwrap();
+        let models = wake_models(&read_heads(&wake.scoring.words).unwrap()).unwrap();
         assert_eq!(models.heads.heads(), 2);
         if let Err(why) = front::build(&args.card, &front.args, Some((wake, models))) {
             panic!("{why}");
+        }
+    }
+
+    /// A recording's identity, 32 lowercase hex digits.
+    const RECORD_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The name of run `run`'s file of `kind` with `extension`.
+    fn run_file(run: u32, kind: &str, extension: &str) -> String {
+        format!("{run:010}-{RECORD_ID}-0000000000.{kind}{extension}")
+    }
+
+    /// A directory holding run 4's first recording file.
+    fn recording_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(run_file(4, "", "flog")), b"frames").unwrap();
+        dir
+    }
+
+    /// The words of [`fronted`] with [`wake_sections`], their word's head
+    /// the file `model`, read, and their heads.
+    fn words_scored_by(model: &Path) -> (Vec<WordArgs>, Heads) {
+        let dir = tempfile::tempdir().unwrap();
+        let jarvis = oww_test_data::head_path("hey_jarvis");
+        let text = format!(
+            "{}{}",
+            fronted(dir.path(), REFERENCE_ROLES, "", ""),
+            wake_sections("0").replace(
+                &quoted(jarvis.to_str().unwrap()),
+                &quoted(model.to_str().unwrap())
+            )
+        );
+        let args = cli::parse(&written(&text).line).unwrap();
+        let words = args.front.unwrap().wake.unwrap().scoring.words;
+        let heads = read_heads(&words).unwrap();
+        (words, heads)
+    }
+
+    /// [`words_scored_by`] the pinned `hey_jarvis` head.
+    fn scored_words() -> (Vec<WordArgs>, Heads) {
+        words_scored_by(&oww_test_data::head_path("hey_jarvis"))
+    }
+
+    /// The heads saved as the open closure saves them, with the wake
+    /// sections and without, into a directory holding the run's first
+    /// recording file. With them, the head's file is replaced after it was
+    /// read and before the models were built: the file states the bytes that
+    /// scored, not what is at the path.
+    #[test]
+    fn the_run_s_heads_are_saved_beside_its_recording_and_none_without_the_wake_sections() {
+        let heads_dir = tempfile::tempdir().unwrap();
+        let head = heads_dir.path().join("head.onnx");
+        std::fs::copy(oww_test_data::head_path("hey_jarvis"), &head).unwrap();
+        let (words, heads) = words_scored_by(&head);
+        std::fs::copy(oww_test_data::head_path("alexa"), &head).unwrap();
+        wake_models(&heads).unwrap();
+        let dir = recording_dir();
+        save_heads(dir.path(), 4, RECORD_ID, Some((&words, &heads))).unwrap();
+        let loaded = run_heads::load(dir.path(), 4, RECORD_ID).unwrap().unwrap();
+        assert_eq!(
+            loaded.heads,
+            [run_heads::Head {
+                name: "hey_jarvis".to_owned(),
+                model: head.to_str().unwrap().to_owned(),
+                path: head.to_str().unwrap().to_owned(),
+                // The pinned head's SHA-256, as `//sansio/openwakeword`'s
+                // README states it.
+                sha256: "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb"
+                    .to_owned(),
+            }]
+        );
+        assert_eq!(loaded.path, dir.path().join(run_file(4, "heads", ".json")));
+
+        let dir = recording_dir();
+        save_heads(dir.path(), 4, RECORD_ID, None).unwrap();
+        let loaded = run_heads::load(dir.path(), 4, RECORD_ID).unwrap().unwrap();
+        assert!(loaded.heads.is_empty(), "{loaded:?}");
+        assert_eq!(
+            std::fs::read_to_string(&loaded.path).unwrap(),
+            "{\n  \"heads\": []\n}\n"
+        );
+    }
+
+    #[test]
+    fn heads_that_cannot_be_saved_are_refused_naming_them() {
+        let (words, heads) = scored_words();
+        for scored in [Some((&words[..], &heads)), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let not_a_dir = dir.path().join("file");
+            std::fs::write(&not_a_dir, b"").unwrap();
+            let why = save_heads(&not_a_dir, 4, RECORD_ID, scored).unwrap_err();
+            assert!(why.starts_with("the heads: "), "{why}");
+            let why = save_heads(dir.path(), 4, "not an id", scored).unwrap_err();
+            assert!(why.starts_with("the heads: "), "{why}");
+
+            // Before the recording's first file is in the directory.
+            let why = save_heads(dir.path(), 4, RECORD_ID, scored).unwrap_err();
+            assert!(
+                why.starts_with(&format!(
+                    "the heads: {}: no recording file of run 4",
+                    dir.path().display()
+                )),
+                "{why}"
+            );
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                1,
+                "only the file"
+            );
+        }
+    }
+
+    /// A save deletes the heads file of a run whose recording is gone, with
+    /// the wake sections and without.
+    #[test]
+    fn a_save_deletes_the_heads_file_of_a_run_whose_recording_is_gone() {
+        let (words, heads) = scored_words();
+        for scored in [Some((&words[..], &heads)), None] {
+            let dir = recording_dir();
+            let gone = dir.path().join(run_file(3, "heads", ".json"));
+            std::fs::write(&gone, "{\n  \"heads\": []\n}\n").unwrap();
+            save_heads(dir.path(), 4, RECORD_ID, scored).unwrap();
+            assert!(!gone.exists());
+            let mut left: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            left.sort();
+            assert_eq!(
+                left,
+                [run_file(4, "", "flog"), run_file(4, "heads", ".json")]
+            );
         }
     }
 

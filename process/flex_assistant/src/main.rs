@@ -39,12 +39,19 @@
 //! room; the text of the file `--settings` named, as it was read, is saved
 //! beside them as the run's settings, `<run>-<record_id>-0000000000.settings.toml`,
 //! through `//io/run_settings`, which deletes every earlier run's copy whose
-//! run has no recording file left in the directory; the workers are
-//! started; and the record's header is written. Neither the copy nor a
-//! copy's deletion has a line: the copy's name follows from
-//! `capture_started`'s `record_id` and `file`, and a copy goes at the first
-//! start after the `capture_pruned` lines have named every recording file
-//! of its run. A run that cannot save its copy does not start. Every
+//! run has no recording file left in the directory; the heads the run scores
+//! with are saved after it, `<run>-<record_id>-0000000000.heads.json`
+//! through `//io/run_heads`: for each word in order its `name`, its `model`
+//! as stated, the path the head was read from made absolute against the
+//! working directory, and the SHA-256 of the bytes read, the same read the
+//! models are built from and `turn_pipeline_started` states; that save
+//! likewise deletes every earlier run's heads file whose run has no
+//! recording file left; the workers are started; and the record's header is
+//! written. Neither the copy, the heads file nor a deletion of either has a
+//! line: their names follow from `capture_started`'s `record_id` and `file`,
+//! and each goes at the first start after the `capture_pruned` lines have
+//! named every recording file of its run. A run that cannot save its copy or
+//! its heads does not start. Every
 //! `turn_record.checkpoint_every_frames` of the capture's clock the
 //! pipeline's whole state is saved there, its `turn_checkpoint` line in the
 //! record, so that a replay can start at it. The process holds its retained
@@ -133,7 +140,8 @@
 //! straight after the statement is read, before anything is opened; a head
 //! that cannot be read or is refused is exit 1, naming `word[<i>].model`
 //! and the path. The `turn_pipeline_started` line states each head's path
-//! and the SHA-256 of its file as read. It links ONNX
+//! and the SHA-256 of its file as read, and the heads file beside the
+//! recording states the same. It links ONNX
 //! Runtime, so it starts only where `libonnxruntime.so.1` is found by a run
 //! path into its runfiles and a C++ runtime is installed. The README's
 //! "Running it unattended" states what to copy for it to start elsewhere.
@@ -189,7 +197,7 @@ use turn_front_end::{
 use turn_lines::{RECORD_KIND, Started, Stopping};
 use turn_pipeline::Models;
 use wake_head_files::Heads;
-use wake_scoring_front_end::{WordArgs, model_key, model_paths};
+use wake_scoring_front_end::{WordArgs, model_key, model_paths, names_and_models};
 use xvf_routing::NotRestored;
 
 use cli::Args;
@@ -332,6 +340,13 @@ fn main_with<W: Write>(
                 checkpointing,
             )?;
             save_settings(opening.dir, opening.run, opening.record_id, &args.statement)?;
+            save_heads(
+                opening.dir,
+                opening.run,
+                opening.record_id,
+                &args.settings.wake.words,
+                &heads,
+            )?;
             let facts = Facts {
                 epoch: opening.epoch,
                 timebase: opening.timebase,
@@ -630,6 +645,24 @@ fn open_checkpoints(
 /// with no recording file in `dir` among them.
 fn save_settings(dir: &Path, run: u32, record_id: &str, text: &str) -> Result<(), String> {
     run_settings::save(dir, run, record_id, text).map_err(|e| format!("the settings: {e}"))
+}
+
+/// The heads `words` were scored with, word `i` with `heads`' digest `i`,
+/// saved in `dir` as run `run`'s heads file for the recording `record_id`,
+/// through `//io/run_heads`, which deletes every other heads file whose run
+/// has no recording file left in `dir`. `Err` names what was refused, a
+/// working directory that cannot be read, a heads file of this run already
+/// there and a run with no recording file in `dir` among them.
+fn save_heads(
+    dir: &Path,
+    run: u32,
+    record_id: &str,
+    words: &[WordArgs],
+    heads: &Heads,
+) -> Result<(), String> {
+    run_heads::stated(&names_and_models(words), heads.sha256())
+        .and_then(|stated| run_heads::save(dir, run, record_id, &stated))
+        .map_err(|e| format!("the heads: {e}"))
 }
 
 /// Every outcome waiting in `outcomes`, as `alert_handed_off` or

@@ -1,0 +1,47 @@
+"""Run heads: the statement of the wake heads a run scored with, kept beside
+its recording as `<run>-<record_id>-0000000000.heads.json` through
+//io/run_file. For each word, its name, its head's path as the statement wrote
+it and as the run read it, and the SHA-256 of the head's bytes; an empty list
+where the run scored no wake word. It joins a run's words with their digests,
+and checks a run's statement against the heads a later scoring of its
+recording would use, comparing names and digests.
+
+An I/O library: it reads the working directory to make a head's path
+absolute, and saves, finds and deletes files through //io/run_file. It names
+nothing under process/: a word reaches it as a pair of strings. It holds no
+lock and starts no thread. It is on no clock.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "run_heads",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/run_file",
+        "//sansio/frame_log",
+        "@brenn_voice_crates//:serde",
+        "@brenn_voice_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "run_heads_test",
+    size = "small",
+    crate = ":run_heads",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":run_heads",
+        ":run_heads_test",
+    ],
+)

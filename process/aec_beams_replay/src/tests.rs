@@ -14,6 +14,8 @@ use settings::quoted;
 use statement_text::{Written, restated, without};
 use wire_frames::wide::LossCause;
 
+use crate::wake_tests::{save_heads, scoring_of};
+
 use super::*;
 
 /// The front end's sections and nothing else; [`command`] states where the
@@ -718,6 +720,7 @@ fn the_example_statement_is_read_and_replays() {
     let scratch = tempfile::tempdir().unwrap();
     let lines_out = scratch.path().join("front.jsonl");
     let statement = cli::tests::example();
+    save_heads(dir.path(), &scoring_of(&statement));
     let r = run_args(
         &command(&statement, &lines_out, &[&dir.path()]).line,
         &lines_out,

@@ -1,5 +1,6 @@
 """Flag words: a process's command line scanned for the flags it knows, each
-taking one value, into one slot per flag, and a value read as a decimal,
+taking one value or, as a switch, none, into one slot per flag, and a value
+read as a decimal,
 with the refusals every process states in the same words.
 
 A sans-I/O library: it reads the words it is handed and nothing else. It is

@@ -4,11 +4,13 @@
 //! stripped, and the flags it knows, each of which takes the next word as its
 //! value. It returns one slot per flag, [`Slots`], from which the caller
 //! takes each group's values in the order its parse wants them. A value must
-//! not start with `--`; `--flag=value` is not a spelling this takes, and no
-//! flag here stands without a value.
+//! not start with `--`; `--flag=value` is not a spelling this takes.
 //!
 //! [`scan_with`] also takes flags that may be given any number of times, whose
 //! values the caller takes in the order given with [`Slots::many`].
+//! [`scan_switches`] also takes switches: flags that stand alone, take no
+//! value and are given at most once, the word after a switch being a word of
+//! its own; [`Slots::switch`] says whether one was given.
 //!
 //! The refusals are four, in the words every process using this states them:
 //! a word that is not a known flag "is not a flag this understands", a flag
@@ -42,6 +44,7 @@ pub struct Slots<'f> {
 enum Slot {
     Once(Option<OsString>),
     Many(Vec<OsString>),
+    Switch(bool),
 }
 
 impl Slots<'_> {
@@ -67,6 +70,7 @@ impl Slots<'_> {
             Slot::Many(_) => {
                 panic!("{flag} was scanned for as one that may be given more than once")
             }
+            Slot::Switch(_) => panic!("{flag} was scanned for as a switch"),
         }
     }
 
@@ -81,6 +85,19 @@ impl Slots<'_> {
         match self.slot(flag) {
             Slot::Many(values) => values,
             Slot::Once(_) => panic!("{flag} was scanned for as one given at most once"),
+            Slot::Switch(_) => panic!("{flag} was scanned for as a switch"),
+        }
+    }
+
+    /// Whether the switch `flag` was given, taken out of its slot.
+    ///
+    /// # Panics
+    ///
+    /// If `flag` was not scanned for as a switch, or was already taken.
+    pub fn switch(&mut self, flag: &str) -> bool {
+        match self.slot(flag) {
+            Slot::Switch(given) => given,
+            Slot::Once(_) | Slot::Many(_) => panic!("{flag} was not scanned for as a switch"),
         }
     }
 
@@ -118,12 +135,32 @@ pub fn scan_with<'f>(
     once: &[&'f str],
     many: &[&'f str],
 ) -> Result<Slots<'f>, String> {
-    let mut slots: Vec<(&'f str, Slot)> = Vec::with_capacity(once.len() + many.len());
+    scan_switches(words, once, many, &[])
+}
+
+/// `words`, scanned as [`scan_with`] scans them for `once` and `many`, and
+/// for `switches`, each of which takes no value and is given at most once.
+/// `Err` is also a switch already given.
+///
+/// # Panics
+///
+/// If a flag is named twice in `once`, `many` and `switches` together.
+pub fn scan_switches<'f>(
+    words: &[OsString],
+    once: &[&'f str],
+    many: &[&'f str],
+    switches: &[&'f str],
+) -> Result<Slots<'f>, String> {
+    let mut slots: Vec<(&'f str, Slot)> =
+        Vec::with_capacity(once.len() + many.len() + switches.len());
     for flag in once {
         slots.push((flag, Slot::Once(None)));
     }
     for flag in many {
         slots.push((flag, Slot::Many(Vec::new())));
+    }
+    for flag in switches {
+        slots.push((flag, Slot::Switch(false)));
     }
     for (i, (flag, _)) in slots.iter().enumerate() {
         assert!(
@@ -140,8 +177,12 @@ pub fn scan_with<'f>(
             .iter_mut()
             .find(|(f, _)| *f == flag)
             .ok_or_else(|| format!("{flag:?} is not a flag this understands"))?;
-        if matches!(slot, Slot::Once(Some(_))) {
+        if matches!(slot, Slot::Once(Some(_)) | Slot::Switch(true)) {
             return Err(format!("{flag} is given more than once"));
+        }
+        if let Slot::Switch(given) = slot {
+            *given = true;
+            continue;
         }
         let value = words
             .next()
@@ -151,6 +192,7 @@ pub fn scan_with<'f>(
         match slot {
             Slot::Once(slot) => *slot = Some(value),
             Slot::Many(values) => values.push(value),
+            Slot::Switch(_) => unreachable!("a switch takes no value"),
         }
     }
     Ok(Slots { slots })
@@ -402,6 +444,48 @@ mod tests {
         let mut slots = scan_with(&[], &[], &["--set"]).unwrap();
         slots.many("--set");
         slots.many("--set");
+    }
+
+    #[test]
+    fn a_switch_takes_no_value_and_is_given_at_most_once() {
+        let scanned = |line: &str| scan_switches(&words(line), &["--card"], &["--set"], &["--x"]);
+        for (line, switched) in [
+            ("--card Flex", false),
+            ("--x --card Flex", true),
+            ("--set a=1 --card Flex --x", true),
+        ] {
+            let mut slots = scanned(line).unwrap();
+            assert_eq!(slots.switch("--x"), switched, "{line}");
+            assert_eq!(slots.one("--card"), given("Flex"), "{line}");
+        }
+        assert_eq!(
+            scanned("--x --card Flex --x").unwrap_err(),
+            "--x is given more than once"
+        );
+        assert_eq!(
+            scanned("--x yes --card Flex").unwrap_err(),
+            "\"yes\" is not a flag this understands"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "--card was not scanned for as a switch")]
+    fn switch_for_a_flag_with_a_value_panics() {
+        let mut slots = scan_switches(&[], &["--card"], &[], &["--x"]).unwrap();
+        slots.switch("--card");
+    }
+
+    #[test]
+    #[should_panic(expected = "--x was scanned for as a switch")]
+    fn one_for_a_switch_panics() {
+        let mut slots = scan_switches(&[], &["--card"], &[], &["--x"]).unwrap();
+        slots.one("--x");
+    }
+
+    #[test]
+    #[should_panic(expected = "--x is scanned for twice")]
+    fn a_switch_named_among_the_flags_too_panics() {
+        let _ = scan_switches(&[], &["--x"], &[], &["--x"]);
     }
 
     #[test]

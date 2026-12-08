@@ -1,7 +1,9 @@
 //! The command line: `--settings <FILE>`, required; `--run <N>`, optional;
-//! each at most once and in any order; and the recording's paths, one
-//! directory or one or more files. A word that starts with `--` is a flag;
-//! every other word not taken as a flag's value is a path.
+//! `--unchecked-heads`, a switch taking no value; each at most once and in
+//! any order; and the recording's paths, one directory or one or more
+//! files. A word that starts with `--` is a flag; every other word not taken
+//! as a flag's value is a path, the word after `--unchecked-heads` among
+//! them.
 //!
 //! The statement the file holds: `[front_end]` and `[front_end_lines]`,
 //! required, read by `aec_beams_front_end`; `[wake]`, `[[word]]`,
@@ -25,10 +27,16 @@ use wake_scoring_front_end::{TranscribeArgs, WakeConfig};
 const SETTINGS_FLAG: &str = "--settings";
 /// Chooses a run in a directory.
 const RUN_FLAG: &str = "--run";
+/// Scores with the heads the statement names without checking them against
+/// the run's.
+pub const UNCHECKED_HEADS_FLAG: &str = "--unchecked-heads";
 
 /// The usage text: one line.
 pub fn usage() -> String {
-    format!("usage: aec_beams_replay {SETTINGS_FLAG} <FILE> [{RUN_FLAG} <N>] <dir | log...>")
+    format!(
+        "usage: aec_beams_replay {SETTINGS_FLAG} <FILE> [{RUN_FLAG} <N>] \
+         [{UNCHECKED_HEADS_FLAG}] <dir | log...>"
+    )
 }
 
 /// What the command line and the statement it names asked for.
@@ -48,6 +56,9 @@ pub struct Args {
     pub transcribe: Option<TranscribeArgs>,
     /// The run to replay of a directory holding several; `None` names none.
     pub run: Option<u32>,
+    /// Whether the heads the statement names are scored with unchecked
+    /// against the run's.
+    pub unchecked_heads: bool,
     /// One directory, or the files of one recording, as given.
     pub paths: Vec<PathBuf>,
 }
@@ -58,15 +69,18 @@ pub struct Args {
 /// read or is not a statement, a section missing or not read here, or a key
 /// a section's reader refuses.
 ///
-/// Each flag takes the next word as its value, which must not itself start
-/// with `--`; `--flag=value` is not a spelling this accepts.
+/// Each flag but `--unchecked-heads` takes the next word as its value, which
+/// must not itself start with `--`; `--flag=value` is not a spelling this
+/// accepts.
 pub fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut settings = None;
     let mut run = None;
+    let mut unchecked_heads = false;
     let mut paths = Vec::new();
     let mut words = args.iter();
     // TODO(reuse-flag-scanning-loop-copied-from-flex-capture): this loop and
-    // its refusal texts repeat flag_words' scan, with the paths besides.
+    // its refusal texts repeat flag_words' scan, its switches included, with
+    // the paths besides.
     while let Some(word) = words.next() {
         if !word.to_string_lossy().starts_with("--") {
             paths.push(PathBuf::from(word));
@@ -75,6 +89,13 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         let flag = word
             .to_str()
             .ok_or_else(|| format!("{word:?} is not a flag this understands"))?;
+        if flag == UNCHECKED_HEADS_FLAG {
+            if unchecked_heads {
+                return Err(format!("{flag} is given more than once"));
+            }
+            unchecked_heads = true;
+            continue;
+        }
         let slot: &mut Option<OsString> = match flag {
             SETTINGS_FLAG => &mut settings,
             RUN_FLAG => &mut run,
@@ -108,6 +129,7 @@ pub fn parse(args: &[OsString]) -> Result<Args, String> {
         wake,
         transcribe,
         run,
+        unchecked_heads,
         paths,
     })
 }
@@ -396,7 +418,28 @@ pub(crate) mod tests {
     fn the_usage_is_one_line_naming_the_flags_and_the_recording() {
         assert_eq!(
             usage(),
-            "usage: aec_beams_replay --settings <FILE> [--run <N>] <dir | log...>"
+            "usage: aec_beams_replay --settings <FILE> [--run <N>] [--unchecked-heads] \
+             <dir | log...>"
+        );
+    }
+
+    #[test]
+    fn unchecked_heads_takes_no_value_and_is_given_at_most_once() {
+        let args = parse_with(&front_only(), &["/rec"]).unwrap();
+        assert!(!args.unchecked_heads);
+        let args = parse_with(&front_only(), &["--unchecked-heads", "/rec"]).unwrap();
+        assert!(args.unchecked_heads);
+        assert_eq!(args.paths, [PathBuf::from("/rec")]);
+        assert_eq!(
+            parse_with(
+                &front_only(),
+                &["--unchecked-heads", "/rec", "--unchecked-heads"]
+            ),
+            Err("--unchecked-heads is given more than once".to_owned())
+        );
+        assert_eq!(
+            parse_with(&front_only(), &["--unchecked-heads=yes", "/rec"]),
+            Err("\"--unchecked-heads=yes\" is not a flag this understands".to_owned())
         );
     }
 }

@@ -1,0 +1,43 @@
+"""Run file: one whole file a run keeps beside its recording, of a kind and an
+extension its caller names, saved once as
+`<run>-<record_id>-0000000000.<kind><extension>`, found again by the
+recording's run and `record_id`, and deleted once no recording file of its
+run is left.
+
+An I/O library: it lists directories, creates, renames, reads and deletes
+files. It parses nothing, holds no lock and starts no thread. It is on no
+clock.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rustfmt_test")
+
+rust_library(
+    name = "run_file",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//io/frame_log_file",
+        "//io/state_series",
+        "//sansio/frame_log",
+    ],
+)
+
+rust_test(
+    name = "run_file_test",
+    size = "small",
+    crate = ":run_file",
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":run_file",
+        ":run_file_test",
+    ],
+)

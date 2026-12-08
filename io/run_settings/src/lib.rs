@@ -6,6 +6,7 @@
 //! stem being a recording's file name's, `frame_log`'s
 //! [`SeriesName::stem`](frame_log::capture_stream::SeriesName::stem), so the
 //! recording's run and `record_id` find it. There is one file a run, `seq` 0.
+//! It is `run_file`'s file of the kind [`KIND`] under the extension [`Toml`]:
 //! [`save`] writes the text under a temporary name, which is no settings
 //! name, and renames the file into place, so a file under a settings name
 //! holds every byte it was handed; a save cut short leaves only a temporary
@@ -25,7 +26,6 @@
 //! the text is on no clock.
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -51,7 +51,9 @@ impl Extension for Toml {
 /// `Name::first(KIND, run, record_id)`.
 pub type Name = KindName<Toml>;
 
-/// Save `text` as run `run`'s copy in `dir`, for the recording `record_id`.
+/// Save `text` as run `run`'s copy in `dir`, for the recording `record_id`,
+/// through [`run_file::save`] of the kind [`KIND`] under the extension
+/// [`Toml`].
 ///
 /// In order: a `record_id` that is not 32 lowercase hex digits is refused as
 /// [`io::ErrorKind::InvalidInput`], before anything is touched; every
@@ -66,42 +68,7 @@ pub type Name = KindName<Toml>;
 /// The caller saves after its recording's first file is in `dir`: a copy
 /// saved before would describe no recording, and is refused.
 pub fn save(dir: &Path, run: u32, record_id: &str, text: &str) -> io::Result<()> {
-    let name = Name::first(KIND, run, record_id)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    state_series::remove_temporaries::<Toml>(dir, KIND)?;
-    let recorded = frame_log::runs(&frame_log_file::list(dir).map_err(|e| at(dir, "listing", e))?);
-    if !recorded
-        .iter()
-        .any(|r| r.run == run && r.record_id == record_id)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{}: no recording file of run {run} and record_id {record_id}, which {name} \
-                 would describe",
-                dir.display()
-            ),
-        ));
-    }
-    state_series::write_whole(dir, &name, text.as_bytes())?;
-    for entry in fs::read_dir(dir).map_err(|e| at(dir, "listing", e))? {
-        let entry = entry.map_err(|e| at(dir, "listing", e))?;
-        let Some(copy) = entry
-            .file_name()
-            .to_str()
-            .and_then(Name::parse)
-            .filter(|n| n.kind() == KIND)
-        else {
-            continue;
-        };
-        let of_a_recording = recorded
-            .iter()
-            .any(|r| r.run == copy.run() && r.record_id == copy.record_id());
-        if !of_a_recording {
-            remove(&entry.path())?;
-        }
-    }
-    Ok(())
+    run_file::save::<Toml>(dir, KIND, run, record_id, text.as_bytes())
 }
 
 /// A run's copy as [`load`] finds it.
@@ -135,32 +102,16 @@ impl fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Run `run`'s copy in `dir`, for the recording `record_id`; `None` where
-/// `dir` holds none.
+/// `dir` holds none. The copy is read by [`run_file::load`] and checked to be
+/// UTF-8.
 pub fn load(dir: &Path, run: u32, record_id: &str) -> Result<Option<Loaded>, LoadError> {
-    let name = Name::first(KIND, run, record_id).map_err(|e| LoadError::Io {
-        path: dir.to_owned(),
-        error: io::Error::new(io::ErrorKind::InvalidInput, e),
-    })?;
-    let path = dir.join(name.to_string());
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(LoadError::Io { path, error }),
+    let loaded = run_file::load::<Toml>(dir, KIND, run, record_id)
+        .map_err(|run_file::LoadError { path, error }| LoadError::Io { path, error })?;
+    let Some(run_file::Loaded { path, bytes }) = loaded else {
+        return Ok(None);
     };
     match String::from_utf8(bytes) {
         Ok(text) => Ok(Some(Loaded { path, text })),
         Err(_) => Err(LoadError::NotUtf8(path)),
     }
-}
-
-fn remove(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(at(path, "deleting", e)),
-    }
-}
-
-fn at(path: &Path, doing: &str, e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("{doing} {}: {e}", path.display()))
 }

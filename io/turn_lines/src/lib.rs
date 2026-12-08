@@ -1196,8 +1196,6 @@ pub struct StartedWord<'a> {
     pub model: &'a str,
     /// The SHA-256 of the head's file as the run read it, 64 lowercase hex
     /// digits.
-    // TODO(recording-does-not-state-wake-head-digests): this line is written
-    // beside the record, and the recording states no head's digest.
     pub model_sha256: &'a str,
     pub threshold: f32,
     /// `command` or `address`.

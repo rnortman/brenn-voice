@@ -12,7 +12,8 @@ ChannelScorer, calls it over each audio step's span and prints its messages.
 It embeds openWakeWord's front, its two graphs, through
 //sansio/openwakeword_graphs, which are under CC BY-NC-SA 4.0 (see
 //sansio/openwakeword's README.md): the built binary carries them. It reads
-the head through //io/wake_head_files. Started
+the head through //io/wake_head_files, and compares it with nothing: a run's
+heads are stated beside its recording, in its heads file. Started
 with `bazel run //process/wake_score -- <args>` or from bazel-bin.
 """
 

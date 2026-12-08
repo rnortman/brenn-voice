@@ -32,7 +32,11 @@ roles = ["reference", "beam1", "mic0", "mic1", "mic2", "mic3"]
 # playback_mixer = [50, 50]
 
 [recording]
-# The directory every captured channel is recorded in.
+# The directory every captured channel is recorded in. Each run keeps the
+# heads it scored with there too, `<run>-<record_id>-0000000000.heads.json`:
+# each word's name, its model as written here, the absolute path it was
+# read from and the SHA-256 of its bytes, or an empty list without the wake
+# sections; it stays for as long as a recording file of the run is left.
 dir = "recordings"
 # The recording's budget in bytes: the oldest files are deleted past it.
 budget_bytes = 41943040

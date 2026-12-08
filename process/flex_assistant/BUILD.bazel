@@ -15,8 +15,10 @@ raised as operator alerts on the attachment through //io/alert_bus, as
 A process: it wires //process/flex_card, //process/turn_front_end,
 //io/bus_attachment, //io/alert_bus, //io/http_transcriber, //io/http_synthesiser,
 //io/line_series, //io/state_series, which keeps the pipeline's
-checkpoints beside the record, and //io/run_settings, which keeps the text
-of the run's statement beside the recording, together and owns its
+checkpoints beside the record, //io/run_settings, which keeps the text
+of the run's statement beside the recording, and //io/run_heads, which keeps
+beside it each word's name, its head's path and the SHA-256 of the head's
+bytes the run scored with, together and owns its
 configuration: --settings names a
 statement read through //io/settings_file, every section of which is a
 library's: the card's, the recording's and the relay's
@@ -71,6 +73,7 @@ rust_binary(
         "//io/line_series",
         "//io/panic_flag",
         "//io/playback_lines",
+        "//io/run_heads",
         "//io/run_settings",
         "//io/settings_file",
         "//io/state_series",

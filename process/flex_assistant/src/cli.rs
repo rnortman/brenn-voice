@@ -130,7 +130,7 @@ pub(crate) mod tests {
         assert_eq!(s.wake.words[0].name, "hey_jarvis");
         assert_eq!(s.deciding.saying_frames, 8000);
         assert_eq!(s.listening.command_wait_frames, 48_000);
-        assert_eq!(s.listening.end_silence_frames, 19_968);
+        assert_eq!(s.listening.end_silence_frames, 12_000);
         assert_eq!(s.transcribing.model, "whisper");
         assert_eq!(s.turn.room, "bench");
         assert_eq!(s.turn.own_playback, own_playback::Mode::Mute);

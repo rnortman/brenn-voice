@@ -713,7 +713,7 @@ pub(crate) mod tests {
                 gain_db: 6.0,
                 wake_tail_frames: 8_000,
                 command_wait_frames: 128_000,
-                end_silence_frames: 19_968,
+                end_silence_frames: 12_000,
             })
         );
         let plain = parse_text(&front_only()).unwrap();

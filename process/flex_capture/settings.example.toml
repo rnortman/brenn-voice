@@ -163,7 +163,8 @@ wake_tail_frames = 8000
 # zero.
 command_wait_frames = 128000
 # How long a person may be silent before their utterance is cut, in frames
-# of the captured stream, from the end of their speech: 19968 is 1.248 s at
+# of the captured stream, from the end of their speech: 12000 is 0.75 s at
 # 16 kHz. Above 4096. The cut is made at the end of a 512-frame chunk, so a
-# figure that is not a multiple of 512 is cut at the next one that is.
-end_silence_frames = 19968
+# figure that is not a multiple of 512 is cut at the next one that is: 12000
+# is cut at 12288, 0.768 s.
+end_silence_frames = 12000

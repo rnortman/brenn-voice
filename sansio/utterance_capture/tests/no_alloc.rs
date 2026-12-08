@@ -124,7 +124,13 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
         };
         let mut chunk = 1_000u64;
         capture
-            .granted(&rule, request(chunk * CHUNK + 20 * CHUNK), on, &mut sink)
+            .granted(
+                &rule,
+                request(chunk * CHUNK + 20 * CHUNK),
+                on,
+                chunk * CHUNK,
+                &mut sink,
+            )
             .unwrap();
         for (p, n) in script {
             for _ in 0..n {
@@ -164,6 +170,7 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
                 channel: 0,
                 direction: DIRECTION,
                 route: "assistant",
+                readable_from: 0,
             },
         };
         capture.listen(&rule, outlasted, &mut sink).unwrap();
@@ -174,6 +181,7 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
                 channel: 0,
                 direction: DIRECTION,
                 route: "assistant",
+                readable_from: 0,
             },
         };
         capture.listen(&rule, listen, &mut sink).unwrap();
@@ -182,7 +190,7 @@ fn grants_speech_playback_and_a_discontinuity_allocate_nothing() {
         chunk += 1;
         // A grant over the play: speech under it is read as silence.
         capture
-            .granted(&rule, request(chunk * CHUNK), on, &mut sink)
+            .granted(&rule, request(chunk * CHUNK), on, 0, &mut sink)
             .unwrap();
         for _ in 0..20 {
             step(&mut capture, &mut sink, &mut stated, chunk, 0.9, true);

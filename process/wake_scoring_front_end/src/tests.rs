@@ -2659,11 +2659,12 @@ fn an_utterance_a_second_grant_settles_is_transcribed_at_the_next_read() {
 }
 
 #[test]
-fn an_utterance_whose_window_starts_before_a_break_is_unread() {
+fn a_window_whose_nominal_start_is_before_a_break_opens_at_it_and_is_transcribed() {
     // The command on beam 1 from 12 000 frames after the wake's end, past
     // the preroll, so the speech scorer hears no run at or before the wake's
     // end and the utterance starts at the window's `from`; a break, where
-    // given, lies between `from` and the wake's end.
+    // given, lies between the nominal `from` and the wake's end, and the
+    // window opens at it.
     let from = LISTEN_WAKE_END - utterance_capture::Figures::PORTED.wake_back_frames;
     let break_at = LISTEN_WAKE_END - 10_000;
     assert!(from < break_at);
@@ -2712,26 +2713,26 @@ fn an_utterance_whose_window_starts_before_a_break_is_unread() {
         let lines = out.lines();
         let settled = recorded_series::of(&lines, "utterance_settled");
         assert_eq!(settled.len(), 1, "broken {broken}: {lines:?}");
-        assert_eq!(settled[0]["start_frame"], from, "broken {broken}");
-        if broken {
-            assert_eq!(
-                from_the_settling(&lines),
-                ["utterance_settled", "listen_closed", "utterance_unread"]
-            );
-            let unread = recorded_series::of(&lines, "utterance_unread");
-            assert_eq!(address_of(unread[0]), address_of(settled[0]));
-            assert!(calls.taken().is_empty());
-        } else {
-            assert_eq!(
-                from_the_settling(&lines),
-                [
-                    "utterance_settled",
-                    "listen_closed",
-                    "transcript",
-                    "transcript_gate"
-                ]
-            );
-            assert_eq!(calls.taken(), [(span_of(settled[0]) as usize, 16_000)]);
-        }
+        let start = if broken { break_at } else { from };
+        assert_eq!(settled[0]["start_frame"], start, "broken {broken}");
+        assert_eq!(
+            from_the_settling(&lines),
+            [
+                "utterance_settled",
+                "listen_closed",
+                "transcript",
+                "transcript_gate"
+            ],
+            "broken {broken}"
+        );
+        assert!(
+            recorded_series::of(&lines, "utterance_unread").is_empty(),
+            "broken {broken}"
+        );
+        assert_eq!(
+            calls.taken(),
+            [(span_of(settled[0]) as usize, 16_000)],
+            "broken {broken}"
+        );
     }
 }

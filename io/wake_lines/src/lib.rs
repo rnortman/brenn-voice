@@ -59,8 +59,7 @@
 //! - `transcribing_started`: the transcribing's service, model and rate, and
 //!   the transcript gate's figures, once.
 //! - `utterance_unread`: a settled utterance whose audio was no longer held
-//!   whole where it was to be read, or would have been read across a break,
-//!   so it was not transcribed.
+//!   whole where it was to be read, so it was not transcribed.
 //! - `transcript`: what a transcriber heard in a settled utterance: its
 //!   text, and its confidence or `null`.
 //! - `transcript_failed`: a transcriber gave no transcript of a settled
@@ -1105,8 +1104,8 @@ pub struct Heard<'a> {
 }
 
 /// A settled utterance not transcribed because its audio was no longer held
-/// whole, or would have been read across a break, as `utterance_unread`
-/// states it: the envelope's span is the utterance's.
+/// whole, as `utterance_unread` states it: the envelope's span is the
+/// utterance's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unread;
 

@@ -17,8 +17,7 @@
 //! of the wake word that opened it where `wake_hint` answers one, and
 //! decided on by `transcript_gate`, and those lines are written among the
 //! rest; an
-//! utterance the ring no longer holds whole, or whose span starts before a
-//! break its window opened after, is written `utterance_unread`.
+//! utterance the ring no longer holds whole is written `utterance_unread`.
 //! With a transcriber, a call of the consumer, its finish included, may
 //! block for as long as the transcriber's budget, so a caller behind a
 //! capture gives it none. What the end of a run leaves is stated at

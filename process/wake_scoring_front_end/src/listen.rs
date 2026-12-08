@@ -38,7 +38,8 @@ struct Reading {
 ///
 /// **Clocks.** `floor` is a frame index of the beams' stream's clock in
 /// `epoch`, the consumer's one epoch: the first frame the beams' ring held,
-/// then the end of each discontinuity's span.
+/// then the end of each discontinuity's span. A grant's window opens no
+/// earlier than it, so no utterance starts before it.
 struct Follow {
     epoch: EpochId,
     floor: Option<u64>,
@@ -51,17 +52,13 @@ impl Follow {
     /// One thing the capture said, as its line. An opening sets where to
     /// read: its span's start less the speech scorer's context, saturating,
     /// raised to the floor. A closing stops the reading. With a transcriber,
-    /// an utterance is kept with the floor, its window's, and the wake hint
-    /// decided for it against the claims in hand, a withdrawal drops it, and
-    /// a settling queues it.
+    /// an utterance is kept with the wake hint decided for it against the
+    /// claims in hand, a withdrawal drops it, and a settling queues it.
     fn said<F: Write>(&mut self, lines: &mut Lines<F>, said: Said) {
         wake_lines::listened(lines, self.epoch, &said);
         if let Some(transcribe) = &mut self.transcribe {
             match said {
                 Said::Utterance(utterance) => {
-                    let floor = self
-                        .floor
-                        .expect("an utterance is heard in a window, which opens after a showing");
                     let hint =
                         transcribe
                             .hints
@@ -70,11 +67,7 @@ impl Follow {
                                 word: hint.word.to_owned(),
                                 phrase: hint.phrase.into(),
                             });
-                    transcribe.said = Some(Kept {
-                        utterance,
-                        floor,
-                        hint,
-                    });
+                    transcribe.said = Some(Kept { utterance, hint });
                 }
                 Said::Withdrawn(_) => transcribe.said = None,
                 Said::Settled(settled) => {
@@ -112,20 +105,15 @@ impl Follow {
     }
 }
 
-/// An utterance capture said, with the floor when it was said and the wake
-/// hint decided for it then.
+/// An utterance capture said, with the wake hint decided for it then.
 ///
 /// **Clocks.** The envelope is the beams' stream and a span of its clock in
-/// the consumer's one epoch, as capture said it. `floor` is an index of that
-/// clock in that epoch: the end of the last discontinuity before the
-/// utterance's window opened, or the first frame the ring held. A
-/// discontinuity closes a window, so no frame from `floor` to the window's
-/// end is missing, and the window's speech was scored from `floor` at the
-/// earliest; a frame before it may lie on the far side of a break. The hint
-/// is on no clock.
+/// the consumer's one epoch, as capture said it. Its span starts at or after
+/// the floor its window opened under, and a discontinuity closes a window,
+/// so no frame of it is missing and none lies across a break. The hint is on
+/// no clock.
 struct Kept {
     utterance: Message<Utterance>,
-    floor: u64,
     hint: Option<KeptHint>,
 }
 
@@ -187,11 +175,10 @@ impl Transcribe {
 /// claim's own: on the captured stream's clock, in the consumer's one epoch,
 /// which is the one assumption of capture's about clocks that it holds. A
 /// read is of frames none of which was lost: a discontinuity closes the
-/// window and raises the floor past it. A settled utterance is read from the
-/// beams' ring only when the ring holds its whole span and the span starts
-/// at or after its window's floor, which is then of frames none of which
-/// was lost and none across a break: a loss restarts the ring past it, and
-/// a window opened after a break may start before it.
+/// window and raises the floor past it, and a grant's window opens no
+/// earlier than the floor. A settled utterance is read from the beams' ring
+/// only when the ring holds its whole span, which is then of frames none of
+/// which was lost and none across a break.
 pub(crate) struct Listening {
     model: SileroModel,
     vad: SileroVad,
@@ -234,8 +221,7 @@ impl Listening {
 
     /// With a transcriber, each utterance settled and not yet read, in the
     /// order settled, against `beams` as it stands: one the ring no longer
-    /// holds whole, or that starts before its window's floor, is written
-    /// `utterance_unread`; else its channel over its span is converted at
+    /// holds whole is written `utterance_unread`; else its channel over its span is converted at
     /// the gain and handed to the transcriber, what it made of it is
     /// written, and the transcript gate's decision after it. The transcriber
     /// is handed the phrase of the wake hint decided when the utterance was
@@ -245,9 +231,9 @@ impl Listening {
     ///
     /// **Clocks.** Each utterance's span is of the beams' stream's clock in
     /// the consumer's one epoch, the ring's, and is compared with what the
-    /// ring holds and with its window's floor: from the floor on, no frame
-    /// is missing and none lies across a break, so the frames handed are
-    /// consecutive, with none missing, at the clock's nominal rate.
+    /// ring holds. It starts at or after its window's floor, from which no
+    /// frame is missing and none lies across a break, so the frames handed
+    /// are consecutive, with none missing, at the clock's nominal rate.
     pub(crate) fn transcribe_settled<F: Write>(
         &mut self,
         beams: &(impl FrameSource<f32> + ?Sized),
@@ -258,12 +244,7 @@ impl Listening {
             return Ok(());
         };
         let held = beams.held();
-        for Kept {
-            utterance,
-            floor,
-            hint,
-        } in std::mem::take(&mut transcribe.settled)
-        {
+        for Kept { utterance, hint } in std::mem::take(&mut transcribe.settled) {
             assert_eq!(
                 utterance.stream,
                 beams.stream(),
@@ -275,7 +256,7 @@ impl Listening {
                 epoch,
                 span,
             };
-            if span.start() < held.start().max(floor) || span.end() > held.end() {
+            if !held.contains(&span) {
                 wake_lines::utterance_unread(
                     lines,
                     &Addressed {
@@ -340,7 +321,12 @@ impl Listening {
 
     /// A request an arbiter granted, under its address less the epoch: handed
     /// to capture with the kept claim's stream, channel and direction to
-    /// listen on, writing what it says.
+    /// listen on and the floor as the earliest frame its window may open at,
+    /// writing what it says.
+    ///
+    /// # Panics
+    ///
+    /// With no floor: a claim is of frames a showing of the beams' ring held.
     pub(crate) fn granted<F: Write>(
         &mut self,
         lines: &mut Lines<F>,
@@ -357,8 +343,13 @@ impl Listening {
             follow,
             ..
         } = self;
+        let floor = follow
+            .floor
+            .expect("a claim is of frames the beams' ring held, which a showing set the floor for");
         capture
-            .granted(rule, request, on, &mut |said| follow.said(lines, said))
+            .granted(rule, request, on, floor, &mut |said| {
+                follow.said(lines, said)
+            })
             .expect("the route was taken when built");
     }
 

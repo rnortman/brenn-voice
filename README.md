@@ -147,7 +147,8 @@ The libraries and the processes:
   granted address, a request to listen after a turn's reply or an
   announcement, or a run of speech that cut a reply (a barge, its window
   reaching back one preroll before the run and not closed by the reply's
-  sound), opens a listen window on a stream and channel; speech probabilities of it are endpointed
+  sound), opens a listen window on a stream and channel, starting no earlier
+  than the earliest frame its caller can still read; speech probabilities of it are endpointed
   by the legacy listener's rule, re-expressed in frames, and the stage says
   an utterance as the address of its audio (stream, span, channel) with the
   direction and route that opened the window, withdraws and settles it, holds

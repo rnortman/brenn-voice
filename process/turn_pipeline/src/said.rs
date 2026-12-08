@@ -303,10 +303,8 @@ impl fmt::Debug for Said<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unreadable {
     /// Its span starts before the floor: frames of it lie across a break or a
-    /// loss. An utterance's span reaches back before the frames read for it,
-    /// to its window's start or a preroll before its speech, and neither is
-    /// raised to the floor, so an utterance begun within that reach of a
-    /// loss, a break or an epoch's first frame is said so.
+    /// loss. Every window is opened at or after the floor, so this arises
+    /// only for a window restored from a state an earlier build saved.
     BeforeFloor,
     /// The ring does not hold its whole span. The retention is checked
     /// against the figures the pipeline was built with; a window restored

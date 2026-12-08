@@ -22,9 +22,7 @@ use silero_vad::{SILERO_CHUNK, SILERO_TIMING, SileroModel};
 use transcript::{Confidence, Failure, FailureKind, Transcript};
 use transcript_gate::{Decision, Provenance, Reason, Verdict};
 use turn_ledger::{Answer, Notice, Voice, What};
-use turn_pipeline::{
-    BuildError, Config, Models, Pipeline, PipelineError, Said, Stamp, Unreadable, Word,
-};
+use turn_pipeline::{BuildError, Config, Models, Pipeline, PipelineError, Said, Stamp, Word};
 use turn_script::{
     AUDIBLE_WAIT, BEAMS, BEFORE, BLOCK, BUDGET, CAPTURED, Call, EPOCH, INTERRUPTION_WAIT, JARVIS,
     Mode, NEXT_EPOCH, PAUSE, REPLIES, RESPONSE_WAIT, ROLES, ROUTE, Rec, Run, Taken, UTTERANCES,
@@ -833,23 +831,30 @@ fn a_capped_utterance_is_lent_between_its_saying_and_its_settling_and_dispatched
     );
 }
 
-/// Frames from a loss to the wake phrase in [`said_before_the_floor`]. Below
+/// Frames from a floor to the wake phrase in [`said_after_the_floor`]. Below
 /// `preroll_frames` (8 000) less the speech scorer's onset delay, so the
-/// phrase's run starts before the floor, and below `wake_back_frames`
+/// phrase's run would start before the floor, and below `wake_back_frames`
 /// (24 000) less the phrase's `wake_end` offset (about 14 080), so the
-/// grant's window starts before it.
+/// grant's window would start before it, were neither raised to the floor.
 const LEAD: usize = 2_000;
 
-/// Under `c`, the capture lost frames and the phrase was said [`LEAD`]
-/// frames after the loss, the command [`PAUSE`] frames after the phrase. The
-/// wake claimed less than `wake_back_frames` past the loss opens a window
-/// whose start is before it, and the command's utterance, said from that
-/// start or a preroll before the phrase, starts before the floor. The run
-/// from the record of capture's `Utterance`, and that utterance.
-fn said_before_the_floor(c: Config<'static>) -> (Run, usize, Addressed<Utterance>) {
+/// Under `c`, the phrase said [`LEAD`] frames after a floor, the command
+/// [`PAUSE`] frames after the phrase: the floor a loss sets where `loss`,
+/// and otherwise the first frame of an epoch whose first block is handed at
+/// [`BEFORE`], as to a pipeline that joins a capture already counting. From
+/// frame 0 the window's nominal start saturates to the floor; from either
+/// floor here it would lie below it. The wake claimed less than
+/// `wake_back_frames` past the floor opens its window at the floor, and the
+/// command's utterance starts there. The run from the record of capture's
+/// `Utterance`, and that utterance.
+fn said_after_the_floor(c: Config<'static>, loss: bool) -> (Run, usize, Addressed<Utterance>) {
     let mut run = Run::with(c);
-    run.feed(BEFORE);
-    run.gap(Some(5 * BLOCK as u64));
+    if loss {
+        run.feed(BEFORE);
+        run.gap(Some(5 * BLOCK as u64));
+    } else {
+        run.next = BEFORE as u64;
+    }
     let floor = run.next;
     run.phrase_and_command_at(LEAD);
     let at = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Utterance(_))));
@@ -867,12 +872,49 @@ fn said_before_the_floor(c: Config<'static>) -> (Run, usize, Addressed<Utterance
         },
         body: said.body,
     };
-    assert!(
-        utterance.address.span.start() < floor,
-        "the utterance starts at {} and the floor is {floor}",
-        utterance.address.span.start()
+    assert_eq!(
+        utterance.address.span.start(),
+        floor,
+        "the utterance starts at the floor"
     );
+    let opened = run.said[..at]
+        .iter()
+        .rev()
+        .find_map(|r| match r.capture() {
+            Some(utterance_capture::Said::Opened(o)) => Some(o),
+            _ => None,
+        })
+        .expect("a window opened");
+    assert!(
+        matches!(opened.body.opening, Opening::Grant { .. }),
+        "{opened:?}"
+    );
+    assert_eq!(opened.span.start(), floor, "the window opens at the floor");
     (run, at, utterance)
+}
+
+/// The utterance `said` from `at` on is asked and lent whole, with no
+/// `Unread`.
+fn lent_whole(said: &[Rec], utterance: Addressed<Utterance>) {
+    assert!(
+        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ask(u)) if *u == utterance),
+        "{said:?}"
+    );
+    let lent = first(said, 0, Rec::is_transcribe);
+    let Rec::Transcribe {
+        utterance: lent_utterance,
+        frames,
+        ..
+    } = &said[lent]
+    else {
+        unreachable!()
+    };
+    assert_eq!(*lent_utterance, utterance);
+    assert_eq!(frames.len() as u64, utterance.address.span.len());
+    assert!(
+        !said.iter().any(|r| matches!(r, Rec::Unread { .. })),
+        "{said:?}"
+    );
 }
 
 /// The phrase and the command laid again, well past the floor: lent and
@@ -895,88 +937,57 @@ fn heard_again(run: &mut Run, capped: bool) {
     );
 }
 
-#[test]
-fn a_command_said_soon_after_a_loss_starts_before_the_floor_and_is_unread() {
-    let (mut run, at, utterance) = said_before_the_floor(config(Mode::Wake));
-    let said = run.said[at..].to_vec();
+/// A command after a phrase said soon after the floor, under the default
+/// figures: lent whole, and dispatched on its transcript at the reading
+/// after the settling.
+fn dispatched_after_the_floor(loss: bool) -> Run {
+    let (mut run, at, utterance) = said_after_the_floor(config(Mode::Wake), loss);
+    lent_whole(&run.said[at..], utterance);
+    assert_eq!(run.lent(), utterance);
+    run.transcript("what time is it");
+    let said = run.decided().to_vec();
     assert!(
-        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ask(u)) if *u == utterance),
-        "{said:?}"
-    );
-    assert!(
-        matches!(&said[2], Rec::Unread { utterance: u, why: Unreadable::BeforeFloor } if *u == utterance),
-        "{said:?}"
-    );
-    assert!(!said.iter().any(Rec::is_transcribe), "{said:?}");
-
-    let settled = run.until(|r| matches!(r.capture(), Some(utterance_capture::Said::Settled(_))));
-    let said = &run.said[settled..];
-    assert!(
-        matches!(said[0].capture(), Some(utterance_capture::Said::Settled(s)) if s.span == utterance.address.span),
-        "{said:?}"
-    );
-    assert!(
-        said.iter().any(|r| matches!(
-            r.capture(),
-            Some(utterance_capture::Said::Closed(c)) if c.body.reason == Closing::Heard
-        )),
-        "{said:?}"
-    );
-    assert!(
-        !run.said[at + 3..]
-            .iter()
-            .any(|r| matches!(r, Rec::Requests(_)) || r.is_transcribe()),
-        "{:?}",
-        &run.said[at..]
-    );
-
-    let refused = run.refused(Taken::Transcript {
-        utterance: utterance.address,
-        heard: Ok(spoken("what time is it")),
-    });
-    assert!(
-        matches!(
-            refused,
-            PipelineError::Transcript {
-                utterance: u,
-                misuse: transcript_requests::Misuse::NotAsked,
-            } if u == utterance.address
+        said.iter().any(
+            |r| matches!(r, Rec::Gate(d) if d.address == utterance.address && d.body.verdict == Verdict::Dispatch)
         ),
-        "{refused}"
+        "{said:?}"
     );
+    run
+}
 
+#[test]
+fn a_command_said_soon_after_a_loss_starts_at_the_floor_and_is_dispatched() {
+    let mut run = dispatched_after_the_floor(true);
     heard_again(&mut run, false);
 }
 
 #[test]
-fn a_capped_command_said_soon_after_a_loss_is_unread_and_settled_in_one_showing() {
+fn a_command_said_soon_after_the_epoch_s_first_frame_shown_is_dispatched() {
+    dispatched_after_the_floor(false);
+}
+
+#[test]
+fn a_capped_command_said_soon_after_a_loss_is_lent_and_settled_in_one_showing() {
     let mut c = config(Mode::Wake);
     c.capture.max_utterance_frames = 6_400;
-    let (mut run, at, utterance) = said_before_the_floor(c);
+    let (mut run, at, utterance) = said_after_the_floor(c, true);
     assert_eq!(utterance.body.end, utterance_capture::End::Capped);
     let said = run.said[at..].to_vec();
+    lent_whole(&said, utterance);
+    let lent = first(&said, 0, Rec::is_transcribe);
+    let settled = first(
+        &said,
+        0,
+        |r| matches!(r.capture(), Some(utterance_capture::Said::Settled(u)) if u.span == utterance.address.span),
+    );
+    assert!(lent < settled, "{said:?}");
+    let said = run.transcript("what time is it").to_vec();
     assert!(
-        matches!(&said[1], Rec::Requests(transcript_requests::Said::Ask(u)) if *u == utterance),
+        said.iter().any(
+            |r| matches!(r, Rec::Gate(d) if d.address == utterance.address && d.body.verdict == Verdict::Dispatch)
+        ),
         "{said:?}"
     );
-    assert!(
-        matches!(&said[2], Rec::Unread { utterance: u, why: Unreadable::BeforeFloor } if *u == utterance),
-        "{said:?}"
-    );
-    assert!(
-        matches!(said[3].capture(), Some(utterance_capture::Said::Settled(s)) if s.span == utterance.address.span),
-        "{said:?}"
-    );
-    assert!(
-        matches!(said[4].capture(), Some(utterance_capture::Said::Closed(_))),
-        "{said:?}"
-    );
-    assert!(!said.iter().any(Rec::is_transcribe), "{said:?}");
-    assert!(
-        !said[3..].iter().any(|r| matches!(r, Rec::Requests(_))),
-        "{said:?}"
-    );
-
     heard_again(&mut run, true);
 }
 

@@ -65,8 +65,7 @@
 //! back when it is settled, about 21 000 frames after its speech ended, so a
 //! run that transcribes needs a `front_end.retain_frames` of the longest
 //! utterance to be read plus about 21 000 frames; one the ring no longer
-//! holds whole, or whose span starts before a break its window opened after,
-//! is `utterance_unread` and the replay goes on. `[deciding]` bounds
+//! holds whole is `utterance_unread` and the replay goes on. `[deciding]` bounds
 //! `front_end.retain_frames` from above, by the refusal of a retention under
 //! which the wake policy could hold more claims pending than it takes: with
 //! five beams and `deciding.saying_frames = 9600` that is 442 400,

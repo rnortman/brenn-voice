@@ -53,8 +53,11 @@ pub(crate) struct Scored {
 /// in the epoch it is in. The floor is the first frame the ring held at the
 /// epoch's first showing, then the end of each discontinuity's span: from it
 /// on, no frame the ring holds is missing and none lies across a break. A
-/// window or a watch is read from no earlier than the floor; an utterance's
-/// span may start before it, and [`lend`] refuses that one. A discontinuity
+/// window or a watch is read from no earlier than the floor. Capture is
+/// handed the floor as the earliest readable frame of every grant, barge and
+/// listen request, so every window it opens starts at or after the floor;
+/// only a window restored from a state an earlier build saved can say an
+/// utterance whose span starts before it, and [`lend`] refuses that one. A discontinuity
 /// closes the window and ends the watch, so the floor stands from a window's
 /// opening to its settling and through a watch. A new epoch forgets the
 /// floor. The playback statement capture is handed is of
@@ -164,25 +167,44 @@ impl Listening {
         self.floor = None;
     }
 
-    /// A granted request under its address less the epoch, listening `on`:
+    /// A granted request under its address less the epoch, listening `on`,
+    /// with the floor as the earliest frame capture may open its window at:
     /// what capture says.
+    ///
+    /// # Panics
+    ///
+    /// With no floor.
     pub(crate) fn granted(
         &mut self,
         request: Message<WakeRequest<'_>>,
         on: Heard,
     ) -> Result<Vec<Said>, CaptureError> {
+        let floor = self.held_floor();
         let mut said = Vec::new();
         self.capture
-            .granted(&self.rule, request, on, &mut |s| said.push(s))?;
+            .granted(&self.rule, request, on, floor, &mut |s| said.push(s))?;
         self.follow(&said);
         Ok(said)
     }
 
-    /// A request to listen again: what capture says.
+    /// A request to listen again, its `readable_from` raised to the floor:
+    /// what capture says.
+    ///
+    /// # Panics
+    ///
+    /// With no floor.
     pub(crate) fn listen(
         &mut self,
         request: Message<Listen<'_>>,
     ) -> Result<Vec<Said>, CaptureError> {
+        let floor = self.held_floor();
+        let request = Message {
+            body: Listen {
+                readable_from: request.body.readable_from.max(floor),
+                ..request.body
+            },
+            ..request
+        };
         let mut said = Vec::new();
         self.capture
             .listen(&self.rule, request, &mut |s| said.push(s))?;
@@ -198,16 +220,35 @@ impl Listening {
         said
     }
 
-    /// Speech that cut a reply: what capture says.
+    /// Speech that cut a reply, its `readable_from` raised to the floor: what
+    /// capture says.
+    ///
+    /// # Panics
+    ///
+    /// With no floor.
     pub(crate) fn barged(
         &mut self,
         request: Message<Barged<'_>>,
     ) -> Result<Vec<Said>, CaptureError> {
+        let floor = self.held_floor();
+        let request = Message {
+            body: Barged {
+                readable_from: request.body.readable_from.max(floor),
+                ..request.body
+            },
+            ..request
+        };
         let mut said = Vec::new();
         self.capture
             .barged(&self.rule, request, &mut |s| said.push(s))?;
         self.follow(&said);
         Ok(said)
+    }
+
+    /// The floor, which every opening follows a showing of the epoch to set.
+    fn held_floor(&self) -> u64 {
+        self.floor
+            .expect("a window opens only after a showing of the epoch")
     }
 
     /// A discontinuity: a watch ends and capture is told. What capture says,
@@ -366,9 +407,7 @@ impl Listening {
         for said in said {
             match said {
                 Said::Opened(opened) => {
-                    let floor = self
-                        .floor
-                        .expect("a window opens only after a showing of the epoch");
+                    let floor = self.held_floor();
                     self.reading = Some(Reading {
                         watch: false,
                         channel: opened.body.channel,
@@ -723,8 +762,9 @@ mod tests {
             span: Span::new(3_000, 3_000).unwrap(),
             body: Listen {
                 channel: 1,
-                direction: Direction::FixedBeam { angle: 0.0 },
+                direction: DIRECTION,
                 route: "assistant",
+                readable_from: 0,
             },
         };
         let said = listening.listen(request).unwrap();
@@ -742,6 +782,124 @@ mod tests {
         // Ending a watch leaves the window.
         listening.unwatch();
         assert!(listening.reading());
+    }
+
+    /// Listening under the ported rule with its floor at `floor` and nothing
+    /// being read.
+    fn floored(floor: u64) -> Listening {
+        let mut listening = reading_from(0, 0);
+        listening.reading = None;
+        listening.shown(Span::new(floor, floor + 1_000).unwrap());
+        listening
+    }
+
+    /// The span and opening of the one window `said` opens.
+    fn opened_by(said: &[Said]) -> (Span, Opening) {
+        let [Said::Opened(opened)] = said[..] else {
+            panic!("{said:?}");
+        };
+        (opened.span, opened.body.opening)
+    }
+
+    const DIRECTION: Direction = Direction::FixedBeam { angle: 0.0 };
+
+    #[test]
+    fn a_grant_whose_nominal_start_is_below_the_floor_opens_and_reads_at_the_floor() {
+        let figures = utterance_capture::Figures::PORTED;
+        let floor = 100_000;
+        let wake_end = floor + 6_400;
+        let mut listening = floored(floor);
+        let request = Message {
+            stream: StreamKey(4),
+            span: Span::new(floor, wake_end + 1_280).unwrap(),
+            body: WakeRequest {
+                claim: wake_claim::WakeClaim {
+                    word: "hey_brenn",
+                    channel: 1,
+                    score: 0.9,
+                    level: 1e-4,
+                    direction: DIRECTION,
+                    wake_end,
+                },
+                meaning: wake_policy::Meaning::Address { route: "assistant" },
+                claims: 1,
+            },
+        };
+        let on = Heard {
+            stream: BEAMS,
+            channel: 1,
+            direction: DIRECTION,
+        };
+        let said = listening.granted(request, on).unwrap();
+        let (span, opening) = opened_by(&said);
+        assert!(matches!(opening, Opening::Grant { .. }), "{opening:?}");
+        assert_eq!(
+            span,
+            Span::new(floor, wake_end + figures.command_wait_frames).unwrap()
+        );
+        assert_eq!(read_at(&listening), (floor, true));
+    }
+
+    #[test]
+    fn a_barge_whose_preroll_reaches_below_the_floor_opens_at_the_floor() {
+        let figures = utterance_capture::Figures::PORTED;
+        let floor = 100_000;
+        let run = Span::new(floor + 2_000, floor + 6_000).unwrap();
+        assert!(run.start() - floor < figures.preroll_frames);
+        let mut listening = floored(floor);
+        let request = Message {
+            stream: BEAMS,
+            span: run,
+            body: Barged {
+                channel: 1,
+                direction: DIRECTION,
+                route: "assistant",
+                readable_from: 0,
+            },
+        };
+        let said = listening.barged(request).unwrap();
+        assert_eq!(
+            opened_by(&said),
+            (
+                Span::new(floor, run.end() + figures.command_wait_frames).unwrap(),
+                Opening::Barge
+            )
+        );
+        assert_eq!(read_at(&listening), (floor, true));
+    }
+
+    #[test]
+    fn a_listen_request_ending_before_the_floor_opens_at_the_floor_and_keeps_its_deadline() {
+        let wait = utterance_capture::Figures::PORTED.listen_wait_frames;
+        let floor = 100_000;
+        let request = |end: u64| Message {
+            stream: BEAMS,
+            span: Span::new(end - 500, end).unwrap(),
+            body: Listen {
+                channel: 1,
+                direction: DIRECTION,
+                route: "assistant",
+                readable_from: 0,
+            },
+        };
+        let end = floor - 3_000;
+        let mut listening = floored(floor);
+        let said = listening.listen(request(end)).unwrap();
+        assert_eq!(
+            opened_by(&said),
+            (Span::new(floor, end + wait).unwrap(), Opening::Listen)
+        );
+        assert_eq!(read_at(&listening), (floor, true));
+
+        // One ending at or after the floor opens at its end.
+        for end in [floor, floor + 3_000] {
+            let mut listening = floored(floor);
+            let said = listening.listen(request(end)).unwrap();
+            assert_eq!(
+                opened_by(&said),
+                (Span::new(end, end + wait).unwrap(), Opening::Listen)
+            );
+        }
     }
 
     #[test]

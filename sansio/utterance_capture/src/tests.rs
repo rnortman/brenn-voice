@@ -67,6 +67,10 @@ fn on() -> Heard {
 }
 
 fn listen_request(end: u64, route: &str) -> Message<Listen<'_>> {
+    listen_request_from(end, route, 0)
+}
+
+fn listen_request_from(end: u64, route: &str, readable_from: u64) -> Message<Listen<'_>> {
     Message {
         stream: HEARD,
         span: Span::new(end - 1_000, end).unwrap(),
@@ -74,14 +78,21 @@ fn listen_request(end: u64, route: &str) -> Message<Listen<'_>> {
             channel: CHANNEL,
             direction: DIRECTION,
             route,
+            readable_from,
         },
     }
 }
 
 fn grant(capture: &mut Capture, wake_end: u64) -> Vec<Said> {
+    grant_from(capture, wake_end, 0)
+}
+
+fn grant_from(capture: &mut Capture, wake_end: u64, readable_from: u64) -> Vec<Said> {
     let mut said = Vec::new();
     capture
-        .granted(&rule(), address(wake_end), on(), &mut |m| said.push(m))
+        .granted(&rule(), address(wake_end), on(), readable_from, &mut |m| {
+            said.push(m)
+        })
         .unwrap();
     said
 }
@@ -219,7 +230,7 @@ fn a_granted_address_opens_a_window_and_a_command_says_nothing() {
 
     let mut idle = Capture::new();
     let mut said = Vec::new();
-    idle.granted(&rule(), request(W, Meaning::Command), on(), &mut |m| {
+    idle.granted(&rule(), request(W, Meaning::Command), on(), 0, &mut |m| {
         said.push(m)
     })
     .unwrap();
@@ -262,7 +273,7 @@ fn an_utterance_is_cut_release_and_continuation_after_its_speech_ends() {
         .unwrap();
         let mut capture = Capture::new();
         capture
-            .granted(&rule, address(W), on(), &mut |_| {})
+            .granted(&rule, address(W), on(), 0, &mut |_| {})
             .unwrap();
         // Silence, then speech from chunk 96 through 110, then silence
         // longer than any wait for the cut.
@@ -720,17 +731,20 @@ fn a_granted_command_leaves_an_open_window_as_it_is() {
     grant(&mut capture, W);
     feed(&mut capture, 90, &cat(&[run(0.1, 6), run(0.9, 4)]));
     let before = capture.clone();
-    let mut said = Vec::new();
-    capture
-        .granted(
-            &rule(),
-            request(W + 5 * CHUNK, Meaning::Command),
-            on(),
-            &mut |m| said.push(m),
-        )
-        .unwrap();
-    assert_eq!(said, vec![]);
-    assert_eq!(capture, before);
+    for readable_from in [0, W, W + 100 * CHUNK] {
+        let mut said = Vec::new();
+        capture
+            .granted(
+                &rule(),
+                request(W + 5 * CHUNK, Meaning::Command),
+                on(),
+                readable_from,
+                &mut |m| said.push(m),
+            )
+            .unwrap();
+        assert_eq!(said, vec![], "readable_from {readable_from}");
+        assert_eq!(capture, before, "readable_from {readable_from}");
+    }
 }
 
 #[test]
@@ -921,7 +935,7 @@ fn a_route_too_long_or_empty_is_refused_changing_nothing() {
     let mut long_request = address(W + 40 * CHUNK);
     long_request.body.meaning = Meaning::Address { route: &long };
     assert_eq!(
-        capture.granted(&rule(), long_request, on(), &mut |m| said.push(m)),
+        capture.granted(&rule(), long_request, on(), 0, &mut |m| said.push(m)),
         Err(CaptureError::Route(RouteError::TooLong {
             len: ROUTE_BYTES + 1
         }))
@@ -1060,7 +1074,7 @@ fn hold_of(rule: &Rule, capture: &mut Capture, script: Script) -> u64 {
 fn granted_under(rule: &Rule) -> Capture {
     let mut capture = Capture::new();
     capture
-        .granted(rule, address(W), on(), &mut |_| {})
+        .granted(rule, address(W), on(), 0, &mut |_| {})
         .unwrap();
     capture
 }
@@ -1283,7 +1297,9 @@ impl Rig {
     fn grant(&mut self, wake_end: u64) -> Vec<Said> {
         let mut said = Vec::new();
         self.capture
-            .granted(&self.rule, address(wake_end), on(), &mut |m| said.push(m))
+            .granted(&self.rule, address(wake_end), on(), 0, &mut |m| {
+                said.push(m)
+            })
             .unwrap();
         said
     }
@@ -1967,7 +1983,7 @@ fn an_opening_or_a_discontinuity_forgets_the_wait_and_a_granted_command_does_not
     heard_listen(&mut capture);
     let mut said = Vec::new();
     capture
-        .granted(&rule(), request(W, Meaning::Command), on(), &mut |m| {
+        .granted(&rule(), request(W, Meaning::Command), on(), 0, &mut |m| {
             said.push(m)
         })
         .unwrap();
@@ -2599,4 +2615,183 @@ fn an_ear_reads_back_and_another_mark_or_short_bytes_are_refused() {
         Err(saved::Refused::Short { .. })
     ));
     assert_eq!(take.left(), short.len());
+}
+
+// A window raised to the earliest frame its caller can still read.
+
+#[test]
+fn a_grant_raised_inside_its_back_reach_opens_and_says_from_the_bound() {
+    let from = c(94);
+    let mut capture = Capture::new();
+    assert_eq!(
+        grant_from(&mut capture, W, from),
+        vec![opened(from, DEADLINE, grant_opening(W))]
+    );
+    // Speech from chunk 90: the chunks before `from` are not read, and the
+    // utterance holding the wake's end starts at `from`.
+    let said = feed(&mut capture, 90, &cat(&[run(0.9, 19), run(0.1, 7)]));
+    assert_eq!(
+        said,
+        vec![
+            (95, onset(from, c(96))),
+            (111, utterance(from, c(109), grant_opening(W), End::Speech)),
+            (115, settled(from, c(109))),
+            (115, closed(from, c(116), Closing::Heard)),
+        ]
+    );
+
+    // No speech by the wake's end: the utterance starts at `from`.
+    let mut capture = Capture::new();
+    grant_from(&mut capture, W, from);
+    let said = feed(
+        &mut capture,
+        90,
+        &cat(&[run(0.1, 15), run(0.9, 6), run(0.1, 3)]),
+    );
+    assert_eq!(
+        said,
+        vec![
+            (106, onset(c(105) - 100, c(107))),
+            (113, utterance(from, c(111), grant_opening(W), End::Speech)),
+        ]
+    );
+
+    // The wake word alone is held from `from`.
+    let mut capture = Capture::new();
+    grant_from(&mut capture, W, from);
+    let said = feed(&mut capture, 90, &cat(&[run(0.9, 8), run(0.1, 3)]));
+    assert_eq!(
+        said,
+        vec![
+            (95, onset(from, c(96))),
+            (100, held(from, c(98), W, c(98) + 30 * CHUNK)),
+        ]
+    );
+}
+
+#[test]
+fn a_grant_raised_past_the_wake_s_end_says_an_utterance_from_the_bound() {
+    let from = c(105);
+    let mut capture = Capture::new();
+    assert_eq!(
+        grant_from(&mut capture, W, from),
+        vec![opened(from, DEADLINE, grant_opening(W))]
+    );
+    let said = feed(&mut capture, 100, &cat(&[run(0.9, 11), run(0.1, 3)]));
+    assert_eq!(
+        said,
+        vec![
+            (106, onset(from, c(107))),
+            (113, utterance(from, c(111), grant_opening(W), End::Speech)),
+        ]
+    );
+}
+
+#[test]
+fn a_grant_raised_past_its_deadline_opens_empty_and_closes_nothing_heard() {
+    let from = c(135);
+    let mut capture = Capture::new();
+    assert_eq!(
+        grant_from(&mut capture, W, from),
+        vec![opened(from, from, grant_opening(W))]
+    );
+    assert_eq!(
+        feed(&mut capture, 134, &run(0.1, 2)),
+        vec![(135, closed(from, c(136), Closing::NothingHeard))]
+    );
+    assert_eq!(capture, Capture::new());
+}
+
+fn listen_from(capture: &mut Capture, end: u64, readable_from: u64) -> Vec<Said> {
+    let mut said = Vec::new();
+    capture
+        .listen(
+            &rule(),
+            listen_request_from(end, "assistant", readable_from),
+            &mut |m| said.push(m),
+        )
+        .unwrap();
+    said
+}
+
+#[test]
+fn a_listen_request_raised_past_its_span_keeps_its_deadline() {
+    let mut capture = Capture::new();
+    assert_eq!(
+        listen_from(&mut capture, c(50), c(55)),
+        vec![opened(c(55), c(80), Opening::Listen)]
+    );
+    // Speech before `from` is not read.
+    assert_eq!(
+        feed(&mut capture, 50, &cat(&[run(0.9, 5), run(0.1, 25)])),
+        vec![(79, closed(c(55), c(80), Closing::NothingHeard))]
+    );
+
+    // Raised past its deadline, it opens empty and closes at the first
+    // probability it reads.
+    let mut capture = Capture::new();
+    assert_eq!(
+        listen_from(&mut capture, c(50), c(85)),
+        vec![opened(c(85), c(85), Opening::Listen)]
+    );
+    assert_eq!(
+        feed(&mut capture, 84, &run(0.1, 2)),
+        vec![(85, closed(c(85), c(86), Closing::NothingHeard))]
+    );
+    assert_eq!(capture, Capture::new());
+}
+
+#[test]
+fn a_raised_listen_request_over_a_wake_s_window_is_compared_by_its_own_deadline() {
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.1, 5));
+    let before = capture.clone();
+    assert_eq!(
+        listen_from(&mut capture, c(99), c(110)),
+        vec![unopened(c(99), DEADLINE)]
+    );
+    assert_eq!(capture, before);
+    // Raised past its own deadline, it is compared at its start.
+    assert_eq!(
+        listen_from(&mut capture, c(50), c(125)),
+        vec![unopened(c(50), DEADLINE)]
+    );
+    assert_eq!(capture, before);
+    assert_eq!(
+        listen_from(&mut capture, c(101), c(110)),
+        vec![
+            closed(FROM, c(95), Closing::Superseded),
+            opened(c(110), c(131), Opening::Listen),
+        ]
+    );
+
+    let mut capture = Capture::new();
+    grant(&mut capture, W);
+    feed(&mut capture, 90, &run(0.1, 5));
+    assert_eq!(
+        listen_from(&mut capture, c(50), c(135)),
+        vec![
+            closed(FROM, c(95), Closing::Superseded),
+            opened(c(135), c(135), Opening::Listen),
+        ]
+    );
+}
+
+#[test]
+fn a_raised_grant_s_window_saves_and_restores() {
+    let mut capture = Capture::new();
+    grant_from(&mut capture, W, c(94));
+    feed(&mut capture, 90, &run(0.9, 7));
+    let bytes = saved_bytes(&capture);
+    let mut back = Capture::new();
+    back.restore(&mut saved::Take::new(&bytes)).unwrap();
+    assert_eq!(back, capture);
+    let rest = cat(&[run(0.9, 12), run(0.1, 7)]);
+    let said = feed(&mut back, 97, &rest);
+    assert_eq!(said, feed(&mut capture, 97, &rest));
+    assert_eq!(
+        said.last(),
+        Some(&(115, closed(c(94), c(116), Closing::Heard)))
+    );
 }

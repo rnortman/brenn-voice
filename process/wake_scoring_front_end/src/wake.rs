@@ -852,8 +852,7 @@ impl Deciding {
 /// reads and again after the probabilities of the call are handed on, and
 /// once more at [`Consumer::finish`], before the front end's closing lines.
 /// Each utterance, in the order settled, is written `utterance_unread` when
-/// the beams' ring no longer holds its whole span, or its span starts before
-/// a break its window opened after; else its beam over its
+/// the beams' ring no longer holds its whole span; else its beam over its
 /// span is converted at the listening's gain and handed to the transcriber
 /// with the phrase decided for it, `transcript` or `transcript_failed`
 /// written with the phrase's word as `hint_word`, and the transcript gate's

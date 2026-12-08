@@ -203,6 +203,155 @@ fn the_guard_keeps_the_speech_onset_out() {
     assert_eq!((r.blocks, r.dbfs), (40, -70.0));
 }
 
+/// The room as last heard: read before the last reading's end, no guard.
+fn latest(room: &mut Room, now: Duration) -> Level {
+    room.level(Asked::Latest, now)
+}
+
+/// The room as last heard reads the readings a guard before speech starting
+/// at the last reading's end would leave out, and has no speech.
+#[test]
+fn the_room_as_last_heard_reads_up_to_the_last_reading_with_no_guard() {
+    let mut room = history();
+    let mut levels = vec![block(-70.0); 40];
+    levels.extend(vec![block(-60.0); 3]);
+    run(&mut room, 0, &levels);
+    let listen = read(&mut room, 43 * BLOCK, T0);
+    assert_eq!(listen.ambient.unwrap().blocks, 40);
+    let level = latest(&mut room, T0);
+    assert_eq!(level.speech_dbfs, None);
+    assert_eq!(level.survey.held, 43);
+    let r = level.ambient.unwrap();
+    assert_eq!(
+        (r.dbfs, r.blocks, r.age_ms, r.carried),
+        (-70.0, 43, 0, false)
+    );
+    assert_eq!(
+        room.windows(Asked::Latest),
+        (span(43 * BLOCK, 43 * BLOCK), 43 * BLOCK, 0)
+    );
+}
+
+/// Its age runs from the newest reading used to the last reading's end.
+#[test]
+fn the_room_as_last_heard_is_aged_to_the_last_reading() {
+    let mut levels = vec![block(-70.0); 20];
+    levels.extend(vec![playing(-30.0); 10]);
+    let mut room = history();
+    run(&mut room, 0, &levels);
+    let level = latest(&mut room, T0);
+    let r = level.ambient.unwrap();
+    assert_eq!((r.blocks, r.dbfs), (20, -70.0));
+    // Ten playing, the last of them the last reading taken.
+    assert_eq!(r.age_ms, 1_000);
+    assert_eq!(level.survey.playing, 10);
+    assert_eq!(level.speech_dbfs, None, "the playback is not speech");
+}
+
+/// Playing, addressed and dead readings are set aside and counted as for an
+/// utterance, the ones a guard would leave out included.
+#[test]
+fn the_room_as_last_heard_counts_a_mixed_history() {
+    let mut room = history();
+    let mut levels = vec![block(-70.0); 40];
+    levels[2] = playing(-30.0);
+    levels[20] = playing(-30.0);
+    levels[30] = block(-100.0);
+    levels[31] = block(-100.0);
+    levels[38] = block(-100.0);
+    run(&mut room, 0, &levels);
+    room.addressed(span(18 * BLOCK, 20 * BLOCK + 1));
+    room.addressed(span(31 * BLOCK, 33 * BLOCK));
+    let level = latest(&mut room, T0);
+    assert_eq!(
+        level.survey,
+        Survey {
+            held: 40,
+            playing: 1 + 4 + 1 + 4,
+            addressed: 2 + 2,
+            dead: 1 + 1,
+        }
+    );
+    assert_eq!(level.ambient.unwrap().blocks, 40 - 10 - 4 - 2);
+}
+
+/// Readings the statement has not reached the end of are not read, and the
+/// age runs over them.
+#[test]
+fn the_room_as_last_heard_leaves_out_unsettled_readings_and_ages_over_them() {
+    let mut room = history();
+    run_readings(&mut room, 0, 20, -70.0);
+    room.playing(statement(span(0, 10 * BLOCK + 800), false))
+        .unwrap();
+    let level = latest(&mut room, T0);
+    assert_eq!(level.survey.held, 10);
+    let r = level.ambient.unwrap();
+    assert_eq!((r.blocks, r.age_ms), (10, 1_000));
+}
+
+/// With nothing usable the carried level is said and aged by the host's
+/// clock; with nothing ever read, none. The room as last heard becomes the
+/// carried level an utterance's read falls back on.
+#[test]
+fn the_room_as_last_heard_carries_and_is_carried() {
+    let mut room = history();
+    assert_eq!(latest(&mut room, T0).ambient, None, "nothing ever read");
+    run(&mut room, 0, &[block(-66.0); 20]);
+    let first = latest(&mut room, T0).ambient.unwrap();
+    assert!(!first.carried);
+    run(&mut room, 20, &vec![playing(-20.0); 600]);
+    let later = T0 + Duration::from_secs(45);
+    let r = latest(&mut room, later).ambient.unwrap();
+    assert_eq!(
+        r,
+        Ambient {
+            age_ms: first.age_ms + 45_000,
+            carried: true,
+            ..first
+        }
+    );
+    let r = read(&mut room, 620 * BLOCK + GUARD, later).ambient.unwrap();
+    assert_eq!((r.dbfs, r.blocks, r.carried), (-66.0, 20, true));
+}
+
+/// After a new epoch, and in a state handed no reading, nothing is held and
+/// the carried level, if any, is said.
+#[test]
+fn the_room_as_last_heard_after_a_new_epoch_is_the_carried_level() {
+    let mut room = history();
+    run(&mut room, 0, &[block(-61.0); 10]);
+    let first = latest(&mut room, T0).ambient.unwrap();
+    room.forget();
+    let level = latest(&mut room, T0 + Duration::from_secs(2));
+    assert_eq!(level.survey, Survey::default());
+    assert_eq!(
+        level.ambient,
+        Some(Ambient {
+            age_ms: first.age_ms + 2_000,
+            carried: true,
+            ..first
+        })
+    );
+    assert_eq!(room.windows(Asked::Latest), (span(0, 0), 0, 0));
+    let mut fresh = history();
+    fresh.forget();
+    assert_eq!(latest(&mut fresh, T0).ambient, None);
+}
+
+/// A short reading cut by a discontinuity is not held, and moves the frame
+/// the room is read before to its end.
+#[test]
+fn the_room_as_last_heard_reads_before_a_short_reading_s_end() {
+    let mut room = history();
+    run(&mut room, 0, &[block(-70.0); 10]);
+    room.reading(reading_at(10 * BLOCK, BLOCK / 2, -20.0))
+        .unwrap();
+    let level = latest(&mut room, T0);
+    assert_eq!(level.survey.held, 10);
+    let r = level.ambient.unwrap();
+    assert_eq!((r.dbfs, r.blocks, r.age_ms), (-70.0, 10, 50));
+}
+
 #[test]
 fn with_nothing_usable_the_last_reading_is_carried_and_aged() {
     let mut room = history();
@@ -579,7 +728,7 @@ fn a_wake_reads_its_speech_before_its_end_and_the_room_before_the_earliest_start
             claim_start: 3 * BLOCK,
             utterance_start: 4 * BLOCK,
         }),
-        (span(0, 5 * BLOCK), 0)
+        (span(0, 5 * BLOCK), 0, GUARD)
     );
 }
 

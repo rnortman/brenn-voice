@@ -131,8 +131,9 @@ pub struct AutoPolicy {
 }
 
 impl AutoPolicy {
-    /// The automatic term for a play answering an utterance that measured
-    /// `level`, the weight its ambient reading carried, and why the term is
+    /// The automatic term for a play resolved against `level`, an utterance's
+    /// or, for a play that answers none, the room's as last heard; the
+    /// weight its ambient reading carried, and why the term is
     /// what it is:
     ///
     /// `k_ambient · (ambient − ambient_ref) · weight(age)`, held inside the
@@ -425,7 +426,8 @@ impl Volume {
         });
     }
 
-    /// The gain of one play answering an utterance that measured `level`:
+    /// The gain of one play resolved against `level`, an utterance's or, for
+    /// a play that answers none, the room's as last heard:
     ///
     /// - with `override_db` (a mark's `db`), the override clamped into the
     ///   operator's bounds, and the automatic term is not computed;

@@ -94,6 +94,17 @@ pub enum Said<'a> {
         utterance: Address,
         level: brain_codec::Level,
     },
+    /// The room's level as last heard when `announcement` came up, said after
+    /// its [`Said::Announcements`] `Say` and before its [`Said::Say`], whose
+    /// gain was resolved against it. `level.speech_dbfs` is `None`: an
+    /// announcement answers no speech. On no frame of its own:
+    /// `ambient.age_ms` counts the capture clock's frames at its nominal rate
+    /// back from the last reading the room stage took, grown by the host's
+    /// clock where `carried`.
+    AnnouncementLevel {
+        announcement: announcements::Id,
+        level: brain_codec::Level,
+    },
     /// What the volume state said of a `<volume/>` mark: one in a reply taken
     /// for a turn, said after the reply's [`turn_ledger::Said::Segment`] and
     /// before its speech's [`Said::Say`]; or one in an announcement, said
@@ -214,6 +225,14 @@ impl fmt::Debug for Said<'_> {
             Self::Level { utterance, level } => f
                 .debug_struct("Level")
                 .field("utterance", utterance)
+                .field("level", level)
+                .finish(),
+            Self::AnnouncementLevel {
+                announcement,
+                level,
+            } => f
+                .debug_struct("AnnouncementLevel")
+                .field("announcement", announcement)
                 .field("level", level)
                 .finish(),
             Self::Volume(s) => f.debug_tuple("Volume").field(s).finish(),

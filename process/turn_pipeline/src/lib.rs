@@ -94,8 +94,10 @@
 //! device, and a new epoch. For a dispatch or a notice it is asked the
 //! utterance's level before the ledger is told; the level is said as
 //! [`Said::Level`] and handed to the ledger, and every thing the turn asks
-//! to be said resolves its gain against it. A decline asks for no level, and
-//! an announcement resolves against none.
+//! to be said resolves its gain against it. A decline asks for no level.
+//! When an announcement's speech comes up, the room stage is asked the room
+//! as last heard; that level is said as [`Said::AnnouncementLevel`] and the
+//! announcement's gain resolves against it.
 //!
 //! [`Pipeline`] is glue in the sense of `brenn_stage`'s documentation. It
 //! holds the stages' states, calls them in a fixed order, routes what each
@@ -373,7 +375,8 @@ pub struct Config<'a> {
     /// seconds.
     pub ledger: turn_ledger::Config,
     /// The volume state at start. A turn's speech resolves against the level
-    /// the room stage said of its utterance, an announcement's against none;
+    /// the room stage said of its utterance, an announcement's against the
+    /// room as last heard when it comes up;
     /// the contract says that every utterance carries a level.
     pub volume: reply_volume::Config,
     /// The channel of the captured microphones the room's level is read
@@ -1128,7 +1131,7 @@ impl Pipeline {
                 input: Input::Time,
             });
         }
-        let done = self.turn.announced(offered, said);
+        let done = self.turn.offered(offered, now, said);
         self.fault(done)
     }
 

@@ -68,7 +68,11 @@ fn readings_statement_spans_and_levels_allocate_nothing() {
                     },
                     Duration::from_millis(i * 100),
                 );
-                if wake.ambient.is_some() && listen.speech_dbfs.is_some() {
+                let latest = room.level(Asked::Latest, Duration::from_millis(i * 100));
+                if wake.ambient.is_some()
+                    && listen.speech_dbfs.is_some()
+                    && latest.ambient.is_some()
+                {
                     heard += 1;
                 }
             }

@@ -197,7 +197,8 @@ pub enum LevelSource {
     Beam,
 }
 
-/// The room's level before an utterance, as its caller measured it.
+/// The room's level before an utterance, or as last heard for speech that
+/// answers none, as its caller measured it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Ambient {
     /// The level, dBFS.
@@ -205,7 +206,8 @@ pub struct Ambient {
     /// How many 100 ms readings it rests on.
     pub blocks: u16,
     /// Milliseconds from the newest reading used to the speech it was taken
-    /// for, as the caller states them.
+    /// for, or for a level read as last heard to the last reading taken, as
+    /// the caller states them.
     pub age_ms: u32,
     /// The reading is the last good one, carried because nothing recent was
     /// usable.

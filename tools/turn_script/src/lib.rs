@@ -571,6 +571,10 @@ pub enum Rec {
         utterance: Address,
         level: brain_codec::Level,
     },
+    AnnouncementLevel {
+        announcement: announcements::Id,
+        level: brain_codec::Level,
+    },
     Volume(reply_volume::Said),
     Say {
         owner: Owner,
@@ -648,6 +652,13 @@ impl Rec {
             Said::Turn(s) => Rec::Turn(s),
             Said::Announcements(s) => Rec::Announcements(s),
             Said::Level { utterance, level } => Rec::Level { utterance, level },
+            Said::AnnouncementLevel {
+                announcement,
+                level,
+            } => Rec::AnnouncementLevel {
+                announcement,
+                level,
+            },
             Said::Volume(s) => Rec::Volume(s),
             Said::Say {
                 owner,
@@ -726,6 +737,18 @@ impl Rec {
     pub fn level(&self) -> Option<(&Address, &brain_codec::Level)> {
         match self {
             Rec::Level { utterance, level } => Some((utterance, level)),
+            _ => None,
+        }
+    }
+
+    /// The room's level said when an announcement came up: its number, and
+    /// the level.
+    pub fn announcement_level(&self) -> Option<(announcements::Id, &brain_codec::Level)> {
+        match self {
+            Rec::AnnouncementLevel {
+                announcement,
+                level,
+            } => Some((*announcement, level)),
             _ => None,
         }
     }

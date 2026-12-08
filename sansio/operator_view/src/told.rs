@@ -287,6 +287,7 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             ev.u64("announcement")?,
             quoted(ev.str("text")?)
         ),
+        "announcement_level" => announcement_level(ev)?,
         "announcement_cut" => format!("announcement {} cut", ev.u64("announcement")?),
         "announcement_interrupted" => format!(
             "announcement {} interrupted by {}",
@@ -379,7 +380,35 @@ fn turn_level(ev: &Ev, rate: Option<u64>) -> Result<String, Miss> {
         Some(dbfs) => format!("speech {dbfs:.1} dBFS"),
         None => "speech unmeasured".to_owned(),
     };
-    let room = match ev.opt_object("ambient")? {
+    Ok(format!(
+        "level of {}: {speech}, {}; of {} readings before, {} playing, {} addressed, {} dead",
+        span_len(ev, rate)?,
+        room_heard(ev)?,
+        ev.u64("held")?,
+        ev.u64("playing")?,
+        ev.u64("addressed")?,
+        ev.u64("dead")?
+    ))
+}
+
+/// `announcement_level`: the room's level when the announcement came up,
+/// and how many readings it was read from were set aside and why.
+fn announcement_level(ev: &Ev) -> Result<String, Miss> {
+    Ok(format!(
+        "level for announcement {}: {}; of {} readings, {} playing, {} addressed, {} dead",
+        ev.u64("announcement")?,
+        room_heard(ev)?,
+        ev.u64("held")?,
+        ev.u64("playing")?,
+        ev.u64("addressed")?,
+        ev.u64("dead")?
+    ))
+}
+
+/// A level line's `ambient`: its level, readings, age and whether carried,
+/// or `room never heard`.
+fn room_heard(ev: &Ev) -> Result<String, Miss> {
+    Ok(match ev.opt_object("ambient")? {
         Some(_) => format!(
             "room {:.1} dBFS over {} readings, {} ms old{}",
             ev.f64("ambient.dbfs")?,
@@ -392,15 +421,7 @@ fn turn_level(ev: &Ev, rate: Option<u64>) -> Result<String, Miss> {
             }
         ),
         None => "room never heard".to_owned(),
-    };
-    Ok(format!(
-        "level of {}: {speech}, {room}; of {} readings before, {} playing, {} addressed, {} dead",
-        span_len(ev, rate)?,
-        ev.u64("held")?,
-        ev.u64("playing")?,
-        ev.u64("addressed")?,
-        ev.u64("dead")?
-    ))
+    })
 }
 
 /// `turn <token>` or `announcement <n>`, whichever the line names.

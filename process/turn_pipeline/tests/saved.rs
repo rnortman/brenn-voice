@@ -140,9 +140,14 @@ fn script() -> Vec<(Option<&'static str>, Step)> {
             }),
         ),
         (
-            None,
+            Some("with an announcement waiting"),
             Box::new(|run: &mut Run| {
                 run.announce("Dinner is ready.");
+            }),
+        ),
+        (
+            None,
+            Box::new(|run: &mut Run| {
                 let first = announcements::Id::new(std::num::NonZeroU64::new(1).unwrap());
                 run.voice_of(Owner::Announcement(first), Voice::Played);
                 run.now = s(5);
@@ -221,6 +226,13 @@ fn a_run_saved_at_each_point_and_restored_says_the_same_from_there_on() {
             .iter()
             .any(|r| matches!(r.announcements(), Some(announcements::Said::Ended { .. })))
     );
+    // The waiting announcement's level is read after the cut that holds it
+    // waiting, from the room heard before it.
+    let announcement_level = at(&|r| {
+        r.announcement_level()
+            .is_some_and(|(id, l)| id.get() == 2 && l.ambient.is_some())
+    });
+    assert!(cuts[8].1.said.len() <= announcement_level);
     // The utterance is asked with the wake word's phrase after the cut
     // between the claim and the utterance, so a restore there must say the
     // same hint from the wake hints it restored.

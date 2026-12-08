@@ -255,7 +255,8 @@ off with the wake word. Nothing is sent back about what became of it.
 /// The `# Volume` section: the marker, its attributes, the bounds and
 /// defaults, where the live state is reported, and what the `level` object
 /// carries or that there is none; where it carries one and the caller takes
-/// announcements (`announced`), that an announcement is not adjusted.
+/// announcements (`announced`), that an announcement is adjusted by the room
+/// as last heard.
 fn volume_section(v: &ContractVolume, announced: bool) -> String {
     let levels = match (v.levels, announced) {
         (ContractLevels::Carried, true) => format!("{LEVEL_CARRIED}{LEVEL_ANNOUNCEMENTS}"),
@@ -334,8 +335,9 @@ reading five minutes old or more no longer counts.
 /// The sentence that ends [`LEVEL_CARRIED`]'s paragraph for a caller that
 /// takes announcements.
 const LEVEL_ANNOUNCEMENTS: &str = "\
-An announcement answers no utterance: it plays at the standing volume, and the
-automatic adjustment does not move it.
+An announcement answers no utterance: the automatic adjustment moves it by the
+room's level as the pod last heard it when it comes to speak the announcement,
+read as `ambient` is.
 ";
 
 /// The sentence that stands in the volume section in place of

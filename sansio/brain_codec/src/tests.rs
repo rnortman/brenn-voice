@@ -957,8 +957,9 @@ fn the_volume_section_states_the_configured_bounds_and_defaults() {
 }
 
 const LEVEL_PARAGRAPH: &str = "Every utterance also carries a `level` object";
-const ANNOUNCEMENTS: &str = "An announcement answers no utterance: it plays at the standing \
-     volume, and the automatic adjustment does not move it.";
+const ANNOUNCEMENTS: &str = "An announcement answers no utterance: the automatic adjustment \
+     moves it by the room's level as the pod last heard it when it comes to speak the \
+     announcement, read as `ambient` is.";
 const NOT_MEASURED: &str =
     "This pod does not measure the room: no utterance carries a `level` object";
 
@@ -997,7 +998,7 @@ fn a_caller_that_carries_levels_has_the_level_paragraph_and_not_the_sentence() {
 }
 
 #[test]
-fn levels_carried_with_announcements_say_an_announcement_is_not_adjusted() {
+fn levels_carried_with_announcements_say_an_announcement_follows_the_room() {
     let with = |levels, announcements: Option<&str>| {
         contract(
             &ContractChannels {
@@ -1206,8 +1207,9 @@ fn an_announcements_channel_adds_its_section_and_the_volume_sentence_and_nothing
     let section = announcements_section();
     assert!(section.contains("publish it on the channel `brenn:pod.announce`"));
     assert!(section.contains("never on `brenn:pod.speak`"));
-    let sentence = "An announcement answers no utterance: it plays at the standing volume, and the\n\
-                    automatic adjustment does not move it.\n";
+    let sentence = "An announcement answers no utterance: the automatic adjustment moves it by the\n\
+                    room's level as the pod last heard it when it comes to speak the announcement,\n\
+                    read as `ambient` is.\n";
     assert_eq!(
         with.replacen(&section, "", 1).replacen(sentence, "", 1),
         without

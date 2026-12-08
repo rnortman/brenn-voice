@@ -488,6 +488,19 @@ fn an_announcement_behind_a_turn_and_one_cut_by_a_wake_replay_as_recorded() {
             .filter(|l| l["input"]["kind"] == "voice" && !l["input"]["announcement"].is_null())
             .collect();
         assert_eq!(voices.len(), 4, "{detail:?}");
+        // Each announcement's level as last heard, and the gain resolved
+        // against it, which the replay writes again.
+        let levels: Vec<&Value> = wrote
+            .iter()
+            .filter(|l| event_of(l) == "announcement_level")
+            .map(|l| &l["announcement"])
+            .collect();
+        assert_eq!(levels, [&json!(1), &json!(2)], "{detail:?}");
+        let gains = wrote
+            .iter()
+            .filter(|l| event_of(l) == "turn_gain" && !l["announcement"].is_null())
+            .count();
+        assert_eq!(gains, 2, "{detail:?}");
 
         let replay = replayed_lines(&files, record, detail);
         assert_whole(&replay.end);

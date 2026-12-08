@@ -3342,17 +3342,148 @@ fn after_a_loss_or_a_break_the_room_is_metered_on() {
     }
 }
 
-#[test]
-fn an_announcement_resolves_with_no_level() {
-    let mut run = Run::with(automatic());
+/// The levels said for announcements in `said`, with their numbers.
+fn announcement_levels(said: &[Rec]) -> Vec<(announcements::Id, brain_codec::Level)> {
+    said.iter()
+        .filter_map(Rec::announcement_level)
+        .map(|(a, l)| (a, *l))
+        .collect()
+}
+
+/// A run of `config` in a room heard for [`BEFORE`] frames, attached, with
+/// `body` announced and said at a reading a second on: the run, and what
+/// that reading said.
+fn announced_in_a_room(config: Config<'static>, body: &str) -> (Run, Vec<Rec>) {
+    let mut run = Run::with(config);
     run.room(0, BEFORE, ROOM);
+    run.feed(BEFORE);
+    run.attached();
+    run.announce(body);
+    run.now = s(1);
+    let said = run.taken(Taken::Time).to_vec();
+    (run, said)
+}
+
+/// The one announcement level in `said`, of the announcement last taken.
+fn one_announcement_level(run: &Run, said: &[Rec]) -> brain_codec::Level {
+    let [(number, level)] = announcement_levels(said)[..] else {
+        panic!("one announcement level: {said:?}");
+    };
+    assert_eq!(number, run.announcement());
+    assert_eq!(level.speech_dbfs, None, "{level:?}");
+    assert_eq!(level.source, brain_codec::LevelSource::RawMic);
+    level
+}
+
+#[test]
+fn an_announcement_follows_the_room_as_last_heard() {
+    let (run, said) = announced_in_a_room(automatic(), "Dinner is ready.");
+    let level = one_announcement_level(&run, &said);
+    let ambient = heard(&level);
+    assert!((ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0, "{level:?}");
+    let gains: Vec<&Resolution> = said.iter().filter_map(Rec::say).map(|s| s.1).collect();
+    let [gain] = gains[..] else {
+        panic!("one say: {said:?}");
+    };
+    let term = (0.5 * (ambient.dbfs - -50.0)).clamp(-6.0, 6.0);
+    assert_eq!(gain.auto, AutoStatus::Applied);
+    assert!((gain.auto_db - term).abs() < 1e-4, "{gain:?} for {term}");
+    assert!((gain.applied_db() - (-3.0 + term)).abs() < 1e-4, "{gain:?}");
+    let stage = first(&said, 0, |r| {
+        matches!(r.announcements(), Some(announcements::Said::Say { .. }))
+    });
+    let at = first(&said, 0, |r| r.announcement_level().is_some());
+    let say = first(&said, 0, |r| r.say().is_some());
+    assert!(stage < at && at < say, "{said:?}");
+}
+
+#[test]
+fn with_the_adjustment_off_an_announcement_s_level_is_still_said() {
+    let (run, said) = announced_in_a_room(config(Mode::Wake), "Dinner is ready.");
+    let level = one_announcement_level(&run, &said);
+    heard(&level);
+    assert_eq!(gains(&said), vec![(-3.0, AutoStatus::Off)]);
+}
+
+#[test]
+fn an_announcement_in_silence_hears_no_room() {
+    let mut run = Run::with(automatic());
     run.feed(BEFORE);
     run.attached();
     run.announce("Dinner is ready.");
     run.now = s(1);
     let said = run.taken(Taken::Time).to_vec();
+    let level = one_announcement_level(&run, &said);
+    assert_eq!(level.ambient, None);
+    assert!(level.room.dead > 0, "{level:?}");
     assert_eq!(gains(&said), vec![(-3.0, AutoStatus::NoLevel)]);
-    assert!(levels(&said).is_empty());
+}
+
+#[test]
+fn an_announcement_after_a_reply_reads_the_room_and_sets_the_turn_aside() {
+    let mut run = answered_in_a_room(automatic(), "It is noon.");
+    played_in_a_room(&mut run, 6_400);
+    run.room(0, 40_000, ROOM);
+    run.until(|r| matches!(r.turn(), Some(turn_ledger::Said::Ended { .. })));
+    run.attached();
+    run.announce("Dinner is ready.");
+    run.now += s(1);
+    let said = run.taken(Taken::Time).to_vec();
+    let level = one_announcement_level(&run, &said);
+    let ambient = heard(&level);
+    assert!((ambient.dbfs - tone_dbfs(ROOM)).abs() < 1.0, "{level:?}");
+    // The reply's readings and its tail's; the turn's phrase and command.
+    assert!(level.room.playing >= 4, "{level:?}");
+    assert!(level.room.addressed >= 10, "{level:?}");
+    assert_eq!(gains(&said)[..].len(), 1);
+    assert_eq!(gains(&said)[0].1, AutoStatus::Applied);
+}
+
+#[test]
+fn an_announcement_s_own_db_overrides_and_its_level_is_still_said() {
+    let (run, said) = announced_in_a_room(automatic(), "<volume db=\"-9\"/>Dinner is ready.");
+    let level = one_announcement_level(&run, &said);
+    heard(&level);
+    assert_eq!(gains(&said), vec![(-9.0, AutoStatus::Overridden)]);
+}
+
+#[test]
+fn an_announcement_that_turns_the_adjustment_on_is_itself_adjusted() {
+    let (run, said) =
+        announced_in_a_room(config(Mode::Wake), "<volume auto=\"on\"/>Dinner is ready.");
+    one_announcement_level(&run, &said);
+    let [(_, auto)] = gains(&said)[..] else {
+        panic!("one say: {said:?}");
+    };
+    assert_eq!(auto, AutoStatus::Applied);
+}
+
+#[test]
+fn an_announcement_at_a_new_epoch_s_start_says_the_level_carried() {
+    let mut run = Run::with(automatic());
+    run.room(0, BEFORE, ROOM);
+    run.feed(BEFORE);
+    run.attached();
+    let first = run.announced_and_played("Dinner is ready.");
+    let [(number, before)] = announcement_levels(&run.said)[..] else {
+        panic!("one announcement level");
+    };
+    assert_eq!(number, first);
+    let before = heard(&before);
+    run.epoch(NEXT_EPOCH);
+    run.announce("The timer is done.");
+    run.now += s(5);
+    let said = run.taken(Taken::Time).to_vec();
+    let level = one_announcement_level(&run, &said);
+    assert_eq!(level.room, brain_codec::RoomSurvey::default());
+    assert_eq!(
+        level.ambient,
+        Some(brain_codec::Ambient {
+            age_ms: before.age_ms + 5_000,
+            carried: true,
+            ..before
+        })
+    );
 }
 
 #[test]

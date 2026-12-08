@@ -128,13 +128,15 @@ The libraries and the processes:
   and Barge's speech rule read it; under `mute` no reply can be cut by
   speech. Plain data; it allocates nothing.
 - `//sansio/room_level`, a sans-I/O library and a stage on brenn-acoustics'
-  stage protocol: the room's level before an utterance. It keeps the last
-  minute of 100 ms level readings of one unprocessed microphone, sets aside
-  those over which the device sounds, by the playback statement under the
-  own-playback rule, and those over speech addressed to the device, and says,
-  for an utterance a wake word opened or one heard in a listen window, the
-  median of the newest 10 s of room before it, its age, the speech's own
-  level and a survey of what was set aside; with no room heard, the last
+  stage protocol: the room's level before an utterance, or as last heard. It
+  keeps the last minute of 100 ms level readings of one unprocessed
+  microphone, sets aside those over which the device sounds, by the playback
+  statement under the own-playback rule, and those over speech addressed to
+  the device, and says, for an utterance a wake word opened or one heard in a
+  listen window, the median of the newest 10 s of room before it, its age,
+  the speech's own level and a survey of what was set aside; for speech that
+  answers no utterance, the same of the room up to the last reading taken,
+  with no speech level; with no room heard, the last
   level read, carried and aged on the host's clock. Its state is fixed
   arrays; it allocates nothing after it is made.
 - `//sansio/speech_probability`, a sans-I/O library: how likely a span of
@@ -344,7 +346,8 @@ The libraries and the processes:
   turn pipeline holds one: each reply's mark goes to it, each thing a turn
   asks to be said is asked for at the gain it resolves against the level
   `//sansio/room_level` said of the turn's utterance, an announcement's
-  against none, and each utterance carries its state.
+  against the room as last heard when it comes up, and each utterance
+  carries its state.
 - `//sansio/brain_link`, a sans-I/O library: the brain link's own knowledge
   for a table of routes, each its channels: the replies channel and, where
   the route names one, the announcements channel, each held on its own and
@@ -1448,10 +1451,12 @@ it was before the wake (or before a follow-up's speech). It is written for
 every utterance a turn takes as a `turn_level` line, whether `volume.auto`
 is on or off. With `auto` on, each reply plays `k_ambient` dB louder for
 every dB that level is above `ambient_ref_dbfs` (quieter below it), held to
-`auto_min_db` to `auto_max_db`; an announcement answers no utterance and
-plays at the standing volume. `ambient_ref_dbfs` is the level the card's
-microphone reads in the room in which speech should play at the standing
-volume. It is in the scale of the microphone read, so a figure taken on
+`auto_min_db` to `auto_max_db`. An announcement answers no utterance: it is
+adjusted the same way by the room as last heard when it is spoken, read up
+to the latest reading with the same readings set aside, and that level is
+written as an `announcement_level` line. `ambient_ref_dbfs` is the level
+the card's microphone reads in the room in which speech should play at the
+standing volume. It is in the scale of the microphone read, so a figure taken on
 another device does not carry over: the one reading of this card below, a
 room at about −72 dBFS, is the example's first figure, and one's own is the
 `ambient.dbfs` of the `turn_level` lines of a few turns in the room as it

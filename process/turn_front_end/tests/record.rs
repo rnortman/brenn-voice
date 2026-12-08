@@ -116,6 +116,7 @@ fn event(rec: &Rec) -> String {
         }
         .into(),
         Rec::Level { .. } => "turn_level".into(),
+        Rec::AnnouncementLevel { .. } => "announcement_level".into(),
         Rec::Volume(reply_volume::Said::Set { .. }) => "turn_volume_set".into(),
         Rec::Volume(reply_volume::Said::Refused { .. }) => "turn_volume_refused".into(),
         Rec::Say { .. } => "turn_gain".into(),

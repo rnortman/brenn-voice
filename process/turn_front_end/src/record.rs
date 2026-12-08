@@ -31,6 +31,7 @@ use wake_scoring_pipeline::Clipped;
 /// | `Turn` | `turn_nudge` … `turn_reply_dropped` | written |
 /// | `Announcements` | `announcement_taken` … `announcement_ended` | written |
 /// | `Level` | `turn_level` | written |
+/// | `AnnouncementLevel` | `announcement_level` | written |
 /// | `Volume` | `turn_volume_set`, `turn_volume_refused` | written |
 /// | `Say` | `turn_gain` | written |
 /// | `Requests` | `transcript_ask`, `transcript_forgone`, `transcript_unanswered`, `transcript_stale`, `transcript_in_hand`, `transcript_dropped`, `transcript_ready` | written |
@@ -128,6 +129,10 @@ impl<F: Write> Record<F> {
             Said::Turn(s) => turn_lines::ledger(lines, s),
             Said::Announcements(s) => turn_lines::announcements(lines, s),
             Said::Level { utterance, level } => turn_lines::level(lines, utterance, level),
+            Said::AnnouncementLevel {
+                announcement,
+                level,
+            } => turn_lines::announcement_level(lines, *announcement, level),
             Said::Volume(s) => turn_lines::volume(lines, s),
             Said::Say {
                 owner, said, gain, ..

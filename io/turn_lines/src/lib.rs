@@ -52,7 +52,9 @@
 //! - What the volume state says of a mark, `turn_volume_set` or
 //!   `turn_volume_refused`, by [`volume`]; the gain resolved for a thing
 //!   asked to be said, `turn_gain`, by [`gain`].
-//! - The level measured of an utterance, `turn_level`, by [`level`].
+//! - The level measured of an utterance, `turn_level`, by [`level`]; the
+//!   room's level as last heard when an announcement came up to be said,
+//!   `announcement_level`, by [`announcement_level`].
 //! - What the transcript requests say, one line for each of their messages,
 //!   `transcript_ask` to `transcript_ready`, by [`requests`].
 //!
@@ -977,17 +979,38 @@ pub fn gain<W: Write>(lines: &mut Lines<W>, owner: &Owner, said: u32, gain: &Res
     );
 }
 
+/// The room's part of a level line: `ambient`, `source` and the survey's
+/// counts, under the same keys in every line that carries a level.
 #[derive(Serialize)]
-struct LevelLine<'a> {
-    #[serde(flatten)]
-    at: AddressLine,
-    speech_dbfs: Option<f32>,
+struct RoomLine<'a> {
     ambient: Option<&'a Ambient>,
     source: LevelSource,
     held: u16,
     playing: u16,
     addressed: u16,
     dead: u16,
+}
+
+impl<'a> RoomLine<'a> {
+    fn of(level: &'a Level) -> Self {
+        RoomLine {
+            ambient: level.ambient.as_ref(),
+            source: level.source,
+            held: level.room.held,
+            playing: level.room.playing,
+            addressed: level.room.addressed,
+            dead: level.room.dead,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LevelLine<'a> {
+    #[serde(flatten)]
+    at: AddressLine,
+    speech_dbfs: Option<f32>,
+    #[serde(flatten)]
+    room: RoomLine<'a>,
 }
 
 /// `turn_level`: the level measured of `utterance`, under its address:
@@ -1004,12 +1027,37 @@ pub fn level<W: Write>(lines: &mut Lines<W>, utterance: &Address, level: &Level)
         &LevelLine {
             at: AddressLine::of(utterance),
             speech_dbfs: level.speech_dbfs,
-            ambient: level.ambient.as_ref(),
-            source: level.source,
-            held: level.room.held,
-            playing: level.room.playing,
-            addressed: level.room.addressed,
-            dead: level.room.dead,
+            room: RoomLine::of(level),
+        },
+    );
+}
+
+#[derive(Serialize)]
+struct AnnouncementLevelLine<'a> {
+    announcement: u64,
+    #[serde(flatten)]
+    room: RoomLine<'a>,
+}
+
+/// `announcement_level`: the room's level as last heard when `announcement`
+/// came up to be said: `announcement`, its number; `ambient`, an object of
+/// `dbfs`, `blocks`, `age_ms` and `carried`, or `null` where the room was
+/// never heard; `source` (`raw_mic` or `beam`); and the survey's counts of
+/// the readings the room was read from, `held`, then those set aside as
+/// `playing`, `addressed` and `dead`. It has no `speech_dbfs`: an
+/// announcement answers no speech. On no frame of its own: `age_ms` counts
+/// the capture clock's frames at its nominal rate back from the last reading
+/// the room stage took, grown by the host's clock where `carried`.
+pub fn announcement_level<W: Write>(
+    lines: &mut Lines<W>,
+    announcement: announcements::Id,
+    level: &Level,
+) {
+    lines.emit(
+        "announcement_level",
+        &AnnouncementLevelLine {
+            announcement: announcement.get(),
+            room: RoomLine::of(level),
         },
     );
 }

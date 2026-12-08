@@ -1555,6 +1555,57 @@ fn a_level_is_written_under_its_utterances_address_with_and_without_an_ambient()
 }
 
 #[test]
+fn an_announcement_s_level_is_written_by_its_number_with_no_speech_level() {
+    let number = announcements::Id::new(NonZeroU64::new(7).unwrap());
+    let heard = brain_codec::Level {
+        speech_dbfs: None,
+        ambient: Some(brain_codec::Ambient {
+            dbfs: -48.5,
+            blocks: 64,
+            age_ms: 1_200,
+            carried: false,
+        }),
+        source: brain_codec::LevelSource::RawMic,
+        room: brain_codec::RoomSurvey {
+            held: 90,
+            playing: 20,
+            addressed: 6,
+            dead: 0,
+        },
+    };
+    assert_eq!(
+        body(&written(|l| announcement_level(l, number, &heard))),
+        json!({
+            "event": "announcement_level",
+            "announcement": 7,
+            "ambient": {"dbfs": -48.5, "blocks": 64, "age_ms": 1_200, "carried": false},
+            "source": "raw_mic",
+            "held": 90, "playing": 20, "addressed": 6, "dead": 0,
+        })
+    );
+    let unheard = brain_codec::Level {
+        ambient: None,
+        room: brain_codec::RoomSurvey {
+            held: 3,
+            playing: 0,
+            addressed: 0,
+            dead: 3,
+        },
+        ..heard
+    };
+    assert_eq!(
+        body(&written(|l| announcement_level(l, number, &unheard))),
+        json!({
+            "event": "announcement_level",
+            "announcement": 7,
+            "ambient": null,
+            "source": "raw_mic",
+            "held": 3, "playing": 0, "addressed": 0, "dead": 3,
+        })
+    );
+}
+
+#[test]
 fn a_gain_states_how_it_was_resolved() {
     let off = reply_volume::Volume::new(volume_config(-4.0, false)).unwrap();
     assert_eq!(

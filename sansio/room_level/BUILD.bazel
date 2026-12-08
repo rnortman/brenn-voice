@@ -1,8 +1,9 @@
-"""The room's level before an utterance: a brenn_stage stage that keeps the
-last minute of level readings of one unprocessed microphone, sets aside the
-device's own playback (from the playback statement) and speech addressed to
-the device, and says the room's level before an utterance and the speech's
-own level.
+"""The room's level before an utterance, or as last heard: a brenn_stage
+stage that keeps the last minute of level readings of one unprocessed
+microphone, sets aside the device's own playback (from the playback
+statement) and speech addressed to the device, and says the room's level
+before an utterance and the speech's own level, or the room's level as last
+heard, for speech that answers no utterance.
 
 A sans-I/O library and a member of the constrained tier: its state is fixed
 arrays its caller owns, and it starts no thread, reads no clock and allocates

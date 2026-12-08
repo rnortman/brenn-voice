@@ -793,6 +793,32 @@ fn every_told_event_says_its_sentence() {
             "announcement 1 says \"Dinner.\"",
         ),
         (
+            "announcement_level",
+            json!({"announcement": 1, "source": "raw_mic",
+                   "ambient": {"dbfs": -48.5, "blocks": 64, "age_ms": 1200, "carried": false},
+                   "held": 90, "playing": 20, "addressed": 6, "dead": 0}),
+            "announce",
+            "level for announcement 1: room -48.5 dBFS over 64 readings, 1200 ms old; \
+             of 90 readings, 20 playing, 6 addressed, 0 dead",
+        ),
+        (
+            "announcement_level",
+            json!({"announcement": 2, "source": "raw_mic", "ambient": null,
+                   "held": 3, "playing": 0, "addressed": 0, "dead": 3}),
+            "announce",
+            "level for announcement 2: room never heard; of 3 readings, 0 playing, \
+             0 addressed, 3 dead",
+        ),
+        (
+            "announcement_level",
+            json!({"announcement": 3, "source": "raw_mic",
+                   "ambient": {"dbfs": -70.0, "blocks": 30, "age_ms": 61000, "carried": true},
+                   "held": 0, "playing": 0, "addressed": 0, "dead": 0}),
+            "announce",
+            "level for announcement 3: room -70.0 dBFS over 30 readings, 61000 ms old, \
+             carried; of 0 readings, 0 playing, 0 addressed, 0 dead",
+        ),
+        (
             "announcement_cut",
             json!({"announcement": 1}),
             "announce",

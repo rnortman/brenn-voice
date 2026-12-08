@@ -95,6 +95,28 @@ pub(crate) struct Deciding {
     pub(crate) source: SourceId,
 }
 
+/// The room stage's level as the codec's, read from the raw microphone.
+///
+/// **Clocks.** None of its own: `ambient.age_ms` is as the room stage said it.
+fn codec_level(level: room_level::Level) -> Level {
+    Level {
+        speech_dbfs: level.speech_dbfs,
+        ambient: level.ambient.map(|a| Ambient {
+            dbfs: a.dbfs,
+            blocks: a.blocks,
+            age_ms: a.age_ms,
+            carried: a.carried,
+        }),
+        source: LevelSource::RawMic,
+        room: RoomSurvey {
+            held: level.survey.held,
+            playing: level.survey.playing,
+            addressed: level.survey.addressed,
+            dead: level.survey.dead,
+        },
+    }
+}
+
 /// One thing the brain link asked for or said, in the order it did.
 enum LinkOut {
     Act(Action),
@@ -208,23 +230,7 @@ impl Turn {
                 Asked::Listen { utterance: span }
             }
         };
-        let level = self.room.level(asked, now);
-        Ok(Level {
-            speech_dbfs: level.speech_dbfs,
-            ambient: level.ambient.map(|a| Ambient {
-                dbfs: a.dbfs,
-                blocks: a.blocks,
-                age_ms: a.age_ms,
-                carried: a.carried,
-            }),
-            source: LevelSource::RawMic,
-            room: RoomSurvey {
-                held: level.survey.held,
-                playing: level.survey.playing,
-                addressed: level.survey.addressed,
-                dead: level.survey.dead,
-            },
-        })
+        Ok(codec_level(self.room.level(asked, now)))
     }
 
     /// `span` of `stream` to the room stage as speech addressed to the
@@ -396,14 +402,62 @@ impl Turn {
         }
     }
 
-    /// What the announcements said: passed on, then routed. A `<volume/>`
-    /// mark an announcement comes up with goes to the volume state before its
-    /// speech is asked; a thing asked to be said goes to Barge with its text
-    /// and is asked again as [`Said::Say`], owned by the announcement, with
-    /// the gain the volume state resolved for it; a cut is asked as
+    /// What [`Announcements::offer`](announcements::Announcements::offer)
+    /// said at `now`, each message passed on and routed as
+    /// [`Turn::announced`] routes it, but for a thing asked to be said: the
+    /// room stage is asked the room as last heard at `now` and the level said
+    /// as [`Said::AnnouncementLevel`], then the thing goes to Barge with its
+    /// text and is asked again as [`Said::Say`], owned by the announcement,
+    /// with the gain the volume state resolved for it against that level.
+    ///
+    /// **Clocks.** `now` is a reading of the host's clock; the room as last
+    /// heard names no frame, so no table is asked.
+    pub(crate) fn offered(
+        &mut self,
+        out: Vec<announcements::Said>,
+        now: Duration,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        for s in out {
+            said.emit(Said::Announcements(s.clone()));
+            match s {
+                announcements::Said::Say {
+                    announcement,
+                    text,
+                    db,
+                } => {
+                    let level = codec_level(self.room.level(Asked::Latest, now));
+                    said.emit(Said::AnnouncementLevel {
+                        announcement,
+                        level,
+                    });
+                    self.say(
+                        Owner::Announcement(announcement),
+                        1,
+                        What::Text(text),
+                        true,
+                        db,
+                        Some(&level),
+                        said,
+                    );
+                }
+                s => self.route_announced(s, said)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// What the announcements said anywhere but an offer: passed on, then
+    /// routed. A `<volume/>` mark an announcement comes up with goes to the
+    /// volume state before its speech is asked; a cut is asked as
     /// [`Said::Cut`]; an interruption and an end go to Barge as the
     /// announcement's speech over; a listen request is placed as a turn's is.
     /// A request forgone is passed on and goes nowhere.
+    ///
+    /// # Panics
+    ///
+    /// On a thing asked to be said: only an offer says one, and
+    /// [`Turn::offered`] routes what an offer says.
     pub(crate) fn announced(
         &mut self,
         out: Vec<announcements::Said>,
@@ -411,48 +465,49 @@ impl Turn {
     ) -> Result<(), PipelineError> {
         for s in out {
             said.emit(Said::Announcements(s.clone()));
-            match s {
-                announcements::Said::Began {
-                    volume: Some(mark), ..
-                } => {
-                    self.volume.mark(&mark, &mut |v| said.emit(Said::Volume(v)));
-                }
-                announcements::Said::Say {
-                    announcement,
-                    text,
-                    db,
-                } => self.say(
-                    Owner::Announcement(announcement),
-                    1,
-                    What::Text(text),
-                    true,
-                    db,
-                    None,
-                    said,
-                ),
-                announcements::Said::Cut { announcement } => said.emit(Said::Cut {
-                    owner: Owner::Announcement(announcement),
-                }),
-                announcements::Said::Interrupted { announcement, .. }
-                | announcements::Said::Ended { announcement, .. } => {
-                    self.barge.over(&Owner::Announcement(announcement));
-                }
-                announcements::Said::Listen {
-                    announcement,
-                    route,
-                    place,
-                    after,
-                } => self.place(
-                    Owner::Announcement(announcement),
-                    place.stream,
-                    place.channel,
-                    place.direction,
-                    &route,
-                    after,
-                    said,
-                )?,
-                _ => {}
+            self.route_announced(s, said)?;
+        }
+        Ok(())
+    }
+
+    /// One message of the announcements', already passed on, routed as
+    /// [`Turn::announced`] says.
+    fn route_announced(
+        &mut self,
+        s: announcements::Said,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
+        match s {
+            announcements::Said::Began {
+                volume: Some(mark), ..
+            } => {
+                self.volume.mark(&mark, &mut |v| said.emit(Said::Volume(v)));
             }
+            announcements::Said::Say { .. } => {
+                unreachable!("only an offer says a thing to be said, routed by Turn::offered")
+            }
+            announcements::Said::Cut { announcement } => said.emit(Said::Cut {
+                owner: Owner::Announcement(announcement),
+            }),
+            announcements::Said::Interrupted { announcement, .. }
+            | announcements::Said::Ended { announcement, .. } => {
+                self.barge.over(&Owner::Announcement(announcement));
+            }
+            announcements::Said::Listen {
+                announcement,
+                route,
+                place,
+                after,
+            } => self.place(
+                Owner::Announcement(announcement),
+                place.stream,
+                place.channel,
+                place.direction,
+                &route,
+                after,
+                said,
+            )?,
+            _ => {}
         }
         Ok(())
     }
@@ -691,7 +746,8 @@ impl Turn {
     /// One thing `owner` asks to be said, the `asked`th, emitted as
     /// [`Said::Say`] after Barge is told of it, with the gain the volume
     /// state resolves for `db` against `level`: a turn's the level its
-    /// utterance carried, an announcement's none.
+    /// utterance carried, an announcement's the room as last heard when it
+    /// came up.
     #[allow(clippy::too_many_arguments)]
     fn say(
         &mut self,

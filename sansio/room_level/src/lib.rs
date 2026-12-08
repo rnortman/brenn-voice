@@ -1,11 +1,12 @@
-//! The room's level before an utterance, read from level readings of one
-//! unprocessed microphone, with the device's own playback and the speech
-//! addressed to it set aside.
+//! The room's level before an utterance, or as last heard, read from level
+//! readings of one unprocessed microphone, with the device's own playback and
+//! the speech addressed to it set aside.
 //!
 //! [`Room`] keeps the last minute of [`Reading`]s, each a block's mean
-//! square, and reduces them to one [`Level`] for each utterance it is asked
-//! about ([`Asked`]): the room's level before the utterance, as the median of
-//! the newest usable readings, and the speech's own level. Only the device's
+//! square, and reduces them to one [`Level`] for each thing it is asked about
+//! ([`Asked`]): for an utterance, the room's level before it, as the median of
+//! the newest usable readings, and the speech's own level; for speech that
+//! answers no utterance, the room's level as last heard. Only the device's
 //! own playback and speech addressed to the device are set aside: other
 //! people talking, a television, typing are the room a reply has to be heard
 //! over.
@@ -42,7 +43,9 @@
 //! measured across it. `now`, handed to [`Room::level`], is a reading of one
 //! monotonic host clock from an origin the caller keeps, the same at every
 //! call; it is compared only with the reading at which the carried level was
-//! taken.
+//! taken. [`Asked::Latest`] names no frame: it is read against the readings
+//! of the epoch held, up to the last one handed in, and frames not yet handed
+//! in as a reading count neither in the level nor in its age.
 //!
 //! # Saved state
 //!
@@ -179,9 +182,9 @@ pub struct Reading {
     pub mean_square: f32,
 }
 
-/// What a level is asked for: one utterance, by how it was opened. Plain
-/// indices, frames of the one clock the state is handed, in one epoch, so a
-/// caller with any capture stage can state them.
+/// What a level is asked for: one utterance, by how it was opened, or the
+/// room as last heard. Plain indices, frames of the one clock the state is
+/// handed, in one epoch, so a caller with any capture stage can state them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     /// An utterance a wake word opened. Its speech is read over the
@@ -202,9 +205,15 @@ pub enum Asked {
         /// The utterance's span.
         utterance: Span,
     },
+    /// The room as last heard, for speech that answers no utterance. There is
+    /// no speech to read and no onset to keep out: the room is read before
+    /// the end of the last reading taken in the epoch, with no guard, and
+    /// before frame 0 where none was taken. It names no frame; readings not
+    /// yet handed to the state are not counted, in the level or its age.
+    Latest,
 }
 
-/// The room's level before an utterance.
+/// The room's level before the frame [`Room::level`] read it before.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ambient {
     /// The median of the readings used, dBFS at the samples' scale, floored
@@ -220,9 +229,9 @@ pub struct Ambient {
     pub carried: bool,
 }
 
-/// The readings held that end before the guard, each counted once: those
-/// set aside under the first reason that applies, and the rest. Readings not
-/// yet settled are not counted.
+/// The readings held that the room was read from, as [`Room::level`] says,
+/// each counted once: those set aside under the first reason that applies,
+/// and the rest. Readings not yet settled are not counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Survey {
     /// Every reading counted.
@@ -235,17 +244,17 @@ pub struct Survey {
     pub dead: u16,
 }
 
-/// An utterance's level: what [`Room::level`] says.
+/// The level [`Room::level`] says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Level {
     /// The 80th percentile, by nearest rank, of the readings whose first
     /// frame lies in the speech's window, dBFS; `None` where there are none,
-    /// or every one reads dead.
+    /// or every one reads dead. [`Asked::Latest`]'s window is empty.
     pub speech_dbfs: Option<f32>,
-    /// The room's level before the utterance; `None` where no reading is
-    /// usable and none was ever read.
+    /// The room's level before the frame it was read before; `None` where no
+    /// reading is usable and none was ever read.
     pub ambient: Option<Ambient>,
-    /// What the readings before the guard were.
+    /// What the readings the room was read from were.
     pub survey: Survey,
 }
 
@@ -431,7 +440,12 @@ impl Room {
         self.sounding.lost();
     }
 
-    /// The level of the utterance `asked` names, read at host time `now`.
+    /// The level `asked` names, an utterance's or the room's as last heard,
+    /// read at host time `now`.
+    ///
+    /// The frame the room is read before and the guard are `asked`'s: for an
+    /// utterance, the guard is the figures'; [`Asked::Latest`] is read before
+    /// the end of the last reading taken in the epoch, with no guard.
     ///
     /// The room: of the settled readings that end at or before the frame the
     /// room is read before less the guard, newest first, each is counted in
@@ -445,13 +459,14 @@ impl Room {
     /// `now` is earlier); with none carried either, `None`.
     ///
     /// The speech: the readings held whose first frame lies in the speech's
-    /// window, settled or not.
+    /// window, settled or not; [`Asked::Latest`]'s window is empty.
     ///
     /// Clocks: the indices of `asked` are of the one clock in the epoch of
-    /// the readings held; `now` is on the host clock of every other call.
+    /// the readings held, and [`Asked::Latest`] hands none; `now` is on the
+    /// host clock of every other call.
     pub fn level(&mut self, asked: Asked, now: Duration) -> Level {
-        let (speech, room_before) = self.windows(asked);
-        let limit = room_before.saturating_sub(self.figures.guard_frames);
+        let (speech, room_before, guard) = self.windows(asked);
+        let limit = room_before.saturating_sub(guard);
         let block = self.figures.block_frames;
         let mut used = [0.0f32; WINDOW];
         let mut used_len = 0;
@@ -650,8 +665,9 @@ impl Room {
         Ok(())
     }
 
-    /// The speech's window and the frame the room is read before.
-    fn windows(&self, asked: Asked) -> (Span, u64) {
+    /// The speech's window, the frame the room is read before, and the guard.
+    fn windows(&self, asked: Asked) -> (Span, u64, u64) {
+        let guard = self.figures.guard_frames;
         match asked {
             Asked::Wake {
                 wake_end,
@@ -660,9 +676,13 @@ impl Room {
             } => {
                 let from = wake_end.saturating_sub(self.figures.wake_speech_frames);
                 let speech = Span::new(from, wake_end).expect("a window that ends at its end");
-                (speech, from.min(claim_start).min(utterance_start))
+                (speech, from.min(claim_start).min(utterance_start), guard)
             }
-            Asked::Listen { utterance } => (utterance, utterance.start()),
+            Asked::Listen { utterance } => (utterance, utterance.start(), guard),
+            Asked::Latest => {
+                let end = self.last_end.unwrap_or(0);
+                (Span::from_len(end, 0).expect("an empty span"), end, 0)
+            }
         }
     }
 

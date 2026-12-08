@@ -294,8 +294,9 @@ room_mic = 0
 # The automatic adjustment, which the brain may switch and tune: each reply
 # plays k_ambient dB louder for every dB the room read before the utterance
 # it answers is above ambient_ref_dbfs (quieter below it), held to
-# auto_min_db to auto_max_db. An announcement answers no utterance and is
-# not adjusted. It acts only as far as ambient_ref_dbfs is this room's.
+# auto_min_db to auto_max_db. An announcement, which answers no utterance,
+# is adjusted by the room as last heard when it is spoken. It acts only as
+# far as ambient_ref_dbfs is this room's.
 auto = true
 # "raw_mic" or "any".
 auto_source = "raw_mic"

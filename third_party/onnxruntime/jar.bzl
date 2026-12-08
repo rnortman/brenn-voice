@@ -1,6 +1,4 @@
-"""onnxruntime_jar: ONNX Runtime's linux x86_64 library, from its Maven jar."""
-
-_LIBRARY = "ai/onnxruntime/native/linux-x64/libonnxruntime.so"
+"""onnxruntime_jar: one platform's ONNX Runtime library, from its Maven jar."""
 
 # Everything of the jar but the library and its notices.
 _DROPPED = [
@@ -23,7 +21,7 @@ def _onnxruntime_jar_impl(rctx):
     for name in ["libonnxruntime.so", "libonnxruntime.so.1"]:
         rctx.extract(
             "onnxruntime.jar",
-            rename_files = {_LIBRARY: "lib/" + name},
+            rename_files = {rctx.attr.library: "lib/" + name},
         )
     rctx.delete("onnxruntime.jar")
     for entry in _DROPPED:
@@ -32,14 +30,19 @@ def _onnxruntime_jar_impl(rctx):
 
 onnxruntime_jar = repository_rule(
     implementation = _onnxruntime_jar_impl,
-    doc = "Downloads ONNX Runtime's Maven jar by sha256 and leaves its " +
-          "linux x86_64 shared library as lib/libonnxruntime.so and " +
+    doc = "Downloads ONNX Runtime's Maven jar by sha256 and leaves the " +
+          "shared library `library` names as lib/libonnxruntime.so and " +
           "lib/libonnxruntime.so.1, its ThirdPartyNotices.txt, and " +
           "`build_file` as the repository's BUILD.bazel.",
     attrs = {
         "build_file": attr.label(
             mandatory = True,
             doc = "The BUILD file to lay over the library.",
+        ),
+        "library": attr.string(
+            mandatory = True,
+            doc = "The jar entry of the platform's shared library to keep, " +
+                  "as ai/onnxruntime/native/linux-x64/libonnxruntime.so.",
         ),
         "sha256": attr.string(
             mandatory = True,

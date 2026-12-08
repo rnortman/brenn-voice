@@ -30,7 +30,7 @@ which are under CC BY-NC-SA 4.0 (see //sansio/openwakeword's README.md): the
 built binary carries them. Each word's head is read, through
 //io/wake_head_files, from the file the word's model names. It links ONNX Runtime, so it
 starts only where libonnxruntime.so.1 is found by a run path into its
-runfiles and a C++ runtime is installed. It carries no run-time library and loads the
+runfiles or beside it and a C++ runtime is installed. It carries no run-time library and loads the
 libasound and the C++ runtime of the machine it runs on, and the machine's
 trust store unless bus.ca_file is stated. Started with
 `bazel run //process/flex_assistant -- --settings <FILE>` or from bazel-bin.
@@ -60,6 +60,9 @@ rust_binary(
         "src/main_tests.rs",
     ],
     edition = "2024",
+    # After the run path into its runfiles, its own directory, where a payload
+    # places libonnxruntime.so.1 beside it.
+    rustc_flags = ["-Clink-arg=-Wl,-rpath,$$ORIGIN"],
     visibility = ["//visibility:public"],
     deps = [
         "//io/alert_bus",

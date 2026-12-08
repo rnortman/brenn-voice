@@ -1,0 +1,24 @@
+#!/bin/sh
+# The Reachy payload's entry point, which brenn-os executes with no arguments.
+# It works from the payload's own directory, so the settings' relative paths
+# name files in the payload; makes $TMPDIR/recordings, the recording directory
+# in RAM the settings name; and execs the assistant on settings.toml. It
+# writes nothing else.
+set -eu
+
+case $0 in
+*/*) cd "${0%/*}" ;;
+esac
+
+if [ -z "${TMPDIR:-}" ] || [ ! -d "$TMPDIR" ]; then
+    echo "run: TMPDIR must name the scratch directory in RAM" >&2
+    exit 1
+fi
+mkdir -p "$TMPDIR/recordings"
+
+if [ ! -f settings.toml ]; then
+    echo "run: no settings.toml in $(pwd): the payload carries no settings" >&2
+    exit 1
+fi
+
+exec ./flex_assistant --settings settings.toml

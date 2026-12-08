@@ -128,16 +128,18 @@ runs `cargo`.
 
 - Host prerequisites on linux x86_64: bazelisk (as `bazel`), git and make, on a
   base system that has `bash`, `grep`, `sed`, the coreutils, glibc 2.31 or
-  newer and `libgcc_s`. linux x86_64 is the only platform the gate is pinned
-  for.
+  newer and `libgcc_s`. The gate runs on linux x86_64, the one platform it is
+  pinned to run on; it also builds the Reachy payload for linux aarch64,
+  whose sysroot and ONNX Runtime library are pinned too.
 - What the gate pins and what it takes from the machine. Pinned in
   `MODULE.bazel` and fetched by checksum: every toolchain, every tool the gate
   runs, every crate, and every native library a build or a test links or
   loads — the sysroot the links resolve against, ONNX Runtime, and for tests
   the ALSA library and the C++ runtime. Taken from the machine: the base system
   above, and nothing else; no sound card, no ALSA installation or
-  configuration, no C++ runtime. The pins are for linux
-  x86_64, and that is a property of the pins and not of any library's source.
+  configuration, no C++ runtime. The pins are for a linux x86_64 host,
+  building for linux x86_64 and linux aarch64, and that is a property of the
+  pins and not of any library's source.
   A library target carries no run-time library of its own beyond what it pins
   for every consumer (ONNX Runtime): a process built on these libraries loads
   its machine's libasound and C++ runtime, and a process built on
@@ -215,6 +217,12 @@ runs `cargo`.
   process built on it loads its machine's, as one built on `//io/alsa_pcm`
   does. Its tests that open a PCM are declared with `alsa_rust_test` and
   open only `null`.
+- A payload for brenn-os's app slot lives at `payload/<device>/`: one
+  `brenn_app_payload` named for its directory, a `run` script, the device's
+  `platform`, the `extra` label flag through which a private build adds the
+  files the public tree must not hold, and the payload's tests. Its
+  archive's root holds `run`, which brenn-os executes. The rule lives in
+  `//tools/brenn_app`.
 - A check that needs a real device is run by hand from the built binary and
   recorded outside the tree. No target in the tree needs a device, and none is
   tagged to be skipped.
@@ -238,6 +246,16 @@ runs `cargo`.
   `-c dbg` or `-c fastbuild` on the command line, or a
   `build --compilation_mode=...` line in `.bazelrc.user`. A run-time figure
   is taken from the default build, never from a debug one.
+- linux aarch64: every build for it here is tuned for the Reachy's
+  Cortex-A72, whose BCM2711 has no Cryptography Extension, by the
+  toolchains, `-mcpu=cortex-a72+nocrypto` in the C toolchain and
+  `-Ctarget-cpu=cortex-a72 -Ctarget-feature=-aes,-sha2` in the aarch64 Rust
+  toolchain. Any target is built for it with
+  `--platforms=//payload/reachy:cm4`. A payload is built in `opt` whatever
+  the command line says, and is checked at analysis to be built tuned and
+  optimised: every Rust and C compile its binary links, the Rust
+  toolchain's allocator library included, and every build-script run's C
+  flags.
 - The repository's Rust is held to rustfmt by a test in the default check and
   to clippy, every warning an error, under `make check`'s lint config.
 - The constrained tier is checked at analysis by `//tools/tier:constrained`,

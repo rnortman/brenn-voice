@@ -39,6 +39,12 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# The graph's licence, for payloads that carry the graph.
+exports_files(
+    ["model/LICENSE"],
+    visibility = ["//payload:__subpackages__"],
+)
+
 # Two synthetic recordings, for the tests of other packages.
 exports_files(
     [

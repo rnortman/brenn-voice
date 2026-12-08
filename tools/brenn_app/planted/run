@@ -1,0 +1,3 @@
+#!/bin/sh
+# The planted payload's run: never built, only analysed.
+exit 0

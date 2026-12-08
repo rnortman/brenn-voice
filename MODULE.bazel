@@ -5,8 +5,9 @@ rules_rust and the Rust toolchain, rules_cc and platforms, brenn-acoustics,
 brenn (the bus attach crates), the crate hub `brenn_voice_crates`, ONNX
 Runtime, and the native libraries the
 tests run on. Everything only the gate uses is a dev dependency: the LLVM C
-toolchain and its sysroot, the shell rules, buildifier, skylib's analysis
-test, gitleaks and the two gate tools' crate hubs. Every toolchain, tool and crate is pinned and fetched
+toolchain and its sysroots, the shell rules, buildifier, skylib's analysis
+test, tar.bzl for the payloads' archives, gitleaks and the two gate tools'
+crate hubs. Every toolchain, tool and crate is pinned and fetched
 by checksum; AGENTS.md states what a build and its tests take from the machine.
 
 A module that depends on this one brings its own C toolchain, whose sysroot
@@ -26,6 +27,10 @@ bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "10.1.0", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
+
+# The payloads' archives (//tools/brenn_app): a prebuilt bsdtar fetched by
+# checksum, with no host tar and no Python.
+bazel_dep(name = "tar.bzl", version = "0.10.4", dev_dependency = True)
 
 # --- brenn-acoustics ------------------------------------------------------
 # Pinned by commit on its public remote. A dependant of this module states its
@@ -66,8 +71,21 @@ git_override(
 RUST_VERSION = "1.98.0"
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+
+# The aarch64 toolchain is the Reachy's, and every crate built for linux
+# aarch64 is tuned for its Cortex-A72. The CM4's A72 has no Cryptography
+# Extension, which rustc's cortex-a72 assumes, so AES and SHA2 are turned off.
+# Build scripts and proc macros run on the host and are built by the x86_64
+# toolchain, untuned. A module that depends on this one is untouched: only the
+# root module's toolchain is read.
 rust.toolchain(
     edition = "2024",
+    extra_rustc_flags_triples = {
+        "aarch64-unknown-linux-gnu": [
+            "-Ctarget-cpu=cortex-a72",
+            "-Ctarget-feature=-aes,-sha2",
+        ],
+    },
     versions = [RUST_VERSION],
 )
 use_repo(rust, "rust_toolchains")
@@ -228,22 +246,36 @@ crate.from_specs(
 use_repo(crate, "brenn_voice_crates")
 
 # --- ONNX Runtime ---------------------------------------------------------
-# Microsoft's 1.24.2 shared library for linux x86_64, taken from its Maven
-# Central jar, com.microsoft.onnxruntime:onnxruntime, by checksum;
-# //third_party/onnxruntime selects it. Ordinary: a dependant that links
-# //sansio/silero_vad needs it. Moves together with ort's api-24 feature above
-# and the libstdc++6 package below: a runtime older than the binding's API
-# level fails session creation.
+# Microsoft's 1.24.2 shared libraries for linux x86_64 and linux aarch64,
+# taken from one Maven Central jar, com.microsoft.onnxruntime:onnxruntime, by
+# checksum: the jar holds both, and each repository keeps one.
+# //third_party/onnxruntime selects by platform. Ordinary: a dependant that
+# links //sansio/silero_vad needs it. Moves together with ort's api-24 feature
+# above and the libstdc++6 package below: a runtime older than the binding's
+# API level fails session creation.
 onnxruntime_jar = use_repo_rule("//third_party/onnxruntime:jar.bzl", "onnxruntime_jar")
+
+ONNXRUNTIME_JAR_SHA256 = "f429cc9d64b3bcef00bfac921a6aa231b3c280bee2e55c27f2563035b1a44104"
+
+ONNXRUNTIME_JAR_URLS = [
+    "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.24.2/onnxruntime-1.24.2.jar",
+    "https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.24.2/onnxruntime-1.24.2.jar",
+]
 
 onnxruntime_jar(
     name = "onnxruntime_linux_x64",
     build_file = "//third_party/onnxruntime:onnxruntime.BUILD.bazel",
-    sha256 = "f429cc9d64b3bcef00bfac921a6aa231b3c280bee2e55c27f2563035b1a44104",
-    urls = [
-        "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.24.2/onnxruntime-1.24.2.jar",
-        "https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime/1.24.2/onnxruntime-1.24.2.jar",
-    ],
+    library = "ai/onnxruntime/native/linux-x64/libonnxruntime.so",
+    sha256 = ONNXRUNTIME_JAR_SHA256,
+    urls = ONNXRUNTIME_JAR_URLS,
+)
+
+onnxruntime_jar(
+    name = "onnxruntime_linux_aarch64",
+    build_file = "//third_party/onnxruntime:onnxruntime.BUILD.bazel",
+    library = "ai/onnxruntime/native/linux-aarch64/libonnxruntime.so",
+    sha256 = ONNXRUNTIME_JAR_SHA256,
+    urls = ONNXRUNTIME_JAR_URLS,
 )
 
 # --- openWakeWord graphs --------------------------------------------------
@@ -404,11 +436,15 @@ http_archive(
 
 # --- Hermetic C toolchain -------------------------------------------------
 # rustc links through a C toolchain, and Bazel's auto-detected host gcc puts
-# machine-specific facts into every action key. A pinned LLVM release plus a
-# pinned Debian sysroot keeps the host compiler out of the build. The sysroot
-# is Chromium's bullseye amd64 sysroot (glibc 2.31); its libasound is a
-# link-only stub, which resolves a link and cannot be run. It is pinned for
-# linux-x86_64 only, the one platform the gate is pinned for.
+# machine-specific facts into every action key. A pinned LLVM release plus
+# pinned Debian sysroots keeps the host compiler out of the build. One LLVM
+# distribution, run on the x86_64 host, serves two targets, each with its own
+# sysroot: Chromium's bullseye amd64 and arm64 sysroots (glibc 2.31), from the
+# same Chromium revision. Their libasound is a link-only stub, which resolves
+# a link and cannot be run. The gate runs on linux x86_64; linux aarch64 is
+# the Reachy's target, linked against the arm64 sysroot's shared libstdc++ 10
+# (it holds no static one), and every C and C++ compile for it is tuned for
+# the Cortex-A72 without the Cryptography Extension, which the CM4's lacks.
 # `dev_dependency`: registration is unconditional, and a module depending on
 # this one brings its own toolchain.
 bazel_dep(name = "toolchains_llvm", version = "1.12.0", dev_dependency = True)
@@ -423,6 +459,13 @@ sysroot(
     urls = ["https://commondatastorage.googleapis.com/chrome-linux-sysroot/52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d"],
 )
 
+sysroot(
+    name = "org_chromium_sysroot_linux_arm64",
+    dev_dependency = True,
+    sha256 = "c7176a4c7aacbf46bda58a029f39f79a68008d3dee6518f154dcf5161a5486d8",
+    urls = ["https://commondatastorage.googleapis.com/chrome-linux-sysroot/c7176a4c7aacbf46bda58a029f39f79a68008d3dee6518f154dcf5161a5486d8"],
+)
+
 llvm = use_extension(
     "@toolchains_llvm//toolchain/extensions:llvm.bzl",
     "llvm",
@@ -430,13 +473,23 @@ llvm = use_extension(
 )
 llvm.toolchain(
     name = "llvm_toolchain",
-    cxx_include_layout = {"linux-x86_64": "debian"},
+    cxx_include_layout = {
+        "linux-aarch64": "debian",
+        "linux-x86_64": "debian",
+    },
+    extra_compile_flags = {"linux-aarch64": ["-mcpu=cortex-a72+nocrypto"]},
     llvm_version = "23.1.4",
+    stdlib = {"linux-aarch64": "dynamic-stdc++-10"},
 )
 llvm.sysroot(
     name = "llvm_toolchain",
     label = "@org_chromium_sysroot_linux_x64//sysroot",
     targets = ["linux-x86_64"],
+)
+llvm.sysroot(
+    name = "llvm_toolchain",
+    label = "@org_chromium_sysroot_linux_arm64//sysroot",
+    targets = ["linux-aarch64"],
 )
 use_repo(llvm, "llvm_toolchain", "llvm_toolchain_llvm")
 

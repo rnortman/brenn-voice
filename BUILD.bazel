@@ -1,10 +1,19 @@
-"""The root package: it exports MODULE.bazel for the buildifier test and holds
-no other target. Libraries live under sansio/ and io/, processes under
-process/, the gate's targets under tools/, pinned native dependencies under
-third_party/.
+"""The root package: it exports MODULE.bazel for the buildifier test and the
+licence files for payloads, and holds no other target. Libraries live under
+sansio/ and io/, processes under process/, payloads for brenn-os's app slot
+under payload/, the gate's targets under tools/, pinned native dependencies
+under third_party/.
 """
 
 exports_files(
     ["MODULE.bazel"],
     visibility = ["//tools:__subpackages__"],
+)
+
+exports_files(
+    [
+        "LICENSE",
+        "NOTICE",
+    ],
+    visibility = ["//payload:__subpackages__"],
 )

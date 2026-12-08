@@ -1,0 +1,225 @@
+"""The payload rule for brenn-os's app slot, and the test of its tuning check.
+
+defs.bzl holds `brenn_app_payload`, `brenn_app_tree`, `brenn_app_files` and
+the tuning aspect. A payload fails analysis when its binary links a compile
+built for another target, another CPU or below full optimisation.
+
+`:planted` is a tree over `:planted_binary`, which links Rust, C and a build
+script each planted with wrong tuning flags, and one clean crate; the planted
+crate and build script are reached through aliases, as the crate hub's are.
+Its analysis fails; it is `manual`, which `//...` skips, and
+`:planted_tuning_test` holds that it fails and names every planted flag and
+not the clean targets. `:planted_copt_test` analyses it with
+--copt=-mcpu=generic and holds that the Rust toolchain's allocator library is
+named. `:planted_paths`, also `manual`, adds through its `extra` a file at
+each kind of bad path, and `:planted_paths_test` holds that each is named.
+The planted Rust but the build script is built for the host in `//...`; in
+the aarch64 configuration it is only analysed.
+"""
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rustfmt_test")
+load(":defs.bzl", "brenn_app_files", "brenn_app_tree")
+load(":planted_test.bzl", "planted_copt_test", "planted_failure_test")
+
+rust_binary(
+    name = "planted_binary",
+    srcs = ["planted/main.rs"],
+    edition = "2024",
+    link_deps = [":planted_c"],
+    deps = [
+        ":planted_clean",
+        ":planted_script",
+        ":planted_unoptimised",
+        ":planted_untuned_alias",
+    ],
+)
+
+alias(
+    name = "planted_untuned_alias",
+    actual = ":planted_untuned",
+)
+
+# The aarch64 flags are only analysed, never compiled.
+rust_library(
+    name = "planted_untuned",
+    srcs = ["planted/untuned.rs"],
+    edition = "2024",
+    rustc_flags = ["-Ctarget-cpu=generic"] + select({
+        "@platforms//cpu:aarch64": [
+            "--target=x86_64-unknown-linux-gnu",
+            "-Ctarget-feature=+aes",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rust_library(
+    name = "planted_unoptimised",
+    srcs = ["planted/unoptimised.rs"],
+    edition = "2024",
+    rustc_flags = ["-Copt-level=1"],
+)
+
+# The flags are given only where the check looks, which only analyses them:
+# no x86_64 compile is handed an AArch64 CPU name.
+cc_library(
+    name = "planted_c",
+    srcs = ["planted/planted.c"],
+    copts = select({
+        "@platforms//cpu:aarch64": [
+            "--target=x86_64-unknown-linux-gnu",
+            "-mcpu=generic",
+            "-O0",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rust_library(
+    name = "planted_script",
+    srcs = ["planted/script.rs"],
+    edition = "2024",
+    deps = [":build_script_build"],
+)
+
+alias(
+    name = "build_script_build",
+    actual = ":planted_script_bs",
+)
+
+# The script's CFLAGS must end in -mcpu=generic -O0: rules_rust appends this
+# value to the toolchain's and lets TARGET replace its own, and
+# :planted_tuning_test fails if it stops doing so. The script compiles
+# nothing, so the flags are inert when it runs; on the host, TARGET is the
+# host's own.
+cargo_build_script(
+    name = "planted_script_bs",
+    srcs = ["planted/build.rs"],
+    build_script_env = {
+        "CFLAGS": "-mcpu=generic -O0",
+        "TARGET": "x86_64-unknown-linux-gnu",
+    },
+    edition = "2024",
+)
+
+rust_library(
+    name = "planted_clean",
+    srcs = ["planted/clean.rs"],
+    edition = "2024",
+)
+
+brenn_app_files(name = "planted_extra")
+
+brenn_app_tree(
+    name = "planted",
+    binary = ":planted_binary",
+    cpu = "cortex-a72",
+    extra = ":planted_extra",
+    mcpu = "cortex-a72+nocrypto",
+    platform = "//payload/reachy:cm4",
+    run = "planted/run",
+    tags = ["manual"],
+    target_features = [
+        "-aes",
+        "-sha2",
+    ],
+    triple = "aarch64-unknown-linux-gnu",
+)
+
+planted_failure_test(
+    name = "planted_tuning_test",
+    size = "small",
+    absent = [
+        ":planted_binary:",
+        ":planted_clean:",
+    ],
+    messages = [
+        ":planted_untuned: Rustc: --target is \"x86_64-unknown-linux-gnu\"",
+        ":planted_untuned: Rustc: target-cpu is \"generic\"",
+        ":planted_untuned: Rustc: target-feature is \"+aes,-sha2\"",
+        ":planted_unoptimised: Rustc: opt-level is \"1\"",
+        ":planted_c: CppCompile: --target is \"x86_64-unknown-linux-gnu\"",
+        ":planted_c: CppCompile: -mcpu is \"generic\"",
+        ":planted_c: CppCompile: -O is \"-O0\"",
+        ":planted_script_bs: CargoBuildScriptRun: TARGET is \"x86_64-unknown-linux-gnu\"",
+        ":planted_script_bs: CargoBuildScriptRun: -mcpu is \"generic\"",
+        ":planted_script_bs: CargoBuildScriptRun: -O is \"-O0\"",
+    ],
+    target_under_test = ":planted",
+)
+
+planted_copt_test(
+    name = "planted_copt_test",
+    size = "small",
+    messages = ["//ffi/cc/allocator_library:cc_allocator_library: CppCompile: -mcpu is \"generic\""],
+    target_under_test = ":planted",
+)
+
+# Each file lands at a bad path; two land at one.
+brenn_app_files(
+    name = "planted_bad_paths",
+    files = {
+        "planted/build.rs": "dir/file",
+        "planted/clean.rs": "dir",
+        "planted/main.rs": "run",
+        "planted/planted.c": "twice",
+        "planted/run": "twice",
+        "planted/script.rs": "a b",
+        "planted/unoptimised.rs": "a/../b",
+        "planted/untuned.rs": "/abs",
+    },
+)
+
+brenn_app_tree(
+    name = "planted_paths",
+    binary = ":planted_clean_binary",
+    cpu = "cortex-a72",
+    extra = ":planted_bad_paths",
+    mcpu = "cortex-a72+nocrypto",
+    platform = "//payload/reachy:cm4",
+    run = "planted/run",
+    tags = ["manual"],
+    target_features = [
+        "-aes",
+        "-sha2",
+    ],
+    triple = "aarch64-unknown-linux-gnu",
+)
+
+rust_binary(
+    name = "planted_clean_binary",
+    srcs = ["planted/main.rs"],
+    edition = "2024",
+    deps = [":planted_clean"],
+)
+
+planted_failure_test(
+    name = "planted_paths_test",
+    size = "small",
+    absent = ["built otherwise"],
+    messages = [
+        "/abs: absolute",
+        "a b: holds \" \"",
+        "a/../b: not a plain relative path",
+        "dir: both a file and a directory",
+        "run: given by `run`, not by another entry",
+        "twice: given twice",
+    ],
+    target_under_test = ":planted_paths",
+)
+
+rustfmt_test(
+    name = "planted_rustfmt_test",
+    size = "small",
+    targets = [
+        ":planted_binary",
+        ":planted_clean",
+        ":planted_clean_binary",
+        ":planted_script",
+        ":planted_script_bs_",
+        ":planted_unoptimised",
+        ":planted_untuned",
+    ],
+)

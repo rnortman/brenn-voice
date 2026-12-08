@@ -1,0 +1,19 @@
+- The assistant now builds for the Reachy Mini.
+  `bazel build //payload/reachy` writes `reachy.tar.gz`, a payload in the
+  form brenn-os's app slot takes: a `run` script at its root, the assistant built for the
+  Reachy's computer (a Raspberry Pi CM4, linux on aarch64), ONNX Runtime
+  beside it, the three wake heads under `models/` and the licences under
+  `licences/`. `run` makes `$TMPDIR/recordings` as the recording directory
+  in RAM and starts the assistant on `settings.toml` at the payload's root.
+  - The archive the public tree builds carries no settings, and its `run`
+    exits saying so. A private build adds the settings, and any other file
+    that must not be public, through the `//payload/reachy:extra` flag; the
+    README's "The Reachy payload" shows how.
+  - The aarch64 build is hermetic, like the x86_64 one: its compilers,
+    sysroot and ONNX Runtime library are pinned and fetched by Bazel. It is
+    optimised and tuned for the CM4's Cortex-A72, leaving out the
+    Cryptography Extension that chip lacks, and the payload fails to build
+    if anything the assistant links was compiled otherwise. Any other target
+    is built for the Reachy with `--platforms=//payload/reachy:cm4`.
+  - `make check` now builds the payload too, so the whole assistant is
+    compiled a second time, for aarch64.

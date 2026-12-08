@@ -23,6 +23,12 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
+# The graphs' licence statement, for payloads that carry them.
+exports_files(
+    ["README.md"],
+    visibility = ["//payload:__subpackages__"],
+)
+
 rust_library(
     name = "openwakeword",
     srcs = [

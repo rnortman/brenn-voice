@@ -1,0 +1,118 @@
+"""The Reachy Mini's payload for brenn-os's app slot.
+
+`:reachy` is the archive, `reachy.tar.gz`: `run` at its root, the assistant
+`flex_assistant` beside ONNX Runtime, the wake heads under `models/` and the
+licences under `licences/`, built for `:cm4`. brenn-os executes `run`, which
+starts the assistant on `settings.toml` at the payload's root; the archive
+this package builds holds none, and a build adds it through `:extra`, a
+`brenn_app_files` named on the command line.
+
+`:cm4` is the Reachy's platform, linux on aarch64. Every linux aarch64 build
+in this repository is tuned for the CM4's Cortex-A72, which has no
+Cryptography Extension, by the toolchains, so any target is built for the
+Reachy with `bazel build --platforms=//payload/reachy:cm4 <target>`.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_test", "rustfmt_test")
+load("//tools/brenn_app:defs.bzl", "brenn_app_files", "brenn_app_payload")
+load(":extra_test.bzl", "extra_test", "fastbuild_test")
+
+platform(
+    name = "cm4",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+brenn_app_files(name = "no_extra")
+
+# The files a build adds to the payload: a brenn_app_files, which a private
+# build names with --//payload/reachy:extra=<label>.
+label_flag(
+    name = "extra",
+    build_setting_default = ":no_extra",
+    visibility = ["//visibility:public"],
+)
+
+brenn_app_payload(
+    name = "reachy",
+    binary = "//process/flex_assistant",
+    cpu = "cortex-a72",
+    extra = ":extra",
+    files = {
+        "//:LICENSE": "licences/LICENSE",
+        "//:NOTICE": "licences/NOTICE",
+        "//sansio/openwakeword:README.md": "licences/openwakeword.md",
+        "//sansio/openwakeword:alexa": "models/alexa_v0.1.onnx",
+        "//sansio/openwakeword:hey_jarvis": "models/hey_jarvis_v0.1.onnx",
+        "//sansio/openwakeword:hey_mycroft": "models/hey_mycroft_v0.1.onnx",
+        "//sansio/silero_vad:model/LICENSE": "licences/silero_vad.LICENSE",
+        "//third_party/onnxruntime:notices": "licences/onnxruntime-ThirdPartyNotices.txt",
+        "//third_party/onnxruntime:shared_library": "libonnxruntime.so.1",
+    },
+    mcpu = "cortex-a72+nocrypto",
+    platform = ":cm4",
+    run = "run",
+    target_features = [
+        "-aes",
+        "-sha2",
+    ],
+    triple = "aarch64-unknown-linux-gnu",
+    visibility = ["//visibility:public"],
+)
+
+brenn_app_files(
+    name = "test_extra",
+    files = {
+        "testdata/extra.txt": "extra/extra.txt",
+        "testdata/settings.toml": "settings.toml",
+    },
+)
+
+extra_test(
+    name = "extra_test",
+    size = "small",
+    target_under_test = ":reachy_tree",
+)
+
+fastbuild_test(
+    name = "fastbuild_test",
+    size = "small",
+    target_under_test = ":reachy_tree",
+)
+
+rust_test(
+    name = "payload_test",
+    size = "small",
+    srcs = ["payload_test.rs"],
+    data = [
+        ":reachy_mtree",
+        ":reachy_tree",
+    ],
+    edition = "2024",
+    env = {
+        "REACHY_FILES": "$(rootpaths :reachy_tree)",
+        "REACHY_MTREE": "$(rootpath :reachy_mtree)",
+    },
+)
+
+rust_test(
+    name = "run_test",
+    size = "small",
+    srcs = ["run_test.rs"],
+    data = ["run"],
+    edition = "2024",
+    env = {"REACHY_RUN": "$(rootpath run)"},
+    deps = ["@brenn_voice_crates//:tempfile"],
+)
+
+rustfmt_test(
+    name = "rustfmt_test",
+    size = "small",
+    targets = [
+        ":payload_test",
+        ":run_test",
+    ],
+)

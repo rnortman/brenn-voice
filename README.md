@@ -1277,6 +1277,14 @@ The libraries and the processes:
   It links `//io/alsa_pcm` through `//io/playback_lines`, so a process
   built on it loads its machine's libasound.
 
+`//payload/reachy`, a payload for brenn-os's app slot on the Reachy Mini:
+`//process/flex_assistant` built for linux aarch64 and tuned for the CM4's
+Cortex-A72, without its absent Cryptography Extension, with ONNX Runtime, the wake heads, the licences and a `run`
+that starts the assistant on the payload's `settings.toml`, which a private
+build adds through `//payload/reachy:extra`. `//tools/brenn_app` holds the
+rule that builds a payload and fails it at analysis when its binary links a
+compile built for another CPU or below full optimisation; see Building.
+
 `//process/flex_capture` runs the front end, and the wake scoring behind
 it, when given their sections, and `//process/aec_beams_replay` runs them over
 what `flex_capture` recorded.
@@ -1994,8 +2002,10 @@ healthy capture writes `capture_level` on stdout every ten seconds.
 
 ## Building
 
-Bazel is the build. On linux x86_64, the one platform the build is pinned for,
-a fresh clone needs bazelisk (as `bazel`), git and make, on a base system with
+Bazel is the build. It runs on linux x86_64, the one platform it is pinned to
+run on, and builds for linux x86_64 and, for the Reachy, linux aarch64, with
+the sysroot and ONNX Runtime library of each pinned. On it, a fresh clone
+needs bazelisk (as `bazel`), git and make, on a base system with
 `bash`, `grep`, `sed`, the coreutils, glibc 2.31 or newer and `libgcc_s`:
 
 ```sh
@@ -2006,6 +2016,54 @@ make check   # the gate
 The tests need no sound card, no installed ALSA and no installed C++ runtime:
 every native library they load is pinned and fetched by Bazel. `make help`
 lists every target.
+
+### The Reachy payload
+
+```sh
+bazel build //payload/reachy
+```
+
+writes `bazel-bin/payload/reachy/reachy.tar.gz`, a payload for brenn-os's
+app slot on the Reachy Mini, whose computer is a Raspberry Pi CM4. Its root
+holds `run`, which brenn-os executes; `flex_assistant`, built for linux
+aarch64 and tuned for the CM4's Cortex-A72, which has no Cryptography
+Extension; `libonnxruntime.so.1` beside
+it, which it finds through `$ORIGIN`; the three wake heads under `models/`;
+and the licences under `licences/`. `run` works from the payload's
+directory, makes `$TMPDIR/recordings`, the recording directory in RAM the
+device's settings name, and starts the assistant on `settings.toml` at the
+payload's root. `make check` builds the payload, and the build fails at
+analysis if anything the assistant links, the Rust toolchain's allocator
+library included, was compiled for another CPU or CPU features or below full
+optimisation. Any other target is built for the Reachy with
+`--platforms=//payload/reachy:cm4`.
+
+The archive built so carries no settings, and its `run` exits naming
+`settings.toml`. A private build adds the settings, and any other file the
+public tree must not hold, from a directory outside this tree and outside
+`/tmp` (the build's sandbox hides `/tmp`), whose `BUILD.bazel` declares a
+public `brenn_app_files` mapping its files to payload paths:
+
+```starlark
+load("@@//tools/brenn_app:defs.bzl", "brenn_app_files")
+
+brenn_app_files(
+    name = "reachy",
+    files = {"settings.toml": "settings.toml"},
+    visibility = ["//visibility:public"],
+)
+```
+
+The directory also holds an empty `REPO.bazel`. The payload is then built
+with
+
+```sh
+bazel build //payload/reachy --inject_repository=<name>=<dir> \
+    --//payload/reachy:extra=@<name>//:reachy
+```
+
+Every file added so lands at mode `0644`; a path given twice, `run`, an
+absolute path or one holding `..` fails the build.
 
 ## Licence
 
@@ -2022,3 +2080,12 @@ which embeds them, takes on that licence's terms; details in
 ONNX Runtime is fetched from Maven Central by checksum and is not
 redistributed here; it is under the MIT licence, and its third-party notices
 are in the artifact fetched, `ThirdPartyNotices.txt`.
+
+The Reachy payload does redistribute: it holds the assistant, ONNX Runtime's
+library and the three wake heads. Under `licences/` it carries `LICENSE` and
+`NOTICE`, the Silero model's licence as `silero_vad.LICENSE`, openWakeWord's
+statement of its graphs' licence as `openwakeword.md`, and ONNX Runtime's
+third-party notices as `onnxruntime-ThirdPartyNotices.txt`. It does not carry
+ONNX Runtime's own MIT licence text, which the artifact fetched does not
+hold, nor the licences of the third-party crates compiled into the
+assistant. Whoever hands the archive on to others gathers those.

@@ -237,7 +237,7 @@ fn recorded() -> Recorded {
         "{said:?}"
     );
 
-    assert!(records.borrow().iter().all(|r| !r.failed()));
+    assert!(records.borrow().iter().all(|r| r.failure().is_none()));
     Recorded {
         run,
         everything,
@@ -687,7 +687,7 @@ fn the_messages_no_run_says_are_their_lines() {
         for said in unreached() {
             record.said(&said);
         }
-        assert!(!record.failed());
+        assert_eq!(record.failure(), None);
         let got: Vec<Value> = out.lines()[1..].iter().map(without_ts).collect();
         let want: Vec<Value> = want.iter().map(without_ts).collect();
         assert_eq!(got, want, "{detail:?}");
@@ -796,13 +796,14 @@ fn a_record_whose_writer_fails_says_so_and_writes_nothing_more() {
         owner: Owner::Turn(TurnRef::new("t-1").unwrap()),
     };
     record.said(&unplaced());
-    assert!(!record.failed());
+    assert_eq!(record.failure(), None);
     broken.set(true);
     record.said(&unplaced());
-    assert!(record.failed());
+    let failure = record.failure().map(str::to_owned);
+    assert!(failure.is_some());
     broken.set(false);
     record.said(&unplaced());
-    assert!(record.failed());
+    assert_eq!(record.failure().map(str::to_owned), failure);
     let events: Vec<String> = out.lines().iter().map(|l| event_of(l).to_owned()).collect();
     assert_eq!(events, ["turn_record_started", "turn_unplaced"]);
 }

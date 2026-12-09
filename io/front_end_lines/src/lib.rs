@@ -15,6 +15,8 @@
 //! - `front_end_discontinuity`: a discontinuity stated to the stages, and
 //!   what each flushed when told.
 //! - `front_end_time`: the time the front end spent over an interval.
+//! - `front_end_dropped`: blocks dropped before the front end over a
+//!   stretch of the capture, by cause.
 //! - `front_end_failed`: the front end failed; the capture goes on.
 //! - `front_end_stopped`: the front end's end and its counts.
 //!
@@ -27,14 +29,16 @@
 //! stream's clock. A mean square, and `front_end_started`'s reference
 //! `floor`, are at the reference samples' scale and on no clock. `front_end_failed`'s `at_frame` is the capture's position
 //! when the failure was seen, an index of the capture's clock, and not the
-//! frame that failed. An `f32` is printed in its shortest form that reads
+//! frame that failed. `front_end_dropped`'s `since_frame` and `at_frame` are
+//! the capture's positions likewise, bounding the stretch whose blocks it
+//! counts. An `f32` is printed in its shortest form that reads
 //! back to the same value.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 
-use audio_input::LossCause;
+use audio_input::{DropCause, LossCause};
 use brenn_acoustics::activity::Block;
 use brenn_acoustics::array::LineArray;
 use brenn_acoustics::kalman_echo::{KalmanConfig, Observation};
@@ -58,14 +62,15 @@ pub enum Detail {
 
 /// Why frames did not reach the stages, as `front_end_discontinuity`'s
 /// `cause` states it: the capture's own name for a capture's loss
-/// ([`LossCause::name`]), else `not_taken` or `epoch_ended`.
+/// ([`LossCause::name`]), the drop's name for a block dropped
+/// ([`DropCause::name`], each starting `dropped_`), or `epoch_ended`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     /// The capture lost them.
     Capture(LossCause),
     /// The capture delivered the frames and whatever drives the front end
-    /// did not hand them over.
-    NotTaken,
+    /// dropped them, for the cause stated.
+    Dropped(DropCause),
     /// The capture clock's epoch ended: the frames after it count in another
     /// epoch.
     EpochEnded,
@@ -76,7 +81,7 @@ impl Cause {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Capture(cause) => cause.name(),
-            Self::NotTaken => "not_taken",
+            Self::Dropped(cause) => cause.name(),
             Self::EpochEnded => "epoch_ended",
         }
     }
@@ -151,13 +156,36 @@ pub struct Started<'a> {
     pub lines_out: &'a str,
 }
 
+/// The blocks dropped before the front end over a stretch of the capture, as
+/// `front_end_dropped` states it.
+///
+/// **Clocks.** `since_frame` and `at_frame` are the capture's positions at
+/// the stretch's start and end, frame indices of the capture's clock in the
+/// epoch its caller minted; the blocks counted are those the capture
+/// delivered between them. `frames` counts frames of that clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped {
+    pub since_frame: u64,
+    pub at_frame: u64,
+    /// Blocks dropped because the queue had no free place.
+    pub blocks_queue_full: u64,
+    /// Blocks dropped while notices of earlier events waited before them.
+    pub blocks_catching_up: u64,
+    /// The frames of every block dropped.
+    pub frames: u64,
+}
+
 /// What the front end did by its end, as `front_end_stopped` states it.
 /// Counts are of blocks and of frames of the capture's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stopped<'a> {
     pub blocks_offered: u64,
-    pub blocks_not_taken: u64,
-    pub frames_not_taken: u64,
+    /// Blocks dropped because the queue had no free place.
+    pub blocks_dropped_queue_full: u64,
+    /// Blocks dropped while notices of earlier events waited before them.
+    pub blocks_dropped_catching_up: u64,
+    /// The frames of every block dropped.
+    pub frames_dropped: u64,
     pub end: End,
     /// The failure's text; `None` unless the front end failed.
     pub detail: Option<&'a str>,
@@ -288,10 +316,20 @@ struct FailedLine {
 }
 
 #[derive(Serialize)]
+struct DroppedLine {
+    since_frame: u64,
+    at_frame: u64,
+    blocks_queue_full: u64,
+    blocks_catching_up: u64,
+    frames: u64,
+}
+
+#[derive(Serialize)]
 struct StoppedLine<'a> {
     blocks_offered: u64,
-    blocks_not_taken: u64,
-    frames_not_taken: u64,
+    blocks_dropped_queue_full: u64,
+    blocks_dropped_catching_up: u64,
+    frames_dropped: u64,
     end: End,
     detail: Option<&'a str>,
 }
@@ -465,14 +503,30 @@ pub fn open_lines_out(path: &str) -> Result<File, String> {
         .map_err(|e| format!("{path} cannot take the front end's lines: {e}"))
 }
 
+/// `front_end_dropped`: blocks the capture delivered between two of its
+/// positions were dropped before the front end, by cause.
+pub fn dropped<W: Write>(lines: &mut Lines<W>, d: &Dropped) {
+    lines.emit(
+        "front_end_dropped",
+        &DroppedLine {
+            since_frame: d.since_frame,
+            at_frame: d.at_frame,
+            blocks_queue_full: d.blocks_queue_full,
+            blocks_catching_up: d.blocks_catching_up,
+            frames: d.frames,
+        },
+    );
+}
+
 /// `front_end_stopped`: the front end's end and its counts.
 pub fn stopped<W: Write>(lines: &mut Lines<W>, s: &Stopped<'_>) {
     lines.emit(
         "front_end_stopped",
         &StoppedLine {
             blocks_offered: s.blocks_offered,
-            blocks_not_taken: s.blocks_not_taken,
-            frames_not_taken: s.frames_not_taken,
+            blocks_dropped_queue_full: s.blocks_dropped_queue_full,
+            blocks_dropped_catching_up: s.blocks_dropped_catching_up,
+            frames_dropped: s.frames_dropped,
             end: s.end,
             detail: s.detail,
         },
@@ -713,7 +767,26 @@ mod tests {
                 "transfer_error",
                 None,
             ),
-            (Cause::NotTaken, "not_taken", Some(320)),
+            (
+                Cause::Dropped(DropCause::QueueFull),
+                "dropped_queue_full",
+                Some(320),
+            ),
+            (
+                Cause::Dropped(DropCause::CatchingUp),
+                "dropped_catching_up",
+                Some(320),
+            ),
+            (
+                Cause::Dropped(DropCause::CauseNotRecorded),
+                "dropped_cause_not_recorded",
+                Some(320),
+            ),
+            (
+                Cause::Dropped(DropCause::ByRecorder),
+                "dropped_by_recorder",
+                Some(320),
+            ),
             (Cause::EpochEnded, "epoch_ended", None),
         ] {
             let end = 6_400 + frames.unwrap_or(0);
@@ -789,8 +862,9 @@ mod tests {
         ] {
             let s = Stopped {
                 blocks_offered: 100,
-                blocks_not_taken: 3,
-                frames_not_taken: 960,
+                blocks_dropped_queue_full: 2,
+                blocks_dropped_catching_up: 1,
+                frames_dropped: 960,
                 end,
                 detail,
             };
@@ -799,13 +873,36 @@ mod tests {
                 json!({
                     "event": "front_end_stopped",
                     "blocks_offered": 100,
-                    "blocks_not_taken": 3,
-                    "frames_not_taken": 960,
+                    "blocks_dropped_queue_full": 2,
+                    "blocks_dropped_catching_up": 1,
+                    "frames_dropped": 960,
                     "end": name,
                     "detail": detail,
                 })
             );
         }
+    }
+
+    #[test]
+    fn dropped_states_the_stretch_and_the_counts_by_cause() {
+        let d = Dropped {
+            since_frame: 160_000,
+            at_frame: 320_000,
+            blocks_queue_full: 3,
+            blocks_catching_up: 5,
+            frames: 2_560,
+        };
+        assert_eq!(
+            one(|l| dropped(l, &d)),
+            json!({
+                "event": "front_end_dropped",
+                "since_frame": 160_000,
+                "at_frame": 320_000,
+                "blocks_queue_full": 3,
+                "blocks_catching_up": 5,
+                "frames": 2_560,
+            })
+        );
     }
 
     #[test]

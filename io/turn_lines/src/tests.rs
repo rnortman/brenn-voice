@@ -12,7 +12,7 @@ use wake_claim::Direction;
 fn written(write: impl FnOnce(&mut Lines<Vec<u8>>)) -> String {
     let mut lines = Lines::new("test", Vec::new());
     write(&mut lines);
-    assert!(!lines.failed());
+    assert!(lines.failure().is_none());
     let out = String::from_utf8(lines.into_inner()).expect("lines are UTF-8");
     let line = out.strip_suffix('\n').expect("a line ends in a newline");
     assert!(!line.contains('\n'), "one line: {out:?}");
@@ -294,6 +294,56 @@ fn a_stop_of_the_process_s_own_states_its_reason() {
             Stopping::ThreadPanicked
         ))),
         json!({"event": "assistant_stopping", "reason": "thread_panicked"})
+    );
+}
+
+#[test]
+fn a_start_that_failed_states_its_reason_detail_and_status() {
+    for (reason, name, status) in [
+        (NotStarted::Usage, "usage", 2),
+        (NotStarted::Head, "head", 1),
+        (NotStarted::Models, "models", 1),
+        (NotStarted::Bus, "bus", 1),
+        (NotStarted::Stopped, "stopped", 0),
+    ] {
+        assert_eq!(
+            body(&written(|l| assistant_not_started(
+                l, reason, "why", status
+            ))),
+            json!({
+                "event": "assistant_not_started",
+                "reason": name,
+                "detail": "why",
+                "status": status,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_panic_states_its_thread_place_and_message_or_null() {
+    assert_eq!(
+        body(&written(|l| assistant_panicked(
+            l,
+            Some("capture"),
+            Some("src/run.rs:3:5"),
+            Some("boom")
+        ))),
+        json!({
+            "event": "assistant_panicked",
+            "thread": "capture",
+            "location": "src/run.rs:3:5",
+            "message": "boom",
+        })
+    );
+    assert_eq!(
+        body(&written(|l| assistant_panicked(l, None, None, None))),
+        json!({
+            "event": "assistant_panicked",
+            "thread": null,
+            "location": null,
+            "message": null,
+        })
     );
 }
 
@@ -1176,7 +1226,7 @@ fn a_header_read_would_refuse_is_refused_at_writing_and_nothing_is_written() {
             matches!(&refused, Err(InvalidStarted(why)) if why.starts_with(field)),
             "{field}: {refused:?}"
         );
-        assert!(!lines.failed());
+        assert!(lines.failure().is_none());
         assert!(lines.into_inner().is_empty(), "{field}");
     }
 }

@@ -347,6 +347,57 @@ fn each_item_goes_into_trouble_and_out() {
 }
 
 #[test]
+fn the_front_ends_drops_add_up_in_the_capture_item_and_are_not_trouble() {
+    let mut v = View::new();
+    shown(&mut v, &capture_started(Some(RID)));
+    for (since, at, queue_full, catching_up) in [(0, 160_000, 2, 3), (160_000, 320_000, 1, 4)] {
+        let dropped = ev(
+            "front_end_dropped",
+            json!({"since_frame": since, "at_frame": at, "blocks_queue_full": queue_full,
+                   "blocks_catching_up": catching_up, "frames": 1600}),
+        );
+        assert_eq!(after(&mut v, dropped, Item::Capture), State::Ok);
+    }
+    let mut block = String::new();
+    v.health(&mut block);
+    assert!(
+        block.contains("blocks dropped queue full 3 · blocks dropped catching up 7"),
+        "{block}"
+    );
+}
+
+#[test]
+fn an_alert_not_raised_is_counted_and_changes_no_state() {
+    let mut v = View::new();
+    let i = Item::Alerts;
+    let not_raised = || {
+        ev(
+            "alert_not_raised",
+            json!({"kind": "front_end", "severity": "warning", "title": "t", "body": "b",
+                   "earlier": 0, "reason": "once_per_run"}),
+        )
+    };
+    let handed = json!({"kind": "front_end", "severity": "warning", "title": "t", "body": "b",
+                        "earlier": 0, "delivery": "unconfirmed"});
+    assert_eq!(after(&mut v, ev("alert_handed_off", handed), i), State::Ok);
+    assert_eq!(after(&mut v, not_raised(), i), State::Ok);
+    let not_handed = json!({"kind": "bus", "severity": "warning", "title": "u", "body": "b",
+                            "earlier": 0, "reason": "not_attached", "detail": "d",
+                            "may_still_page": false});
+    assert_eq!(
+        after(&mut v, ev("alert_not_handed_off", not_handed), i),
+        State::Trouble
+    );
+    assert_eq!(after(&mut v, not_raised(), i), State::Trouble);
+    let mut block = String::new();
+    v.health(&mut block);
+    assert!(
+        block.contains("handed off 1 · not handed off 1 · not raised 2 · last warning \"u\""),
+        "{block}"
+    );
+}
+
+#[test]
 fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
     let mut v = View::new();
     assert_eq!(
@@ -355,7 +406,8 @@ fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
     );
     let stopped = ev(
         "front_end_stopped",
-        json!({"blocks_offered": 9, "blocks_not_taken": 0, "frames_not_taken": 0,
+        json!({"blocks_offered": 9, "blocks_dropped_queue_full": 0,
+               "blocks_dropped_catching_up": 0, "frames_dropped": 0,
                "end": "stopped", "detail": null}),
     );
     assert_eq!(after(&mut v, stopped, Item::Capture), State::Ok);
@@ -363,6 +415,18 @@ fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
         after(
             &mut v,
             ev("capture_stopped", json!({"frames": 9, "gaps": 0})),
+            Item::Stop
+        ),
+        State::Ok
+    );
+    let mut told_to_stop = View::new();
+    assert_eq!(
+        after(
+            &mut told_to_stop,
+            ev(
+                "assistant_not_started",
+                json!({"reason": "stopped", "detail": "d", "status": 0}),
+            ),
             Item::Stop
         ),
         State::Ok
@@ -383,7 +447,8 @@ fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
         (
             ev(
                 "front_end_stopped",
-                json!({"blocks_offered": 9, "blocks_not_taken": 2, "frames_not_taken": 512,
+                json!({"blocks_offered": 9, "blocks_dropped_queue_full": 1,
+                       "blocks_dropped_catching_up": 1, "frames_dropped": 512,
                        "end": "stalled", "detail": null}),
             ),
             Item::Capture,
@@ -405,6 +470,20 @@ fn capture_and_stop_trouble_is_for_good_and_a_clean_stop_is_not_trouble() {
         ),
         (
             ev("capture_failed", json!({"reason": "open", "detail": "d"})),
+            Item::Stop,
+        ),
+        (
+            ev(
+                "assistant_not_started",
+                json!({"reason": "usage", "detail": "d", "status": 2}),
+            ),
+            Item::Stop,
+        ),
+        (
+            ev(
+                "assistant_panicked",
+                json!({"thread": null, "location": null, "message": null}),
+            ),
             Item::Stop,
         ),
     ] {

@@ -4,10 +4,11 @@ use std::io::Write;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-use alert_policy::Trouble;
+use alert_policy::{Published, Trouble};
 use block_relay::{Consumer, Handed};
-use brain_link::Action;
+use brain_link::{Action, Notice};
 use brenn_stage::EpochId;
+use bus::CallFailure;
 use event_lines::Lines;
 use reply_playback::Gain;
 use state_series::Name;
@@ -56,8 +57,8 @@ use crate::serve::Asks;
 ///
 /// Each message that is a trouble of the process, a transcription's failure
 /// or the bus's loss, attachment or end, is sent as a [`Trouble`] after it is
-/// written; an ending of the consumer's is sent as
-/// [`Trouble::PipelineEnded`] with the text it returns. Nothing is judged
+/// written. An ending of the consumer's is only returned: the relay holds it
+/// as its end, and whoever runs the relay reports it. Nothing is judged
 /// here, and a trouble whose receiver is gone is dropped.
 ///
 /// **Clocks.** Every frame index is the capture's clock's, in the epoch
@@ -105,8 +106,8 @@ where
     /// `every_frames`, above zero, through `checkpointer`, the first under
     /// the name `first`. `Err` where the header is refused, with nothing
     /// written, and where the pipeline refuses the epoch, the record failed
-    /// or a request cannot be sent. The troubles of the messages said, and
-    /// an ending, go to `troubles`.
+    /// or a request cannot be sent. The troubles of the messages said go to
+    /// `troubles`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         mut pipeline: Pipeline,
@@ -176,7 +177,7 @@ where
         let starts = match &handed {
             Handed::Block(block) => block.first_frame(),
             Handed::Gap(gap) => gap.at_frame,
-            Handed::NotTaken(span) => span.start(),
+            Handed::Dropped(span, _) => span.start(),
         };
         self.checkpoint(starts)?;
         self.hand_inbox()?;
@@ -184,7 +185,9 @@ where
         match handed {
             Handed::Block(block) => self.call(|p, mut said| p.block(&block, &mut said)),
             Handed::Gap(gap) => self.call(|p, mut said| p.gap(&gap, &mut said)),
-            Handed::NotTaken(span) => self.call(|p, mut said| p.not_taken(span, &mut said)),
+            Handed::Dropped(span, cause) => {
+                self.call(|p, mut said| p.dropped(span, cause, &mut said))
+            }
         }
     }
 
@@ -269,43 +272,93 @@ where
     }
 
     /// What ends the consumer after a call: the call's refusal, a worker's
-    /// thread found ended, or the record failed, in that order.
+    /// thread found ended, or the record failed, in that order. A record
+    /// that failed is stated with the error its write met.
     fn ended(&self, done: Result<(), String>, lost: Option<String>) -> Result<(), String> {
         done?;
         if let Some(lost) = lost {
             return Err(lost);
         }
-        if self.record.failed() {
-            return Err("a write to the turn record failed".to_owned());
+        if let Some(error) = self.record.failure() {
+            return Err(format!("a write to the turn record failed: {error}"));
         }
         Ok(())
     }
-
-    /// `ended` sent as [`Trouble::PipelineEnded`] where it is a failure,
-    /// then returned.
-    fn said_ending(&self, ended: Result<(), String>) -> Result<(), String> {
-        if let Err(detail) = &ended {
-            let _ = self.troubles.send(Trouble::PipelineEnded {
-                detail: detail.clone(),
-            });
-        }
-        ended
-    }
 }
 
-/// The trouble `said` states, if it is one: a transcription's failure, or
-/// the bus's loss, attachment or end.
+/// The trouble `said` states, if it is one: a transcription's failure; the
+/// bus's loss, attachment or end; a publish to the brain that failed, a
+/// subscription not held, or a channel the bus named that no route holds.
 fn trouble(said: &Said<'_>) -> Option<Trouble> {
+    use brain_link::Said as Link;
+    let published = |what, channel: &str, failure: &CallFailure| Trouble::BrainPublish {
+        what,
+        channel: channel.to_owned(),
+        detail: failure.to_string(),
+        may_have_landed: failure.may_have_landed(),
+    };
     match said {
         Said::Outside {
             input: Input::Transcript { heard: Err(f), .. },
             ..
         } => Some(Trouble::Transcription((*f).clone())),
-        Said::Link(brain_link::Said::Detached { detail }) => Some(Trouble::BusDetached {
-            detail: detail.clone(),
-        }),
-        Said::Link(brain_link::Said::Attached(_)) => Some(Trouble::BusAttached),
-        Said::Link(brain_link::Said::Ended(end)) => Some(Trouble::BusEnded(end.clone())),
+        Said::Link(link) => match link {
+            Link::Detached { detail } => Some(Trouble::BusDetached {
+                detail: detail.clone(),
+            }),
+            Link::Attached(_) => Some(Trouble::BusAttached),
+            Link::Ended(end) => Some(Trouble::BusEnded(end.clone())),
+            Link::SendFailed {
+                channel, failure, ..
+            } => Some(published(Published::Utterance, channel, failure)),
+            Link::NoticeFailed {
+                channel,
+                notice,
+                failure,
+                ..
+            } => Some(published(
+                match notice {
+                    Notice::Wake => Published::Wake,
+                    Notice::Interruption => Published::Interruption,
+                    Notice::Dropped => Published::Dropped,
+                    Notice::Missed => Published::Missed,
+                },
+                channel,
+                failure,
+            )),
+            Link::CommandFailed {
+                channel, failure, ..
+            } => Some(published(Published::Command, channel, failure)),
+            Link::ContractRefused {
+                channel, failure, ..
+            } => Some(published(Published::Contract, channel, failure)),
+            Link::RestartedRefused {
+                channel, failure, ..
+            } => Some(published(Published::Restarted, channel, failure)),
+            Link::NotListening {
+                channel, failure, ..
+            } => Some(Trouble::BrainSubscription {
+                channel: channel.clone(),
+                detail: failure.as_ref().map_or_else(
+                    || "the bus answered it unavailable or dropped it".to_owned(),
+                    ToString::to_string,
+                ),
+            }),
+            Link::UnknownChannel { channel } => Some(Trouble::BrainUnknownChannel {
+                channel: channel.clone(),
+            }),
+            // Not errors: what became of a message from the brain or of a
+            // publish that went out, which the record and the link carry.
+            Link::Listening { .. }
+            | Link::Reply { .. }
+            | Link::Announcement { .. }
+            | Link::Refused { .. }
+            | Link::Missed { .. }
+            | Link::Dropped { .. }
+            | Link::Sent { .. }
+            | Link::ContractPublished { .. }
+            | Link::RestartedPublished { .. } => None,
+        },
         _ => None,
     }
 }
@@ -392,8 +445,7 @@ where
     /// The inbox handed, then one [`turn_pipeline::Input::Time`], then
     /// `handed` as a block, a gap or a loss.
     fn handed(&mut self, handed: Handed<'_>) -> Result<(), String> {
-        let ended = self.hand_handed(handed);
-        self.said_ending(ended)
+        self.hand_handed(handed)
     }
 
     fn spent(&mut self, _frames: u64, _spent_us: u64) {}
@@ -401,8 +453,7 @@ where
     /// The inbox handed once more; the first failure is returned and
     /// nothing is handed after it.
     fn finish(&mut self) -> Result<(), String> {
-        let ended = self.hand_inbox();
-        self.said_ending(ended)
+        self.hand_inbox()
     }
 }
 
@@ -480,6 +531,114 @@ mod tests {
         for (said, expected) in cases {
             assert_eq!(trouble(&Said::Link(said)), Some(expected));
         }
+    }
+
+    #[test]
+    fn each_publish_to_the_brain_that_failed_is_its_trouble_with_what_it_was() {
+        let failure = CallFailure::NotAttached;
+        let lost = CallFailure::Lost {
+            detail: "reset".to_owned(),
+        };
+        let channel = || "pod.u".to_owned();
+        let notice = |notice| brain_link::Said::NoticeFailed {
+            route: "assistant".to_owned(),
+            channel: channel(),
+            notice,
+            failure: failure.clone(),
+        };
+        let cases = [
+            (
+                brain_link::Said::SendFailed {
+                    route: "assistant".to_owned(),
+                    channel: channel(),
+                    turn: brain_codec::TurnRef::new("t-1").unwrap(),
+                    failure: lost.clone(),
+                },
+                Published::Utterance,
+                &lost,
+            ),
+            (notice(Notice::Wake), Published::Wake, &failure),
+            (
+                notice(Notice::Interruption),
+                Published::Interruption,
+                &failure,
+            ),
+            (notice(Notice::Dropped), Published::Dropped, &failure),
+            (notice(Notice::Missed), Published::Missed, &failure),
+            (
+                brain_link::Said::CommandFailed {
+                    word: "lights".to_owned(),
+                    channel: channel(),
+                    failure: lost.clone(),
+                },
+                Published::Command,
+                &lost,
+            ),
+            (
+                brain_link::Said::ContractRefused {
+                    route: "assistant".to_owned(),
+                    channel: channel(),
+                    failure: failure.clone(),
+                },
+                Published::Contract,
+                &failure,
+            ),
+            (
+                brain_link::Said::RestartedRefused {
+                    route: "assistant".to_owned(),
+                    channel: channel(),
+                    failure: failure.clone(),
+                },
+                Published::Restarted,
+                &failure,
+            ),
+        ];
+        for (said, what, failure) in cases {
+            assert_eq!(
+                trouble(&Said::Link(said)),
+                Some(Trouble::BrainPublish {
+                    what,
+                    channel: channel(),
+                    detail: failure.to_string(),
+                    may_have_landed: failure.may_have_landed(),
+                })
+            );
+        }
+        assert!(lost.may_have_landed() && !failure.may_have_landed());
+    }
+
+    #[test]
+    fn a_subscription_not_held_and_an_unknown_channel_are_troubles() {
+        let not_listening = |failure| {
+            Said::Link(brain_link::Said::NotListening {
+                route: "assistant".to_owned(),
+                channel: "pod.r".to_owned(),
+                retry_in: Duration::from_secs(30),
+                failure,
+            })
+        };
+        assert_eq!(
+            trouble(&not_listening(Some(CallFailure::TimedOut))),
+            Some(Trouble::BrainSubscription {
+                channel: "pod.r".to_owned(),
+                detail: "no answer within the budget".to_owned(),
+            })
+        );
+        assert_eq!(
+            trouble(&not_listening(None)),
+            Some(Trouble::BrainSubscription {
+                channel: "pod.r".to_owned(),
+                detail: "the bus answered it unavailable or dropped it".to_owned(),
+            })
+        );
+        assert_eq!(
+            trouble(&Said::Link(brain_link::Said::UnknownChannel {
+                channel: "pod.x".to_owned(),
+            })),
+            Some(Trouble::BrainUnknownChannel {
+                channel: "pod.x".to_owned(),
+            })
+        );
     }
 
     #[test]

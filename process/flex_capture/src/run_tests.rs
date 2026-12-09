@@ -141,7 +141,8 @@ mod tests {
             record,
             Some(plays),
             no_front(),
-        );
+        )
+        .status();
         (status, parsed(&lines.into_inner()))
     }
 
@@ -313,7 +314,8 @@ mod tests {
             record,
             Some(&mut plays),
             no_front(),
-        );
+        )
+        .status();
         let lines = parsed(&lines.into_inner());
         assert_eq!(status, FAILED);
         assert_eq!(
@@ -392,7 +394,8 @@ mod tests {
             record,
             Some(&mut plays),
             no_front(),
-        );
+        )
+        .status();
         assert_eq!(status, STOPPED);
         let lines = parsed(&lines.into_inner().written);
         // `null` delivers without pacing, so the capture may also report
@@ -439,7 +442,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lines_out = dir.path().join("front.jsonl");
         // `null` delivers without pacing: a queue longer than the run holds
-        // every block, so none is not taken.
+        // every block, so none is dropped.
         let relay = flex_card::RelayArgs {
             queue_blocks: 2000,
             stall_frames: crate::scripted::UNREACHED_STALL,
@@ -516,7 +519,8 @@ mod tests {
             record,
             no_play(),
             Some(front),
-        );
+        )
+        .status();
         let lines = parsed(&lines.into_inner().written);
         assert_eq!(status, STOPPED, "{lines:?}");
 
@@ -546,8 +550,9 @@ mod tests {
         let stopped = of(&lines, "front_end_stopped");
         assert_eq!(stopped.len(), 1, "{lines:?}");
         assert_eq!(stopped[0]["end"], "stopped");
-        assert_eq!(stopped[0]["blocks_not_taken"], 0);
-        assert_eq!(stopped[0]["frames_not_taken"], 0);
+        assert_eq!(stopped[0]["blocks_dropped_queue_full"], 0);
+        assert_eq!(stopped[0]["blocks_dropped_catching_up"], 0);
+        assert_eq!(stopped[0]["frames_dropped"], 0);
         let captured_frames = lines.last().unwrap()["frames"].as_u64().unwrap();
         assert!(captured_frames >= 160_000, "{captured_frames}");
 
@@ -593,7 +598,8 @@ mod tests {
             record,
             no_play(),
             Some(front),
-        );
+        )
+        .status();
         (status, parsed(&lines.into_inner()))
     }
 
@@ -641,8 +647,9 @@ mod tests {
         assert_eq!(started["lines_out"], "scripted.jsonl");
         let stopped = &lines[2];
         assert_eq!(stopped["blocks_offered"], 60);
-        assert_eq!(stopped["blocks_not_taken"], 0);
-        assert_eq!(stopped["frames_not_taken"], 0);
+        assert_eq!(stopped["blocks_dropped_queue_full"], 0);
+        assert_eq!(stopped["blocks_dropped_catching_up"], 0);
+        assert_eq!(stopped["frames_dropped"], 0);
         assert_eq!(stopped["end"], "stopped");
         assert!(stopped["detail"].is_null());
 
@@ -858,8 +865,9 @@ mod tests {
         assert_eq!(stopped["end"], "failed");
         assert_eq!(stopped["detail"], detail);
         assert_eq!(stopped["blocks_offered"], 0);
-        assert_eq!(stopped["blocks_not_taken"], 0);
-        assert_eq!(stopped["frames_not_taken"], 0);
+        assert_eq!(stopped["blocks_dropped_queue_full"], 0);
+        assert_eq!(stopped["blocks_dropped_catching_up"], 0);
+        assert_eq!(stopped["frames_dropped"], 0);
         assert_eq!(lines[4]["frames"], 600);
         assert!(out.bytes().is_empty(), "no consumer ran");
         assert_recorded_whole(&path, 30);
@@ -924,16 +932,23 @@ mod tests {
             [
                 "capture_started",
                 "front_end_started",
+                "front_end_failed",
                 "front_end_stopped",
                 "capture_stopped"
             ]
         );
-        let stopped = &lines[2];
+        assert_eq!(
+            lines[2]["detail"],
+            "the front end's thread did not end within 1000 ms of the stop; it is left to itself"
+        );
+        assert_eq!(lines[2]["at_frame"], 200);
+        let stopped = &lines[3];
         assert_eq!(stopped["end"], "stalled");
         assert!(stopped["detail"].is_null());
         assert_eq!(stopped["blocks_offered"], 10);
-        assert_eq!(stopped["blocks_not_taken"], 0);
-        assert_eq!(lines[3]["frames"], 200);
+        assert_eq!(stopped["blocks_dropped_queue_full"], 0);
+        assert_eq!(stopped["blocks_dropped_catching_up"], 0);
+        assert_eq!(lines[4]["frames"], 200);
         assert_recorded_whole(&path, 10);
     }
 
@@ -946,7 +961,7 @@ mod tests {
         let out = SharedBuf::default();
         let (release, held) = mpsc::channel();
         // Held in its first block for the whole run, behind two places: the
-        // third block not taken reaches the bound.
+        // third block dropped reaches the bound.
         let mut front =
             crate::scripted::front(2, Detail::Summary, out.clone()).wrapped(|inner| HeldAt {
                 inner,
@@ -968,6 +983,7 @@ mod tests {
                 "capture_started",
                 "front_end_started",
                 "front_end_failed",
+                "front_end_dropped",
                 "front_end_stopped",
                 "capture_stopped"
             ]
@@ -980,12 +996,26 @@ mod tests {
         );
         let at = failed["at_frame"].as_u64().unwrap();
         assert!((80..=120).contains(&at), "{at}");
-        let stopped = &lines[3];
+        // No interval ended: the one line is the run's, from its start.
+        let dropped = &lines[3];
+        assert_eq!(dropped["since_frame"], 0);
+        assert_eq!(dropped["at_frame"], 600);
+        assert_eq!(
+            dropped["blocks_queue_full"].as_u64().unwrap()
+                + dropped["blocks_catching_up"].as_u64().unwrap(),
+            3
+        );
+        assert_eq!(dropped["frames"], 60);
+        let stopped = &lines[4];
         assert_eq!(stopped["end"], "stalled");
         assert_eq!(stopped["blocks_offered"], 30);
-        assert_eq!(stopped["blocks_not_taken"], 3);
-        assert_eq!(stopped["frames_not_taken"], 60);
-        assert_eq!(lines[4]["frames"], 600);
+        assert_eq!(
+            stopped["blocks_dropped_queue_full"].as_u64().unwrap()
+                + stopped["blocks_dropped_catching_up"].as_u64().unwrap(),
+            3
+        );
+        assert_eq!(stopped["frames_dropped"], 60);
+        assert_eq!(lines[5]["frames"], 600);
 
         let summary = frame_log_file::summarize(&path).unwrap();
         assert_eq!(summary.frames_recorded, 600);

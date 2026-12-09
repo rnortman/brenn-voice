@@ -55,6 +55,15 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
             ev.u64("at_frame")?,
             ev.str("detail")?
         ),
+        "front_end_dropped" => format!(
+            "front end DROPPED {} between frames {} and {}: {} blocks with the queue full, {} \
+             catching up",
+            len(ev.u64("frames")?, rate),
+            ev.u64("since_frame")?,
+            ev.u64("at_frame")?,
+            ev.u64("blocks_queue_full")?,
+            ev.u64("blocks_catching_up")?
+        ),
         "front_end_stopped" => front_end_stopped(ev)?,
         "wake_claim" => format!("claim {}", word_on(ev)?),
         "wake_crossing" => format!("single-mic crossing {}", word_on(ev)?),
@@ -369,7 +378,21 @@ pub(crate) fn sentence(ev: &Ev, h: &Health) -> Result<Option<String>, Miss> {
                 ev.str("detail")?
             )
         }
+        "alert_not_raised" => format!("{} not raised: {}", alert(ev)?, ev.str("reason")?),
         "assistant_stopping" => format!("stopping: {}", ev.str("reason")?),
+        "assistant_not_started" => format!(
+            "NOT STARTED: {}: {}, exit status {}",
+            ev.str("reason")?,
+            ev.str("detail")?,
+            ev.u64("status")?
+        ),
+        "assistant_panicked" => format!(
+            "thread {} PANICKED at {}: {}",
+            ev.opt_str("thread")?.map_or("(unnamed)".to_owned(), quoted),
+            ev.opt_str("location")?.unwrap_or("an unknown place"),
+            ev.opt_str("message")?
+                .unwrap_or("(the message is not text)")
+        ),
         _ => return Ok(None),
     };
     Ok(Some(said))
@@ -581,11 +604,13 @@ fn front_end_stopped(ev: &Ev) -> Result<String, Miss> {
         None => String::new(),
     };
     Ok(format!(
-        "front end ended {}: {} of {} blocks not taken, {} frames{detail}",
+        "front end ended {}: of {} blocks, {} dropped with the queue full and {} catching \
+         up, {} frames{detail}",
         ev.str("end")?,
-        ev.u64("blocks_not_taken")?,
         ev.u64("blocks_offered")?,
-        ev.u64("frames_not_taken")?
+        ev.u64("blocks_dropped_queue_full")?,
+        ev.u64("blocks_dropped_catching_up")?,
+        ev.u64("frames_dropped")?
     ))
 }
 

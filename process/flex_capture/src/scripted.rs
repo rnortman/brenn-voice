@@ -38,7 +38,7 @@ pub fn run_with<S: SeriesDir, K: Consumer>(
     let mut lines = CaptureLines::new(event_lines::Lines::new("flex_capture", Vec::new()));
     let mut levels = [ChannelLevel::default(); FRONT_ROLES.len()];
     let plays: Option<&mut Plays<FakeOut>> = None;
-    let status = run(stream, &mut levels, stop, &mut lines, record, plays, front);
+    let status = run(stream, &mut levels, stop, &mut lines, record, plays, front).status();
     (status, recorded_series::parsed(&lines.into_inner()))
 }
 

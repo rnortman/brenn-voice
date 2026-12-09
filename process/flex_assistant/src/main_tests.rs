@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
+use recorded_series::parsed;
 use statement_text::{Written, cut, restated, without, written};
 
 use super::*;
@@ -79,14 +80,20 @@ fn stopped() -> &'static AtomicBool {
 /// and what it wrote on its lines.
 fn run_stopping(args: &[OsString], stop: fn() -> &'static AtomicBool) -> (u8, Vec<u8>) {
     let mut out = Vec::new();
-    let status = main_with(
-        args,
-        &mut out,
-        Path::new(PROC),
-        &AtomicBool::new(false),
-        stop,
-    );
+    let status = main_with(args, &mut out, Path::new(PROC), &Flag::new(), stop);
     (status, out)
+}
+
+/// The detail of the one line `out` holds, `assistant_not_started` with
+/// `reason` and `status`; panics unless `out` is that line alone.
+fn not_started_alone(out: &[u8], reason: &str, status: u8) -> String {
+    let lines = parsed(out);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    let line = &lines[0];
+    assert_eq!(line["event"], "assistant_not_started", "{line}");
+    assert_eq!(line["reason"], reason, "{line}");
+    assert_eq!(line["status"], status, "{line}");
+    line["detail"].as_str().unwrap().to_owned()
 }
 
 /// The process run over `args`, never stopped: its exit status and what it
@@ -112,7 +119,10 @@ fn head_failure(args: &Args) -> String {
     match read_heads(&args.settings.wake.words) {
         Err(why) => why,
         Ok(heads) => match models(&heads) {
-            Err(why) => why,
+            Err((refused, why)) => {
+                assert_eq!(refused, NotStarted::Head, "{why}");
+                why
+            }
             Ok(_) => panic!("the heads loaded"),
         },
     }
@@ -171,14 +181,18 @@ fn a_command_line_or_a_statement_it_does_not_understand_exits_2_before_anything_
             &[OsString::from("--play"), "reply.wav".into()],
         ]
         .concat(),
-        vec![OsString::from("--settings"), missing.into()],
+        vec![OsString::from("--settings"), missing.clone().into()],
     ];
     lines.extend(written.iter().map(|w| w.line.clone()));
     for args in &lines {
         let (status, out) = run_with(args);
         assert_eq!(status, USAGE_ERROR, "{args:?}");
-        assert!(out.is_empty(), "{args:?}");
+        let detail = not_started_alone(&out, "usage", USAGE_ERROR);
+        assert!(!detail.is_empty(), "{args:?}");
     }
+    let (_, out) = run_with(&[OsString::from("--settings"), missing.clone().into()]);
+    let detail = not_started_alone(&out, "usage", USAGE_ERROR);
+    assert!(detail.contains(&missing.display().to_string()), "{detail}");
     assert!(dirs.untouched());
     assert!(!dialled(&listener));
 }
@@ -208,13 +222,17 @@ fn a_word_whose_head_cannot_be_read_or_is_refused_exits_1_naming_its_key_before_
         let line = written(&statement);
         let (status, out) = run_with(&line.line);
         assert_eq!(status, flex_card::FAILED, "{head:?}");
-        assert!(out.is_empty(), "{head:?}");
         assert!(dirs.untouched(), "{head:?}");
         assert!(!dialled(&listener), "{head:?}");
 
         let why = head_failure(&cli::parse(&line.line).unwrap());
         assert!(why.starts_with("word[1].model: "), "{why}");
         assert!(why.contains(head.to_str().unwrap()), "{why}");
+        assert_eq!(
+            not_started_alone(&out, "head", flex_card::FAILED),
+            why,
+            "{head:?}"
+        );
     }
 }
 
@@ -248,7 +266,9 @@ fn graphs_that_will_not_load_exit_1_before_the_bus_is_dialled() {
     );
     let (status, out) = run_with(&written(&statement).line);
     assert_eq!(status, flex_card::FAILED);
-    assert!(out.is_empty());
+    // The graph that does not load is a word's head.
+    let why = not_started_alone(&out, "head", flex_card::FAILED);
+    assert!(why.starts_with("word[0].model: "), "{why}");
     assert!(dirs.untouched());
     assert!(!dialled(&listener));
 }
@@ -269,7 +289,7 @@ fn a_configuration_the_pipeline_refuses_exits_2_before_the_bus_is_dialled() {
         let line = written(&restated(&statement, header, key, value));
         let (status, out) = run_with(&line.line);
         assert_eq!(status, USAGE_ERROR, "{key} {value}");
-        assert!(out.is_empty(), "{key} {value}");
+        not_started_alone(&out, "usage", USAGE_ERROR);
     }
     assert!(dirs.untouched());
     assert!(!dialled(&listener));
@@ -359,7 +379,7 @@ fn checkpoints_a_budget_cannot_hold_exit_2_naming_their_keys_before_the_bus_is_d
         assert_eq!(check(&args, pinned_models(&args)).unwrap_err(), why);
         let (status, out) = run_with(&line.line);
         assert_eq!(status, USAGE_ERROR, "{key}");
-        assert!(out.is_empty(), "{key}");
+        assert_eq!(not_started_alone(&out, "usage", USAGE_ERROR), why, "{key}");
 
         let taken = restated(&statement, "[turn_record]", key, &taken.to_string());
         let args = cli::parse(&written(&taken).line).unwrap();
@@ -407,7 +427,8 @@ fn a_bus_nothing_answers_exits_1_after_the_first_attach_wait_and_no_card_is_look
     assert!(started.elapsed() >= Duration::from_millis(300));
     // The card's name matches none, and no `capture_failed` is written: the
     // card was not looked for.
-    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    let why = not_started_alone(&out, "bus", flex_card::FAILED);
+    assert!(why.starts_with(&format!("attaching to {url}: ")), "{why}");
     assert!(dirs.untouched());
 }
 
@@ -435,7 +456,10 @@ fn a_stop_during_the_attach_wait_exits_0_with_nothing_opened() {
     let started = Instant::now();
     let (status, out) = run_stopping(&written(&statement).line, stopped);
     assert_eq!(status, flex_card::STOPPED);
-    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(
+        not_started_alone(&out, "stopped", flex_card::STOPPED),
+        format!("stopped while attaching to {url}")
+    );
     assert!(dirs.untouched());
     assert!(
         started.elapsed() < Duration::from_secs(10),
@@ -610,7 +634,8 @@ fn a_token_file_others_can_write_exits_1_before_the_bus_is_dialled() {
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o646)).unwrap();
     let (status, out) = run_with(&dirs.line(&url).line);
     assert_eq!(status, flex_card::FAILED);
-    assert!(out.is_empty());
+    let why = not_started_alone(&out, "bus", flex_card::FAILED);
+    assert!(why.starts_with("the bus: "), "{why}");
     assert!(dirs.untouched());
     assert!(!dialled(&listener));
 }
@@ -625,7 +650,7 @@ fn a_token_file_others_can_read_reaches_the_bus() {
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (status, out) = run_with(&dirs.line(&url).line);
     assert_eq!(status, flex_card::FAILED);
-    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    not_started_alone(&out, "bus", flex_card::FAILED);
     assert!(dirs.untouched());
     assert!(dialled(&listener));
 }

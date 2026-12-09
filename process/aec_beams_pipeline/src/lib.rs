@@ -13,7 +13,7 @@
 //!
 //! It is fed what a capture produces, an [`InputBlock`] at a time, with the
 //! capture's [`Gap`]s between, and the frames the capture delivered that its
-//! driver did not hand over, with [`Pipeline::not_taken`]. Each call is given
+//! driver dropped, with [`Pipeline::dropped`] and the drop's cause. Each call is given
 //! a [`Tap`]: what the pipeline says goes to it, and it is shown the rings
 //! wherever frames were written, so that a reader inside the call misses no
 //! frame. Everything is allocated in [`Pipeline::new`]; no later call
@@ -38,7 +38,7 @@
 use std::fmt;
 
 use audio_input::{
-    ChannelRole, ConvertError, Gap, InputBlock, LossCause, SampleFormat, StreamSpec,
+    ChannelRole, ConvertError, DropCause, Gap, InputBlock, LossCause, SampleFormat, StreamSpec,
 };
 use brenn_acoustics::activity::{Activity, ActivityConfig, ActivityError, Block};
 use brenn_acoustics::array::LineArray;
@@ -182,9 +182,9 @@ pub struct Discontinuity {
 pub enum Cause {
     /// The capture lost them.
     Capture(LossCause),
-    /// The capture delivered them and whatever drives the pipeline did not
-    /// hand them over.
-    NotTaken,
+    /// The capture delivered them and whatever drives the pipeline dropped
+    /// them, for the cause stated.
+    Dropped(DropCause),
     /// The capture clock's epoch ended: the frames after it count in
     /// another epoch.
     EpochEnded,
@@ -653,11 +653,17 @@ impl Pipeline {
     }
 
     /// States frames the capture delivered that whatever drives the pipeline
-    /// did not hand over: a loss of known length, `span`, of the capture's
-    /// indices in the stated epoch, with [`Cause::NotTaken`]. Otherwise as
-    /// [`Pipeline::gap`] for a loss.
-    pub fn not_taken(&mut self, span: Span, said: &mut impl Tap) -> Result<(), PipelineError> {
-        self.discontinuity(span.start(), Some(span.len()), Cause::NotTaken, said)
+    /// dropped: a loss of known length, `span`, of the capture's indices in
+    /// the stated epoch, with [`Cause::Dropped`] of `cause`. The stages are
+    /// told what they are told of any loss; only the cause said differs.
+    /// Otherwise as [`Pipeline::gap`] for a loss.
+    pub fn dropped(
+        &mut self,
+        span: Span,
+        cause: DropCause,
+        said: &mut impl Tap,
+    ) -> Result<(), PipelineError> {
+        self.discontinuity(span.start(), Some(span.len()), Cause::Dropped(cause), said)
     }
 
     /// The captured microphones, one channel per microphone of the array in
@@ -1125,7 +1131,11 @@ mod tests {
         pipeline.gap(&at(320, Some(80)), &mut |_| {}).unwrap();
         assert_eq!(pipeline.expected(), Some(400));
         pipeline
-            .not_taken(Span::new(400, 450).unwrap(), &mut |_| {})
+            .dropped(
+                Span::new(400, 450).unwrap(),
+                DropCause::QueueFull,
+                &mut |_| {},
+            )
             .unwrap();
         assert_eq!(pipeline.expected(), Some(450));
         assert_eq!(
@@ -1170,7 +1180,11 @@ mod tests {
             Err(PipelineError::Unusable)
         );
         assert_eq!(
-            pipeline.not_taken(Span::new(0, 320).unwrap(), &mut |s| said.push(s)),
+            pipeline.dropped(
+                Span::new(0, 320).unwrap(),
+                DropCause::CatchingUp,
+                &mut |s| said.push(s)
+            ),
             Err(PipelineError::Unusable)
         );
         assert_eq!(

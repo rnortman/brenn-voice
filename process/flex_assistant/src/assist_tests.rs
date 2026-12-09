@@ -35,8 +35,8 @@ use aec_beams_front_end::replay::{EndKind, ReplayEnd};
 use alsa_pcm::{Opened, StreamGranted};
 use audio_input::{ChannelLevel, ChannelRole, SampleFormat};
 use audio_output::{Drained, PlaybackFault};
-use bus::Body;
-use loopback_bus::{Delivery, Read, Script, Server as BusServer};
+use bus::{Body, Refusal};
+use loopback_bus::{Delivery, PublishAnswer, Read, Script, Server as BusServer};
 use loopback_http::{Behavior, Server as HttpServer};
 use operator_view::{Item, Shown, State, View};
 use recorded_series::{Shared, from_checkpoint, of, parsed, without_checkpoints};
@@ -123,11 +123,21 @@ enum Ending {
     /// The test raises the run's panic flag once the turn has ended, as a
     /// panic's hook would.
     Panicked,
-    /// The reply asks to listen, and the stream says the command again
-    /// [`LISTENED_AFTER`] frames after it first ends; the test raises the
-    /// stop once the record holds two transcripts.
+    /// The stream says the command again [`LISTENED_AFTER`] frames after it
+    /// first ends, heard as a second request where the reply asked to
+    /// listen or where the transcript gate declined the first; the test
+    /// raises the stop once the record holds two transcripts, failed ones
+    /// counted as the others are.
     Listened,
+    /// The bus server drops the attachment once the turn has ended and
+    /// keeps accepting upgrades; the test raises the stop once the server
+    /// has read an alert whose title begins [`BUS_LOST_FOR`].
+    BusDrops,
 }
+
+/// How the title of the alert raised when the bus attaches again after a
+/// loss begins.
+const BUS_LOST_FOR: &str = "the bus was lost for ";
 
 /// The frames from the command's end to its second saying under
 /// [`Ending::Listened`]: room for the reply to be played and the window it
@@ -382,12 +392,15 @@ struct Watch {
     record: Shared,
     stop: &'static AtomicBool,
     /// The run's panic flag, raised as a panic's hook would.
-    panicked: &'static AtomicBool,
+    panicked: &'static Flag,
     ending: Ending,
     deadline: Instant,
     replied: bool,
     announced: bool,
     ended: bool,
+    /// Under [`Ending::BusDrops`], the attachment has been dropped and the
+    /// alert of its return is not yet read.
+    dropped: bool,
 }
 
 impl Watch {
@@ -424,6 +437,15 @@ impl Watch {
             self.stop.store(true, Ordering::Release);
             return;
         }
+        if self.dropped {
+            if self.bus.reads().iter().any(
+                |read| matches!(read, Read::Alert { title, .. } if title.starts_with(BUS_LOST_FOR)),
+            ) {
+                self.dropped = false;
+                self.stop.store(true, Ordering::Release);
+            }
+            return;
+        }
         if self.ended {
             return;
         }
@@ -457,11 +479,25 @@ impl Watch {
                     self.bus.drop_connections();
                 }
                 Ending::Announce => self.ended = self.announce(&record),
-                Ending::Panicked => self.panicked.store(true, Ordering::SeqCst),
+                Ending::BusDrops => {
+                    self.bus.drop_connections();
+                    self.dropped = true;
+                }
+                Ending::Panicked => self.panicked.raise(watched_panic()),
                 Ending::RecordFailsAfter(_) | Ending::StopOnceHeard => {}
                 Ending::Listened => self.ended = false,
             }
         }
+    }
+}
+
+/// The panic [`Ending::Panicked`] raises the run's flag with, as a panic's
+/// hook would.
+fn watched_panic() -> Panic {
+    Panic {
+        thread: Some("worker".to_owned()),
+        location: Some("src/worker.rs:7:9".to_owned()),
+        message: Some("on purpose".to_owned()),
     }
 }
 
@@ -546,7 +582,7 @@ fn run_over(
     let attachment = Arc::new(attach(&args.settings, &AtomicBool::new(false)).unwrap());
 
     let stop = stop_flag();
-    let panicked = stop_flag();
+    let panicked: &'static Flag = Box::leak(Box::new(Flag::new()));
     let pace = Pace::open();
     let (wave, watched) = phrase_and_command(ending);
     let periods = wave.len() / ROLES.len() / PERIOD as usize;
@@ -564,6 +600,7 @@ fn run_over(
         replied: false,
         announced: false,
         ended: false,
+        dropped: false,
     }));
     let mut script: Vec<Turn> = Vec::new();
     for block in 0..periods + MOST_SILENCE {
@@ -602,7 +639,8 @@ fn run_over(
             | Ending::Announce
             | Ending::Commanded
             | Ending::Panicked
-            | Ending::Listened => None,
+            | Ending::Listened
+            | Ending::BusDrops => None,
         },
     };
     let out = SharedOut::default();
@@ -1218,10 +1256,12 @@ fn a_thread_that_panicked_stops_the_capture_exits_1_and_its_record_replays() {
     let refused = of(&ran.out, "alert_not_handed_off");
     assert_eq!(refused.len(), 1, "{:#?}", ran.out);
     assert_eq!(
-        refused[0]["title"], "stopping: exit status 1",
+        refused[0]["title"], "stopping: a thread panicked",
         "{}",
         refused[0]
     );
+    let body = refused[0]["body"].as_str().unwrap();
+    assert!(body.contains("thread \"worker\" panicked"), "{body}");
     let (view, block) = viewed(&ran);
     assert_eq!(view.state(Item::Stop), State::Trouble, "{block}");
 
@@ -1336,7 +1376,7 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
         },
         attachment: &attachment,
         alerting,
-        panicked: &AtomicBool::new(false),
+        panicked: &Flag::new(),
     };
     let status = served(&mut lines, after, |lines| {
         let mut series = open_record(dir.path(), 1, RECORD_ID, &args.settings, deleting).unwrap();
@@ -1351,7 +1391,9 @@ fn a_deletion_the_capture_leaves_is_written_after_it_and_then_the_bus_is_closed(
             attachment.status()
         );
         turn_lines::assistant_stopping(lines.lines(), Stopping::BusEnded);
-        flex_card::FAILED
+        Ended::on(Failure::Halted {
+            after: AFTER_BUS_ENDED.to_owned(),
+        })
     });
     assert_eq!(status, flex_card::FAILED);
     assert!(
@@ -1451,6 +1493,172 @@ fn a_transcriber_that_fails_on_a_bus_that_grants_no_alert_is_not_handed_off() {
     assert_eq!(alerts_read(&ran.bus, 0), []);
 }
 
+/// A bus that refuses the utterance's publish. A run's publishes are read
+/// in a fixed order: the `restarted` report, at the attachment, and then
+/// the turn's utterance, so the script answers the second.
+#[test]
+fn a_publish_the_bus_refuses_is_its_line_in_the_record_and_an_alert_on_stdout() {
+    let ran = run_over(
+        Ending::Stop,
+        Record::Kept,
+        "",
+        Behavior::Ok(TRANSCRIPT),
+        Script {
+            alert_granted: true,
+            publishes: vec![PublishAnswer::Ok, PublishAnswer::Refused(Refusal::Failed)],
+            ..Script::default()
+        },
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    let published: Vec<Read> = ran
+        .bus
+        .reads()
+        .into_iter()
+        .filter(|read| matches!(read, Read::Publish { .. }))
+        .collect();
+    assert_eq!(published.len(), 2, "{published:#?}");
+    assert!(
+        matches!(&published[1], Read::Publish { text, .. } if text.contains("\"type\":\"utterance\"")),
+        "{published:#?}"
+    );
+    assert!(
+        first(&ran.record, "brenn_utterance_publish_failed").is_some(),
+        "{:#?}",
+        ran.record
+    );
+    assert!(
+        first(&ran.record, "brenn_utterance_sent").is_none(),
+        "{:#?}",
+        ran.record
+    );
+
+    let handed = of(&ran.out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{:#?}", ran.out);
+    assert_eq!(handed[0]["kind"], "brain", "{}", handed[0]);
+    assert_eq!(handed[0]["severity"], "warning", "{}", handed[0]);
+    assert_eq!(
+        handed[0]["title"], "publishing to the brain failed: utterance",
+        "{}",
+        handed[0]
+    );
+    for event in ["alert_not_handed_off", "alert_not_raised"] {
+        assert!(of(&ran.out, event).is_empty(), "{event}: {:#?}", ran.out);
+    }
+    assert_eq!(
+        alerts_read(&ran.bus, 1),
+        [(
+            bus::Severity::Warning,
+            "publishing to the brain failed: utterance".to_owned()
+        )]
+    );
+}
+
+/// A bus that drops the attachment after the turn and takes the next
+/// upgrade: the loss is a line at once, not raised, and the alert is
+/// raised once the attachment is back, which is the only attachment it can
+/// be read on.
+#[test]
+fn a_bus_lost_is_a_line_at_once_and_its_alert_is_raised_when_it_attaches_again() {
+    let ran = run_over(
+        Ending::BusDrops,
+        Record::Kept,
+        "",
+        Behavior::Ok(TRANSCRIPT),
+        Script {
+            alert_granted: true,
+            ..Script::default()
+        },
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    ran.bus.wait_attachments(2, Duration::from_secs(10));
+
+    in_order(
+        &ran.record,
+        &[
+            ("the turn's end", &event("turn_ended")),
+            ("the loss", &event("brenn_detached")),
+            ("the return", &event("brenn_attached")),
+        ],
+    );
+
+    let held = of(&ran.out, "alert_not_raised");
+    assert_eq!(held.len(), 1, "{:#?}", ran.out);
+    assert_eq!(held[0]["kind"], "bus", "{}", held[0]);
+    assert_eq!(held[0]["reason"], "at_next_attach", "{}", held[0]);
+    assert_eq!(held[0]["title"], "the bus was lost", "{}", held[0]);
+
+    let handed = of(&ran.out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{:#?}", ran.out);
+    assert_eq!(handed[0]["kind"], "bus", "{}", handed[0]);
+    assert_eq!(handed[0]["severity"], "warning", "{}", handed[0]);
+    let title = handed[0]["title"].as_str().unwrap();
+    assert!(title.starts_with(BUS_LOST_FOR), "{title}");
+    in_order(
+        &ran.out,
+        &[
+            ("the loss's line", &event("alert_not_raised")),
+            ("the return's alert", &event("alert_handed_off")),
+        ],
+    );
+    assert!(
+        of(&ran.out, "alert_not_handed_off").is_empty(),
+        "{:#?}",
+        ran.out
+    );
+    assert_eq!(
+        alerts_read(&ran.bus, 1),
+        [(bus::Severity::Warning, title.to_owned())]
+    );
+}
+
+/// A transcriber that fails every request. The transcript gate declines a
+/// failed transcription and the turn listens again, so the command said a
+/// second time is a second request in the same turn, and its failure is
+/// inside the hold-down of `alerts.repeat_after_ms`.
+#[test]
+fn a_second_failed_transcription_inside_the_hold_down_is_a_line_and_no_alert() {
+    let ran = run_over(
+        Ending::Listened,
+        Record::Kept,
+        "",
+        Behavior::Status(500, "the model is not loaded"),
+        Script {
+            alert_granted: true,
+            ..Script::default()
+        },
+    );
+    assert_eq!(ran.status, flex_card::STOPPED, "{:#?}", ran.out);
+    assert_eq!(ran.transcribed.len(), 2, "{:#?}", ran.record);
+
+    let handed = of(&ran.out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{:#?}", ran.out);
+    assert_eq!(handed[0]["kind"], "transcriber", "{}", handed[0]);
+    let title = handed[0]["title"].as_str().unwrap();
+    assert!(title.starts_with("speech-to-text failed: "), "{title}");
+
+    let held = of(&ran.out, "alert_not_raised");
+    assert_eq!(held.len(), 1, "{:#?}", ran.out);
+    assert_eq!(held[0]["kind"], "transcriber", "{}", held[0]);
+    assert_eq!(held[0]["reason"], "held_down", "{}", held[0]);
+    assert_eq!(held[0]["earlier"], 0, "{}", held[0]);
+    in_order(
+        &ran.out,
+        &[
+            ("the first failure's alert", &event("alert_handed_off")),
+            ("the second failure's line", &event("alert_not_raised")),
+        ],
+    );
+    assert!(
+        of(&ran.out, "alert_not_handed_off").is_empty(),
+        "{:#?}",
+        ran.out
+    );
+    assert_eq!(
+        alerts_read(&ran.bus, 1),
+        [(bus::Severity::Warning, title.to_owned())]
+    );
+}
+
 #[test]
 fn the_transcriber_sends_a_phrase_it_is_handed_as_wake_phrase_says() {
     let dir = tempfile::tempdir().unwrap();
@@ -1509,20 +1717,33 @@ fn granted_bus() -> (BusServer, Arc<Attachment>, Args, Held) {
 fn served_alone(
     attachment: &Arc<Attachment>,
     args: &Args,
-    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> u8,
+    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> Ended,
 ) -> (u8, Vec<Value>) {
-    served_flagged(attachment, args, &AtomicBool::new(false), capture)
+    served_flagged(attachment, args, &Flag::new(), capture)
 }
 
 /// [`served_alone`] with `panicked` as the flag a panic raises.
 fn served_flagged(
     attachment: &Arc<Attachment>,
     args: &Args,
-    panicked: &AtomicBool,
-    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> u8,
+    panicked: &Flag,
+    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>) -> Ended,
+) -> (u8, Vec<Value>) {
+    served_telling(attachment, args, panicked, |lines, _| capture(lines))
+}
+
+/// [`served_flagged`] with `capture` handed a sender of troubles to the
+/// alerts' thread, as what runs beside the capture holds one.
+fn served_telling(
+    attachment: &Arc<Attachment>,
+    args: &Args,
+    panicked: &Flag,
+    capture: impl FnOnce(&mut CaptureLines<Vec<u8>>, &Sender<Trouble>) -> Ended,
 ) -> (u8, Vec<Value>) {
     let (_deleting, pruned) = mpsc::channel();
     let (alerting, outcomes) = alerting(attachment, args);
+    let troubles = alerting.troubles.clone();
+    let capture = move |lines: &mut CaptureLines<Vec<u8>>| capture(lines, &troubles);
     let (_checkpointing, checkpoints) = mpsc::channel();
     let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
     let after = After {
@@ -1540,9 +1761,13 @@ fn served_flagged(
 }
 
 #[test]
-fn a_session_that_fails_without_saying_why_is_alerted_with_its_status_before_the_close() {
+fn a_halt_whose_party_sent_nothing_is_alerted_with_its_status_before_the_close() {
     let (bus, attachment, args, _token) = granted_bus();
-    let (status, out) = served_alone(&attachment, &args, |_| flex_card::FAILED);
+    let (status, out) = served_alone(&attachment, &args, |_| {
+        Ended::on(Failure::Halted {
+            after: "something".to_owned(),
+        })
+    });
     assert_eq!(status, flex_card::FAILED);
     assert!(
         matches!(attachment.status(), bus::Status::Ended(_)),
@@ -1576,7 +1801,10 @@ fn a_capture_failed_is_alerted_with_its_reason_and_the_status_is_not() {
             Some(320),
             clock_pair(),
         );
-        flex_card::FAILED
+        Ended::on(Failure::Capture {
+            reason: capture_lines::FailReason::DestinationFull,
+            detail: "under the floor".to_owned(),
+        })
     });
     assert_eq!(status, flex_card::FAILED);
     let handed = of(&out, "alert_handed_off");
@@ -1604,32 +1832,356 @@ fn a_capture_failed_is_alerted_with_its_reason_and_the_status_is_not() {
 }
 
 #[test]
-fn a_clean_stop_after_a_thread_panicked_exits_1_and_is_alerted() {
+fn a_clean_stop_after_a_thread_panicked_exits_1_and_is_alerted_with_the_first_panic() {
     let (bus, attachment, args, _token) = granted_bus();
-    let (status, out) = served_flagged(&attachment, &args, &AtomicBool::new(true), |_| {
-        flex_card::STOPPED
+    let panicked = Flag::new();
+    panicked.raise(watched_panic());
+    panicked.raise(Panic {
+        thread: Some("later".to_owned()),
+        location: None,
+        message: None,
     });
+    let (status, out) = served_flagged(&attachment, &args, &panicked, |_| Ended::default());
     assert_eq!(status, flex_card::FAILED);
     let handed = of(&out, "alert_handed_off");
     assert_eq!(handed.len(), 1, "{out:#?}");
     assert_eq!(
-        handed[0]["title"], "stopping: exit status 1",
+        handed[0]["title"], "stopping: a thread panicked",
         "{}",
         handed[0]
+    );
+    let body = handed[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("thread \"worker\" panicked at src/worker.rs:7:9: on purpose"),
+        "{body}"
     );
     assert_eq!(
         alerts_read(&bus, 1),
         [(
             bus::Severity::Critical,
-            "stopping: exit status 1".to_owned()
+            "stopping: a thread panicked".to_owned()
         )]
+    );
+}
+
+#[test]
+fn a_panic_is_alerted_before_the_failures_the_session_ended_on() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let panicked = Flag::new();
+    panicked.raise(watched_panic());
+    let (status, out) = served_flagged(&attachment, &args, &panicked, |_| {
+        Ended::on(Failure::FrontEnd {
+            stalled: false,
+            detail: "the pipeline's thread panicked".to_owned(),
+        })
+    });
+    assert_eq!(status, flex_card::FAILED);
+    let titles = [
+        "stopping: a thread panicked",
+        "stopping: the turn pipeline ended",
+    ];
+    assert_eq!(handed_titles(&out), titles, "{out:#?}");
+    assert_eq!(
+        alerts_read(&bus, 2),
+        titles.map(|t| (bus::Severity::Critical, t.to_owned()))
+    );
+}
+
+#[test]
+fn a_front_end_that_drops_is_alerted_once_a_run_and_each_later_drop_is_a_line() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let stretch = |since_frame, at_frame| front_end_lines::Dropped {
+        since_frame,
+        at_frame,
+        blocks_queue_full: 1,
+        blocks_catching_up: 4,
+        frames: 1_600,
+    };
+    let (status, out) = served_telling(&attachment, &args, &Flag::new(), |_, troubles| {
+        for (since, at) in [(0, 160_000), (160_000, 320_000), (320_000, 480_000)] {
+            troubles
+                .send(front_end_dropped(&stretch(since, at)))
+                .unwrap();
+        }
+        Ended::default()
+    });
+    assert_eq!(status, flex_card::STOPPED);
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(handed[0]["kind"], "front_end", "{}", handed[0]);
+    assert_eq!(handed[0]["title"], "the front end dropped audio");
+    let body = handed[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains(
+            "5 blocks, 1600 frames, dropped between capture frames 0 and 160000: \
+             1 with the queue full, 4 while catching up."
+        ),
+        "{body}"
+    );
+    assert!(body.ends_with(alert_policy::ONCE_PER_RUN), "{body}");
+    let not_raised = of(&out, "alert_not_raised");
+    assert_eq!(not_raised.len(), 2, "{out:#?}");
+    for (line, earlier) in not_raised.iter().zip([0, 1]) {
+        assert_eq!(line["kind"], "front_end", "{line}");
+        assert_eq!(line["reason"], "once_per_run", "{line}");
+        assert_eq!(line["earlier"], earlier, "{line}");
+    }
+    assert!(
+        of(&out, "alert_not_raised")[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("between capture frames 320000 and 480000"),
+        "{out:#?}"
+    );
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(
+            bus::Severity::Warning,
+            "the front end dropped audio".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_capture_that_lost_audio_is_alerted_once_a_run() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_telling(&attachment, &args, &Flag::new(), |_, troubles| {
+        for (since_frame, at_frame) in [(0, 160_000), (160_000, 320_000)] {
+            troubles
+                .send(Trouble::CaptureGaps {
+                    since_frame,
+                    at_frame,
+                    gaps: 1,
+                })
+                .unwrap();
+        }
+        Ended::default()
+    });
+    assert_eq!(status, flex_card::STOPPED);
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(handed[0]["kind"], "capture", "{}", handed[0]);
+    let not_raised = of(&out, "alert_not_raised");
+    assert_eq!(not_raised.len(), 1, "{out:#?}");
+    assert_eq!(not_raised[0]["reason"], "once_per_run", "{}", not_raised[0]);
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(bus::Severity::Warning, "the capture lost audio".to_owned())]
+    );
+}
+
+#[test]
+fn checkpoints_not_written_by_the_end_are_their_lines_and_one_alert_a_run() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (_deleting, pruned) = mpsc::channel();
+    let (alerting, outcomes) = alerting(&attachment, &args);
+    let (checkpointing, checkpoints) = mpsc::channel();
+    let mut lines = CaptureLines::new(Lines::new(PROGRAM, Vec::new()));
+    let after = After {
+        waiting: Waiting {
+            pruned: &pruned,
+            outcomes: &outcomes,
+            checkpoints: &checkpoints,
+        },
+        attachment: &attachment,
+        alerting,
+        panicked: &Flag::new(),
+    };
+    let status = served(&mut lines, after, |_| {
+        // As the pipeline's finish fails to write them, after what runs
+        // beside the capture has stopped.
+        for seq in [2, 3] {
+            checkpointing
+                .send(CheckpointEvent::Failed {
+                    file: format!("run-1-000{seq}.state"),
+                    detail: "No space left on device (os error 28)".to_owned(),
+                })
+                .unwrap();
+        }
+        Ended::default()
+    });
+    assert_eq!(status, flex_card::STOPPED);
+    let out = parsed(&lines.into_inner());
+    let failed = of(&out, "turn_checkpoint_failed");
+    assert_eq!(failed.len(), 2, "{out:#?}");
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(handed[0]["kind"], "checkpoint", "{}", handed[0]);
+    assert!(
+        handed[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("run-1-0002.state: No space left on device (os error 28)"),
+        "{}",
+        handed[0]
+    );
+    let not_raised = of(&out, "alert_not_raised");
+    assert_eq!(not_raised.len(), 1, "{out:#?}");
+    assert_eq!(not_raised[0]["reason"], "once_per_run", "{}", not_raised[0]);
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(
+            bus::Severity::Warning,
+            "a checkpoint was not written".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn stdout_lost_is_one_trouble_with_its_error_and_lines_that_write_are_none() {
+    struct Closed;
+    impl io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut said = false;
+    let mut writing = Lines::new(PROGRAM, Vec::new());
+    writing.emit("written", &serde_json::json!({}));
+    assert_eq!(lines_lost(&mut said, &writing), None);
+    assert!(!said);
+
+    let mut closed = Lines::new(PROGRAM, Closed);
+    assert_eq!(lines_lost(&mut said, &closed), None, "nothing written yet");
+    closed.emit("unwritten", &serde_json::json!({}));
+    let detail = io::Error::from(io::ErrorKind::BrokenPipe).to_string();
+    assert_eq!(
+        lines_lost(&mut said, &closed),
+        Some(Trouble::LinesLost { detail })
+    );
+    assert!(said);
+    assert_eq!(lines_lost(&mut said, &closed), None, "said once");
+}
+
+#[test]
+fn stdout_lost_is_alerted_once_a_run() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_telling(&attachment, &args, &Flag::new(), |_, troubles| {
+        for _ in 0..2 {
+            troubles
+                .send(Trouble::LinesLost {
+                    detail: "Broken pipe (os error 32)".to_owned(),
+                })
+                .unwrap();
+        }
+        Ended::default()
+    });
+    assert_eq!(status, flex_card::STOPPED);
+    let handed = of(&out, "alert_handed_off");
+    assert_eq!(handed.len(), 1, "{out:#?}");
+    assert_eq!(handed[0]["kind"], "stdout", "{}", handed[0]);
+    assert_eq!(of(&out, "alert_not_raised").len(), 1, "{out:#?}");
+    assert_eq!(
+        alerts_read(&bus, 1),
+        [(
+            bus::Severity::Warning,
+            "stdout can no longer be written".to_owned()
+        )]
+    );
+}
+
+/// The titles of the `alert_handed_off` lines in `out`, in order.
+fn handed_titles(out: &[Value]) -> Vec<&str> {
+    of(out, "alert_handed_off")
+        .iter()
+        .map(|l| l["title"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_session_refused_before_the_capture_is_alerted_with_each_reason_in_order() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_alone(&attachment, &args, |_| Ended {
+        failures: vec![
+            Failure::Routing {
+                reason: route_lines::RefuseReason::Write,
+                detail: "the write did not take".to_owned(),
+            },
+            Failure::RoutingNotRestored {
+                detail: "ROUTING NOT RESTORED: gone".to_owned(),
+            },
+        ],
+    });
+    assert_eq!(status, flex_card::FAILED);
+    let titles = [
+        "stopping: routing refused: write",
+        "stopping: the routing was not put back",
+    ];
+    assert_eq!(handed_titles(&out), titles, "{out:#?}");
+    let handed = of(&out, "alert_handed_off");
+    assert!(
+        handed[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("the write did not take"),
+        "{}",
+        handed[0]
+    );
+    assert_eq!(
+        alerts_read(&bus, 2),
+        titles.map(|t| (bus::Severity::Critical, t.to_owned()))
+    );
+
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_alone(&attachment, &args, |_| {
+        Ended::on(Failure::Playback {
+            reason: playback_lines::FailReason::Mixer,
+            detail: "PCM read back 3".to_owned(),
+        })
+    });
+    assert_eq!(status, flex_card::FAILED);
+    assert_eq!(
+        handed_titles(&out),
+        ["stopping: playback failed: mixer"],
+        "{out:#?}"
+    );
+    assert_eq!(alerts_read(&bus, 1).len(), 1);
+}
+
+#[test]
+fn a_front_end_given_up_or_ended_is_alerted_as_such_and_a_halt_beside_adds_nothing() {
+    let (bus, attachment, args, _token) = granted_bus();
+    let (status, out) = served_alone(&attachment, &args, |_| Ended {
+        failures: vec![
+            Failure::FrontEnd {
+                stalled: true,
+                detail: "no block was taken".to_owned(),
+            },
+            Failure::Halted {
+                after: "playback failed".to_owned(),
+            },
+            Failure::FrontEnd {
+                stalled: false,
+                detail: "the consumer failed".to_owned(),
+            },
+        ],
+    });
+    assert_eq!(status, flex_card::FAILED);
+    let titles = [
+        "stopping: the front end did not keep up",
+        "stopping: the turn pipeline ended",
+    ];
+    assert_eq!(handed_titles(&out), titles, "{out:#?}");
+    assert!(
+        of(&out, "alert_handed_off")[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("the consumer failed"),
+        "{out:#?}"
+    );
+    assert_eq!(
+        alerts_read(&bus, 2),
+        titles.map(|t| (bus::Severity::Critical, t.to_owned()))
     );
 }
 
 #[test]
 fn a_clean_stop_raises_nothing() {
     let (bus, attachment, args, _token) = granted_bus();
-    let (status, out) = served_alone(&attachment, &args, |_| flex_card::STOPPED);
+    let (status, out) = served_alone(&attachment, &args, |_| Ended::default());
     assert_eq!(status, flex_card::STOPPED);
     assert!(of(&out, "alert_handed_off").is_empty(), "{out:#?}");
     assert!(of(&out, "alert_not_handed_off").is_empty(), "{out:#?}");
@@ -1676,7 +2228,7 @@ fn a_failed_wake_s_clip_that_cannot_be_read_refuses_the_start_naming_its_path() 
         },
         host_boot_id: "01234567-89ab-cdef-0123-456789abcdef".to_owned(),
     };
-    let panicked = AtomicBool::new(false);
+    let panicked = Flag::new();
     let refused = assist(
         &args,
         &Facts {

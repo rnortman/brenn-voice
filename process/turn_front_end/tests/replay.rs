@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use aec_beams_front_end::replay::{EndKind, Recorded, ReplayEnd};
 use announcements::Owner;
+use audio_input::DropCause;
 use brenn_stage::{ClockId, EpochId, StreamKey};
 use bus::End;
 use event_lines::Lines;
@@ -1022,7 +1023,7 @@ fn discontinuities(record: &[Value]) -> Vec<(String, Value)> {
 }
 
 #[test]
-fn a_loss_and_a_block_not_taken_replay_as_recorded() {
+fn a_loss_and_blocks_dropped_for_each_cause_replay_as_recorded() {
     let mut live = Live::new(Mode::Wake);
     live.run.phrase_and_command();
     live.run.until(Rec::is_transcribe);
@@ -1031,7 +1032,8 @@ fn a_loss_and_a_block_not_taken_replay_as_recorded() {
     live.run.gap(Some(320));
     live.run.now = s(2);
     live.run.transcript("what time is it");
-    live.run.not_taken();
+    live.run.dropped(DropCause::QueueFull);
+    live.run.dropped(DropCause::CatchingUp);
     live.run.taken(published(&live.run));
     live.run.feed(2 * BLOCK);
 
@@ -1043,7 +1045,8 @@ fn a_loss_and_a_block_not_taken_replay_as_recorded() {
             discontinuities(&wrote),
             [
                 ("overrun".to_owned(), Value::from(320)),
-                ("not_taken".to_owned(), Value::from(BLOCK)),
+                ("dropped_queue_full".to_owned(), Value::from(BLOCK)),
+                ("dropped_catching_up".to_owned(), Value::from(BLOCK)),
             ],
             "{detail:?}"
         );
@@ -1125,7 +1128,7 @@ fn a_recording_and_a_turn_record_each_in_several_files_replay_as_recorded() {
         .borrow_mut()
         .push(record_on(series, &header(Detail::Everything)));
     whole_turn(&mut live.run);
-    assert!(live.records.borrow().iter().all(|r| !r.failed()));
+    assert!(live.records.borrow().iter().all(|r| r.failure().is_none()));
 
     let files = live.recording_with(live.run.calls.len(), |i| i > 0 && i % 40 == 0);
     assert!(files.len() > 2, "{}", files.len());
@@ -1699,7 +1702,7 @@ fn a_replay_from_a_checkpoint_with_both_first_files_gone_is_the_run_s_record_fro
             header(Detail::Everything),
         ];
         let (state, made) = two_turns(&mut live, awaiting, &headers);
-        assert!(live.records.borrow().iter().all(|r| !r.failed()));
+        assert!(live.records.borrow().iter().all(|r| r.failure().is_none()));
         let at_frame = made[0].at_frame;
 
         let files = live.recording_with(live.run.calls.len(), |i| i > 0 && i % 40 == 0);

@@ -1,10 +1,12 @@
 //! Hands a capture's blocks and gaps to a consumer on a thread of its own,
-//! without ever waiting for it, and states what the consumer did not take.
+//! without ever waiting for it, and states which blocks it dropped and why.
 //!
 //! The capture's thread offers each block and gap to a [`Relay`]. A block is
 //! copied once into a bounded queue when the queue has room and nothing is
-//! waiting before it; otherwise it is not taken, and the consumer is handed a
-//! [`Handed::NotTaken`] of exactly that block's frames in its place, in order.
+//! waiting before it; otherwise it is dropped, and the consumer is handed a
+//! [`Handed::Dropped`] of exactly that block's frames in its place, in order,
+//! with its cause: [`DropCause::QueueFull`] when the queue had no free place,
+//! [`DropCause::CatchingUp`] when events before it were still waiting.
 //! Neither [`Relay::block`] nor [`Relay::gap`] waits: there is no blocking
 //! send, no lock and no sleep on the capture's side. The consumer runs on the
 //! thread `block-relay-consumer`, which also reads the monotonic clock either
@@ -20,14 +22,18 @@
 //!
 //! # Catching up
 //!
-//! Every block not taken and every gap is one small entry in a pending list
+//! Every block dropped and every gap is one small entry in a pending list
 //! until the queue takes it. A turn queues as many pending events as the
 //! queue has places free and takes the turn's block only if none is then
 //! left and a place is still free. Against a consumer that has caught up,
 //! the list therefore shrinks by at least `queue_blocks - 1` a turn, and each
-//! of those turns' blocks is not taken: a consumer that fell behind by `k`
-//! events loses at most about `k / (queue_blocks - 1)` further blocks before
-//! one is taken again. With one place the list would never shrink, so the
+//! of those turns' blocks is dropped, [`DropCause::CatchingUp`]: a consumer
+//! that fell behind by `k` events loses at most about `k / (queue_blocks - 1)`
+//! further blocks before one is taken again. Such a block may have found a
+//! free place in the queue; it is dropped to keep the capture's order. A gap
+//! the capture reported that finds the queue full is pending too, so the
+//! block after it is dropped catching up though no block was dropped before
+//! it. With one place the list would never shrink, so the
 //! queue has at least [`MIN_QUEUE_BLOCKS`].
 //!
 //! The stall count is set back to zero only when a block is taken; an event
@@ -37,7 +43,7 @@
 //! blocks are offered, or keeps pace on loss notices and never lets the
 //! pending list empty.
 //!
-//! The stretch counted runs from the first block not taken to the next block
+//! The stretch counted runs from the first block dropped to the next block
 //! taken, so it holds the call that held the consumer and the catching up
 //! after it: a consumer whose call and catching up together reach
 //! `stall_frames` is given up. One that is slower than the capture on blocks
@@ -54,7 +60,7 @@
 //!
 //! The pending list holds at most one entry for each block of
 //! `stall_frames`, and the capture's gaps among them: a block is taken only
-//! when the list is empty, so every block not taken in the list was not taken
+//! when the list is empty, so every block dropped in the list was dropped
 //! since the last block taken.
 //!
 //! # Clocks
@@ -64,12 +70,12 @@
 //! relay adds no index, reads no capture clock and names no stream key or
 //! epoch: whoever holds the stream holds them. It assumes the blocks and
 //! gaps offered to it are in the capture's own order, and hands them over in
-//! that order, a block not taken replaced by a loss of known length over its
+//! that order, a block dropped replaced by a loss of known length over its
 //! frames. Times it reads are microseconds of this host's monotonic clock and
 //! measure only how long the consumer took.
 //!
 //! `stall_frames` is a length in frames of the capture stream's clock, counted
-//! from the lengths of the blocks not taken since a block was last taken. A
+//! from the lengths of the blocks dropped since a block was last taken. A
 //! gap adds nothing to it. The bound is in capture frames,
 //! not host time, because what a stalled consumer costs is capture frames it
 //! does not hear; the relay reads no clock to keep it.
@@ -81,7 +87,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendE
 use std::thread;
 use std::time::{Duration, Instant};
 
-use audio_input::{ChannelRole, Gap, InputBlock, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, DropCause, Gap, InputBlock, SampleFormat, StreamSpec};
 use brenn_stage::Span;
 
 #[cfg(test)]
@@ -109,9 +115,9 @@ const LOST: &str = "the consumer's thread ended without reporting; the consumer 
 /// What the consumer is handed, in the capture's order.
 ///
 /// Indices and spans are of the capture stream's clock in the capturing
-/// process's epoch. A [`NotTaken`](Self::NotTaken) span is exactly the frames
-/// of one block the relay did not take: a loss of known length to the
-/// consumer, though not to the capture, which delivered them.
+/// process's epoch. A [`Dropped`](Self::Dropped) span is exactly the frames
+/// of one block the relay dropped: a loss of known length to the consumer,
+/// though not to the capture, which delivered them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handed<'a> {
     /// A block, rebuilt over the relay's copy of its bytes and the spec the
@@ -119,8 +125,9 @@ pub enum Handed<'a> {
     Block(InputBlock<'a>),
     /// A gap the capture reported, as reported.
     Gap(Gap),
-    /// A block's frames the relay did not take.
-    NotTaken(Span),
+    /// A block's frames the relay dropped, and why: only
+    /// [`DropCause::QueueFull`] or [`DropCause::CatchingUp`].
+    Dropped(Span, DropCause),
 }
 
 /// The relay's consumer, run on the relay's thread.
@@ -149,9 +156,9 @@ pub trait Consumer: Send + 'static {
 pub enum Offered {
     /// Its bytes are in the queue.
     Taken,
-    /// The queue was full, or events not yet queued were waiting before it:
-    /// the consumer is handed [`Handed::NotTaken`] of its frames instead.
-    NotTaken,
+    /// Dropped, [`DropCause::QueueFull`] or [`DropCause::CatchingUp`]: the
+    /// consumer is handed [`Handed::Dropped`] of its frames instead.
+    Dropped(DropCause),
     /// The relay's thread has ended; nothing was copied and nothing will
     /// reach the consumer.
     Ended,
@@ -189,16 +196,18 @@ pub struct Finished {
     pub end: End,
     /// Every call of [`Relay::block`], whatever it answered.
     pub blocks_offered: u64,
-    /// Blocks answered [`Offered::NotTaken`].
-    pub blocks_not_taken: u64,
-    /// Their frames.
-    pub frames_not_taken: u64,
+    /// Blocks answered [`Offered::Dropped`] with [`DropCause::QueueFull`].
+    pub blocks_dropped_queue_full: u64,
+    /// Blocks answered [`Offered::Dropped`] with [`DropCause::CatchingUp`].
+    pub blocks_dropped_catching_up: u64,
+    /// The frames of every block dropped.
+    pub frames_dropped: u64,
 }
 
 /// An event waiting to be queued. A block is never here.
 enum Pending {
     Gap(Gap),
-    NotTaken(Span),
+    Dropped(Span, DropCause),
 }
 
 /// What crosses the queue.
@@ -219,14 +228,15 @@ pub struct Relay {
     pending: VecDeque<Pending>,
     /// Set once the thread is known to have ended, or has been given up.
     end: Option<End>,
-    /// Frames of the capture's clock of blocks not taken, since a block was
+    /// Frames of the capture's clock of blocks dropped, since a block was
     /// last taken, at which the consumer is given up.
     stall_frames: u64,
-    /// Frames of blocks not taken since a block was last taken.
+    /// Frames of blocks dropped since a block was last taken.
     frames_since_taken: u64,
     blocks_offered: u64,
-    blocks_not_taken: u64,
-    frames_not_taken: u64,
+    blocks_dropped_queue_full: u64,
+    blocks_dropped_catching_up: u64,
+    frames_dropped: u64,
 }
 
 impl Relay {
@@ -282,22 +292,24 @@ impl Relay {
             stall_frames,
             frames_since_taken: 0,
             blocks_offered: 0,
-            blocks_not_taken: 0,
-            frames_not_taken: 0,
+            blocks_dropped_queue_full: 0,
+            blocks_dropped_catching_up: 0,
+            frames_dropped: 0,
         })
     }
 
     /// Offer one block. Every pending event is offered first, in order; the
     /// block's bytes are copied only if none is left pending, and are
-    /// [`Offered::Taken`] if the queue takes them. Otherwise the consumer
-    /// will be handed [`Handed::NotTaken`] of exactly the block's frames, at
-    /// its own indices of the capture's clock, after every event before it.
-    /// Never waits.
+    /// [`Offered::Taken`] if the queue takes them. Otherwise it is dropped:
+    /// [`DropCause::CatchingUp`] when an event was still pending, without
+    /// being copied; [`DropCause::QueueFull`] when the queue refused it. The
+    /// consumer will be handed [`Handed::Dropped`] of exactly the block's
+    /// frames, at its own indices of the capture's clock, with that cause,
+    /// after every event before it. Never waits.
     ///
-    /// A block not taken adds its length to the frames not taken since a
-    /// block was last taken; the one that brings them to
-    /// `stall_frames` is answered [`Offered::NotTaken`] and gives the consumer
-    /// up: the relay ends [`End::Stalled`], drops what is pending and answers
+    /// A block dropped adds its length to the frames dropped since a block
+    /// was last taken; the one that brings them to `stall_frames` is answered
+    /// [`Offered::Dropped`] and gives the consumer up: the relay ends [`End::Stalled`], drops what is pending and answers
     /// every later block [`Offered::Ended`].
     ///
     /// # Panics
@@ -324,7 +336,7 @@ impl Relay {
         if self.ended().is_some() {
             return Offered::Ended;
         }
-        if self.pending.is_empty() {
+        let cause = if self.pending.is_empty() {
             let item = Item::Block {
                 first_frame: block.first_frame(),
                 bytes: block.bytes().to_vec(),
@@ -334,23 +346,29 @@ impl Relay {
                     self.frames_since_taken = 0;
                     return Offered::Taken;
                 }
-                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Full(_)) => DropCause::QueueFull,
                 Err(TrySendError::Disconnected(_)) => {
                     self.thread_gone();
                     return Offered::Ended;
                 }
             }
-        }
+        } else {
+            DropCause::CatchingUp
+        };
         let span = Span::new(block.first_frame(), block.end_frame())
             .expect("a block's end is not before its start");
-        self.blocks_not_taken += 1;
-        self.frames_not_taken += span.len();
-        self.pending.push_back(Pending::NotTaken(span));
+        if cause == DropCause::QueueFull {
+            self.blocks_dropped_queue_full += 1;
+        } else {
+            self.blocks_dropped_catching_up += 1;
+        }
+        self.frames_dropped += span.len();
+        self.pending.push_back(Pending::Dropped(span, cause));
         self.frames_since_taken = self.frames_since_taken.saturating_add(span.len());
         if self.frames_since_taken >= self.stall_frames {
             self.set_end(End::Stalled);
         }
-        Offered::NotTaken
+        Offered::Dropped(cause)
     }
 
     /// The `stall_frames` the relay was started with, frames of the
@@ -394,8 +412,9 @@ impl Relay {
         Finished {
             end,
             blocks_offered: self.blocks_offered,
-            blocks_not_taken: self.blocks_not_taken,
-            frames_not_taken: self.frames_not_taken,
+            blocks_dropped_queue_full: self.blocks_dropped_queue_full,
+            blocks_dropped_catching_up: self.blocks_dropped_catching_up,
+            frames_dropped: self.frames_dropped,
         }
     }
 
@@ -504,7 +523,9 @@ fn run<C: Consumer>(
                 handed
             }
             Item::Pending(Pending::Gap(gap)) => consumer.handed(Handed::Gap(gap)),
-            Item::Pending(Pending::NotTaken(span)) => consumer.handed(Handed::NotTaken(span)),
+            Item::Pending(Pending::Dropped(span, cause)) => {
+                consumer.handed(Handed::Dropped(span, cause))
+            }
             Item::Stop => {
                 let end = match consumer.finish() {
                     Ok(()) => End::Stopped,

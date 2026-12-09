@@ -6,7 +6,7 @@
 //! in the epoch the test last stated; every reading is a [`Duration`] the
 //! test keeps from zero. A [`Run`] hands its blocks consecutively from the
 //! index it stands at, a gap moves that index by the frames it lost, and a
-//! block not taken moves it by the block's frames.
+//! block dropped moves it by the block's frames.
 
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_3;
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use aec_beams_pipeline::Said as FrontSaid;
 use announcements::Owner;
-use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, DropCause, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brain_codec::{LevelAdmission, TurnRef};
 use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_acoustics::array::LineArray;
@@ -393,7 +393,8 @@ pub fn recorded_header(detail: Detail, tag: &str, now_origin_mono_us: u64) -> St
 ///
 /// **Clocks.** Each block is written where the capture stands, which must be
 /// its first index; a gap is written as an overrun of the frames it lost; a
-/// block not taken is written as a lost block of [`BLOCK`] frames.
+/// block dropped is written as a block of [`BLOCK`] frames the front end
+/// dropped, with its cause.
 pub fn recording_of(
     mut capture: Capture,
     calls: &[Call],
@@ -416,10 +417,14 @@ pub fn recording_of(
                 assert_eq!(gap.cause, LossCause::Overrun);
                 capture.gap(wire_frames::wide::LossCause::Overrun, gap.frames);
             }
-            Call::NotTaken(span) => {
+            Call::Dropped(span, cause) => {
                 assert_eq!(span.start(), capture.position());
                 assert_eq!(span.len(), BLOCK as u64);
-                capture.lost_block();
+                capture.dropped_block(match cause {
+                    DropCause::QueueFull => wire_frames::wide::FrontEndDropCause::QueueFull,
+                    DropCause::CatchingUp => wire_frames::wide::FrontEndDropCause::CatchingUp,
+                    other => panic!("a live front end does not drop a block {other}"),
+                });
             }
         }
     }
@@ -820,11 +825,11 @@ impl Rec {
 }
 
 /// One capture call a run handed in: a block, by its first frame and its
-/// bytes, a gap, or the span of a block the front end did not take.
+/// bytes, a gap, or the span of a block the front end dropped and why.
 pub enum Call {
     Block(u64, Vec<u8>),
     Gap(Gap),
-    NotTaken(Span),
+    Dropped(Span, DropCause),
 }
 
 /// `clip` laid into `wave`, frames of the three channels of [`spec`] from
@@ -1093,9 +1098,9 @@ impl Run {
         self.next += frames.unwrap_or(0);
     }
 
-    /// One block of [`BLOCK`] frames from `next` that the front end did not
-    /// take: its frames of the wave dropped, and the pipeline told.
-    pub fn not_taken(&mut self) {
+    /// One block of [`BLOCK`] frames from `next` that the front end dropped
+    /// for `cause`: its frames of the wave dropped, and the pipeline told.
+    pub fn dropped(&mut self, cause: DropCause) {
         for _ in 0..BLOCK {
             self.wave.pop_front();
         }
@@ -1107,9 +1112,9 @@ impl Run {
             ..
         } = self;
         pipeline
-            .not_taken(span, &mut keep(tee, said))
+            .dropped(span, cause, &mut keep(tee, said))
             .unwrap_or_else(|e| panic!("{e}"));
-        self.calls.push(Call::NotTaken(span));
+        self.calls.push(Call::Dropped(span, cause));
         self.next += BLOCK as u64;
     }
 

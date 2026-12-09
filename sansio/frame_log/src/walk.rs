@@ -23,7 +23,8 @@ use std::fmt;
 use std::io::{self, Read};
 
 use wire_frames::wide::{
-    CAPTURE_SCHEMA_VERSION, CaptureFrame, LossCause, StreamEndReason, WideFrame, decode_wide,
+    CAPTURE_SCHEMA_VERSION, CaptureFrame, FrontEndDropCause, LossCause, StreamEndReason, WideFrame,
+    decode_wide,
 };
 use wire_frames::wire::{
     AUDIO_PROTOCOL_MIN_READABLE, AUDIO_PROTOCOL_VERSION, ChannelSource, Codec, Hello, SegmentEnd,
@@ -87,19 +88,21 @@ pub enum Step {
         detail: String,
         segment_id: Option<u32>,
     },
-    /// A capture's `FrontEndLoss`: the capturing process's front end did not
-    /// take the audio frame that follows, `frames` frames from `first_frame`.
-    /// That frame is the next step's [`Step::Audio`], and this step is
-    /// yielded only once that frame has been read and checked, so the two
-    /// are never split; a `FrontEndLoss` its audio does not follow is not
-    /// yielded, and the walk ends `Corrupt`, or `Torn` where the record
-    /// after it is cut. It is not a loss of the record
-    /// and moves no position. `stamp` is the record's, which is the
+    /// A capture's `FrontEndDropped`, or schema 2's `FrontEndLoss`: the
+    /// capturing process's front end dropped the audio frame that follows,
+    /// `frames` frames from `first_frame`, for `cause`; `None` where the
+    /// record is a `FrontEndLoss`, which states none. That frame is the next
+    /// step's [`Step::Audio`], and this step is yielded only once that frame
+    /// has been read and checked, so the two are never split; a drop its
+    /// audio does not follow is not yielded, and the walk ends `Corrupt`, or
+    /// `Torn` where the record after it is cut. It is not a loss of the
+    /// record and moves no position. `stamp` is the record's, which is the
     /// stamp of the block's item and not when the front end fell behind.
-    FrontEndLoss {
+    FrontEndDropped {
         stamp: HostMicros,
         first_frame: u64,
         frames: u64,
+        cause: Option<FrontEndDropCause>,
     },
     /// The open segment closed.
     SegmentClosed {
@@ -270,11 +273,11 @@ pub enum CorruptReason {
     ReadMismatch {
         found: u64,
     },
-    /// A `FrontEndLoss` of `frames` frames from `first_frame` whose next
+    /// A front end's drop of `frames` frames from `first_frame` whose next
     /// record is not that audio frame. `found` is the first index and the
     /// frames of the audio frame that followed instead, `None` when the next
     /// record is no audio frame or the file ends.
-    FrontEndLossMismatch {
+    FrontEndDroppedMismatch {
         first_frame: u64,
         frames: u64,
         found: Option<(u64, u64)>,
@@ -332,14 +335,14 @@ impl fmt::Display for CorruptReason {
                 f,
                 "read names index {found}, which is not the audio frame before it"
             ),
-            FrontEndLossMismatch {
+            FrontEndDroppedMismatch {
                 first_frame,
                 frames,
                 found,
             } => {
                 write!(
                     f,
-                    "front-end loss of {frames} frames at {first_frame} is followed by "
+                    "front-end drop of {frames} frames at {first_frame} is followed by "
                 )?;
                 match found {
                     Some((first, n)) => write!(f, "audio of {n} frames at {first}"),
@@ -393,10 +396,11 @@ pub struct Walk<R: Read> {
     open: Option<OpenSegment>,
     /// The audio frame in the previous record: its index and frames.
     last_audio: Option<(u64, u64)>,
-    /// The previous record, a `FrontEndLoss`: its stamp and the index and
-    /// frames of the audio frame it names. The next record must be that
-    /// audio frame; the step is yielded only with it, once it is checked.
-    front_end_loss: Option<(HostMicros, u64, u64)>,
+    /// The previous record, a front end's drop: its stamp, the index and
+    /// frames of the audio frame it names, and its cause where it states one.
+    /// The next record must be that audio frame; the step is yielded only
+    /// with it, once it is checked.
+    front_end_dropped: Option<(HostMicros, u64, u64, Option<FrontEndDropCause>)>,
     pending: VecDeque<Step>,
     tail: Option<Tail>,
     failed: bool,
@@ -415,7 +419,7 @@ pub fn walk<R: Read>(reader: FrameLogReader<R>) -> Walk<R> {
         frontier: None,
         open: None,
         last_audio: None,
-        front_end_loss: None,
+        front_end_dropped: None,
         pending: VecDeque::new(),
         tail: None,
         failed: false,
@@ -484,7 +488,7 @@ impl<R: Read> Walk<R> {
             message: format!("{e:?}"),
         })?;
         let last_audio = self.last_audio.take();
-        if let Some((_, first_frame, frames)) = self.front_end_loss {
+        if let Some((_, first_frame, frames, _)) = self.front_end_dropped {
             let found = match &frame {
                 WideFrame::Audio(a) => Some((
                     a.first_sample_index,
@@ -493,7 +497,7 @@ impl<R: Read> Walk<R> {
                 _ => None,
             };
             if found != Some((first_frame, frames)) {
-                return Err(CorruptReason::FrontEndLossMismatch {
+                return Err(CorruptReason::FrontEndDroppedMismatch {
                     first_frame,
                     frames,
                     found,
@@ -654,11 +658,12 @@ impl<R: Read> Walk<R> {
                 open.audio_frames += 1;
                 self.set_position(after);
                 self.last_audio = Some((first, frames));
-                if let Some((stamp, first_frame, frames)) = self.front_end_loss.take() {
-                    self.step(Step::FrontEndLoss {
+                if let Some((stamp, first_frame, frames, cause)) = self.front_end_dropped.take() {
+                    self.step(Step::FrontEndDropped {
                         stamp,
                         first_frame,
                         frames,
+                        cause,
                     })?;
                 }
                 self.step(Step::Audio(AudioStep {
@@ -755,7 +760,15 @@ impl<R: Read> Walk<R> {
                 first_sample_index,
                 samples,
             } => {
-                self.front_end_loss = Some((stamp, first_sample_index, samples));
+                self.front_end_dropped = Some((stamp, first_sample_index, samples, None));
+                Ok(())
+            }
+            CaptureFrame::FrontEndDropped {
+                first_sample_index,
+                samples,
+                cause,
+            } => {
+                self.front_end_dropped = Some((stamp, first_sample_index, samples, Some(cause)));
                 Ok(())
             }
             CaptureFrame::End {
@@ -793,9 +806,9 @@ impl<R: Read> Iterator for Walk<R> {
             let after_end = self.phase == Phase::AfterEnd;
             match self.reader.next() {
                 None if after_end => self.finish(Verdict::Ended, offset),
-                None => match self.front_end_loss.take() {
-                    Some((_, first_frame, frames)) => self.finish(
-                        Verdict::Corrupt(CorruptReason::FrontEndLossMismatch {
+                None => match self.front_end_dropped.take() {
+                    Some((_, first_frame, frames, _)) => self.finish(
+                        Verdict::Corrupt(CorruptReason::FrontEndDroppedMismatch {
                             first_frame,
                             frames,
                             found: None,

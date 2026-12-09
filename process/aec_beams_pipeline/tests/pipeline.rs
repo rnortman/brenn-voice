@@ -5,7 +5,7 @@
 mod signals;
 
 use aec_beams_pipeline::{Cause, Config, Part, Pipeline, PipelineError, Ring, Rings, Said, Tap};
-use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, DropCause, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brenn_acoustics::activity::ActivityError;
 use brenn_acoustics::beam::BeamError;
 use brenn_acoustics::kalman_echo::{KalmanConfig, KalmanError};
@@ -17,12 +17,13 @@ const EPOCH: EpochId = EpochId(0x5eed_0000_0000_0001);
 const SECOND: usize = RATE as usize;
 
 /// One input to the pipeline: a block of the scene's frames `from .. from +
-/// len` at stream index `first`, a capture's gap, or frames not taken.
+/// len` at stream index `first`, a capture's gap, or a block dropped for a
+/// cause.
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Block { first: u64, from: usize, len: usize },
     Gap(Gap),
-    NotTaken(Span),
+    Dropped(Span, DropCause),
 }
 
 /// Blocks of `len` frames over the scene's frames `from .. to`, at their own
@@ -119,7 +120,9 @@ fn feed(
                 pipeline.block(&block, &mut |s| said.push(s)).unwrap();
             }
             Step::Gap(gap) => pipeline.gap(&gap, &mut |s| said.push(s)).unwrap(),
-            Step::NotTaken(span) => pipeline.not_taken(span, &mut |s| said.push(s)).unwrap(),
+            Step::Dropped(span, cause) => pipeline
+                .dropped(span, cause, &mut |s| said.push(s))
+                .unwrap(),
         }
         after(pipeline, i);
     }
@@ -549,7 +552,7 @@ fn e_roles_are_taken_by_role_not_position() {
 
 /// the same blocks, gaps and losses fed to two pipelines give the
 /// same ring contents and the same messages; a run with one block replaced
-/// by `not_taken` differs.
+/// by a drop differs, and each drop says its cause.
 #[test]
 fn g_the_output_is_a_function_of_the_calls() {
     let frames = 3 * SECOND;
@@ -577,24 +580,25 @@ fn g_the_output_is_a_function_of_the_calls() {
         .iter()
         .position(|s| matches!(s, Step::Block { first: 32_000, .. }))
         .unwrap();
-    other[i] = Step::NotTaken(Span::new(32_000, 32_320).unwrap());
+    other[i] = Step::Dropped(Span::new(32_000, 32_320).unwrap(), DropCause::QueueFull);
+    other[i + 1] = Step::Dropped(Span::new(32_320, 32_640).unwrap(), DropCause::CatchingUp);
     let three = run(&scene, &FLEX_ROLES, RETAIN, &other);
     assert!(three.said != one.said);
     assert!(three.bits() != one.bits());
-    let not_taken: Vec<_> = three
+    let dropped: Vec<_> = three
         .said
         .iter()
         .filter_map(|s| match s {
-            Said::Discontinuity(d) if d.body.cause == Cause::NotTaken => Some(*d),
+            Said::Discontinuity(d) if matches!(d.body.cause, Cause::Dropped(_)) => Some(*d),
             _ => None,
         })
         .collect();
-    assert_eq!(not_taken.len(), 1);
-    assert_eq!(
-        not_taken[0].address.span,
-        Span::new(32_000, 32_320).unwrap()
-    );
-    assert_eq!(not_taken[0].body.frames, Some(320));
+    assert_eq!(dropped.len(), 2);
+    assert_eq!(dropped[0].address.span, Span::new(32_000, 32_320).unwrap());
+    assert_eq!(dropped[0].body.frames, Some(320));
+    assert_eq!(dropped[0].body.cause, Cause::Dropped(DropCause::QueueFull));
+    assert_eq!(dropped[1].address.span, Span::new(32_320, 32_640).unwrap());
+    assert_eq!(dropped[1].body.cause, Cause::Dropped(DropCause::CatchingUp));
 }
 
 /// A second epoch empties the rings, forgets the index expected next and
@@ -834,7 +838,9 @@ fn calls_refuse_what_was_not_promised() {
         Err(PipelineError::NoEpoch)
     );
     assert_eq!(
-        pipeline.not_taken(Span::new(0, 320).unwrap(), &mut |s| said.push(s)),
+        pipeline.dropped(Span::new(0, 320).unwrap(), DropCause::QueueFull, &mut |s| {
+            said.push(s)
+        }),
         Err(PipelineError::NoEpoch)
     );
     pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
@@ -873,7 +879,11 @@ fn calls_refuse_what_was_not_promised() {
         Err(PipelineError::NoFrames)
     );
     assert_eq!(
-        pipeline.not_taken(Span::new(320, 320).unwrap(), &mut |s| said.push(s)),
+        pipeline.dropped(
+            Span::new(320, 320).unwrap(),
+            DropCause::QueueFull,
+            &mut |s| said.push(s)
+        ),
         Err(PipelineError::NoFrames)
     );
     assert_eq!(
@@ -906,14 +916,18 @@ fn a_gap_before_the_first_block_sets_the_index() {
     pipeline.epoch_began(EPOCH, &mut |_| {}).unwrap();
     let mut said = Vec::new();
     pipeline
-        .not_taken(Span::new(100, 420).unwrap(), &mut |s| said.push(s))
+        .dropped(
+            Span::new(100, 420).unwrap(),
+            DropCause::CatchingUp,
+            &mut |s| said.push(s),
+        )
         .unwrap();
     let [Said::Discontinuity(d)] = said[..] else {
         panic!("one discontinuity: {said:?}");
     };
     assert!(d.body.cancelled_flushed.is_empty());
     assert!(d.body.beams_flushed.is_empty());
-    assert_eq!(d.body.cause, Cause::NotTaken);
+    assert_eq!(d.body.cause, Cause::Dropped(DropCause::CatchingUp));
     let at_100 = InputBlock::new(spec, 100, &bytes[..320 * fb]).unwrap();
     assert_eq!(
         pipeline.block(&at_100, &mut |_| {}),
@@ -999,14 +1013,17 @@ impl Tap for Reader {
     }
 }
 
-/// A run read through a tap: blocks of 1 000 frames, a loss not taken, a
+/// A run read through a tap: blocks of 1 000 frames, a block dropped, a
 /// capture's loss, a break, a second epoch, and a break to end it, through a
 /// pipeline of `retain` frames.
 fn tapped(retain: usize) -> Reader {
     let scene = echo_scene(40_000);
     let bytes = interleave(&scene, &FLEX_ROLES);
     let mut steps = blocks(0, 8_000, 1_000);
-    steps.push(Step::NotTaken(Span::new(8_000, 8_320).unwrap()));
+    steps.push(Step::Dropped(
+        Span::new(8_000, 8_320).unwrap(),
+        DropCause::QueueFull,
+    ));
     steps.extend(blocks(8_320, 16_320, 1_000));
     steps.push(Step::Gap(Gap {
         at_frame: 16_320,
@@ -1058,7 +1075,7 @@ fn tapped(retain: usize) -> Reader {
                     pipeline.block(&block, &mut reader).unwrap();
                 }
                 Step::Gap(gap) => pipeline.gap(&gap, &mut reader).unwrap(),
-                Step::NotTaken(span) => pipeline.not_taken(span, &mut reader).unwrap(),
+                Step::Dropped(span, cause) => pipeline.dropped(span, cause, &mut reader).unwrap(),
             }
         }
     }
@@ -1232,7 +1249,10 @@ fn a_pipeline_restored_mid_run_continues_exactly() {
         cause: LossCause::Suspend,
     }));
     steps.extend(blocks(6_000, 9_000, 300));
-    steps.push(Step::NotTaken(Span::new(9_000, 9_300).unwrap()));
+    steps.push(Step::Dropped(
+        Span::new(9_000, 9_300).unwrap(),
+        DropCause::QueueFull,
+    ));
     steps.extend(blocks(9_300, frames, 300));
     // 30 300 frames: 64 more than the canceller's 118 blocks of 256, and
     // inside one of the reference's blocks.

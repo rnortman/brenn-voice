@@ -14,7 +14,7 @@ use std::fmt;
 use std::io::{self, Read};
 
 use serde::Serialize;
-use wire_frames::wide::{LossCause, StreamEndReason};
+use wire_frames::wide::{FrontEndDropCause, LossCause, StreamEndReason};
 use wire_frames::wire::{EndReason, Hello};
 
 use crate::series_summary::SeriesTailSummary;
@@ -201,12 +201,14 @@ pub struct Discontinuity {
     pub detail: String,
 }
 
-/// A block the capturing process's front end did not take: `frames` frames
-/// from `at_frame`, all of them in the record.
+/// A block the capturing process's front end dropped: `frames` frames from
+/// `at_frame`, all of them in the record, and why, where the record states
+/// it (capture schema 3 on).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FrontEndLoss {
     pub at_frame: u64,
     pub frames: u64,
+    pub cause: Option<FrontEndDropCause>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -597,13 +599,15 @@ impl Acc {
                     detail,
                 });
             }
-            Step::FrontEndLoss {
+            Step::FrontEndDropped {
                 first_frame,
                 frames,
+                cause,
                 ..
             } => self.front_end_losses.push(FrontEndLoss {
                 at_frame: first_frame,
                 frames,
+                cause,
             }),
             Step::Telemetry { .. } => self.other.telemetry += 1,
             Step::Status { .. } => self.other.status += 1,

@@ -13,18 +13,23 @@
 //! [`Capture::in_epoch`] is given), counted from
 //! index 0 at its open; blocks are written at the writer's position unless a
 //! test places one elsewhere, and every roll carries the position on.
+//! [`as_schema_2`] changes no index.
 
 use frame_log::capture_stream::{
     Block, End, Event, FrameWriter, Gap, Granted, Recording, SampleFormat, SeriesName,
 };
 use frame_log::{
-    BuildSource, Device, DeviceControl, Epoch, FrameLogError, FrameLogReader, HostMicros,
-    Selection, SeriesWalk, Timebase, WriterBuild, WriterInfo, series_walk,
+    BuildSource, Device, DeviceControl, Epoch, FrameLogError, FrameLogReader, HostMicros, LogItem,
+    Selection, SeriesWalk, Timebase, WriterBuild, WriterInfo, series_walk, write_header,
+    write_record,
 };
 use serde_json::Value;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use wire_frames::wide::{LossCause, StreamEndReason};
+use wire_frames::wide::{
+    CaptureFrame, FrontEndDropCause, LossCause, MAX_WIDE_FRAME_BYTES, StreamEndReason, WideFrame,
+    decode_wide, encode_wide,
+};
 
 /// The capture's `record_id`.
 pub const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -148,21 +153,21 @@ impl Capture {
     /// `n` blocks at the writer's position.
     pub fn blocks(&mut self, n: u64) {
         for _ in 0..n {
-            self.block_at(self.w.position(), false);
+            self.block_at(self.w.position(), None);
         }
     }
 
-    /// A block at the writer's position that the live front end did not
-    /// take.
-    pub fn lost_block(&mut self) {
-        self.block_at(self.w.position(), true);
+    /// A block at the writer's position that the live front end dropped for
+    /// `cause`.
+    pub fn dropped_block(&mut self, cause: FrontEndDropCause) {
+        self.block_at(self.w.position(), Some(cause));
     }
 
     /// A block at `first`: generated signal, the first channel loud and
     /// channel `c` carrying it at `1 / (c + 1)`, but the first channel is
     /// silent over every other run of [`SILENT_RUN`] frames, from index
     /// `SILENT_RUN`: with [`ROLES`] the reference both plays and does not.
-    pub fn block_at(&mut self, first: u64, front_end_lost: bool) {
+    pub fn block_at(&mut self, first: u64, front_end_dropped: Option<FrontEndDropCause>) {
         let channels = self.rec.layout.len();
         let mut pcm = Vec::with_capacity(self.block as usize * channels * 2);
         for i in first..first + self.block {
@@ -177,7 +182,7 @@ impl Capture {
                 pcm.extend_from_slice(&v.to_le_bytes());
             }
         }
-        self.write_block(first, pcm, front_end_lost);
+        self.write_block(first, pcm, front_end_dropped);
     }
 
     /// A block of `samples` at the writer's position: one block's frames,
@@ -192,10 +197,15 @@ impl Capture {
             self.block
         );
         let pcm = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        self.write_block(self.w.position(), pcm, false);
+        self.write_block(self.w.position(), pcm, None);
     }
 
-    fn write_block(&mut self, first: u64, pcm: Vec<u8>, front_end_lost: bool) {
+    fn write_block(
+        &mut self,
+        first: u64,
+        pcm: Vec<u8>,
+        front_end_dropped: Option<FrontEndDropCause>,
+    ) {
         self.mono += self.block * 1_000_000 / u64::from(RATE);
         self.w
             .block(Block {
@@ -204,7 +214,7 @@ impl Capture {
                 first_frame: first,
                 backlog_frames: 0,
                 pcm,
-                front_end_lost,
+                front_end_dropped,
             })
             .unwrap();
     }
@@ -270,6 +280,51 @@ impl Capture {
 
 /// What opens a file of [`walk_of`]'s walk.
 pub type Opener<'a> = Box<dyn FnMut(usize) -> Result<FrameLogReader<&'a [u8]>, FrameLogError> + 'a>;
+
+/// `files` as capture schema 2 wrote them: each `Describe` states schema 2
+/// and each `FrontEndDropped` is schema 2's `FrontEndLoss`, which states no
+/// cause; every other record is as it was, stamp included.
+pub fn as_schema_2(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    files
+        .iter()
+        .map(|(name, bytes)| {
+            let reader = FrameLogReader::new(&bytes[..]).unwrap();
+            let mut out = Vec::new();
+            write_header(&mut out, reader.meta()).unwrap();
+            let mut buf = vec![0u8; MAX_WIDE_FRAME_BYTES + 2];
+            for item in reader {
+                let LogItem::Record { host_rx, payload } = item.unwrap() else {
+                    panic!("a torn record in {name}");
+                };
+                let frame = match decode_wide(&payload).unwrap() {
+                    WideFrame::Capture(CaptureFrame::Describe {
+                        channel_names,
+                        period_frames,
+                        mono_us,
+                        ..
+                    }) => WideFrame::Capture(CaptureFrame::Describe {
+                        schema: 2,
+                        channel_names,
+                        period_frames,
+                        mono_us,
+                    }),
+                    WideFrame::Capture(CaptureFrame::FrontEndDropped {
+                        first_sample_index,
+                        samples,
+                        ..
+                    }) => WideFrame::Capture(CaptureFrame::FrontEndLoss {
+                        first_sample_index,
+                        samples,
+                    }),
+                    other => other,
+                };
+                let n = encode_wide(&frame, &mut buf).unwrap();
+                write_record(&mut out, host_rx, &buf[..n]).unwrap();
+            }
+            (name.clone(), out)
+        })
+        .collect()
+}
 
 /// A walk of `files`, named as [`Capture::end`] names them and given in any
 /// order, as one recording.
@@ -430,7 +485,7 @@ mod tests {
         let mut c = Capture::new(&ROLES);
         c.blocks(2);
         c.roll();
-        c.lost_block();
+        c.dropped_block(FrontEndDropCause::QueueFull);
         c.gap(LossCause::Overrun, None);
         c.blocks(1);
         let files = c.end();

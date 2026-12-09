@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use aec_beams_pipeline::{Cause, PipelineError as FrontError, Said as FrontSaid};
 use announcements::Owner;
-use audio_input::{Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use audio_input::{DropCause, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brain_codec::TurnRef;
 use brain_link::{Purpose, RouteChannels, Routes};
 use brenn_stage::{Address, Addressed, EpochId, FrameSource, Message, Span, StreamKey};
@@ -1326,11 +1326,11 @@ fn replayed(recorded: &Run) -> Run {
                     broken += 1;
                 }
             }
-            Call::NotTaken(span) => {
+            Call::Dropped(span, cause) => {
                 hand_through(&mut replay, Some(span.start()), broken);
                 let Run { pipeline, said, .. } = &mut replay;
                 pipeline
-                    .not_taken(*span, &mut |s: Said<'_>| said.push(Rec::of(s)))
+                    .dropped(*span, *cause, &mut |s: Said<'_>| said.push(Rec::of(s)))
                     .unwrap();
             }
         }
@@ -2066,14 +2066,14 @@ fn a_scorer_s_failure_leaves_the_pipeline_unusable_and_every_call_refuses() {
         frames: None,
         cause: LossCause::Overrun,
     };
-    let not_taken = Span::new(run.next, run.next + 1).unwrap();
+    let dropped = Span::new(run.next, run.next + 1).unwrap();
     let Run { pipeline, said, .. } = &mut run;
     let sink = &mut |s: Said<'_>| said.push(Rec::of(s));
     let refused = [
         pipeline.epoch_began(NEXT_EPOCH, sink),
         pipeline.block(&block, sink),
         pipeline.gap(&gap, sink),
-        pipeline.not_taken(not_taken, sink),
+        pipeline.dropped(dropped, DropCause::QueueFull, sink),
     ];
     for refused in refused {
         assert!(

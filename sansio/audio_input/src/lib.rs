@@ -25,8 +25,8 @@ mod level;
 
 pub use accounting::{AccountingError, CaptureAccounting, Lateness, Waited};
 pub use block::{
-    BlockError, ChannelRole, ConvertError, Gap, InputBlock, LossCause, ParseError, SampleFormat,
-    SpecError, StreamSpec, f32_to_s16, gain_s16,
+    BlockError, ChannelRole, ConvertError, DropCause, Gap, InputBlock, LossCause, ParseError,
+    SampleFormat, SpecError, StreamSpec, f32_to_s16, gain_s16,
 };
 pub use clock::{ClockPair, is_boot_id};
 pub use level::{ChannelLevel, LevelError, LevelMeter};

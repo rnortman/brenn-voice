@@ -85,9 +85,23 @@ impl Payload {
         output
     }
 
-    fn stub_ran(&self) -> bool {
-        self.record.exists()
+    /// Panics unless the stub ran, with `--settings settings.toml` in the
+    /// payload's directory, and `run` ended as the stub did.
+    fn assert_started(&self, output: &Output) {
+        assert!(output.status.success(), "{output:?}");
+        let record = fs::read_to_string(&self.record).expect("the stub ran");
+        let root = self.root.path().canonicalize().expect("canonical root");
+        assert_eq!(
+            record,
+            format!("--settings settings.toml in {}\n", root.display())
+        );
     }
+}
+
+/// Panics unless `run` wrote nothing on stdout or stderr.
+fn assert_silent(output: &Output) {
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 #[test]
@@ -95,45 +109,62 @@ fn run_starts_the_assistant_on_the_payload_settings() {
     let payload = Payload::new(true);
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let output = payload.run(Some(scratch.path()));
-    assert!(output.status.success(), "{output:?}");
-    let record = fs::read_to_string(&payload.record).expect("the stub ran");
-    let root = payload.root.path().canonicalize().expect("canonical root");
-    assert_eq!(
-        record,
-        format!("--settings settings.toml in {}\n", root.display())
-    );
+    payload.assert_started(&output);
+    assert_silent(&output);
     assert!(scratch.path().join("recordings").is_dir());
 }
 
 #[test]
-fn run_fails_naming_settings_toml_when_the_payload_has_none() {
+fn run_starts_the_assistant_when_the_payload_has_no_settings() {
     let payload = Payload::new(false);
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let output = payload.run(Some(scratch.path()));
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("settings.toml"), "{stderr}");
-    assert!(!payload.stub_ran());
+    payload.assert_started(&output);
+    assert_silent(&output);
 }
 
 #[test]
-fn run_fails_without_tmpdir() {
+fn run_starts_the_assistant_without_tmpdir() {
     let payload = Payload::new(true);
     let output = payload.run(None);
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("TMPDIR"), "{stderr}");
-    assert!(!payload.stub_ran());
+    payload.assert_started(&output);
+    assert_silent(&output);
 }
 
 #[test]
-fn run_fails_when_tmpdir_names_no_directory() {
+fn run_starts_the_assistant_when_tmpdir_is_empty() {
+    let payload = Payload::new(true);
+    let output = payload.run(Some(Path::new("")));
+    payload.assert_started(&output);
+    assert_silent(&output);
+}
+
+#[test]
+fn run_starts_the_assistant_when_tmpdir_names_no_directory() {
     let payload = Payload::new(true);
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let output = payload.run(Some(&scratch.path().join("absent")));
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("TMPDIR"), "{stderr}");
-    assert!(!payload.stub_ran());
+    payload.assert_started(&output);
+    assert_silent(&output);
     assert!(!scratch.path().join("absent").exists());
+}
+
+#[test]
+fn run_starts_the_assistant_when_it_cannot_make_the_recording_directory() {
+    let payload = Payload::new(true);
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o500))
+        .expect("chmod the scratch directory");
+    let probe = scratch.path().join("probe");
+    if fs::create_dir(&probe).is_ok() {
+        // Permissions do not bind this user, as for root: nothing to test.
+        fs::remove_dir(&probe).expect("remove the probe");
+        return;
+    }
+    let output = payload.run(Some(scratch.path()));
+    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))
+        .expect("chmod the scratch directory back");
+    payload.assert_started(&output);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!scratch.path().join("recordings").exists());
 }

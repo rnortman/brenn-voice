@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use aec_beams_front_end::replay::Replayed;
 use aec_beams_front_end::{FrontArgs, LinesArgs, PipelineArgs};
-use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, DropCause, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use block_relay::{Consumer, Handed};
 use brenn_stage::{Addressed, ClockId, ClockSpec, EpochId, Message, Planar, Span, StreamKey};
 use event_lines::Lines;
@@ -407,8 +407,9 @@ fn each_discontinuity_is_followed_by_a_reset_per_scored_stream_over_its_span() {
         }))
         .unwrap();
     consumer
-        .handed(Handed::NotTaken(
+        .handed(Handed::Dropped(
             brenn_stage::Span::new(6_720, 7_040).unwrap(),
+            DropCause::QueueFull,
         ))
         .unwrap();
 

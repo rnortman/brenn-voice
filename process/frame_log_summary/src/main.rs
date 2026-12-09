@@ -8,8 +8,9 @@
 //!
 //! The first form prints one JSON object on stdout, the log's summary: its
 //! header, hello, segments, losses and breaks, the blocks the capturing
-//! process's front end did not take, blocks, late runs, wall-clock steps, end
-//! and tail. A file read alone cannot tell a roll from a cut: a file closed by
+//! process's front end dropped and why where the record states it (`cause`
+//! `queue_full` or `catching_up`, null before capture schema 3), blocks, late
+//! runs, wall-clock steps, end and tail. A file read alone cannot tell a roll from a cut: a file closed by
 //! a roll reads `unterminated`.
 //!
 //! The second prints one JSON object, the summary of one recording read across
@@ -136,7 +137,7 @@ mod tests {
         WriterInfo,
     };
     use frame_log_file::LogFile;
-    use wire_frames::wide::{StreamEndReason, WideFrame, encode_wide};
+    use wire_frames::wide::{FrontEndDropCause, StreamEndReason, WideFrame, encode_wide};
     use wire_frames::wire::SegmentStart;
 
     const PERIOD: usize = 320;
@@ -206,11 +207,11 @@ mod tests {
 
     /// A two-channel capture of one period, ended as stopped, in a file.
     fn capture() -> (tempfile::TempDir, PathBuf) {
-        capture_with(false)
+        capture_with(None)
     }
 
-    /// As [`capture`], its one block marked `front_end_lost` as given.
-    fn capture_with(front_end_lost: bool) -> (tempfile::TempDir, PathBuf) {
+    /// As [`capture`], its one block's front-end drop as given.
+    fn capture_with(front_end_dropped: Option<FrontEndDropCause>) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.framelog");
         let mut w = recording()
@@ -226,7 +227,7 @@ mod tests {
             first_frame: 0,
             backlog_frames: 0,
             pcm: vec![0; PERIOD * 4],
-            front_end_lost,
+            front_end_dropped,
         })
         .unwrap();
         w.event(
@@ -265,7 +266,7 @@ mod tests {
             first_frame: at,
             backlog_frames: 0,
             pcm: vec![0; PERIOD * 4],
-            front_end_lost: false,
+            front_end_dropped: None,
         };
         w.block(block(0)).unwrap();
         rec.roll(
@@ -335,17 +336,17 @@ mod tests {
     }
 
     #[test]
-    fn a_front_end_loss_is_printed_and_is_no_discontinuity() {
-        let (_dir, log) = capture_with(true);
+    fn a_front_end_drop_is_printed_with_its_cause_and_is_no_discontinuity() {
+        let (_dir, log) = capture_with(Some(FrontEndDropCause::CatchingUp));
         let ran = summary(&[&log]);
         assert_eq!(ran.code, 0);
         assert!(ran.err.is_empty(), "{}", ran.err);
         let s = json(&ran);
         assert_eq!(s["tail"]["verdict"], "ended");
-        assert_eq!(s["capture"]["schema"], 2);
+        assert_eq!(s["capture"]["schema"], 3);
         assert_eq!(
             s["front_end_losses"],
-            serde_json::json!([{"at_frame": 0, "frames": PERIOD}])
+            serde_json::json!([{"at_frame": 0, "frames": PERIOD, "cause": "catching_up"}])
         );
         assert_eq!(s["discontinuities"], serde_json::json!([]));
         assert_eq!(s["frames_recorded"], PERIOD);
@@ -456,7 +457,7 @@ mod tests {
             first_frame: at,
             backlog_frames: 0,
             pcm: vec![0; PERIOD * 4],
-            front_end_lost: false,
+            front_end_dropped: None,
         };
         for seq in 0..files {
             if seq > 0 {

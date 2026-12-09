@@ -174,10 +174,10 @@ impl<F: Write> Record<F> {
             .expect("the record's own header was taken at its start");
     }
 
-    /// A write to the record's lines has failed: no line after it was
-    /// written.
-    pub fn failed(&self) -> bool {
-        self.lines.failed()
+    /// The text of the error the first failed write to the record's lines
+    /// met, or `None` while none has failed. No line after it was written.
+    pub fn failure(&self) -> Option<&str> {
+        self.lines.failure()
     }
 }
 

@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! Hello, Capture(Describe)                         the prelude
-//! block            SegmentStart if none is open; Capture(FrontEndLoss) if the
-//!                  front end did not take it; Audio; Capture(Read)
+//! block            SegmentStart if none is open; Capture(FrontEndDropped) if
+//!                  the front end dropped it; Audio; Capture(Read)
 //! gap, measured    Capture(Loss{writer_backlog, Some(n)})
 //! gap, unmeasured  SegmentEnd{SourceLoss} if a segment is open; Capture(Loss{cause, None})
 //! end              SegmentEnd{StreamEnd} if a segment is open; Capture(End)
@@ -13,7 +13,8 @@
 
 use crate::HostMicros;
 use wire_frames::wide::{
-    CAPTURE_SCHEMA_VERSION, CaptureFrame, LossCause, StreamEndReason, WideAudio, WideFrame,
+    CAPTURE_SCHEMA_VERSION, CaptureFrame, FrontEndDropCause, LossCause, StreamEndReason, WideAudio,
+    WideFrame,
 };
 use wire_frames::wire::{
     AUDIO_PROTOCOL_VERSION, ChannelSource, EndReason, Hello, POD_ID_MAX_BYTES, SegmentEnd,
@@ -75,10 +76,10 @@ pub struct Block {
     pub backlog_frames: u32,
     /// Whole interleaved frames.
     pub pcm: Vec<u8>,
-    /// The capturing process's front end did not take this block: every one
-    /// of its frames, at its own indices of the capture clock in the
-    /// recording's epoch. The frames are recorded all the same.
-    pub front_end_lost: bool,
+    /// Why the capturing process's front end dropped this block, if it did:
+    /// every one of its frames, at its own indices of the capture clock in
+    /// the recording's epoch. The frames are recorded all the same.
+    pub front_end_dropped: Option<FrontEndDropCause>,
 }
 
 /// A frame and the stamp its record carries, the recording host's wall
@@ -218,8 +219,9 @@ impl Framer {
     }
 
     /// The frames for one block, at most four: a `SegmentStart` if none is
-    /// open, a `FrontEndLoss` naming the block if `b.front_end_lost`, the
-    /// `Audio` and its `Read`. The loss moves no position.
+    /// open, a `FrontEndDropped` naming the block and its cause if
+    /// `b.front_end_dropped` is one, the `Audio` and its `Read`. The drop
+    /// moves no position.
     /// `device_ts_us` of its audio is its first
     /// frame's capture time, extrapolated at the nominal rate back from the
     /// read: `mono_us − (backlog_frames + frames) × 1 000 000 / rate`. That
@@ -273,12 +275,13 @@ impl Framer {
         self.open = Some(open);
         let segment_id = open.id;
         self.position = Some(after);
-        if b.front_end_lost {
+        if let Some(cause) = b.front_end_dropped {
             out.push((
                 stamp,
-                WideFrame::Capture(CaptureFrame::FrontEndLoss {
+                WideFrame::Capture(CaptureFrame::FrontEndDropped {
                     first_sample_index: b.first_frame,
                     samples: frames,
+                    cause,
                 }),
             ));
         }
@@ -418,7 +421,7 @@ mod tests {
             first_frame,
             backlog_frames,
             pcm: vec![0; frames * 4],
-            front_end_lost: false,
+            front_end_dropped: None,
         }
     }
 
@@ -454,7 +457,7 @@ mod tests {
                 WideFrame::Capture(CaptureFrame::Read { .. }) => "read",
                 WideFrame::Capture(CaptureFrame::Loss { .. }) => "loss",
                 WideFrame::Capture(CaptureFrame::End { .. }) => "capture_end",
-                WideFrame::Capture(CaptureFrame::FrontEndLoss { .. }) => "front_end_loss",
+                WideFrame::Capture(CaptureFrame::FrontEndDropped { .. }) => "front_end_dropped",
                 other => panic!("the framer made {other:?}"),
             })
             .collect()
@@ -567,30 +570,36 @@ mod tests {
     }
 
     #[test]
-    fn a_block_the_front_end_lost_is_named_before_its_audio_and_moves_no_position() {
+    fn a_block_the_front_end_dropped_is_named_with_its_cause_before_its_audio_and_moves_no_position()
+     {
         let mut f = Framer::new(&granted());
-        let lost = |first, frames| Block {
-            front_end_lost: true,
+        let dropped = |first, frames, cause| Block {
+            front_end_dropped: Some(cause),
             ..block(first, frames, 0)
         };
-        let first = f.block(lost(0, 10));
-        assert_eq!(kinds(&first), ["start", "front_end_loss", "audio", "read"]);
+        let first = f.block(dropped(0, 10, FrontEndDropCause::QueueFull));
+        assert_eq!(
+            kinds(&first),
+            ["start", "front_end_dropped", "audio", "read"]
+        );
         assert!(first.iter().all(|(s, _)| *s == HostMicros(7_000_000)));
         assert_eq!(
             first[1].1,
-            WideFrame::Capture(CaptureFrame::FrontEndLoss {
+            WideFrame::Capture(CaptureFrame::FrontEndDropped {
                 first_sample_index: 0,
                 samples: 10,
+                cause: FrontEndDropCause::QueueFull,
             })
         );
         assert_eq!(f.position(), 10);
-        let next = f.block(lost(10, 7));
-        assert_eq!(kinds(&next), ["front_end_loss", "audio", "read"]);
+        let next = f.block(dropped(10, 7, FrontEndDropCause::CatchingUp));
+        assert_eq!(kinds(&next), ["front_end_dropped", "audio", "read"]);
         assert_eq!(
             next[0].1,
-            WideFrame::Capture(CaptureFrame::FrontEndLoss {
+            WideFrame::Capture(CaptureFrame::FrontEndDropped {
                 first_sample_index: 10,
                 samples: 7,
+                cause: FrontEndDropCause::CatchingUp,
             })
         );
         assert_eq!(f.position(), 17);

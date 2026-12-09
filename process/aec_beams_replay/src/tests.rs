@@ -12,7 +12,7 @@ use recorded_series::{BLOCK, Capture, ID, ROLES, STREAM_KEY, name, of, parsed, w
 use serde_json::Value;
 use settings::quoted;
 use statement_text::{Written, restated, without};
-use wire_frames::wide::LossCause;
+use wire_frames::wide::{FrontEndDropCause, LossCause};
 
 use crate::wake_tests::{save_heads, scoring_of};
 
@@ -138,7 +138,8 @@ fn script(rolls: &[usize]) -> Files {
         match item {
             0 | 2 | 6 => c.blocks(4),
             1 => c.gap(LossCause::Overrun, Some(100)),
-            3 | 7 => c.lost_block(),
+            3 => c.dropped_block(FrontEndDropCause::QueueFull),
+            7 => c.dropped_block(FrontEndDropCause::CatchingUp),
             4 => c.gap(LossCause::WriterBacklog, Some(BLOCK)),
             5 => c.blocks(2),
             _ => unreachable!(),

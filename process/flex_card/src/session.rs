@@ -13,7 +13,7 @@ use audio_input::ChannelLevel;
 use block_relay::Consumer;
 use brenn_stage::EpochId;
 use capture_lines::{CaptureLines, FailReason};
-use capture_recorder::{DestinationError, RecordDir};
+use capture_recorder::RecordDir;
 use event_lines::note;
 use frame_log::{DeviceControl, DeviceState, Epoch, Timebase};
 use playback_lines::FailReason as PlaybackFail;
@@ -22,7 +22,8 @@ use xvf_routing::NotRestored;
 use xvf3800_usb::DEV_BUS_USB;
 use xvf3800_usb::sysfs::UsbDevice;
 
-use crate::run::{Announce, Beside, FAILED, Front, Record, Stream, open_record, opened, run};
+use crate::ended::{Ended, Failure};
+use crate::run::{Announce, Beside, Front, Record, Stream, failed_as, open_record, opened, run};
 use crate::{CardArgs, RecordArgs, recording};
 
 /// What a process gives [`session`] beside its lines and what it runs.
@@ -37,8 +38,12 @@ pub struct Session<'a> {
     pub stop: &'a AtomicBool,
     /// The card's playback device's stream, when it is to be opened.
     pub playback: Option<PlaybackSpec>,
-    /// Told of a routing that was not put back. The routing's lines take a
-    /// function, so each process gives its own, writing under its name.
+    /// Told of a routing not put back by the routing's guard, which calls it
+    /// only when it is dropped with the routing still written: when a panic
+    /// unwinds the capture's thread. Every other routing not put back is
+    /// `routing_restore_failed` on the session's lines and
+    /// [`Failure::RoutingNotRestored`]. The guard takes a function, so each
+    /// process gives its own.
     pub unrestored: fn(&NotRestored),
 }
 
@@ -63,6 +68,9 @@ pub struct Opening<'a> {
     pub granted: &'a Opened,
     /// The card's playback device, opened, when the session was asked for it.
     pub playback: Option<Playback>,
+    /// The device's state as the recording states it, read before the
+    /// capture; [`state_not_read`] says what of it failed.
+    pub device_state: Option<&'a DeviceState>,
 }
 
 /// What runs beside the capture on its thread, and behind it on a relay's.
@@ -93,15 +101,17 @@ pub struct Running<B, K, A> {
 /// and its first file stays in the directory, empty, holding its run, so the
 /// next session there is of a later run than this one and than anything
 /// `open` wrote under it. A routing written is put back after the run, however it
-/// ended. Every line goes to `lines`. Returns the exit status: [`run`]'s,
-/// [`FAILED`] after any refusal above and when the routing was not put back.
+/// ended. Every line goes to `lines`. Returns how the session ended:
+/// [`run`]'s failures, or the one refusal above that ended it, with
+/// [`Failure::RoutingNotRestored`] after them when the routing was not put
+/// back.
 ///
 /// **Clocks.** The epoch is minted here, directly before the PCM is opened,
 /// so one per session; its first sighting is the wall reading taken directly
 /// after. Every position is a frame index of the capture's clock in that
 /// epoch, and every reading on the lines is this host's, read through
 /// `//io/alsa_pcm`.
-pub fn session<W, B, K, A, F>(session: &Session<'_>, lines: &mut CaptureLines<W>, open: F) -> u8
+pub fn session<W, B, K, A, F>(session: &Session<'_>, lines: &mut CaptureLines<W>, open: F) -> Ended
 where
     W: Write,
     B: Beside,
@@ -109,11 +119,12 @@ where
     A: Announce,
     F: FnOnce(Opening<'_>) -> Result<Running<B, K, A>, String>,
 {
-    // TODO(card-session-returns-a-bare-status): return why the session ended, not a bare status.
     let args = session.args;
     let record_dir = match RecordDir::open(Path::new(&args.record.dir)) {
         Ok(dir) => dir,
-        Err(e) => return destination_failed(lines, &e),
+        Err(e) => {
+            return Ended::on(failed_as(lines, FailReason::from(&e), e.to_string(), None));
+        }
     };
     let spec = args.spec();
     let mut levels = vec![ChannelLevel::default(); spec.channels()];
@@ -121,15 +132,14 @@ where
         Ok(id) => id,
         Err(e) => {
             let detail = format!("the host's boot identity could not be read: {e}");
-            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
-            return FAILED;
+            return Ended::on(failed_as(lines, FailReason::Open, detail, None));
         }
     };
     let epoch_id = capture_recorder::epoch_id();
     let first_seen = clock_pair();
     let mut capture = match opened(Capture::open_card(&args.card, spec), lines) {
         Ok(capture) => capture,
-        Err(status) => return status,
+        Err(failure) => return Ended::on(failure),
     };
     let timebase = timebase(&args.record, epoch_id, first_seen, host_boot_id);
     let card = capture
@@ -140,21 +150,18 @@ where
     let capture_channels = capture.opened().granted.channels;
     let device = match xvf_route::chip_device(&card, capture_channels, Path::new(SYS)) {
         Ok(device) => device,
-        Err(why) => return refused(lines, RefuseReason::NotRoutable, &why),
+        Err(why) => return Ended::on(refused(lines, RefuseReason::NotRoutable, &why)),
     };
     if let Some(figures) = &args.playback_mixer
-        && let Err(status) = mixer_set(&card, figures, lines)
+        && let Err(failure) = mixer_set(&card, figures, lines)
     {
-        return status;
+        return Ended::on(failure);
     }
     let playback = match session.playback {
         None => None,
         Some(spec) => match Playback::open_device(&card.hw_device(), spec) {
             Ok(playback) => Some(playback),
-            Err(e) => {
-                playback_lines::failed(lines.lines(), PlaybackFail::of(&e), &e, None, clock_pair());
-                return FAILED;
-            }
+            Err(e) => return Ended::on(playback_failed(lines, PlaybackFail::of(&e), &e)),
         },
     };
     let held = Held {
@@ -168,27 +175,40 @@ where
     let mut writer = match xvf_route::open_writer(&device, capture_channels, Path::new(DEV_BUS_USB))
     {
         Ok(writer) => writer,
-        Err(e) => return refused(lines, RefuseReason::Open, &e),
+        Err(e) => return Ended::on(refused(lines, RefuseReason::Open, &e)),
     };
     let node = PathBuf::from(writer.node_path());
-    let Some(settled) = route_lines::settle(
+    let settled = match route_lines::settle(
         &mut writer,
         &node,
         &args.roles,
         session.unrestored,
         lines.lines(),
-    ) else {
-        return FAILED;
+    ) {
+        Ok(settled) => settled,
+        Err(refused) => return refusal_ended(refused),
     };
     let device_control = DeviceControl {
         performed: settled.written(),
     };
-    let status = captured(held, device_control, &mut capture, &mut levels, lines, open);
-    if route_lines::restore(settled, session.unrestored, lines.lines()) {
-        status
-    } else {
-        FAILED
+    let mut ended = captured(held, device_control, &mut capture, &mut levels, lines, open);
+    if let Err(detail) = route_lines::restore(settled, lines.lines()) {
+        ended.failures.push(Failure::RoutingNotRestored { detail });
     }
+    ended
+}
+
+/// How a session the routing refused ended: the refusal, and the routing
+/// not put back after a write that did not take, where it was not.
+fn refusal_ended(refused: route_lines::Refused) -> Ended {
+    let mut ended = Ended::on(Failure::Routing {
+        reason: refused.reason,
+        detail: refused.detail,
+    });
+    if let Some(detail) = refused.not_restored {
+        ended.failures.push(Failure::RoutingNotRestored { detail });
+    }
+    ended
 }
 
 /// The name of the card's playback elements `card.playback_mixer` sets: on the
@@ -197,12 +217,12 @@ pub(crate) const PLAYBACK_ELEMENT: &str = "PCM";
 
 /// The card's [`PLAYBACK_ELEMENT`] elements set to `figures`, in index order,
 /// and every playback switch of theirs on: `playback_mixer_set` on `lines`,
-/// or `playback_failed`, reason `mixer`, and `Err` with [`FAILED`].
+/// or `playback_failed`, reason `mixer`, and `Err` with that failure.
 fn mixer_set<W: Write>(
     card: &CardInfo,
     figures: &[i64],
     lines: &mut CaptureLines<W>,
-) -> Result<(), u8> {
+) -> Result<(), Failure> {
     let asked = Asked {
         name: PLAYBACK_ELEMENT,
         figures,
@@ -218,11 +238,20 @@ fn mixer_set<W: Write>(
             playback_lines::mixer_set(lines.lines(), PLAYBACK_ELEMENT, &set, clock_pair());
             Ok(())
         }
-        Err(e) => {
-            playback_lines::failed(lines.lines(), PlaybackFail::Mixer, &e, None, clock_pair());
-            Err(FAILED)
-        }
+        Err(e) => Err(playback_failed(lines, PlaybackFail::Mixer, &e)),
     }
+}
+
+/// `playback_failed` before the capture, for `reason` and `error`, and that
+/// failure.
+fn playback_failed<W: Write>(
+    lines: &mut CaptureLines<W>,
+    reason: PlaybackFail,
+    error: &dyn std::fmt::Display,
+) -> Failure {
+    let detail = error.to_string();
+    playback_lines::failed(lines.lines(), reason, &detail, None, clock_pair());
+    Failure::Playback { reason, detail }
 }
 
 /// What the session holds between the card's opening and the capture.
@@ -255,8 +284,8 @@ fn timebase(
 /// The capture, recorded in `held`'s directory: the device's state read
 /// once, the recording assembled with it, `device_control` and `held`'s
 /// timebase, its series opened, each deletion that makes as `capture_pruned`, then
-/// [`begun`]. Returns the exit status; a recording refused is
-/// `capture_failed` and [`FAILED`] before the stream starts.
+/// [`begun`]. Returns how the capture ended; a recording refused is
+/// `capture_failed` before the stream starts.
 fn captured<'s, W, B, K, A, F>(
     held: Held<'_>,
     device_control: DeviceControl,
@@ -264,7 +293,7 @@ fn captured<'s, W, B, K, A, F>(
     levels: &mut [ChannelLevel],
     lines: &mut CaptureLines<W>,
     open: F,
-) -> u8
+) -> Ended
 where
     W: Write,
     B: Beside,
@@ -299,10 +328,7 @@ where
         held.timebase,
     ) {
         Ok(recording) => recording,
-        Err(detail) => {
-            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
-            return FAILED;
-        }
+        Err(detail) => return Ended::on(failed_as(lines, FailReason::Open, detail, None)),
     };
     match open_record(
         held.record_dir,
@@ -321,15 +347,15 @@ where
             held.playback,
             open,
         ),
-        Err(status) => status,
+        Err(failure) => Ended::on(failure),
     }
 }
 
 /// `open` handed what is known of the session in `epoch` with `record`'s
 /// series open and `playback`, then [`run`] with what it returns. An `Err`
-/// from `open` is `capture_failed`, reason `open`, with its text, and
-/// [`FAILED`], before the stream starts, and leaves the series' first file
-/// empty in its directory.
+/// from `open` is `capture_failed`, reason `open`, with its text, before
+/// the stream starts, and leaves the series' first file empty in its
+/// directory.
 #[allow(clippy::too_many_arguments)]
 fn begun<'s, C, W, B, K, A, F>(
     capture: &mut C,
@@ -340,7 +366,7 @@ fn begun<'s, C, W, B, K, A, F>(
     epoch: EpochId,
     playback: Option<Playback>,
     open: F,
-) -> u8
+) -> Ended
 where
     C: Stream<'s>,
     W: Write,
@@ -359,13 +385,11 @@ where
         dir: series.dir().path(),
         granted: capture.opened(),
         playback,
+        device_state: recording.device_state.as_ref(),
     };
     let Running { mut beside, front } = match open(opening) {
         Ok(running) => running,
-        Err(detail) => {
-            lines.failed_as(FailReason::Open, &detail, None, clock_pair());
-            return FAILED;
-        }
+        Err(detail) => return Ended::on(failed_as(lines, FailReason::Open, detail, None)),
     };
     run(capture, levels, stop, lines, record, beside.as_mut(), front)
 }
@@ -380,38 +404,35 @@ fn note_reading(program: &str, state: &DeviceState) {
 
 /// The line [`note_reading`] writes for `state`, or `None` when it writes none.
 fn reading_note(state: &DeviceState) -> Option<String> {
+    state_not_read(state)
+        .map(|failure| format!("{failure}; the capture goes on and its record says so"))
+}
+
+/// What failed of the device's state read, for a state that could not be
+/// read or whose read was cut short, with the reader's detail; `None` for a
+/// state read whole or not attempted.
+pub fn state_not_read(state: &DeviceState) -> Option<String> {
     match state {
-        DeviceState::Unavailable { detail, .. } => Some(format!(
-            "the device's state could not be read: {detail}; the capture goes on and its record says so"
-        )),
-        DeviceState::CutShort { detail, .. } => Some(format!(
-            "the device's state read was cut short: {detail}; the capture goes on and its record says so"
-        )),
+        DeviceState::Unavailable { detail, .. } => {
+            Some(format!("the device's state could not be read: {detail}"))
+        }
+        DeviceState::CutShort { detail, .. } => {
+            Some(format!("the device's state read was cut short: {detail}"))
+        }
         DeviceState::NotAttempted { .. } | DeviceState::Read { .. } => None,
     }
 }
 
-/// `capture_failed` for a destination refused before the stream started; the
-/// exit status [`FAILED`].
-fn destination_failed<W: Write>(lines: &mut CaptureLines<W>, error: &DestinationError) -> u8 {
-    lines.failed_as(
-        FailReason::from(error),
-        &error.to_string(),
-        None,
-        clock_pair(),
-    );
-    FAILED
-}
-
-/// `routing_refused` on `lines`; the exit status of a session that does not
+/// `routing_refused` on `lines`, and that failure: the session does not
 /// capture.
 fn refused<W: Write>(
     lines: &mut CaptureLines<W>,
     reason: RefuseReason,
     detail: &dyn std::fmt::Display,
-) -> u8 {
-    route_lines::refused(lines.lines(), reason, detail);
-    FAILED
+) -> Failure {
+    let detail = detail.to_string();
+    route_lines::refused(lines.lines(), reason, &detail);
+    Failure::Routing { reason, detail }
 }
 
 #[cfg(test)]
@@ -487,12 +508,12 @@ mod tests {
     const EPOCH: EpochId = EpochId(0x0123_4567_89ab_cdef);
 
     /// A capture of `args()` on `null`, its series opened in `dir`, told
-    /// to stop before its loop, through [`begun`] with `open`: the exit
-    /// status, the lines, and what `open` was handed.
+    /// to stop before its loop, through [`begun`] with `open`: how it
+    /// ended, the lines, and what `open` was handed.
     fn begun_on_null(
         dir: &Path,
         open: impl FnOnce(Opening<'_>) -> Result<Nothing, String>,
-    ) -> (u8, Vec<serde_json::Value>, Seen) {
+    ) -> (Ended, Vec<serde_json::Value>, Seen) {
         let args = args();
         let stop = AtomicBool::new(true);
         let mut lines = CaptureLines::new(Lines::new("flex_card", Vec::new()));
@@ -521,7 +542,7 @@ mod tests {
             panic!("an empty directory takes a series");
         };
         let mut seen = None;
-        let status = begun(
+        let ended = begun(
             &mut capture,
             &mut levels,
             &stop,
@@ -535,7 +556,7 @@ mod tests {
             },
         );
         let lines = recorded_series::parsed(&lines.into_inner());
-        (status, lines, seen.expect("the opening is called"))
+        (ended, lines, seen.expect("the opening is called"))
     }
 
     fn expected_seen(dir: &Path) -> Seen {
@@ -553,9 +574,15 @@ mod tests {
     #[test]
     fn an_opening_that_refuses_is_capture_failed_open_before_capture_started() {
         let dir = tempfile::tempdir().unwrap();
-        let (status, lines, seen) =
+        let (ended, lines, seen) =
             begun_on_null(dir.path(), |_| Err("the process refused".to_owned()));
-        assert_eq!(status, FAILED);
+        assert_eq!(
+            ended,
+            Ended::on(Failure::Capture {
+                reason: FailReason::Open,
+                detail: "the process refused".to_owned(),
+            })
+        );
         assert_eq!(seen, expected_seen(dir.path()));
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["event"], "capture_failed");
@@ -579,18 +606,71 @@ mod tests {
     #[test]
     fn an_opening_that_builds_runs_the_capture_with_what_it_built() {
         let dir = tempfile::tempdir().unwrap();
-        let (status, lines, seen) = begun_on_null(dir.path(), |_| {
+        let (ended, lines, seen) = begun_on_null(dir.path(), |_| {
             Ok(Running {
                 beside: Some(Idle),
                 front: None,
             })
         });
-        assert_eq!(status, crate::STOPPED);
+        assert_eq!(ended, Ended::default());
+        assert_eq!(ended.status(), crate::STOPPED);
         assert_eq!(seen, expected_seen(dir.path()));
         let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
         assert_eq!(events, ["capture_started", "capture_stopped"]);
         assert_eq!(lines[0]["record_id"], ID);
         assert_eq!(lines[1]["record_id"], ID);
+    }
+
+    #[test]
+    fn a_refusal_before_the_capture_is_the_failure_its_line_states() {
+        let mut lines = CaptureLines::new(Lines::new("flex_card", Vec::new()));
+        let routing = refused(&mut lines, RefuseReason::NotRoutable, &"not on USB");
+        let playback = playback_failed(&mut lines, PlaybackFail::Mixer, &"read back 3");
+        let lines = recorded_series::parsed(&lines.into_inner());
+        assert_eq!(
+            routing,
+            Failure::Routing {
+                reason: RefuseReason::NotRoutable,
+                detail: "not on USB".to_owned(),
+            }
+        );
+        assert_eq!(lines[0]["event"], "routing_refused");
+        assert_eq!(lines[0]["detail"], "not on USB");
+        assert_eq!(
+            playback,
+            Failure::Playback {
+                reason: PlaybackFail::Mixer,
+                detail: "read back 3".to_owned(),
+            }
+        );
+        assert_eq!(lines[1]["event"], "playback_failed");
+        assert_eq!(lines[1]["reason"], "mixer");
+        assert_eq!(lines[1]["detail"], "read back 3");
+    }
+
+    #[test]
+    fn a_routing_refused_and_not_put_back_is_two_failures_in_that_order() {
+        let refusal = |not_restored: Option<&str>| route_lines::Refused {
+            reason: RefuseReason::Write,
+            detail: "did not take".to_owned(),
+            not_restored: not_restored.map(str::to_owned),
+        };
+        let routing = Failure::Routing {
+            reason: RefuseReason::Write,
+            detail: "did not take".to_owned(),
+        };
+        assert_eq!(refusal_ended(refusal(None)), Ended::on(routing.clone()));
+        assert_eq!(
+            refusal_ended(refusal(Some("ROUTING NOT RESTORED: gone"))),
+            Ended {
+                failures: vec![
+                    routing,
+                    Failure::RoutingNotRestored {
+                        detail: "ROUTING NOT RESTORED: gone".to_owned(),
+                    },
+                ],
+            }
+        );
     }
 
     #[test]
@@ -659,5 +739,16 @@ mod tests {
             detail: "card 2's device is not on USB".to_owned(),
         };
         assert_eq!(reading_note(&not_attempted), None);
+
+        assert_eq!(
+            state_not_read(&unavailable).as_deref(),
+            Some("the device's state could not be read: permission denied")
+        );
+        assert_eq!(
+            state_not_read(&cut_short).as_deref(),
+            Some("the device's state read was cut short: scripted")
+        );
+        assert_eq!(state_not_read(&read), None);
+        assert_eq!(state_not_read(&not_attempted), None);
     }
 }

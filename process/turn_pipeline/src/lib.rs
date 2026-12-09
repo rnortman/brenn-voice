@@ -147,7 +147,7 @@
 //! [`Said::Unread`].
 //!
 //! It is fed what a capture produces, as the front end is ([`Pipeline::block`],
-//! [`Pipeline::gap`], [`Pipeline::not_taken`], [`Pipeline::epoch_began`]),
+//! [`Pipeline::gap`], [`Pipeline::dropped`], [`Pipeline::epoch_began`]),
 //! and, through [`Pipeline::take`], the inputs from outside the stages, each
 //! answering a request it made
 //! or a reading of the host's clock: a transcript, a bus event or end, a
@@ -329,7 +329,7 @@ use std::time::Duration;
 
 use aec_beams_pipeline::PipelineError as FrontError;
 use announcements::{Announcements, Fate, Owner};
-use audio_input::{Gap, InputBlock, StreamSpec};
+use audio_input::{DropCause, Gap, InputBlock, StreamSpec};
 use barge::Barge;
 use brain_codec::{ContractBarge, ContractLevels, ContractTerms, Restarted, lifetime_seconds};
 use brain_link::{Lifetimes, Link, Purpose, Routes};
@@ -923,13 +923,18 @@ impl Pipeline {
         self.front_call(said, |front, tap| front.gap(gap, tap))
     }
 
-    /// Frames not taken, as the front end's
-    /// [`aec_beams_pipeline::Pipeline::not_taken`]: `span` of the capture's
-    /// clock in the epoch it is in.
-    pub fn not_taken(&mut self, span: Span, said: &mut impl Sink) -> Result<(), PipelineError> {
+    /// Frames dropped, as the front end's
+    /// [`aec_beams_pipeline::Pipeline::dropped`]: `span` of the capture's
+    /// clock in the epoch it is in, dropped for `cause`.
+    pub fn dropped(
+        &mut self,
+        span: Span,
+        cause: DropCause,
+        said: &mut impl Sink,
+    ) -> Result<(), PipelineError> {
         self.check_usable()?;
         self.fresh = false;
-        self.front_call(said, |front, tap| front.not_taken(span, tap))
+        self.front_call(said, |front, tap| front.dropped(span, cause, tap))
     }
 
     /// One outside input, taken at the reading `now`, said back as

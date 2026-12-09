@@ -15,8 +15,8 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use alert_bus::Outcome;
-use alert_policy::Kind;
+use alert_bus::{Outcome, Raised};
+use alert_policy::{Kind, NotRaised};
 use alsa_pcm::ClockPair;
 use audio_input::ChannelRole;
 use brain_codec::TurnRef;
@@ -106,8 +106,9 @@ fn front_end_stopped(end: front_end_lines::End, detail: Option<&str>) -> Vec<u8>
             l,
             &Stopped {
                 blocks_offered: 100,
-                blocks_not_taken: 2,
-                frames_not_taken: 640,
+                blocks_dropped_queue_full: 1,
+                blocks_dropped_catching_up: 1,
+                frames_dropped: 640,
                 end,
                 detail,
             },
@@ -378,7 +379,7 @@ fn the_record_is_in_trouble_while_the_last_checkpoint_failed() {
         .is(Item::Record, State::Ok);
 }
 
-fn alert(handed: Result<(), AlertFailure>) -> Vec<u8> {
+fn alert(raised: Raised) -> Vec<u8> {
     let outcome = Outcome {
         kind: Kind::Transcriber,
         alert: Alert {
@@ -387,7 +388,7 @@ fn alert(handed: Result<(), AlertFailure>) -> Vec<u8> {
             body: "flex_assistant, pod kitchen\nconnection refused".to_owned(),
         },
         earlier: 3,
-        handed,
+        raised,
     };
     written(|l| alert_bus::line(l, &outcome))
 }
@@ -395,11 +396,15 @@ fn alert(handed: Result<(), AlertFailure>) -> Vec<u8> {
 #[test]
 fn alerts_are_in_trouble_while_the_last_was_not_handed_off() {
     Watched::default()
-        .hand(alert(Ok(())))
+        .hand(alert(Raised::HandedOff))
         .is(Item::Alerts, State::Ok)
-        .hand(alert(Err(AlertFailure::TimedOut)))
+        .hand(alert(Raised::NotHandedOff(AlertFailure::TimedOut)))
         .is(Item::Alerts, State::Trouble)
-        .hand(alert(Ok(())))
+        .hand(alert(Raised::NotRaised(NotRaised::HeldDown)))
+        .is(Item::Alerts, State::Trouble)
+        .hand(alert(Raised::HandedOff))
+        .is(Item::Alerts, State::Ok)
+        .hand(alert(Raised::NotRaised(NotRaised::OncePerRun)))
         .is(Item::Alerts, State::Ok);
 }
 
@@ -479,7 +484,7 @@ fn routing_not_restored() -> Vec<u8> {
         )
         .expect("the routing is settled");
         assert!(settled.written());
-        assert!(!route_lines::restore(settled, told_unrestored, l));
+        assert!(route_lines::restore(settled, l).is_err());
     })
 }
 

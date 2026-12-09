@@ -26,8 +26,10 @@
 //!   `write_error` as above.
 //! - `routing_restore_failed`: the routing held `before`, what it `holds` now
 //!   (twelve numbers, or `null` when that read failed), and `detail`. The
-//!   failure is also handed to the caller's `unrestored` function, which can
-//!   tell it where a closed stdout would not.
+//!   detail is also returned to the caller. [`restore_failed`] writes the
+//!   line for the caller's `unrestored` function, which [`settle`] hands the
+//!   guard [`Routed::apply`] returns and which the guard calls only when it
+//!   is dropped without [`restore`] and cannot put the routing back.
 
 use std::fmt;
 use std::io::Write;
@@ -42,10 +44,9 @@ use xvf_routing::{
 };
 use xvf3800_ctrl::{ControlRead, ControlTransport};
 
-/// Why the routing stopped a capture, as `routing_refused`'s `reason` states
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Why the routing stopped a capture; `routing_refused`'s `reason` states its
+/// [`RefuseReason::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefuseReason {
     /// The card is not on USB, or its USB device is not an image whose routing
     /// `//io/xvf_route` writes.
@@ -60,9 +61,22 @@ pub enum RefuseReason {
     Write,
 }
 
+impl RefuseReason {
+    /// The text `routing_refused`'s `reason` states for this reason.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotRoutable => "not_routable",
+            Self::Open => "open",
+            Self::Read => "read",
+            Self::Roles => "roles",
+            Self::Write => "write",
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct RoutingRefused {
-    reason: RefuseReason,
+    reason: &'static str,
     detail: String,
 }
 
@@ -104,12 +118,36 @@ struct RoutingRestoreFailed {
     detail: String,
 }
 
+/// What `routing_refused` stated, and, where a write that did not take was
+/// not put back, the detail `routing_restore_failed` stated after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub reason: RefuseReason,
+    pub detail: String,
+    pub not_restored: Option<String>,
+}
+
+/// `routing_refused` on `lines`, and what it stated.
+fn refusal<W: Write>(
+    lines: &mut Lines<W>,
+    reason: RefuseReason,
+    detail: &dyn fmt::Display,
+) -> Refused {
+    let detail = detail.to_string();
+    refused(lines, reason, &detail);
+    Refused {
+        reason,
+        detail,
+        not_restored: None,
+    }
+}
+
 /// `routing_refused`: the caller ends without capturing.
 pub fn refused<W: Write>(lines: &mut Lines<W>, reason: RefuseReason, detail: &dyn fmt::Display) {
     lines.emit(
         "routing_refused",
         &RoutingRefused {
-            reason,
+            reason: reason.name(),
             detail: detail.to_string(),
         },
     );
@@ -122,17 +160,14 @@ fn read<R: ControlRead, W: Write>(
     node: &Path,
     roles: &[ChannelRole],
     lines: &mut Lines<W>,
-) -> Option<(OpAll, Packing)>
+) -> Result<(OpAll, Packing), Refused>
 where
     R::Error: fmt::Display,
 {
     let read = read_op_all(reader).and_then(|op_all| Ok((op_all, read_packing(reader)?)));
     let (op_all, packing) = match read {
         Ok(read) => read,
-        Err(e) => {
-            refused(lines, RefuseReason::Read, &e);
-            return None;
-        }
+        Err(e) => return Err(refusal(lines, RefuseReason::Read, &e)),
     };
     let unchecked_channels = (0..roles.len())
         .filter(|c| !DECIDED.iter().any(|&(channel, _)| channel == *c))
@@ -156,7 +191,7 @@ where
             unchecked_channels,
         },
     );
-    Some((op_all, packing))
+    Ok((op_all, packing))
 }
 
 /// What [`settle`] left the chip holding.
@@ -185,13 +220,15 @@ where
 /// 0 and 1, and, when it is not the routing read, apply it as
 /// [`Routed::apply`] does and write `routing_written`.
 ///
-/// `None` after `routing_refused` has been written: with `read` for a failed
-/// read, `roles` for roles no routing can be worked out from, and `write` for
-/// a routing [`Routed::apply`] would not send or a write that did not take;
-/// nothing is written before the routing is worked out. A write that did not
-/// take is followed by the restore's line, `routing_restored` or
-/// `routing_restore_failed`. `unrestored` is given a restore that failed, here
-/// or by the guard [`Routed::apply`] returns when it is dropped.
+/// `Err` after `routing_refused` has been written, holding its reason and
+/// detail: `read` for a failed read, `roles` for roles no routing can be
+/// worked out from, and `write` for a routing [`Routed::apply`] would not
+/// send or a write that did not take; nothing is written before the routing
+/// is worked out. A write that did not take is followed by the restore's
+/// line, `routing_restored` or `routing_restore_failed`, the latter's detail
+/// in [`Refused::not_restored`]. `unrestored` is handed to the guard
+/// [`Routed::apply`] returns, which calls it only when it is dropped without
+/// [`restore`] and cannot put the routing back.
 ///
 /// The routing is read twice when it is written: once here, for
 /// `routing_read` and the slots the roles do not fix, and once by
@@ -202,20 +239,17 @@ pub fn settle<'t, T: ControlTransport, W: Write>(
     roles: &[ChannelRole],
     unrestored: fn(&NotRestored),
     lines: &mut Lines<W>,
-) -> Option<Settled<'t, T>>
+) -> Result<Settled<'t, T>, Refused>
 where
     T::Error: fmt::Display,
 {
     let (held, packing) = read(&mut *writer, node, roles, lines)?;
     let wanted = match routing_for(&held, &packing, roles) {
         Ok(wanted) => wanted,
-        Err(e) => {
-            refused(lines, RefuseReason::Roles, &e);
-            return None;
-        }
+        Err(e) => return Err(refusal(lines, RefuseReason::Roles, &e)),
     };
     if wanted == held {
-        return Some(Settled::AsFound);
+        return Ok(Settled::AsFound);
     }
     match Routed::apply(writer, &wanted, unrestored) {
         Ok((routed, written)) => {
@@ -227,58 +261,67 @@ where
                     write_error: written.write_error,
                 },
             );
-            Some(Settled::Written(routed))
+            Ok(Settled::Written(routed))
         }
         Err(ApplyError::Unsent(e)) => {
             let reason = match e {
                 RouteError::Read { .. } | RouteError::Status { .. } => RefuseReason::Read,
                 RouteError::Invalid(_) | RouteError::NotWritten { .. } => RefuseReason::Write,
             };
-            refused(lines, reason, &ApplyError::Unsent(e));
-            None
+            Err(refusal(lines, reason, &ApplyError::Unsent(e)))
         }
         Err(ApplyError::Failed {
             error,
             before,
             restore,
         }) => {
-            refused(lines, RefuseReason::Write, &error);
-            restored(lines, before, restore, unrestored);
-            None
+            let mut why = refusal(lines, RefuseReason::Write, &error);
+            why.not_restored = restored(lines, before, restore).err();
+            Err(why)
         }
     }
 }
 
 /// After [`settle`]: for a routing written, put the earlier routing back as
 /// [`Routed::restore`] does, and write `routing_restored` or
-/// `routing_restore_failed`, handing a failure to `unrestored` too; for a
-/// routing found as wanted, nothing, and no line. `false` when a routing
-/// written was not restored.
+/// `routing_restore_failed`; for a routing found as wanted, nothing, and no
+/// line. `Err` with `routing_restore_failed`'s detail when a routing written
+/// was not restored.
 pub fn restore<T: ControlTransport, W: Write>(
     settled: Settled<'_, T>,
-    unrestored: fn(&NotRestored),
     lines: &mut Lines<W>,
-) -> bool
+) -> Result<(), String>
 where
     T::Error: fmt::Display,
 {
     match settled {
-        Settled::AsFound => true,
+        Settled::AsFound => Ok(()),
         Settled::Written(routed) => {
             let before = *routed.before();
-            restored(lines, before, routed.restore(), unrestored)
+            restored(lines, before, routed.restore())
         }
     }
 }
 
-/// The line for a restore of `before` that came to `outcome`; a failure goes
-/// to `unrestored` too.
+/// `routing_restore_failed` for `not`, a routing that was not put back.
+pub fn restore_failed<W: Write>(lines: &mut Lines<W>, not: &NotRestored) {
+    lines.emit(
+        "routing_restore_failed",
+        &RoutingRestoreFailed {
+            before: not.before,
+            holds: not.holds.as_ref().ok().copied(),
+            detail: not.to_string(),
+        },
+    );
+}
+
+/// The line for a restore of `before` that came to `outcome`; a failure's
+/// detail as `Err`.
 fn restored<W: Write>(
     lines: &mut Lines<W>,
     before: OpAll,
     outcome: Result<Written, Box<NotRestored>>,
-    unrestored: fn(&NotRestored),
-) -> bool {
+) -> Result<(), String> {
     match outcome {
         Ok(written) => {
             lines.emit(
@@ -288,19 +331,11 @@ fn restored<W: Write>(
                     write_error: written.write_error,
                 },
             );
-            true
+            Ok(())
         }
         Err(not) => {
-            lines.emit(
-                "routing_restore_failed",
-                &RoutingRestoreFailed {
-                    before: not.before,
-                    holds: not.holds.as_ref().ok().copied(),
-                    detail: not.to_string(),
-                },
-            );
-            unrestored(&not);
-            false
+            restore_failed(lines, &not);
+            Err(not.to_string())
         }
     }
 }
@@ -309,7 +344,6 @@ fn restored<W: Write>(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::cell::RefCell;
     use xvf_routing::{PACKING_OFF, is_op_all_write};
     use xvf3800_ctrl::{
         AUDIO_MGR_OP_ALL_CMD, AUDIO_MGR_OP_ALL_LABEL, AUDIO_MGR_OP_PACKED_CMD,
@@ -349,19 +383,7 @@ mod tests {
     }
 
     fn unreached(not: &NotRestored) {
-        panic!("no restore was to fail: {not}");
-    }
-
-    thread_local! {
-        static TOLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn record(not: &NotRestored) {
-        TOLD.with(|t| t.borrow_mut().push(not.to_string()));
-    }
-
-    fn told() -> Vec<String> {
-        TOLD.with(|t| t.borrow_mut().drain(..).collect())
+        panic!("no guard was to be dropped unrestored: {not}");
     }
 
     #[derive(Debug)]
@@ -474,13 +496,22 @@ mod tests {
         fn delay_ms(&mut self, _ms: u32) {}
     }
 
+    /// [`settle`] with an `unrestored` that panics: every guard here is
+    /// restored or consumed, so none is dropped with its routing written.
     fn settled<'t>(
         chip: &'t mut Chip,
         given: &str,
-        unrestored: fn(&NotRestored),
         out: &mut Lines<impl Write>,
-    ) -> Option<Settled<'t, Chip>> {
-        settle(chip, node(), &roles(given), unrestored, out)
+    ) -> Result<Settled<'t, Chip>, Refused> {
+        settle(chip, node(), &roles(given), unreached, out)
+    }
+
+    /// What [`settle`] refused with.
+    fn refusal_of(chip: &mut Chip, given: &str, out: &mut Lines<impl Write>) -> Refused {
+        match settled(chip, given, out) {
+            Ok(_) => panic!("settled"),
+            Err(refused) => refused,
+        }
     }
 
     fn written<'t>(
@@ -488,10 +519,10 @@ mod tests {
         given: &str,
         out: &mut Lines<impl Write>,
     ) -> Routed<'t, Chip> {
-        match settled(chip, given, unreached, out) {
-            Some(Settled::Written(routed)) => routed,
-            Some(Settled::AsFound) => panic!("found as wanted"),
-            None => panic!("refused"),
+        match settled(chip, given, out) {
+            Ok(Settled::Written(routed)) => routed,
+            Ok(Settled::AsFound) => panic!("found as wanted"),
+            Err(refused) => panic!("refused: {refused:?}"),
         }
     }
 
@@ -499,10 +530,10 @@ mod tests {
     fn a_routing_as_wanted_is_read_reported_and_left_as_it_is() {
         let mut chip = Chip::new();
         let mut out = lines();
-        let settled = settled(&mut chip, AS_FOUND_ROLES, unreached, &mut out).expect("settled");
+        let settled = settled(&mut chip, AS_FOUND_ROLES, &mut out).expect("settled");
         assert!(matches!(settled, Settled::AsFound));
         assert!(!settled.written());
-        assert!(restore(settled, unreached, &mut out));
+        assert_eq!(restore(settled, &mut out), Ok(()));
         let events = parsed(out);
         assert_eq!(names(&events), ["routing_read"]);
         let e = &events[0];
@@ -527,13 +558,13 @@ mod tests {
     fn a_routing_not_as_wanted_is_written_reported_and_put_back() {
         let mut chip = Chip::new();
         let mut out = lines();
-        let settled = settled(&mut chip, REFERENCE_ROLES, unreached, &mut out).expect("settled");
+        let settled = settled(&mut chip, REFERENCE_ROLES, &mut out).expect("settled");
         assert!(settled.written());
         let Settled::Written(routed) = &settled else {
             panic!("found as wanted");
         };
         assert_eq!(routed.before(), &AS_FOUND);
-        assert!(restore(settled, unreached, &mut out));
+        assert_eq!(restore(settled, &mut out), Ok(()));
         let events = parsed(out);
         assert_eq!(
             names(&events),
@@ -556,7 +587,7 @@ mod tests {
         chip.op_all = [0; 12];
         let mut out = lines();
         let routed = written(&mut chip, AS_FOUND_ROLES, &mut out);
-        assert!(restore(Settled::Written(routed), unreached, &mut out));
+        assert_eq!(restore(Settled::Written(routed), &mut out), Ok(()));
         let events = parsed(out);
         assert_eq!(
             names(&events),
@@ -573,22 +604,20 @@ mod tests {
     fn an_unroutable_role_is_refused_after_the_read_before_any_write() {
         let mut chip = Chip::new();
         let mut out = lines();
-        assert!(
-            settled(
-                &mut chip,
-                "mic0,beam1,mic1,mic2,mic3,mic4",
-                unreached,
-                &mut out
-            )
-            .is_none()
-        );
+        let refused = refusal_of(&mut chip, "mic0,beam1,mic1,mic2,mic3,mic4", &mut out);
         let events = parsed(out);
         assert_eq!(names(&events), ["routing_read", "routing_refused"]);
         assert_eq!(events[1]["reason"], "roles");
+        let detail = "channel 0: AUDIO_MGR_OP_L_PK0 can be routed to carry beam0, beam1 or \
+                      reference; the role given is mic0";
+        assert_eq!(events[1]["detail"], detail);
         assert_eq!(
-            events[1]["detail"],
-            "channel 0: AUDIO_MGR_OP_L_PK0 can be routed to carry beam0, beam1 or reference; \
-             the role given is mic0"
+            refused,
+            Refused {
+                reason: RefuseReason::Roles,
+                detail: detail.to_owned(),
+                not_restored: None,
+            }
         );
         assert!(chip.writes.is_empty());
     }
@@ -600,7 +629,7 @@ mod tests {
                 let mut chip = Chip::new();
                 chip.packing = packing;
                 let mut out = lines();
-                assert!(settled(&mut chip, given, unreached, &mut out).is_none());
+                assert!(settled(&mut chip, given, &mut out).is_err());
                 let events = parsed(out);
                 assert_eq!(names(&events), ["routing_read", "routing_refused"]);
                 assert_eq!(events[0]["packing"], json!(packing));
@@ -629,7 +658,7 @@ mod tests {
                     let mut chip = Chip::new();
                     chip.bad_read = Some((cmd, answer));
                     let mut out = lines();
-                    assert!(settled(&mut chip, given, unreached, &mut out).is_none());
+                    assert!(settled(&mut chip, given, &mut out).is_err());
                     let events = parsed(out);
                     assert_eq!(names(&events), ["routing_refused"]);
                     assert_eq!(events[0]["reason"], "read");
@@ -646,7 +675,7 @@ mod tests {
         let mut chip = Chip::new();
         chip.op_all[0] = 13;
         let mut out = lines();
-        assert!(settled(&mut chip, REFERENCE_ROLES, unreached, &mut out).is_none());
+        assert!(settled(&mut chip, REFERENCE_ROLES, &mut out).is_err());
         let events = parsed(out);
         assert_eq!(names(&events), ["routing_read", "routing_refused"]);
         assert_eq!(events[1]["reason"], "write");
@@ -662,7 +691,7 @@ mod tests {
         let mut chip = Chip::new();
         chip.op_all[10] = 13;
         let mut out = lines();
-        assert!(settled(&mut chip, REFERENCE_ROLES, unreached, &mut out).is_none());
+        assert!(settled(&mut chip, REFERENCE_ROLES, &mut out).is_err());
         let events = parsed(out);
         assert_eq!(names(&events), ["routing_read", "routing_refused"]);
         assert_eq!(events[1]["reason"], "write");
@@ -673,9 +702,9 @@ mod tests {
         assert!(chip.writes.is_empty());
 
         let mut out = lines();
-        let settled = settled(&mut chip, AS_FOUND_ROLES, unreached, &mut out).expect("settled");
+        let settled = settled(&mut chip, AS_FOUND_ROLES, &mut out).expect("settled");
         assert!(matches!(settled, Settled::AsFound));
-        assert!(restore(settled, unreached, &mut out));
+        assert_eq!(restore(settled, &mut out), Ok(()));
         assert_eq!(names(&parsed(out)), ["routing_read"]);
         assert!(chip.writes.is_empty());
     }
@@ -685,13 +714,16 @@ mod tests {
         let mut chip = Chip::new();
         chip.applies = 0;
         let mut out = lines();
-        assert!(settled(&mut chip, REFERENCE_ROLES, unreached, &mut out).is_none());
+        let refused = refusal_of(&mut chip, REFERENCE_ROLES, &mut out);
         let events = parsed(out);
         assert_eq!(
             names(&events),
             ["routing_read", "routing_refused", "routing_restored"]
         );
         assert_eq!(events[1]["reason"], "write");
+        assert_eq!(refused.reason, RefuseReason::Write);
+        assert_eq!(refused.detail, events[1]["detail"].as_str().unwrap());
+        assert_eq!(refused.not_restored, None);
         assert_eq!(
             events[1]["detail"],
             format!(
@@ -708,7 +740,7 @@ mod tests {
         let mut chip = Chip::new();
         chip.gone_after = Some(1);
         let mut out = lines();
-        assert!(settled(&mut chip, REFERENCE_ROLES, record, &mut out).is_none());
+        let refused = refusal_of(&mut chip, REFERENCE_ROLES, &mut out);
         let events = parsed(out);
         assert_eq!(
             names(&events),
@@ -719,7 +751,9 @@ mod tests {
         assert_eq!(events[2]["holds"], Value::Null);
         let detail = events[2]["detail"].as_str().unwrap();
         assert!(detail.starts_with("ROUTING NOT RESTORED: "), "{detail}");
-        assert_eq!(told(), [detail]);
+        assert_eq!(refused.reason, RefuseReason::Write);
+        assert_eq!(refused.detail, events[1]["detail"].as_str().unwrap());
+        assert_eq!(refused.not_restored.as_deref(), Some(detail));
     }
 
     #[test]
@@ -728,7 +762,7 @@ mod tests {
         chip.applies = 1;
         let mut out = lines();
         let routed = written(&mut chip, REFERENCE_ROLES, &mut out);
-        assert!(!restore(Settled::Written(routed), record, &mut out));
+        let not = restore(Settled::Written(routed), &mut out).expect_err("not put back");
         let events = parsed(out);
         assert_eq!(
             names(&events),
@@ -744,12 +778,12 @@ mod tests {
             )),
             "{detail}"
         );
-        assert_eq!(told(), [detail]);
+        assert_eq!(not, detail);
         assert_eq!(chip.writes, [REFERENCE, AS_FOUND, AS_FOUND]);
     }
 
     #[test]
-    fn a_restore_that_fails_is_told_even_when_no_line_can_be_written() {
+    fn a_restore_that_fails_is_returned_even_when_no_line_can_be_written() {
         struct Closed;
         impl Write for Closed {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -764,15 +798,28 @@ mod tests {
         chip.applies = 1;
         let mut out = Lines::new("test", Closed);
         let routed = written(&mut chip, REFERENCE_ROLES, &mut out);
-        assert!(!restore(Settled::Written(routed), record, &mut out));
-        let told = told();
-        assert_eq!(told.len(), 1);
+        let not = restore(Settled::Written(routed), &mut out).expect_err("not put back");
         assert!(
-            told[0].starts_with("ROUTING NOT RESTORED: ")
-                && told[0].ends_with("a power cycle returns the board to its stored routing"),
-            "{}",
-            told[0]
+            not.starts_with("ROUTING NOT RESTORED: ")
+                && not.ends_with("a power cycle returns the board to its stored routing"),
+            "{not}"
         );
+    }
+
+    #[test]
+    fn a_routing_not_put_back_is_one_line_from_its_writer() {
+        let not = NotRestored {
+            before: AS_FOUND,
+            holds: Ok(REFERENCE),
+            error: RouteError::Invalid("scripted".to_owned()),
+        };
+        let mut out = lines();
+        restore_failed(&mut out, &not);
+        let events = parsed(out);
+        assert_eq!(names(&events), ["routing_restore_failed"]);
+        assert_eq!(events[0]["before"], json!(AS_FOUND));
+        assert_eq!(events[0]["holds"], json!(REFERENCE));
+        assert_eq!(events[0]["detail"], not.to_string());
     }
 
     #[test]
@@ -782,7 +829,7 @@ mod tests {
             chip.bad_read = Some((AUDIO_MGR_OP_ALL_CMD, answer));
             chip.good_reads = 1;
             let mut out = lines();
-            assert!(settled(&mut chip, REFERENCE_ROLES, unreached, &mut out).is_none());
+            assert!(settled(&mut chip, REFERENCE_ROLES, &mut out).is_err());
             let events = parsed(out);
             assert_eq!(names(&events), ["routing_read", "routing_refused"]);
             assert_eq!(events[1]["reason"], "read");
@@ -799,7 +846,7 @@ mod tests {
         chip.write_status = 0x03;
         let mut out = lines();
         let routed = written(&mut chip, REFERENCE_ROLES, &mut out);
-        assert!(restore(Settled::Written(routed), unreached, &mut out));
+        assert_eq!(restore(Settled::Written(routed), &mut out), Ok(()));
         let events = parsed(out);
         assert_eq!(
             names(&events),
@@ -828,6 +875,16 @@ mod tests {
             .map(|e| e["reason"].as_str().unwrap())
             .collect();
         assert_eq!(reasons, ["not_routable", "open", "read", "roles", "write"]);
+        let names: Vec<&str> = [
+            RefuseReason::NotRoutable,
+            RefuseReason::Open,
+            RefuseReason::Read,
+            RefuseReason::Roles,
+            RefuseReason::Write,
+        ]
+        .map(RefuseReason::name)
+        .to_vec();
+        assert_eq!(names, reasons);
         assert!(events.iter().all(|e| e["event"] == "routing_refused"));
         assert!(events.iter().all(|e| e["detail"] == "why"));
     }

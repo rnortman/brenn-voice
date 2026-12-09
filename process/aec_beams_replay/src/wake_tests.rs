@@ -24,7 +24,7 @@ use serde_json::Value;
 use settings::quoted;
 use statement_text::{cut, restated};
 use wake_lines::{LISTEN_EVENTS, WAKE_EVENTS};
-use wire_frames::wide::LossCause;
+use wire_frames::wide::{FrontEndDropCause, LossCause};
 
 use crate::cli::tests::example;
 use crate::tests::{Files, Ran, command, replay_given, reproducible, run_args, written};
@@ -166,7 +166,7 @@ fn script(rolls: &[usize]) -> Files {
         }
         match item {
             0 => phrase(&mut c),
-            1 => c.lost_block(),
+            1 => c.dropped_block(FrontEndDropCause::QueueFull),
             2 | 4 | 6 | 9 => c.blocks(12),
             3 | 7 => c.gap(LossCause::Overrun, Some(100)),
             5 | 8 => c.gap(LossCause::Overrun, None),

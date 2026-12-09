@@ -128,9 +128,12 @@
 //!   stop.* The recording holds no mark of either: a replay of such a run
 //!   goes on past where the live lines end, and cannot say so.
 //! - *The recorder dropped blocks* (`writer_backlog`). The live consumer may
-//!   have been handed them, and was handed one `not_taken` per block where
-//!   the recording states one loss: a `replay_limit` states where the replay
-//!   differs from there on.
+//!   have been handed them, and was handed one drop per block where the
+//!   recording states one loss, each `dropped_by_recorder` in the replay: a
+//!   `replay_limit` states where the replay differs from there on.
+//! - *The recording is of capture schema 1 or 2*, which states that the live
+//!   front end dropped a block and not why. Each such drop's discontinuity
+//!   says `dropped_cause_not_recorded` where the live run's said its cause.
 //! - *The recording's first files are absent* (a missing prefix). The replay
 //!   starts at the first surviving index, says so in `replay_started` and a
 //!   `replay_limit`, and differs from the live run in three ways, none of
@@ -142,7 +145,7 @@
 //!   replay's first audio, where its stages, having consumed nothing, flush
 //!   an empty span at index 0; at every other they are the live run's. Every
 //!   `front_end_observation` span differs until the first gap or
-//!   `not_taken` after the first surviving
+//!   drop after the first surviving
 //!   index, unless the grids coincide: the canceller's grid starts at the
 //!   first span it consumes after construction or after a loss. Observation
 //!   figures and `front_end_depth` lines differ to the end: the canceller's

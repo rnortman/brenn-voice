@@ -40,7 +40,7 @@
 //! blocked or does not keep up with the capture, is given up and its thread
 //! left to itself: `front_end_failed`, the capture and its record
 //! going on, `front_end_stopped` with the end `stalled`, and exit status 1.
-//! `front_end_started`, `front_end_failed` and
+//! `front_end_started`, `front_end_dropped`, `front_end_failed` and
 //! `front_end_stopped` go to stdout; the front end's per-frame lines
 //! (`front_end_depth`, `front_end_discontinuity`, `front_end_time`, and with
 //! `messages` about 250 `front_end_observation` lines a second at 16 kHz
@@ -405,6 +405,7 @@ fn main_with<W: Write>(args: &[OsString], out: W, proc_root: &Path) -> u8 {
         });
         Ok(Running { beside, front })
     })
+    .status()
 }
 
 /// The files of `words`' heads read, head `i` the file word `i`'s `model`
@@ -455,9 +456,8 @@ fn playback_failed<W: Write>(
     flex_card::FAILED
 }
 
-/// A restore of the routing that failed, after a write that did not take, after
-/// the capture, or by a guard dropped during a panic: one line of prose on
-/// stderr.
+/// A routing the routing's guard could not put back when dropped during a
+/// panic: one line of prose on stderr.
 fn unrestored(not: &NotRestored) {
     note(PROGRAM, format_args!("{not}"));
 }

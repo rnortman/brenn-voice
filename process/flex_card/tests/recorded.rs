@@ -67,7 +67,8 @@ fn run_recorded<S: SeriesDir>(
         record,
         no_play(),
         no_front(),
-    );
+    )
+    .status();
     (status, parsed(&lines.into_inner()))
 }
 

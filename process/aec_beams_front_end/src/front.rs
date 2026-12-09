@@ -202,7 +202,7 @@ impl<F: Write> FrontEnd<F> {
 
     /// A write to its lines has failed, and no line after it was written.
     pub fn lines_failed(&self) -> bool {
-        self.lines.failed()
+        self.lines.failure().is_some()
     }
 
     /// As [`Consumer::handed`], with `follow` behind the pipeline: shown the
@@ -231,7 +231,7 @@ impl<F: Write> FrontEnd<F> {
         match handed {
             Handed::Block(block) => pipeline.block(&block, &mut tap),
             Handed::Gap(gap) => pipeline.gap(&gap, &mut tap),
-            Handed::NotTaken(span) => pipeline.not_taken(span, &mut tap),
+            Handed::Dropped(span, cause) => pipeline.dropped(span, cause, &mut tap),
         }
     }
 
@@ -358,7 +358,7 @@ pub fn said_line<F: Write>(lines: &mut Lines<F>, detail: Detail, said: &Said) {
                 body: front_end_lines::Discontinuity {
                     cause: match d.body.cause {
                         Cause::Capture(cause) => front_end_lines::Cause::Capture(cause),
-                        Cause::NotTaken => front_end_lines::Cause::NotTaken,
+                        Cause::Dropped(cause) => front_end_lines::Cause::Dropped(cause),
                         Cause::EpochEnded => front_end_lines::Cause::EpochEnded,
                     },
                     frames: d.body.frames,

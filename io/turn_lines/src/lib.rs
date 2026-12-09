@@ -80,6 +80,10 @@
 //!   the pipeline was built with.
 //! - `assistant_stopping`: the process stops its capture because it can no
 //!   longer answer anyone, and why, [`Stopping`].
+//! - `assistant_not_started`: the process ends before its session, why
+//!   ([`NotStarted`]), the refusal's text and the exit status.
+//! - `assistant_panicked`: a thread of the process panicked: its name, the
+//!   place and the message, each `null` where not known.
 //!
 //! **What the record holds.** Transcripts, the brain's deliveries and its
 //! replies, and the utterance bodies published, whole.
@@ -1306,6 +1310,74 @@ pub fn assistant_stopping<W: Write>(lines: &mut Lines<W>, reason: Stopping) {
 #[derive(Serialize)]
 struct StoppingLine {
     reason: Stopping,
+}
+
+/// Why a process that keeps a turn record did not start its session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotStarted {
+    /// A command line, a statement or a configuration refused.
+    Usage,
+    /// A word's head not read, or refused.
+    Head,
+    /// The scorers' graphs would not load.
+    Models,
+    /// The bus's files refused, or no attachment within the first wait.
+    Bus,
+    /// A stop signal during the wait for the bus.
+    Stopped,
+}
+
+/// `assistant_not_started`: the process ends before its session, for
+/// `reason`, with exit status `status`; `detail` is the refusal's text. On
+/// no clock: nothing was opened.
+pub fn assistant_not_started<W: Write>(
+    lines: &mut Lines<W>,
+    reason: NotStarted,
+    detail: &str,
+    status: u8,
+) {
+    lines.emit(
+        "assistant_not_started",
+        &NotStartedLine {
+            reason,
+            detail,
+            status,
+        },
+    );
+}
+
+#[derive(Serialize)]
+struct NotStartedLine<'a> {
+    reason: NotStarted,
+    detail: &'a str,
+    status: u8,
+}
+
+/// `assistant_panicked`: a thread of the process panicked: its name, the
+/// place in the source as `file:line:column`, and the panic's message, each
+/// `null` where it is not known. On no clock.
+pub fn assistant_panicked<W: Write>(
+    lines: &mut Lines<W>,
+    thread: Option<&str>,
+    location: Option<&str>,
+    message: Option<&str>,
+) {
+    lines.emit(
+        "assistant_panicked",
+        &PanickedLine {
+            thread,
+            location,
+            message,
+        },
+    );
+}
+
+#[derive(Serialize)]
+struct PanickedLine<'a> {
+    thread: Option<&'a str>,
+    location: Option<&'a str>,
+    message: Option<&'a str>,
 }
 
 #[derive(Serialize)]

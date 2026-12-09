@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use audio_input::{ChannelRole, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, DropCause, Gap, InputBlock, LossCause, SampleFormat, StreamSpec};
 use brenn_stage::Span;
 
 use super::*;
@@ -24,7 +24,7 @@ const NEVER: u64 = u64::MAX;
 enum Got {
     Block { first_frame: u64, bytes: Vec<u8> },
     Gap(Gap),
-    NotTaken(Span),
+    Dropped(Span, DropCause),
     Spent { frames: u64 },
     Finish,
 }
@@ -134,7 +134,7 @@ impl Consumer for Recording {
                 }
             }
             Handed::Gap(gap) => Got::Gap(gap),
-            Handed::NotTaken(span) => Got::NotTaken(span),
+            Handed::Dropped(span, cause) => Got::Dropped(span, cause),
         };
         self.got.lock().unwrap().push(got);
         Ok(())
@@ -188,7 +188,8 @@ fn start_stalling(consumer: Recording, queue: usize, stall_frames: u64) -> Relay
 }
 
 /// What the consumer must see for `offers`: each block taken as itself and
-/// its spend, each not taken as a loss over its frames, each gap as itself.
+/// its spend, each dropped as a loss over its frames with its cause, each
+/// gap as itself.
 fn expected(offers: &[(u64, Option<Offered>, Option<Gap>)]) -> Vec<Got> {
     let mut out = Vec::new();
     for (n, offered, gap) in offers {
@@ -202,9 +203,10 @@ fn expected(offers: &[(u64, Option<Offered>, Option<Gap>)]) -> Vec<Got> {
                     frames: FRAMES as u64,
                 });
             }
-            (Some(Offered::NotTaken), None) => {
-                out.push(Got::NotTaken(
+            (Some(Offered::Dropped(cause)), None) => {
+                out.push(Got::Dropped(
                     Span::from_len(first(*n), FRAMES as u64).unwrap(),
+                    *cause,
                 ));
             }
             (None, Some(gap)) => out.push(Got::Gap(*gap)),
@@ -238,7 +240,11 @@ fn blocks_and_gaps_arrive_in_order() {
         offers.push((n, Some(offer(&mut relay, n)), None));
     }
     let finished = relay.finish(PATIENCE);
-    assert!(offers.iter().all(|(_, o, _)| *o != Some(Offered::NotTaken)));
+    assert!(
+        offers
+            .iter()
+            .all(|(_, o, _)| !matches!(o, Some(Offered::Dropped(_))))
+    );
     let mut want = expected(&offers);
     want.push(Got::Finish);
     assert_eq!(h.got(), want);
@@ -247,14 +253,15 @@ fn blocks_and_gaps_arrive_in_order() {
         Finished {
             end: End::Stopped,
             blocks_offered: 4,
-            blocks_not_taken: 0,
-            frames_not_taken: 0,
+            blocks_dropped_queue_full: 0,
+            blocks_dropped_catching_up: 0,
+            frames_dropped: 0,
         }
     );
 }
 
 #[test]
-fn blocks_beyond_a_full_queue_are_not_taken_and_arrive_as_losses_in_place() {
+fn blocks_beyond_a_full_queue_are_dropped_and_arrive_as_losses_in_place() {
     let (consumer, mut h) = recording(None);
     let mut relay = start(consumer, 2);
     // Block 0 is with the consumer, held at the gate; blocks 1 and 2 fill
@@ -263,19 +270,22 @@ fn blocks_beyond_a_full_queue_are_not_taken_and_arrive_as_losses_in_place() {
     h.wait_entered();
     assert_eq!(offer(&mut relay, 1), Offered::Taken);
     assert_eq!(offer(&mut relay, 2), Offered::Taken);
-    assert_eq!(offer(&mut relay, 3), Offered::NotTaken);
+    assert_eq!(offer(&mut relay, 3), Offered::Dropped(DropCause::QueueFull));
     let gap = overrun(first(4), Some(FRAMES as u64));
     relay.gap(&gap);
-    // Block 5 finds an event pending, so it is not taken even if the queue
-    // had room: nothing overtakes what waits before it.
-    assert_eq!(offer(&mut relay, 5), Offered::NotTaken);
+    // Block 5 finds an event pending, so it is dropped catching up even if
+    // the queue had room: nothing overtakes what waits before it.
+    assert_eq!(
+        offer(&mut relay, 5),
+        Offered::Dropped(DropCause::CatchingUp)
+    );
     let mut offers = vec![
         (0, Some(Offered::Taken), None),
         (1, Some(Offered::Taken), None),
         (2, Some(Offered::Taken), None),
-        (3, Some(Offered::NotTaken), None),
+        (3, Some(Offered::Dropped(DropCause::QueueFull)), None),
         (4, None, Some(gap)),
-        (5, Some(Offered::NotTaken), None),
+        (5, Some(Offered::Dropped(DropCause::CatchingUp)), None),
     ];
 
     // Open the gate, let the queue drain, and offer more: whatever each
@@ -290,18 +300,70 @@ fn blocks_beyond_a_full_queue_are_not_taken_and_arrive_as_losses_in_place() {
     want.push(Got::Finish);
     assert_eq!(h.got(), want);
 
-    let not_taken = offers
-        .iter()
-        .filter(|(_, o, _)| *o == Some(Offered::NotTaken))
-        .count() as u64;
-    assert!(not_taken >= 2);
+    let dropped = |cause| {
+        offers
+            .iter()
+            .filter(|(_, o, _)| *o == Some(Offered::Dropped(cause)))
+            .count() as u64
+    };
+    let queue_full = dropped(DropCause::QueueFull);
+    let catching_up = dropped(DropCause::CatchingUp);
+    assert!(queue_full >= 1 && catching_up >= 1);
     assert_eq!(
         finished,
         Finished {
             end: End::Stopped,
             blocks_offered: 11,
-            blocks_not_taken: not_taken,
-            frames_not_taken: not_taken * FRAMES as u64,
+            blocks_dropped_queue_full: queue_full,
+            blocks_dropped_catching_up: catching_up,
+            frames_dropped: (queue_full + catching_up) * FRAMES as u64,
+        }
+    );
+}
+
+#[test]
+fn a_block_behind_a_pending_gap_is_dropped_catching_up() {
+    let (consumer, mut h) = recording(None);
+    let mut relay = start(consumer, MIN_QUEUE_BLOCKS);
+    // Block 0 is with the consumer, held at the gate; the queue fills behind
+    // it, and a gap the capture reports finds no place.
+    assert_eq!(offer(&mut relay, 0), Offered::Taken);
+    h.wait_entered();
+    let queue = MIN_QUEUE_BLOCKS as u64;
+    for n in 1..=queue {
+        assert_eq!(offer(&mut relay, n), Offered::Taken);
+    }
+    let gap = overrun(first(queue + 1), Some(FRAMES as u64));
+    relay.gap(&gap);
+    assert_eq!(relay.pending.len(), 1);
+    // No block was dropped before it, yet the next block is dropped catching
+    // up: the gap's notice waits before it.
+    assert_eq!(
+        offer(&mut relay, queue + 2),
+        Offered::Dropped(DropCause::CatchingUp)
+    );
+    let mut offers: Vec<_> = (0..=queue)
+        .map(|n| (n, Some(Offered::Taken), None))
+        .collect();
+    offers.push((queue + 1, None, Some(gap)));
+    offers.push((
+        queue + 2,
+        Some(Offered::Dropped(DropCause::CatchingUp)),
+        None,
+    ));
+    h.open();
+    let finished = relay.finish(PATIENCE);
+    let mut want = expected(&offers);
+    want.push(Got::Finish);
+    assert_eq!(h.got(), want);
+    assert_eq!(
+        finished,
+        Finished {
+            end: End::Stopped,
+            blocks_offered: queue + 2,
+            blocks_dropped_queue_full: 0,
+            blocks_dropped_catching_up: 1,
+            frames_dropped: FRAMES as u64,
         }
     );
 }
@@ -328,10 +390,15 @@ fn a_relay_at_the_least_queue_catches_up() {
             .iter()
             .all(|(_, o, _)| *o == Some(Offered::Taken))
     );
+    // The first finds the queue full; the rest find its notice pending.
+    assert_eq!(
+        offers[behind_from as usize].1,
+        Some(Offered::Dropped(DropCause::QueueFull))
+    );
     assert!(
-        offers[behind_from as usize..]
+        offers[behind_from as usize + 1..]
             .iter()
-            .all(|(_, o, _)| *o == Some(Offered::NotTaken))
+            .all(|(_, o, _)| *o == Some(Offered::Dropped(DropCause::CatchingUp)))
     );
     assert_eq!(relay.pending.len() as u64, BEHIND);
 
@@ -344,11 +411,11 @@ fn a_relay_at_the_least_queue_catches_up() {
         offers.push((n, Some(offer(&mut relay, n)), None));
     }
     let after = &offers[caught_up_from as usize..];
-    let not_taken = after
+    let dropped = after
         .iter()
-        .filter(|(_, o, _)| *o == Some(Offered::NotTaken))
+        .filter(|(_, o, _)| matches!(o, Some(Offered::Dropped(_))))
         .count() as u64;
-    assert!(not_taken < BEHIND, "{after:?}");
+    assert!(dropped < BEHIND, "{after:?}");
     let first_taken = after
         .iter()
         .position(|(_, o, _)| *o == Some(Offered::Taken))
@@ -365,7 +432,11 @@ fn a_relay_at_the_least_queue_catches_up() {
     want.push(Got::Finish);
     assert_eq!(h.got(), want);
     assert_eq!(finished.end, End::Stopped);
-    assert_eq!(finished.blocks_not_taken, BEHIND + not_taken);
+    assert_eq!(
+        finished.blocks_dropped_queue_full + finished.blocks_dropped_catching_up,
+        BEHIND + dropped
+    );
+    assert_eq!(finished.frames_dropped, (BEHIND + dropped) * FRAMES as u64);
 }
 
 #[test]
@@ -398,7 +469,10 @@ fn spent_follows_each_block_taken_and_nothing_else() {
     for n in 1..=queue {
         assert_eq!(offer(&mut relay, n), Offered::Taken);
     }
-    assert_eq!(offer(&mut relay, queue + 1), Offered::NotTaken);
+    assert_eq!(
+        offer(&mut relay, queue + 1),
+        Offered::Dropped(DropCause::QueueFull)
+    );
     relay.gap(&overrun(first(queue + 2), None));
     h.open();
     relay.finish(PATIENCE);
@@ -440,8 +514,9 @@ fn a_failing_consumer_ends_the_relay() {
         Finished {
             end,
             blocks_offered: 4,
-            blocks_not_taken: 0,
-            frames_not_taken: 0,
+            blocks_dropped_queue_full: 0,
+            blocks_dropped_catching_up: 0,
+            frames_dropped: 0,
         }
     );
     // Neither the gap nor `finish` reached the consumer.
@@ -458,7 +533,10 @@ fn finish_reports_a_consumer_that_never_returns_as_stalled_within_its_bound() {
     for n in 1..=queue {
         assert_eq!(offer(&mut relay, n), Offered::Taken);
     }
-    assert_eq!(offer(&mut relay, queue + 1), Offered::NotTaken);
+    assert_eq!(
+        offer(&mut relay, queue + 1),
+        Offered::Dropped(DropCause::QueueFull)
+    );
     let bound = Duration::from_millis(100);
     let before = Instant::now();
     let finished = relay.finish(bound);
@@ -470,8 +548,9 @@ fn finish_reports_a_consumer_that_never_returns_as_stalled_within_its_bound() {
         Finished {
             end: End::Stalled,
             blocks_offered: queue + 2,
-            blocks_not_taken: 1,
-            frames_not_taken: FRAMES as u64,
+            blocks_dropped_queue_full: 1,
+            blocks_dropped_catching_up: 0,
+            frames_dropped: FRAMES as u64,
         }
     );
     // Held to the end: the consumer saw nothing whole.
@@ -544,8 +623,9 @@ fn a_consumer_whose_finish_fails_ends_the_relay_failed_with_its_text() {
         Finished {
             end: End::Failed("an input left over was refused".to_owned()),
             blocks_offered: 1,
-            blocks_not_taken: 0,
-            frames_not_taken: 0,
+            blocks_dropped_queue_full: 0,
+            blocks_dropped_catching_up: 0,
+            frames_dropped: 0,
         }
     );
     let mut want = expected(&offers);
@@ -567,17 +647,24 @@ fn a_consumer_held_in_one_call_for_the_stall_bound_is_given_up() {
     for n in 1..=queue {
         assert_eq!(offer(&mut relay, n), Offered::Taken);
     }
-    // A gap counts for nothing.
+    // A gap counts for nothing, and every block behind it is dropped
+    // catching up.
     relay.gap(&overrun(first(queue + 1), Some(FRAMES as u64)));
-    let not_taken_from = queue + 2;
-    for n in not_taken_from..not_taken_from + STALL_BLOCKS - 1 {
-        assert_eq!(offer(&mut relay, n), Offered::NotTaken);
+    let dropped_from = queue + 2;
+    for n in dropped_from..dropped_from + STALL_BLOCKS - 1 {
+        assert_eq!(
+            offer(&mut relay, n),
+            Offered::Dropped(DropCause::CatchingUp)
+        );
         assert_eq!(relay.ended(), None);
     }
-    // The block that reaches the bound is not taken and gives the consumer
-    // up; what was pending is dropped.
-    let reaching = not_taken_from + STALL_BLOCKS - 1;
-    assert_eq!(offer(&mut relay, reaching), Offered::NotTaken);
+    // The block that reaches the bound is dropped and gives the consumer up;
+    // what was pending is dropped.
+    let reaching = dropped_from + STALL_BLOCKS - 1;
+    assert_eq!(
+        offer(&mut relay, reaching),
+        Offered::Dropped(DropCause::CatchingUp)
+    );
     assert_eq!(relay.ended(), Some(&End::Stalled));
     assert!(relay.pending.is_empty());
     assert_eq!(offer(&mut relay, reaching + 1), Offered::Ended);
@@ -592,8 +679,9 @@ fn a_consumer_held_in_one_call_for_the_stall_bound_is_given_up() {
         Finished {
             end: End::Stalled,
             blocks_offered: queue + 1 + STALL_BLOCKS + 1,
-            blocks_not_taken: STALL_BLOCKS,
-            frames_not_taken: STALL_BLOCKS * FRAMES as u64,
+            blocks_dropped_queue_full: 0,
+            blocks_dropped_catching_up: STALL_BLOCKS,
+            frames_dropped: STALL_BLOCKS * FRAMES as u64,
         }
     );
     // Held to the end: the consumer saw nothing whole.
@@ -607,31 +695,40 @@ fn a_consumer_that_takes_items_more_slowly_than_blocks_are_offered_is_given_up()
     let mut relay = start_stalling(consumer, MIN_QUEUE_BLOCKS, STALL_BLOCKS * FRAMES as u64);
     let queue = MIN_QUEUE_BLOCKS as u64;
     // Block 0 is with the consumer, the queue fills behind it, and the next
-    // block is the first not taken.
+    // block is the first dropped.
     assert_eq!(offer(&mut relay, 0), Offered::Taken);
     h.wait_entered();
     for n in 1..=queue {
         assert_eq!(offer(&mut relay, n), Offered::Taken);
     }
-    assert_eq!(offer(&mut relay, queue + 1), Offered::NotTaken);
-    let mut not_taken = 1;
+    assert_eq!(
+        offer(&mut relay, queue + 1),
+        Offered::Dropped(DropCause::QueueFull)
+    );
+    let mut dropped = 1;
+    let mut queue_full = 1;
     let mut n = queue + 2;
     // Before each pair of offers the consumer returns from one call and
     // takes the next item, freeing one place. The first offer of the pair
     // puts the oldest pending loss in it and finds the queue full again, so
     // neither block is taken: the consumer takes one item for every two
-    // blocks offered.
+    // blocks offered. The first offer finds the queue full when the pending
+    // list was emptied into it, and every other finds a notice pending.
     let mut accepted_before_reaching;
     'given_up: loop {
         h.permits.as_ref().unwrap().send(()).unwrap();
         h.wait_entered();
         for _ in 0..2 {
             assert_eq!(relay.ended(), None);
-            accepted_before_reaching = not_taken - relay.pending.len() as u64;
-            assert_eq!(offer(&mut relay, n), Offered::NotTaken);
-            not_taken += 1;
+            accepted_before_reaching = dropped - relay.pending.len() as u64;
+            match offer(&mut relay, n) {
+                Offered::Dropped(DropCause::QueueFull) => queue_full += 1,
+                Offered::Dropped(DropCause::CatchingUp) => {}
+                other => panic!("block {n} was {other:?}"),
+            }
+            dropped += 1;
             n += 1;
-            if not_taken == STALL_BLOCKS {
+            if dropped == STALL_BLOCKS {
                 break 'given_up;
             }
         }
@@ -639,8 +736,8 @@ fn a_consumer_that_takes_items_more_slowly_than_blocks_are_offered_is_given_up()
     // A pending loss went into each of the three places freed, and none of
     // them set the count back.
     assert_eq!(accepted_before_reaching, 3);
-    // The block that reached the bound was not taken and gave the consumer
-    // up; what was pending is dropped.
+    // The block that reached the bound was dropped and gave the consumer up;
+    // what was pending is dropped.
     assert_eq!(relay.ended(), Some(&End::Stalled));
     assert!(relay.pending.is_empty());
     assert_eq!(offer(&mut relay, n), Offered::Ended);
@@ -651,8 +748,9 @@ fn a_consumer_that_takes_items_more_slowly_than_blocks_are_offered_is_given_up()
         Finished {
             end: End::Stalled,
             blocks_offered: queue + 1 + STALL_BLOCKS + 1,
-            blocks_not_taken: STALL_BLOCKS,
-            frames_not_taken: STALL_BLOCKS * FRAMES as u64,
+            blocks_dropped_queue_full: queue_full,
+            blocks_dropped_catching_up: STALL_BLOCKS - queue_full,
+            frames_dropped: STALL_BLOCKS * FRAMES as u64,
         }
     );
     // Left to itself, the consumer hands on what the queue held when it was
@@ -662,7 +760,23 @@ fn a_consumer_that_takes_items_more_slowly_than_blocks_are_offered_is_given_up()
     let mut held: Vec<_> = (0..=queue)
         .map(|n| (n, Some(Offered::Taken), None))
         .collect();
-    held.extend((queue + 1..queue + 4).map(|n| (n, Some(Offered::NotTaken), None)));
+    held.extend([
+        (
+            queue + 1,
+            Some(Offered::Dropped(DropCause::QueueFull)),
+            None,
+        ),
+        (
+            queue + 2,
+            Some(Offered::Dropped(DropCause::QueueFull)),
+            None,
+        ),
+        (
+            queue + 3,
+            Some(Offered::Dropped(DropCause::CatchingUp)),
+            None,
+        ),
+    ]);
     let want = expected(&held);
     h.wait_got(want.len());
     assert_eq!(h.got(), want);
@@ -683,7 +797,7 @@ fn a_consumer_that_falls_behind_and_catches_up_inside_the_bound_is_not_given_up(
     for n in 1..=queue {
         offers.push((n, Some(offer(&mut relay, n)), None));
     }
-    // Blocks not taken while the consumer is held, and gaps behind them,
+    // Blocks dropped while the consumer is held, and gaps behind them,
     // which count for nothing: a pending list longer than the queue.
     let mut n = queue + 1;
     for _ in 0..HELD_BLOCKS {
@@ -699,7 +813,7 @@ fn a_consumer_that_falls_behind_and_catches_up_inside_the_bound_is_not_given_up(
     assert_eq!(relay.pending.len() as u64, HELD_BLOCKS + GAPS);
     let stretch_from = offers.len();
     // Before each offer the consumer takes two items, freeing both places:
-    // the list shrinks by one a turn, and every turn's block is not taken
+    // the list shrinks by one a turn, and every turn's block is dropped
     // until it is empty.
     while !relay.pending.is_empty() {
         for _ in 0..queue {
@@ -712,27 +826,31 @@ fn a_consumer_that_falls_behind_and_catches_up_inside_the_bound_is_not_given_up(
         n += 1;
         assert!(offers.len() < 100, "the list did not shrink");
     }
-    // The list emptied and a block was taken again. The blocks not taken
+    // The list emptied and a block was taken again. The blocks dropped
     // while the consumer was held and while it caught up, two and three, are
     // one short of the bound.
     assert_eq!(offers.last().unwrap().1, Some(Offered::Taken));
     let stretch = offers[..offers.len() - 1]
         .iter()
-        .filter(|(_, o, _)| *o == Some(Offered::NotTaken))
+        .filter(|(_, o, _)| matches!(o, Some(Offered::Dropped(_))))
         .count() as u64;
     assert_eq!(stretch, STALL_BLOCKS - 1, "{:?}", &offers[stretch_from..]);
-    // The taken block set the count back: a further run of blocks not taken,
+    // The taken block set the count back: a further run of blocks dropped,
     // one short of the bound, does not give the consumer up.
     for _ in 0..STALL_BLOCKS - 1 {
-        assert_eq!(offer(&mut relay, n), Offered::NotTaken);
+        let offered = offer(&mut relay, n);
+        assert!(matches!(offered, Offered::Dropped(_)), "{offered:?}");
         assert_eq!(relay.ended(), None);
-        offers.push((n, Some(Offered::NotTaken), None));
+        offers.push((n, Some(offered), None));
         n += 1;
     }
     h.open();
     let finished = relay.finish(PATIENCE);
     assert_eq!(finished.end, End::Stopped);
-    assert_eq!(finished.blocks_not_taken, 2 * (STALL_BLOCKS - 1));
+    assert_eq!(
+        finished.blocks_dropped_queue_full + finished.blocks_dropped_catching_up,
+        2 * (STALL_BLOCKS - 1)
+    );
     let mut want = expected(&offers);
     want.push(Got::Finish);
     assert_eq!(h.got(), want);

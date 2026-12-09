@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alert_bus::{BUDGET, Outcome};
-use alert_policy::{Kind, Policy, Rules, Trouble};
+use alert_bus::{BUDGET, Outcome, Raised};
+use alert_policy::{Kind, NotRaised, Policy, Rules, Trouble};
 use bus::{Alert, AlertFailure, End, Severity, Status};
 use bus_attachment::{Attachment, Params};
 use event_lines::Lines;
@@ -142,7 +142,10 @@ fn an_alert_raised_while_detached_reaches_no_bus_and_says_so() {
     let (alerter, troubles, outcomes) = started(&attachment, Duration::from_secs(60));
     troubles.send(ended("x")).unwrap();
     let outcome = outcomes.recv_timeout(WAIT).expect("an outcome");
-    assert_eq!(outcome.handed, Err(AlertFailure::NotAttached));
+    assert_eq!(
+        outcome.raised,
+        Raised::NotHandedOff(AlertFailure::NotAttached)
+    );
     let written = lines_of(&[outcome]);
     assert_eq!(written[0]["event"], "alert_not_handed_off");
     assert_eq!(written[0]["reason"], "not_attached");
@@ -190,14 +193,17 @@ fn a_failure_that_sent_nothing_frees_the_kind() {
     assert_eq!(told.len(), 2, "{told:?}");
     for outcome in &told {
         assert_eq!(outcome.kind, Kind::Transcriber);
-        assert_eq!(outcome.handed, Err(AlertFailure::NotAttached));
+        assert_eq!(
+            outcome.raised,
+            Raised::NotHandedOff(AlertFailure::NotAttached)
+        );
     }
     assert_eq!(told[0].earlier, 0);
     assert_eq!(told[1].earlier, 1);
 }
 
 #[test]
-fn a_hold_down_says_nothing_of_a_trouble_inside_it() {
+fn a_trouble_inside_the_hold_down_is_told_and_not_raised() {
     let server = granting();
     let attachment = attach(&server);
     let (alerter, troubles, outcomes) = started(&attachment, Duration::from_secs(3600));
@@ -205,8 +211,42 @@ fn a_hold_down_says_nothing_of_a_trouble_inside_it() {
     troubles.send(transcription()).unwrap();
     alerter.finish();
     let told: Vec<Outcome> = outcomes.try_iter().collect();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told[0].handed, Ok(()));
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0].raised, Raised::HandedOff);
+    assert_eq!(told[1].raised, Raised::NotRaised(NotRaised::HeldDown));
+    assert_eq!(told[1].alert, told[0].alert);
+    // The server read the one alert raised and no more.
+    assert_eq!(server.wait_reads(1, WAIT).len(), 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.reads().len(), 1);
+    let written = lines_of(&told);
+    assert_eq!(written[1]["event"], "alert_not_raised");
+    assert_eq!(written[1]["kind"], "transcriber");
+    assert_eq!(written[1]["title"], "speech-to-text failed: unreachable");
+    assert_eq!(written[1]["body"], format!("{ORIGIN}\nconnection refused"));
+    assert_eq!(written[1]["reason"], "held_down");
+}
+
+#[test]
+fn a_loss_of_the_bus_is_told_at_once_and_raised_at_the_next_attachment() {
+    let server = granting();
+    let attachment = attach(&server);
+    let (alerter, troubles, outcomes) = started(&attachment, Duration::from_secs(3600));
+    troubles
+        .send(Trouble::BusDetached {
+            detail: "connection reset".to_owned(),
+        })
+        .unwrap();
+    troubles.send(Trouble::BusAttached).unwrap();
+    alerter.finish();
+    let told: Vec<Outcome> = outcomes.try_iter().collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0].kind, Kind::Bus);
+    assert_eq!(told[0].alert.title, "the bus was lost");
+    assert_eq!(told[0].raised, Raised::NotRaised(NotRaised::AtNextAttach));
+    assert_eq!(told[1].kind, Kind::Bus);
+    assert_eq!(told[1].raised, Raised::HandedOff);
+    assert_eq!(lines_of(&told)[0]["reason"], "at_next_attach");
     assert_eq!(server.wait_reads(1, WAIT).len(), 1);
 }
 
@@ -235,7 +275,10 @@ fn finish_after_the_attachment_is_closed_says_it_ended() {
     alerter.finish();
     let told: Vec<Outcome> = outcomes.try_iter().collect();
     assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told[0].handed, Err(AlertFailure::Ended(End::Closed)));
+    assert_eq!(
+        told[0].raised,
+        Raised::NotHandedOff(AlertFailure::Ended(End::Closed))
+    );
     assert_eq!(
         told[0].alert,
         Alert {

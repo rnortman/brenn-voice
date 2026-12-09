@@ -87,6 +87,22 @@ it is a step towards.
   observations for consumers outside this repository. A type that can take no
   prior and report no observation, in a place where one applies, is a defect.
   The repository stays focused on voice.
+- **Reporting errors.** A process that runs unattended reports every error it
+  meets in one way, and its README lists them. An error is the process failing
+  at what it was set to do: it ends on a failure, it loses audio, something it
+  calls fails, something it keeps is not written.
+  - On stdout, always: an event line that carries the error whole. Where stdout
+    goes is the supervisor's. This is the one local path, and it is what is
+    left when the bus is not attached.
+  - Over the bus, when it is attached: an operator alert, limited so that an
+    error that stands does not page without end. An occurrence that is not
+    alerted is still a line on stdout, which says so.
+  - No error is reported only on stderr, only in a record file, or only over
+    the bus.
+  - A process that cannot be started reports nothing of itself: a binary that
+    cannot be loaded, a launcher that cannot reach its binary or `exec` it.
+    That is the supervisor's to record.
+  - A process run by a person at a terminal is not bound by this.
 - **Libraries, not production firmware.** Firmware for production devices is
   built in another repository, with this one as a source of libraries.
 - **No Clockwork.** Nothing in this repository depends on Clockwork.

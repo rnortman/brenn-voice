@@ -1,7 +1,7 @@
 //! The series walk's tests, on series written in memory through the capture
 //! stream's own writer and its roll.
 
-use wire_frames::wide::{LossCause, StreamEndReason};
+use wire_frames::wide::{FrontEndDropCause, LossCause, StreamEndReason};
 
 use crate::capture_stream::{
     Block, End, Event, FrameWriter, Gap, Granted, Listing, Recording, SampleFormat, SeriesName,
@@ -82,14 +82,14 @@ impl Series {
     }
 
     fn block(&mut self, frames: u64) {
-        self.block_with(frames, false);
+        self.block_with(frames, None);
     }
 
-    fn lost_block(&mut self, frames: u64) {
-        self.block_with(frames, true);
+    fn dropped_block(&mut self, frames: u64) {
+        self.block_with(frames, Some(FrontEndDropCause::QueueFull));
     }
 
-    fn block_with(&mut self, frames: u64, front_end_lost: bool) {
+    fn block_with(&mut self, frames: u64, front_end_dropped: Option<FrontEndDropCause>) {
         let first = self.w.position();
         self.mono += frames * 1_000_000 / 16_000;
         self.w
@@ -99,7 +99,7 @@ impl Series {
                 first_frame: first,
                 backlog_frames: 0,
                 pcm: (0..frames * 4).map(|i| (first * 4 + i) as u8).collect(),
-                front_end_lost,
+                front_end_dropped,
             })
             .unwrap();
     }
@@ -183,7 +183,7 @@ pub(crate) fn script(rolls: &[usize]) -> Vec<(String, Vec<u8>)> {
             0..=3 | 7 => s.block(320),
             4 => s.gap(LossCause::Overrun, None),
             5 => s.gap(LossCause::WriterBacklog, Some(160)),
-            6 => s.lost_block(320),
+            6 => s.dropped_block(320),
             _ => unreachable!(),
         }
     }
@@ -714,16 +714,16 @@ fn a_last_file_that_ends_inside_its_header_is_the_torn_end() {
 }
 
 #[test]
-fn a_front_end_loss_and_its_audio_open_a_later_file() {
+fn a_front_end_drop_and_its_audio_open_a_later_file() {
     let mut s = Series::new();
     s.block(320);
     s.roll();
-    s.lost_block(320);
+    s.dropped_block(320);
     s.block(320);
     let files = s.end();
     let mut w = Series::new();
     w.block(320);
-    w.lost_block(320);
+    w.dropped_block(320);
     w.block(320);
     let whole = w.end();
     let (steps, walk) = read(&files);
@@ -739,9 +739,10 @@ fn a_front_end_loss_and_its_audio_open_a_later_file() {
     assert!(
         matches!(
             later[1],
-            Step::FrontEndLoss {
+            Step::FrontEndDropped {
                 first_frame: 320,
                 frames: 320,
+                cause: Some(FrontEndDropCause::QueueFull),
                 ..
             }
         ),

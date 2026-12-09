@@ -582,6 +582,46 @@ impl fmt::Display for LossCause {
     }
 }
 
+/// Why a block the capture delivered was not handed to what runs behind it.
+///
+/// Every name starts `dropped_`: the block's audio was dropped, though the
+/// capture delivered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropCause {
+    /// The queue behind the capture had no free place when the block was
+    /// offered.
+    QueueFull,
+    /// Notices of earlier events, drops or the capture's gaps, were still
+    /// waiting for a place, and a block is taken only after them. The block
+    /// may have found a free place: it was dropped to keep order.
+    CatchingUp,
+    /// A replay only: the recording says the live front end dropped the block
+    /// and not why.
+    CauseNotRecorded,
+    /// A replay only: the recorder dropped the block, so its frames are not
+    /// in the recording.
+    ByRecorder,
+}
+
+impl DropCause {
+    /// `dropped_queue_full`, `dropped_catching_up`,
+    /// `dropped_cause_not_recorded` or `dropped_by_recorder`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::QueueFull => "dropped_queue_full",
+            Self::CatchingUp => "dropped_catching_up",
+            Self::CauseNotRecorded => "dropped_cause_not_recorded",
+            Self::ByRecorder => "dropped_by_recorder",
+        }
+    }
+}
+
+impl fmt::Display for DropCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// Samples a stream lost, reported between the blocks around it.
 ///
 /// `at_frame` is the stream index of the first missing frame, a count of the
@@ -1031,5 +1071,16 @@ mod tests {
         assert_eq!(LossCause::Overrun.name(), "overrun");
         assert_eq!(LossCause::Suspend.name(), "suspend");
         assert_eq!(LossCause::TransferError.to_string(), "transfer_error");
+    }
+
+    #[test]
+    fn drop_causes_are_named_as_audio_dropped() {
+        assert_eq!(DropCause::QueueFull.name(), "dropped_queue_full");
+        assert_eq!(DropCause::CatchingUp.name(), "dropped_catching_up");
+        assert_eq!(
+            DropCause::CauseNotRecorded.name(),
+            "dropped_cause_not_recorded"
+        );
+        assert_eq!(DropCause::ByRecorder.to_string(), "dropped_by_recorder");
     }
 }

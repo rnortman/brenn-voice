@@ -1,6 +1,6 @@
 //! The walker and the summary, on logs built frame by frame.
 
-use wire_frames::wide::{CaptureFrame, LossCause, StreamEndReason, WideFrame};
+use wire_frames::wide::{CaptureFrame, FrontEndDropCause, LossCause, StreamEndReason, WideFrame};
 use wire_frames::wire::{ChannelSource, Codec, EndOfAudio, EndReason, Hello};
 
 use crate::test_logs::{
@@ -325,12 +325,12 @@ fn front_end_loss(first: u64, frames: u64) -> WideFrame {
 }
 
 #[test]
-fn front_end_losses_are_listed_and_are_no_discontinuity() {
+fn front_end_losses_are_listed_with_their_causes_and_are_no_discontinuity() {
     let mut cap = Cap::new(2, 16);
-    cap.lost_block(PERIOD);
+    cap.dropped_block(PERIOD, Some(FrontEndDropCause::QueueFull));
     cap.block(PERIOD, 0);
-    cap.lost_block(PERIOD);
-    cap.lost_block(100);
+    cap.dropped_block(PERIOD, Some(FrontEndDropCause::CatchingUp));
+    cap.dropped_block(100, None);
     let written = cap.pcm.clone();
     let log = cap.end(StreamEndReason::Stopped);
 
@@ -338,11 +338,11 @@ fn front_end_losses_are_listed_and_are_no_discontinuity() {
     let mut order = Vec::new();
     for step in walk(log.reader()) {
         match step.unwrap() {
-            Step::FrontEndLoss {
+            Step::FrontEndDropped {
                 first_frame,
                 frames,
                 ..
-            } => order.push(("front_end_loss", first_frame, frames)),
+            } => order.push(("front_end_dropped", first_frame, frames)),
             Step::Audio(a) => {
                 order.push(("audio", a.first_frame, a.frames));
                 read.extend(a.pcm);
@@ -354,12 +354,12 @@ fn front_end_losses_are_listed_and_are_no_discontinuity() {
     assert_eq!(
         order,
         vec![
-            ("front_end_loss", 0, 320),
+            ("front_end_dropped", 0, 320),
             ("audio", 0, 320),
             ("audio", 320, 320),
-            ("front_end_loss", 640, 320),
+            ("front_end_dropped", 640, 320),
             ("audio", 640, 320),
-            ("front_end_loss", 960, 100),
+            ("front_end_dropped", 960, 100),
             ("audio", 960, 100),
         ]
     );
@@ -373,13 +373,24 @@ fn front_end_losses_are_listed_and_are_no_discontinuity() {
     let losses: Vec<_> = s
         .front_end_losses
         .iter()
-        .map(|l| (l.at_frame, l.frames))
+        .map(|l| (l.at_frame, l.frames, l.cause))
         .collect();
-    assert_eq!(losses, vec![(0, 320), (640, 320), (960, 100)]);
+    assert_eq!(
+        losses,
+        vec![
+            (0, 320, Some(FrontEndDropCause::QueueFull)),
+            (640, 320, Some(FrontEndDropCause::CatchingUp)),
+            (960, 100, None),
+        ]
+    );
     let json = serde_json::to_value(&s).unwrap();
     assert_eq!(
         json["front_end_losses"][1],
-        serde_json::json!({"at_frame": 640, "frames": 320})
+        serde_json::json!({"at_frame": 640, "frames": 320, "cause": "catching_up"})
+    );
+    assert_eq!(
+        json["front_end_losses"][2]["cause"],
+        serde_json::Value::Null
     );
 }
 
@@ -389,7 +400,7 @@ fn steps_and_verdict(log: &Log) -> (Vec<&'static str>, Verdict) {
     let kinds = w
         .by_ref()
         .map(|step| match step.unwrap() {
-            Step::FrontEndLoss { .. } => "front_end_loss",
+            Step::FrontEndDropped { .. } => "front_end_dropped",
             Step::Audio(_) => "audio",
             _ => "other",
         })
@@ -413,7 +424,7 @@ fn a_front_end_loss_is_yielded_only_with_the_audio_it_names() {
     assert_eq!(kinds, ["other", "other", "other", "audio"]);
     assert_eq!(
         verdict,
-        Verdict::Corrupt(CorruptReason::FrontEndLossMismatch {
+        Verdict::Corrupt(CorruptReason::FrontEndDroppedMismatch {
             first_frame: 1,
             frames: 5,
             found: Some((1, 1)),
@@ -442,6 +453,22 @@ fn a_schema_1_capture_is_still_read() {
     assert_eq!(s.capture.unwrap().schema, 1);
     assert_eq!(s.frames_recorded, 320);
     assert!(s.front_end_losses.is_empty());
+}
+
+#[test]
+fn a_schema_2_capture_is_still_read_and_its_drops_state_no_cause() {
+    let mut cap = Cap::with_schema(1, 16, 2);
+    cap.block(PERIOD, 0);
+    cap.dropped_block(PERIOD, None);
+    let s = cap.end(StreamEndReason::Stopped).summary();
+    assert_eq!(s.tail.verdict, "ended");
+    assert_eq!(s.capture.unwrap().schema, 2);
+    let losses: Vec<_> = s
+        .front_end_losses
+        .iter()
+        .map(|l| (l.at_frame, l.frames, l.cause))
+        .collect();
+    assert_eq!(losses, vec![(320, 320, None)]);
 }
 
 fn corrupt_reason(build: impl FnOnce(&mut Log)) -> String {
@@ -509,10 +536,10 @@ fn each_corrupt_reason() {
             }),
         ),
         (
-            "capture schema 3",
+            "capture schema 4",
             Box::new(move |l| {
                 l.frame(0, described());
-                l.frame(0, describe(3, 1));
+                l.frame(0, describe(4, 1));
             }),
         ),
         (
@@ -523,7 +550,7 @@ fn each_corrupt_reason() {
             }),
         ),
         (
-            "front-end loss of 1 frames at 0 is followed by no audio frame",
+            "front-end drop of 1 frames at 0 is followed by no audio frame",
             Box::new(move |l| {
                 l.frame(0, described());
                 l.frame(0, describe(2, 1));
@@ -533,7 +560,7 @@ fn each_corrupt_reason() {
             }),
         ),
         (
-            "front-end loss of 1 frames at 0 is followed by audio of 1 frames at 1",
+            "front-end drop of 1 frames at 0 is followed by audio of 1 frames at 1",
             Box::new(move |l| {
                 l.frame(0, described());
                 l.frame(0, describe(2, 1));
@@ -543,7 +570,7 @@ fn each_corrupt_reason() {
             }),
         ),
         (
-            "front-end loss of 2 frames at 0 is followed by audio of 1 frames at 0",
+            "front-end drop of 2 frames at 0 is followed by audio of 1 frames at 0",
             Box::new(move |l| {
                 l.frame(0, described());
                 l.frame(0, describe(2, 1));
@@ -553,7 +580,7 @@ fn each_corrupt_reason() {
             }),
         ),
         (
-            "front-end loss of 1 frames at 0 is followed by no audio frame",
+            "front-end drop of 1 frames at 0 is followed by no audio frame",
             Box::new(move |l| {
                 l.frame(0, described());
                 l.frame(0, describe(2, 1));

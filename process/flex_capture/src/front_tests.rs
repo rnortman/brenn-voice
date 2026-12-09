@@ -1,13 +1,13 @@
-//! The front end behind a recorded capture: a front end held up loses blocks
-//! and never the record's, each loss it states is a `FrontEndLoss` of the
-//! record, and a recording read back through a second front end tells its
-//! pipeline what the live one was told and gives the same lines, from one
-//! file or from a run recorded into several.
+//! The front end behind a recorded capture: a front end held up drops blocks
+//! and never the record's, each drop it states is a `FrontEndDropped` of the
+//! record with the same cause, and a recording read back through a second
+//! front end tells its pipeline what the live one was told and gives the
+//! same lines, from one file or from a run recorded into several.
 //!
 //! The read-back is `aec_beams_front_end::replay`'s: audio as blocks, a
-//! front-end loss as `not_taken` over its block, a capture's loss as a gap
-//! of its cause, and a loss the recorder wrote as `not_taken` over its
-//! frames.
+//! front-end drop as a drop of its recorded cause over its block, a
+//! capture's loss as a gap of its cause, and a loss the recorder wrote as
+//! `dropped_by_recorder` over its frames.
 
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
@@ -25,6 +25,7 @@ use front_end_lines::Detail;
 use recorded_series::{of, parsed};
 use serde_json::Value;
 use wake_scoring_front_end::WakeError;
+use wire_frames::wide::FrontEndDropCause;
 
 use crate::scripted::Wrap;
 use crate::scripted::{
@@ -53,6 +54,16 @@ fn discontinuities(lines: &[Value]) -> Vec<(String, u64, Option<u64>)> {
             )
         })
         .collect()
+}
+
+/// The name a live front end's discontinuity gives a drop the recording
+/// states with `cause`.
+fn live_name(cause: Option<FrontEndDropCause>) -> String {
+    match cause.expect("a schema-3 recording states each drop's cause") {
+        FrontEndDropCause::QueueFull => "dropped_queue_full",
+        FrontEndDropCause::CatchingUp => "dropped_catching_up",
+    }
+    .to_owned()
 }
 
 /// The recording `walk` reads, read back through the library's replay over
@@ -91,8 +102,8 @@ fn a_front_end_held_up_loses_blocks_the_record_keeps_and_reads_back_the_same() {
     let stop = AtomicBool::new(false);
     let pace = Pace::default();
     let (holding, open, caught_up) = (pace.clone(), pace.clone(), pace.clone());
-    // Block 0 is held at the gate; 1 and 2 fill the queue of two; 3 to 6 are
-    // not taken. Once open and past block 2, a pause after each block lets
+    // Block 0 is held at the gate; 1 and 2 fill the queue of two; 3 is
+    // dropped with the queue full and 4 to 6 catching up. Once open and past block 2, a pause after each block lets
     // the front end drain what is pending, so the tail is taken and holds
     // whole blocks of the canceller's; whether a block of the first few
     // after the gate is taken is a race the assertions do not depend on.
@@ -133,29 +144,44 @@ fn a_front_end_held_up_loses_blocks_the_record_keeps_and_reads_back_the_same() {
     assert_blocks_are_the_delivered_frames(&stream, &path);
 
     let front_lines = parsed(&out.bytes());
-    let not_taken: Vec<(u64, u64)> = discontinuities(&front_lines)
+    let dropped: Vec<(String, u64, u64)> = discontinuities(&front_lines)
         .into_iter()
         .map(|(cause, at, frames)| {
-            assert_eq!(cause, "not_taken");
             (
+                cause,
                 at,
-                frames.expect("a block not taken is a loss of known length"),
+                frames.expect("a block dropped is a loss of known length"),
             )
         })
         .collect();
-    let recorded: Vec<(u64, u64)> = summary
+    let recorded: Vec<(String, u64, u64)> = summary
         .front_end_losses
         .iter()
-        .map(|l| (l.at_frame, l.frames))
+        .map(|l| (live_name(l.cause), l.at_frame, l.frames))
         .collect();
-    assert_eq!(recorded, not_taken);
+    assert_eq!(recorded, dropped);
+    let queue_full = || "dropped_queue_full".to_owned();
+    let catching_up = || "dropped_catching_up".to_owned();
     assert_eq!(
         recorded[..4],
-        [(60, 20), (80, 20), (100, 20), (120, 20)],
-        "blocks 3 to 6 are not taken: {recorded:?}"
+        [
+            (queue_full(), 60, 20),
+            (catching_up(), 80, 20),
+            (catching_up(), 100, 20),
+            (catching_up(), 120, 20)
+        ],
+        "block 3 finds the queue full and 4 to 6 its notice pending: {recorded:?}"
     );
-    assert_eq!(stopped["blocks_not_taken"], recorded.len());
-    assert_eq!(stopped["frames_not_taken"], 20 * recorded.len() as u64);
+    let count = |name: &str| recorded.iter().filter(|r| r.0 == name).count();
+    assert_eq!(
+        stopped["blocks_dropped_queue_full"],
+        count("dropped_queue_full")
+    );
+    assert_eq!(
+        stopped["blocks_dropped_catching_up"],
+        count("dropped_catching_up")
+    );
+    assert_eq!(stopped["frames_dropped"], 20 * recorded.len() as u64);
 
     let selected = frame_log_file::select(std::slice::from_ref(&path), None).unwrap();
     let replayed = replay_front(frame_log_file::walk_recording(&selected).unwrap());
@@ -188,7 +214,7 @@ fn a_live_run_recorded_into_several_files_replays_to_its_front_end_s_lines() {
     let pace = Pace::default();
     let (holding, open) = (pace.clone(), pace.clone());
     // As the held-up front end's test: block 0 is held at the gate, 1 and 2
-    // fill the queue of two, 3 to 6 are not taken. Every block waits for the
+    // fill the queue of two, 3 to 6 are dropped. Every block waits for the
     // recorder's writer, so the recorder drops none.
     let mut script: Vec<Turn> = bench
         .paced_from(0, 1, stop, false)
@@ -202,11 +228,11 @@ fn a_live_run_recorded_into_several_files_replays_to_its_front_end_s_lines() {
     // the relay as if its queue of two were empty at every offer and the
     // consumer took nothing while the relay sends: by `Relay::block`'s order,
     // up to two pending items, then the block if none is left pending, and
-    // the block not taken otherwise; a gap pending first. Blocks 0 to 2 are
+    // the block dropped otherwise; a gap pending first. Blocks 0 to 2 are
     // sent, 3 to 6 pending. The relay sends at least as many items as this counts: the
     // consumer can take an item between two of the relay's sends, and the
     // relay then sends more. So the waits always end, the queue may hold an
-    // item at an offer, and which blocks from 7 on are not taken depends on
+    // item at an offer, and which blocks from 7 on are dropped depends on
     // when the consumer's thread wakes; no assertion depends on it.
     let (mut sent, mut pending) = (3u64, 4u64);
     let caught_up = |script: &mut Vec<Turn>, sent: u64| {
@@ -289,26 +315,26 @@ fn a_live_run_recorded_into_several_files_replays_to_its_front_end_s_lines() {
         causes,
         [("overrun".to_owned(), OVERRUN_AFTER * u64::from(PERIOD))]
     );
-    let recorded: Vec<(u64, u64)> = summary
+    let recorded: Vec<(String, u64, u64)> = summary
         .figures
         .front_end_losses
         .iter()
-        .map(|l| (l.at_frame, l.frames))
+        .map(|l| (live_name(l.cause), l.at_frame, l.frames))
         .collect();
     assert_eq!(
-        recorded[..4],
+        recorded[..4].iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(),
         [(60, 20), (80, 20), (100, 20), (120, 20)],
-        "blocks 3 to 6 are not taken: {recorded:?}"
+        "blocks 3 to 6 are dropped: {recorded:?}"
     );
 
-    // The live front end said what the recording states.
+    // The live front end said what the recording states, causes included.
     let front_lines = parsed(&out.bytes());
-    let live_not_taken: Vec<(u64, u64)> = discontinuities(&front_lines)
+    let live_dropped: Vec<(String, u64, u64)> = discontinuities(&front_lines)
         .into_iter()
-        .filter(|(cause, _, _)| cause == "not_taken")
-        .map(|(_, at, frames)| (at, frames.unwrap()))
+        .filter(|(cause, _, _)| cause.starts_with("dropped_"))
+        .map(|(cause, at, frames)| (cause, at, frames.unwrap()))
         .collect();
-    assert_eq!(live_not_taken, recorded);
+    assert_eq!(live_dropped, recorded);
     assert!(!of(&front_lines, "front_end_observation").is_empty());
     assert!(!of(&front_lines, "front_end_reference").is_empty());
     assert!(!of(&front_lines, "front_end_depth").is_empty());
@@ -327,7 +353,7 @@ fn a_live_run_recorded_into_several_files_replays_to_its_front_end_s_lines() {
 }
 
 #[test]
-fn a_recording_read_back_hands_a_recorder_s_loss_as_not_taken_and_a_capture_s_as_its_gap() {
+fn a_recording_read_back_hands_a_recorder_s_loss_as_dropped_by_it_and_a_capture_s_as_its_gap() {
     let stop = AtomicBool::new(false);
     let dest = MemDest::new();
     let open = dest.clone();
@@ -362,7 +388,7 @@ fn a_recording_read_back_hands_a_recorder_s_loss_as_not_taken_and_a_capture_s_as
     assert_eq!(
         discontinuities(&replayed),
         [
-            ("not_taken".to_owned(), 2020, Some(20)),
+            ("dropped_by_recorder".to_owned(), 2020, Some(20)),
             ("overrun".to_owned(), 2080, None),
         ]
     );

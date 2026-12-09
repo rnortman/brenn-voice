@@ -66,11 +66,13 @@ pub fn now_ms() -> u64 {
 }
 
 /// Writes event lines. A writer the reader has closed does not stop the caller:
-/// the first failed write is noted on stderr, and later lines are not attempted.
+/// the first failed write is noted on stderr and kept, and later lines are not
+/// attempted.
 pub struct Lines<W: Write> {
     program: &'static str,
     w: W,
-    broken: bool,
+    /// The text of the error the first failed write met.
+    broken: Option<String>,
 }
 
 impl<W: Write> Lines<W> {
@@ -80,19 +82,19 @@ impl<W: Write> Lines<W> {
         Lines {
             program,
             w,
-            broken: false,
+            broken: None,
         }
     }
 
     /// Write one line, stamped with [`now_ms`], and flush it.
     pub fn emit<T: Serialize>(&mut self, event: &str, fields: &T) {
-        if self.broken {
+        if self.broken.is_some() {
             return;
         }
         let line = format_line_at(now_ms(), event, fields);
         let written = writeln!(self.w, "{line}").and_then(|()| self.w.flush());
         if let Err(e) = written {
-            self.broken = true;
+            self.broken = Some(e.to_string());
             note(
                 self.program,
                 format_args!(
@@ -103,9 +105,10 @@ impl<W: Write> Lines<W> {
         }
     }
 
-    /// A write has failed: no line after it was written.
-    pub fn failed(&self) -> bool {
-        self.broken
+    /// The text of the error the first failed write met, or `None` while
+    /// every write has succeeded. No line after that write was written.
+    pub fn failure(&self) -> Option<&str> {
+        self.broken.as_deref()
     }
 
     pub fn into_inner(self) -> W {
@@ -200,26 +203,29 @@ mod tests {
     fn after_a_failed_write_no_line_is_attempted_and_it_says_so() {
         struct Fails(usize);
         impl Write for Fails {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
                 self.0 += 1;
-                Err(std::io::Error::other(format!("{} bytes", buf.len())))
+                Err(std::io::Error::other(format!(
+                    "closed at attempt {}",
+                    self.0
+                )))
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
         let mut lines = Lines::new("test", Fails(0));
-        assert!(!lines.failed());
+        assert_eq!(lines.failure(), None);
         lines.emit("first", &json!({}));
-        assert!(lines.failed());
+        assert_eq!(lines.failure(), Some("closed at attempt 1"));
         let attempts = lines.w.0;
         lines.emit("second", &json!({}));
-        assert!(lines.failed());
+        assert_eq!(lines.failure(), Some("closed at attempt 1"));
         assert_eq!(lines.into_inner().0, attempts);
 
         let mut lines = Lines::new("test", Vec::new());
         lines.emit("written", &json!({}));
-        assert!(!lines.failed());
+        assert_eq!(lines.failure(), None);
     }
 
     #[test]

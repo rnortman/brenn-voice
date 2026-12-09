@@ -8,10 +8,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryS
 use std::thread;
 use std::time::{Duration, Instant};
 
-use audio_input::{ClockPair, InputBlock};
+use audio_input::{ClockPair, DropCause, InputBlock};
 use frame_log::HostMicros;
 use frame_log::capture_stream::{Block, End, Event, Gap, Granted, OpenError};
-use wire_frames::wide::{LossCause, StreamEndReason};
+use wire_frames::wide::{FrontEndDropCause, LossCause, StreamEndReason};
 
 use crate::series::{RollError, Series, SeriesDir, SeriesEvent, SeriesWriter};
 use crate::{Destination, free_space_floor, queue_capacity};
@@ -269,24 +269,25 @@ impl Recorder {
     /// The block's own `first_frame` is its index; `read_at` is the pair read
     /// after it.
     ///
-    /// `front_end_lost` says the capturing process's front end did not take
-    /// this block: every one of its frames, at its own indices of the capture
-    /// clock in the recording's epoch. The record then names the block as such
-    /// in the same item as its audio; it is not a loss of the record and moves
-    /// no position. A process with no front end passes `false`. A block the
-    /// recorder drops takes the flag with it.
+    /// `front_end_dropped` says why the capturing process's front end dropped
+    /// this block, if it did: every one of its frames, at its own indices of
+    /// the capture clock in the recording's epoch. The record then names the
+    /// block and the cause in the same item as its audio; it is not a loss of
+    /// the record and moves no position. A process with no front end passes
+    /// `None`. A block the recorder drops takes the cause with it.
     ///
     /// # Panics
     ///
     /// If the block's rate, sample format or channel count is not the
-    /// recording's grant, which its log's header states. Nothing changes
+    /// recording's grant, which its log's header states, or if
+    /// `front_end_dropped` is a cause only a replay states. Nothing changes
     /// first.
     pub fn block(
         &mut self,
         block: &InputBlock<'_>,
         backlog_frames: u32,
         read_at: ClockPair,
-        front_end_lost: bool,
+        front_end_dropped: Option<DropCause>,
         queued: &mut dyn FnMut(&BacklogGap),
     ) -> Offered {
         let spec = block.spec();
@@ -304,6 +305,7 @@ impl Recorder {
             g.sample_format,
             g.rate_hz
         );
+        let front_end_dropped = front_end_dropped.map(drop_cause);
         self.queue_pending(queued);
         if self.writer_gone {
             return Offered::WriterGone;
@@ -315,7 +317,7 @@ impl Recorder {
                 first_frame: block.first_frame(),
                 backlog_frames,
                 pcm: block.bytes().to_vec(),
-                front_end_lost,
+                front_end_dropped,
             });
             match self.tx.try_send(item) {
                 Ok(()) => return Offered::Queued,
@@ -519,6 +521,22 @@ fn loss_cause(cause: audio_input::LossCause) -> LossCause {
         audio_input::LossCause::Overrun => LossCause::Overrun,
         audio_input::LossCause::Suspend => LossCause::Suspend,
         audio_input::LossCause::TransferError => LossCause::TransferError,
+    }
+}
+
+/// A live front end's cause, as the log names it.
+///
+/// # Panics
+///
+/// On [`DropCause::CauseNotRecorded`] or [`DropCause::ByRecorder`], which
+/// only a replay states and no capturing process hands a recorder.
+fn drop_cause(cause: DropCause) -> FrontEndDropCause {
+    match cause {
+        DropCause::QueueFull => FrontEndDropCause::QueueFull,
+        DropCause::CatchingUp => FrontEndDropCause::CatchingUp,
+        DropCause::CauseNotRecorded | DropCause::ByRecorder => {
+            panic!("a recorder was handed {cause}, which only a replay states")
+        }
     }
 }
 

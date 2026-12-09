@@ -470,12 +470,15 @@ The libraries and the processes:
   `//process/wake_scoring_front_end` run it.
 - `//sansio/alert_policy`, a sans-I/O library: which of a process's
   troubles is an operator alert, at what severity, with what title and
-  body. Each kind of trouble alerts on its first failure and again no sooner
-  than a stated time later, stating how many went unalerted between; a loss
-  of the bus is alerted at the attachment after it, with how long it
-  lasted; every ending on a failure is critical, and a bare exit status is
-  alerted only when nothing before it said why. It takes the time as an
-  argument and allocates.
+  body. A service's kind of trouble alerts on its first failure and again
+  no sooner than a stated time later, stating how many went unalerted
+  between; something that should not happen, the front end dropping audio,
+  the capture losing it, stdout lost, a reply underrunning, a checkpoint not
+  written or the chip's state not read, alerts once a run; a loss of the bus is alerted
+  at the attachment after it, with how long it lasted; every ending on a
+  failure is critical, and a bare exit status is alerted only when nothing
+  before it said why. It answers every trouble it takes, raised or not and
+  why not. It takes the time as an argument and allocates.
 - `//sansio/operator_view`, a sans-I/O library: event lines, from a
   process's stdout and its turn record alike, turned into lines a person
   reads, each with its time in UTC and its family, and the run's health kept
@@ -517,12 +520,12 @@ The libraries and the processes:
 - `//io/event_lines`, an I/O library: JSON event lines, one per event.
 - `//io/capture_lines`, an I/O library: a capture's events as event lines,
   naming the directory, files and budget of a recorded capture and the device
-  state its headers state, each file it rolls to and each it deletes. It
-  keeps the reason and detail of the `capture_failed` it wrote, for its
-  caller to read.
+  state its headers state, each file it rolls to and each it deletes.
 - `//io/route_lines`, an I/O library: the chip's routing around a capture as
   event lines: read, worked out from the capture's roles and written where
-  the chip holds another, then put back.
+  the chip holds another, then put back. A refusal and a routing not put
+  back are returned to the caller with the reason and the detail their
+  lines state.
 - `//io/playback_lines`, an I/O library: the plays of a queue through a
   playback stream as event lines, each naming its source, a file or speech,
   and placed by the capture's position: each start, underrun and end, each
@@ -558,8 +561,9 @@ The libraries and the processes:
 - `//io/pcm_lines`, an I/O library: the grant of a stream of either
   direction, as `capture_started` and `playback_started` both carry it.
 - `//io/stop_signal`, an I/O library: SIGINT, SIGTERM and SIGHUP set a flag.
-- `//io/panic_flag`, an I/O library: a panic on any thread sets a flag,
-  after the panic hook installed before it has run.
+- `//io/panic_flag`, an I/O library: a panic on any thread is handed to the
+  process's function, then to the panic hook installed before it, and then
+  raises a flag that keeps the first panic's thread, place and message.
 - `//io/frame_log_file`, an I/O library: frame logs as files, written,
   rolled from one file to the next, and read back and summarised by path; a
   recording selected from a directory (its only run, or the run named) or
@@ -695,8 +699,9 @@ The libraries and the processes:
 - `//io/alert_bus`, an I/O library: a process's troubles raised as operator
   alerts on an attachment. One thread takes each trouble sent to it, asks
   `//sansio/alert_policy`, raises what the policy says, one alert at a time
-  in the order sent, and hands back what became of each; its lines,
-  `alert_handed_off` and `alert_not_handed_off`, carry the whole alert.
+  in the order sent, and hands back what became of each trouble, raised or
+  not; its lines, `alert_handed_off`, `alert_not_handed_off` and
+  `alert_not_raised`, carry the whole alert.
   Finished, it tries every alert still queued before it joins.
 - `//io/brain_lines`, an I/O library: what the brain link says, as event
   lines: an announcement read as `brenn_announcement`, a message refused as
@@ -730,8 +735,10 @@ The libraries and the processes:
   record deleted to keep its budget, a checkpoint file written, deleted to
   keep its budget or not written, and a live pipeline's whole
   configuration, `turn_pipeline_started`, with the token file's path and
-  never the token, and `assistant_stopping`, a process stopping its
-  capture of its own accord, with why. A
+  never the token, `assistant_stopping`, a process stopping its
+  capture of its own accord, with why, `assistant_not_started`, a process
+  ending before its session, with why, the refusal and the exit status, and
+  `assistant_panicked`, a thread's panic, its name, place and message. A
   request to transcribe is recorded as the utterance's address, never its
   samples.
 - `//process/flex_capture`, a process: captures every channel of an XVF3800
@@ -771,8 +778,22 @@ The libraries and the processes:
   block over which the reference's level is said, and the mean square
   above which a block of it is active), and `[front_end_lines]`, `detail`
   (`"summary"` or `"messages"`) and `out`; the third, `[relay]`,
-  `queue_blocks` (at least 2) and `stall_frames` (above 0), is `//process/flex_card`'s. A block the front end did not take is recorded
-  with a front-end loss beside its audio. `front_end_started`,
+  `queue_blocks` (at least 2) and `stall_frames` (above 0), is `//process/flex_card`'s. A block the relay drops is not handed to the
+  front end, and its `front_end_discontinuity` says why:
+  `dropped_queue_full`, the queue had no free place, or
+  `dropped_catching_up`, notices of earlier drops or of the capture's
+  gaps were still waiting for a place before it, and a block is taken only
+  after them, though it may itself have found a free place.
+  `front_end_stopped` counts the two, `blocks_dropped_queue_full` and
+  `blocks_dropped_catching_up`, and their `frames_dropped`. While the
+  capture runs, `front_end_dropped` states the drops at the end of each
+  `capture_level` interval in which the relay dropped a block, and once
+  more before `front_end_stopped` for what the last interval left: the
+  capture's positions bounding the stretch, `since_frame` and `at_frame`,
+  the blocks dropped with the queue full and catching up,
+  `blocks_queue_full` and `blocks_catching_up`, and their `frames`. The
+  recording keeps each dropped block's audio with its cause beside it, in
+  capture schema 3. `front_end_started`, `front_end_dropped`,
   `front_end_failed` and `front_end_stopped` go to stdout with the capture's
   lines; `front_end_depth`, `front_end_discontinuity`, `front_end_time` and,
   with `messages`, a `front_end_observation` per microphone per block and a
@@ -912,7 +933,11 @@ The libraries and the processes:
   reproduce: a live front end that failed, and a relay or recorder that
   stalled at the stop, leave no mark in the recording, so the replay goes on
   past where the live lines end and cannot say so; after a `writer_backlog`
-  loss, which a `replay_limit` states, the replay differs. After a missing
+  loss, which a `replay_limit` states, the replay differs. A drop's cause is
+  the live run's as the recording states it; a block the recorder dropped
+  is `dropped_by_recorder`, and a drop in a recording of capture schema 1
+  or 2, which states no cause, is `dropped_cause_not_recorded`, where the
+  live run's line said its cause. After a missing
   prefix, also stated, the replay starts at the first surviving index and
   differs from the live run to the end, whatever the canceller learns: every
   discontinuity line is the live run's in count, order, cause, stream, epoch,
@@ -1077,7 +1102,9 @@ The libraries and the processes:
   the relay's queue; the recording's header, written under the caller's program name;
   and the capture loop, `run`, which records every block, writes the
   capture's lines, runs a process's step beside the capture on its thread
-  (`Beside`, whose halt stops the capture) and its consumer behind it on a
+  (`Beside`, whose halt stops the capture, and which is told at the end of
+  each `capture_level` interval, and once more before its stop, of the
+  front end's drops and of the gaps written since) and its consumer behind it on a
   block relay (`Front`, whose end the capture goes on past or stops at, as
   the process says); and `session`, the whole order from the record's
   directory, the boot identity, the epoch, the card, its playback mixer
@@ -1086,7 +1113,11 @@ The libraries and the processes:
   series, the loop and the routing put back, which hands the process the
   epoch, the timebase, the recording's identity and run, the directory, the
   grant and the playback device once the series is open, and runs what the
-  process builds from them. It links `//io/alsa_pcm` and `//io/alsa_mixer`.
+  process builds from them. `run` and `session` return how the session
+  ended, `Ended`: every failure it ended on, in the order its line was
+  written (the capture's, the routing's, the playback's before the capture,
+  the front end's, a halt beside, a routing not put back), from which the
+  exit status follows. It links `//io/alsa_pcm` and `//io/alsa_mixer`.
   `//process/flex_capture` and `//process/flex_assistant` read their card
   sections through it and run their whole
   session on the card through it.
@@ -1105,8 +1136,10 @@ The libraries and the processes:
   told what the pipeline says, on the front end's lines. Its
   `replay` reads a recording back through that consumer under the stream
   key, clock and epoch the recording states: audio as blocks, a block the
-  live front end did not take and a loss the recorder wrote as `not_taken`,
-  a capture's loss as a gap of its cause; it writes `replay_started`,
+  live front end dropped as a drop of its recorded cause
+  (`dropped_cause_not_recorded` before capture schema 3), a loss the
+  recorder wrote as `dropped_by_recorder`, a capture's loss as a gap of its
+  cause; it writes `replay_started`,
   `replay_limit` where the replay stops being the live run's (a missing
   prefix, a `writer_backlog` loss) and `replay_ended`; its `replay_with`
   drives the same way any consumer made over the recorded stream. It opens no device
@@ -1595,15 +1628,20 @@ What it writes, and where:
   pipeline was built from, the transcription's `language` and
   `wake_phrase` and the wake hints' window among them, and the
   relay's queue length;
-  `front_end_failed` and `front_end_stopped`; the
+  `front_end_dropped`, `front_end_failed` and `front_end_stopped`; the
   playback's lines, `speech_synthesised`, `speech_not_synthesised`,
   `playback_started`, `playback_ended` and the rest; `turn_record_pruned`
   for each turn-record file deleted to keep its budget;
   `turn_checkpoint_written`, `turn_checkpoint_pruned` and
   `turn_checkpoint_failed` for each checkpoint file written, deleted to keep
   its budget, or not written;
-  `assistant_stopping`; and `alert_handed_off` or `alert_not_handed_off`
-  for each operator alert raised, each with the whole alert.
+  `assistant_stopping`; `assistant_not_started` for a start that ends
+  before the session, with `reason` (`usage`, `head`, `models`, `bus` or
+  `stopped`), `detail` and `status`; `assistant_panicked` for each panic,
+  written by the panic's hook, with `thread`, `location` and `message`, each
+  `null` where not known; and for each trouble the alerts' policy takes,
+  `alert_handed_off` or `alert_not_handed_off` where it raised an alert,
+  `alert_not_raised` where it did not, each with the whole alert.
 - `recording.dir`: the recording of every captured channel, under
   `recording.budget_bytes`, as `flex_capture` records it; and beside it the
   turn record, `<run>-<record_id>-<seq>.turn.jsonl`, every message of the
@@ -1631,9 +1669,59 @@ What it writes, and where:
   has a line: their names follow from `capture_started`'s `record_id` and
   `file`, and each goes at the first start after the `capture_pruned` lines
   have named every recording file of its run.
-- stderr, prose: a command line or a statement not understood, a bus that would not attach,
-  a stop while attaching, a state the chip would not give, a routing not
-  put back, and a panic's message.
+- stderr, prose for a person at a terminal and never the only report: the
+  usage after a command line, a statement or a configuration not
+  understood, which `assistant_not_started` also states; a state the chip
+  would not give, which `capture_started`'s `device_state` also states;
+  Rust's own message for a panic, which `assistant_panicked` also states;
+  in the Reachy payload, `mkdir`'s message where `run` could not make the
+  recording directory, whose absence `capture_failed` states; and the note
+  that stdout can no longer be written, the one thing stdout cannot carry.
+  A program that did not start at all, its `exec` failing or its binary not
+  loading, writes no line: its report is the supervisor's record of its
+  exit status, with the shell's or the loader's prose on stderr. A routing not put back is `routing_restore_failed` on
+  stdout, whether the session found it or the routing's guard did while a
+  panic unwound the capture's thread.
+
+**How it reports an error.** An error is the assistant failing at what it
+was set to do: it ends on a failure, it loses audio, something it calls
+fails, something it keeps is not written. Each error it reports is a
+trouble of `//sansio/alert_policy`, and the alerts table below is the list
+of them, with each one's class. Every trouble is a line on stdout,
+`alert_handed_off`, `alert_not_handed_off` or `alert_not_raised`, carrying
+the alert whole, and most have a line of their own besides. Once the bus is
+attached a trouble is also an operator alert, as often as its class
+allows:
+
+- a **stop**, the process ending on a failure: critical, alerted always;
+- what **should not happen** while the process runs on: warning, alerted
+  once a run, the alert saying that later ones are not raised;
+- a **service's trouble**, a failure of something outside the process that
+  may pass: warning, alerted no more often than `alerts.repeat_after_ms`.
+
+No error is reported only on stderr, only in the turn record or only over
+the bus. The bus is how an operator learns of an error; stdout is the one
+local place every error is written, and what is left when the bus is not
+attached. It is where the assistant's other operational lines are, and it
+names no platform: where it goes is the supervisor's, which on brenn-os is
+the journal.
+
+The other places are not report paths. The recording and the turn record
+are data for replay and tuning (the turn record holds every dropped block,
+with its cause, under `turn_record.detail = "everything"`); messages on a
+route's channels are said to the brain; spoken notices are said to the
+person in the room. None is where an operator learns that something is
+wrong.
+
+What is not an error, and is no trouble. What became of a reply:
+`playback_rejected`, `playback_evicted`, `playback_dropped` and
+`playback_cut_refused`, each on stdout and told to the pipeline as the
+play's fate. What became of a message from the brain:
+`brenn_delivery_refused` (a message replayed, which the first subscription
+of a healthy run produces, or one too old), `brenn_missed` and
+`brenn_delivery_dropped`, in the turn record, the link telling the brain of
+each refusal that acts and of each miss. And `capture_late`, a block read
+late with nothing lost.
 
 Exit statuses, and what a supervisor that restarts the assistant does with
 each:
@@ -1641,7 +1729,7 @@ each:
 | Status | When | Restart? |
 |---|---|---|
 | 0 | a stop signal (`SIGINT`, `SIGTERM`, `SIGHUP`), with the pipeline's finish clean, the routing put back and no thread panicked; or a stop signal while the bus's first attachment was awaited, nothing having been opened | as the supervisor was asked |
-| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); no block was taken for the pipeline for `relay.stall_frames` frames of the capture, because it was blocked or did not keep up, and it was given up (`front_end_failed`, `front_end_stopped` with `stalled`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); a thread panicked (`assistant_stopping`, reason `thread_panicked`); the pipeline's finish failed; the chip was not the Flex, its routing could not be opened, read or written, or its packing is on (`routing_refused`); the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for | yes |
+| 1 | the capture failed or its recording ended (`capture_failed`); the playback mixer was not set or the playback stream died (`playback_failed`); the pipeline ended, by its own error, a worker's thread gone or a turn record that cannot be written (`front_end_failed`); every block offered to the pipeline for `relay.stall_frames` frames of the capture was dropped, because it was blocked or did not keep up, and it was given up, or its thread did not end within the stop bound (`front_end_failed`, `front_end_stopped` with `stalled`); the bus attachment ended for good (`assistant_stopping`, reason `bus_ended`); a thread panicked (`assistant_stopping`, reason `thread_panicked`); the pipeline's finish failed; the chip was not the Flex, its routing could not be opened, read or written, or its packing is on (`routing_refused`); the routing was not put back; the graphs would not load; the bus did not attach within `bus.first_attach_ms`, before the card is looked for | yes |
 | 2 | a command line or a statement not understood, or a configuration the pipeline or a client refuses, before anything is opened | no: the statement must change |
 | 101 | the main thread panicked, or the alerts' thread did and was found where it is joined at the end, after the capture had stopped | yes; a defect to report |
 | killed by the signal | `SIGINT`, `SIGTERM` or `SIGHUP` before the handlers are installed, while the statement is read and the models loaded; nothing was open | as for 0 |
@@ -1675,26 +1763,64 @@ starting `flex_assistant, pod <recording.pod_id>`:
 |---|---|---|---|---|
 | a transcription failed | `transcriber` | warning | `speech-to-text failed: <kind>` | held down |
 | a synthesis failed, or its frames are not for the stream | `synthesiser` | warning | `text-to-speech failed: <kind>`, or `: shape` | held down |
+| the bus was lost | `bus` | warning | `the bus was lost` | never: `alert_not_raised`, reason `at_next_attach`, for the first loss since the last attachment |
 | the bus was lost and attached again | `bus` | warning | `the bus was lost for <n> s` | held down, at the attachment after the loss |
+| the front end dropped blocks in an interval (`front_end_dropped`) | `front_end` | warning | `the front end dropped audio` | once a run |
+| the capture or the recorder lost frames in an interval (`capture_gap`) | `capture` | warning | `the capture lost audio` | once a run |
+| stdout can no longer be written (the note on stderr) | `stdout` | warning | `stdout can no longer be written` | once a run |
+| a reply underran (`playback_underrun`) | `playback` | warning | `a reply underran` | once a run |
+| a checkpoint was not written (`turn_checkpoint_failed`) | `checkpoint` | warning | `a checkpoint was not written` | once a run |
+| the chip's state was not read, or its read was cut short (`capture_started`'s `device_state`) | `chip_state` | warning | `the chip's state was not read` | once a run |
+| a publish to the brain failed (the record's `brenn_*_publish_failed`) | `brain` | warning | `publishing to the brain failed: <what>`, `what` one of `utterance`, `wake`, `interruption`, `dropped`, `missed`, `command`, `contract`, `restarted` | held down |
+| a subscription was refused, unavailable or dropped (the record's `brenn_channel_unavailable`) | `brain` | warning | `subscribing to the brain failed` | held down |
+| the bus named a channel no route holds (the record's `brenn_unknown_channel`) | `brain` | warning | `the bus named a channel no route holds` | held down |
 | the bus attachment ended for good | `stop` | critical | `stopping: the bus attachment ended` | always |
-| the pipeline's thread ended | `stop` | critical | `stopping: the turn pipeline ended` | always |
+| the pipeline's thread ended or would not start (`front_end_failed`) | `stop` | critical | `stopping: the turn pipeline ended` | always |
+| the pipeline was given up, or its thread did not end within the stop bound (`front_end_failed`) | `stop` | critical | `stopping: the front end did not keep up` | always |
 | the playback stream died | `stop` | critical | `stopping: playback failed` | always |
+| the playback mixer or device refused at the start (`playback_failed`) | `stop` | critical | `stopping: playback failed: <reason>` | always |
 | `capture_failed` | `stop` | critical | `stopping: capture failed: <reason>` | always |
+| `routing_refused` | `stop` | critical | `stopping: routing refused: <reason>` | always |
+| `routing_restore_failed` after the session | `stop` | critical | `stopping: the routing was not put back` | always |
+| a thread panicked (`assistant_panicked`), found after the session | `stop` | critical | `stopping: a thread panicked`, the first panic's thread, place and message in the body | always |
 | any other exit status but 0 | `stop` | critical | `stopping: exit status <status>` | when no `stop` alert came before it |
 
 A kind held down is alerted on its first trouble and again no sooner than
 `alerts.repeat_after_ms` after its last alert, stating how many of its
-troubles went unalerted between; zero alerts every trouble. An alert that
-was not handed off, as on a bus not attached or an attachment not granted
-the alert plane, holds nothing down. The server gives each connection five
+troubles went unalerted between; zero alerts every trouble. A kind alerted
+once a run is alerted on its first trouble, its body's last line saying
+that later ones are not raised until the process restarts, and never again
+in the run, whatever `alerts.repeat_after_ms` is; the front end's and the
+capture's are told at the end of each ten-second interval that dropped or
+lost something, and once more at the stop. The capture's counts the gaps
+made: a recorder's `writer_backlog` gap counts when its block is dropped,
+and its `capture_gap` line is written when the gap reaches the writer's
+queue, so its alert can come before its line, by an interval or at the
+stop. The brain's three share one
+hold-down; a publish asked while the bus is detached fails at once, so each
+is an `alert_not_handed_off` line on stdout that carries it. A checkpoint
+the pipeline's finish fails to write is alerted too. Every trouble taken is a line on
+stdout: one not raised is `alert_not_raised`, with the alert it would have
+been and `reason` `held_down`, `once_per_run` or `at_next_attach`. An alert
+that was not handed off, as on a bus not attached or an attachment not
+granted the alert plane, holds nothing back, whatever its kind: the next
+trouble of the kind is raised. The server gives each connection five
 alerts and one more every 300 s and drops the rest without a word, so
-`alert_handed_off` says `"delivery": "unconfirmed"`; the example states
-`repeat_after_ms = 900000`. A playback device, a mixer or a routing that
-refuses at the session's start, a pipeline given up for want of a block
-taken for it and a thread that panicked are alerted as `stopping: exit status 1`, each
-reason on its own line on stdout (tracked as
-`card-session-returns-a-bare-status`). Nothing is raised before the bus is
-attached, so a bus that never attaches is alerted to nobody, and an alert
+`alert_handed_off` says `"delivery": "unconfirmed"`. Every kind's alerts,
+those raised once a run included, spend from that one allowance, and
+nothing in the process keeps an alert back for a stop: a run that raises
+more than five alerts within five minutes loses the later ones at the
+server, a stop's alert possibly among them, while its lines still say
+`alert_handed_off`. The example states `repeat_after_ms = 900000`. A session that ends on several failures, as a
+routing refused and not put back, raises one `stop` alert for each, in the
+order their lines were written, after the alert of a thread that panicked
+where one did. A halt whose party raised nothing of its own is alerted as
+`stopping: exit status 1`. Nothing is raised before the bus is
+attached, so a bus that never attaches is alerted to nobody: a start that
+ends before the session is `assistant_not_started` on stdout. A program
+that never started, as an `exec` that failed or a binary the loader
+refused, is no line at all, only the supervisor's record of its exit
+status. An alert
 raised after the bus has ended for good is received by nobody: its line
 says so. The assistant and `flex_capture` cannot hold the card together: the
 second to start fails to open the card or the record directory.
@@ -1715,7 +1841,9 @@ an index in single quotes for the shell:
 older run's copy lacks is given the same way; a copy holding a key the
 build no longer understands is replayed with `--settings`. Under the
 run's statement the replay's record, at `--record-out`, is the run's turn
-record line for line, and under a changed one it is what the changed
+record line for line (of a recording made before capture schema 3, but
+for each dropped block's cause, which such a recording does not state and
+the replay gives as `dropped_cause_not_recorded`), and under a changed one it is what the changed
 pipeline would have said, from where the two part. A replay scores with
 the heads its statement's words name, at paths relative to the directory
 it is started in; a replay started elsewhere than the run is given a
@@ -1865,8 +1993,12 @@ it until a power cycle; a next run with other roles on channel 0 or 1
 writes its own and at its clean exit puts back the killed run's routing,
 not the board's stored one. A power cycle of the board returns that.
 
-**Alerts across restarts.** The alerts' hold-down is of one run, and
-nothing in the binary limits alerts across runs. A failure that stands, a
+**Alerts across restarts.** The alerts' hold-down and their once-a-run
+limit are of one run, and nothing in the binary limits alerts across runs.
+A front end that falls far enough behind is given up and the run ends with
+status 1; the run that follows may drop again, and then raises its own
+`front_end` alert besides its own `stopping:` alert, so a restart loop on
+a standing overrun pages up to twice a run. A failure that stands, a
 card unplugged, is alerted (`stopping: …`) by every run that reaches the
 bus, and such a run lasts little longer than its attach, so the
 supervisor's delay between restarts is that alert's interval for as long
@@ -1923,11 +2055,11 @@ holds the assistant up. A reader that closes makes the assistant write no
 further line and go on, as **Watching it** says; a reader that stops
 reading without closing holds the capture's thread at its next line, and
 nothing in the process ends that. stderr is prose, and a panic's message.
-Which thread panicked and where is on stderr alone: Rust's panic message
-names the thread, where it has a name, and the source line, while
-`assistant_stopping` says only `thread_panicked` and the alert only
-`stopping: exit status 1`. A unit that is to tell one panic from another
-afterwards keeps stderr.
+Which thread panicked, where and with what message is `assistant_panicked`
+on stdout, written by the panic's hook before Rust's own message goes to
+stderr, and is in the body of the alert `stopping: a thread panicked`. A
+hook that writes to a reader that has stopped reading waits there, and the
+panicking thread does not unwind until the reader moves.
 
 **What it cannot tell a supervisor.** It gives no readiness or liveness
 notification. `turn_pipeline_started` on stdout is the first sign that the
@@ -1996,7 +2128,8 @@ Three cautions. A pipe ties the assistant's stdout to the watcher: a
 watcher that is slow or paused loses lines, said as `view <n> lines not
 shown`, and never holds the assistant up, but a watcher gone closes the
 pipe, and the assistant then writes no further stdout line for the rest of
-its run. A run meant to outlive its watcher writes its stdout to a file.
+its run, says so once on stderr and, the bus attached, raises
+`stdout can no longer be written`. A run meant to outlive its watcher writes its stdout to a file.
 Such a run is watched live with `tail -F <file> | turn_watch --stdin yes …`,
 which starts at the file's last ten lines: the health is of the lines read
 from there, without what `capture_started` and any earlier line said. The
@@ -2005,7 +2138,8 @@ whole of the run so far is read with `turn_watch --stdin yes --past
 down the pipe at once, and the watch drops and says what it cannot hold.
 A watch of the
 record alone shows no line of the card, the capture, speech, playback or
-alerts, which are on stdout only: those items stay `unseen`, and `capture`
+alerts, which are on stdout only, and so none of the troubles the
+assistant reports: those items stay `unseen`, and `capture`
 and `record` show beside `unseen` the count of the one record line each
 has. And the view cannot tell a process that died from one that is quiet:
 the health block's heading gives the time of the last line read, and a
@@ -2042,14 +2176,19 @@ Extension; `libonnxruntime.so.1` beside
 it, which it finds through `$ORIGIN`; the three wake heads under `models/`;
 and the licences under `licences/`. `run` works from the payload's
 directory, makes `$TMPDIR/recordings`, the recording directory in RAM the
-device's settings name, and starts the assistant on `settings.toml` at the
-payload's root. `make check` builds the payload, and the build fails at
+device's settings name, where `TMPDIR` names a directory, and starts the
+assistant on `settings.toml` at the payload's root. It refuses nothing and
+writes nothing of its own: the assistant refuses a payload without
+`settings.toml`, as `assistant_not_started`, and a recording directory that
+is not there, as `capture_failed`. Where its `mkdir` fails, `mkdir`'s
+message is on stderr and the assistant is started all the same. `make check` builds the payload, and the build fails at
 analysis if anything the assistant links, the Rust toolchain's allocator
 library included, was compiled for another CPU or CPU features or below full
 optimisation. Any other target is built for the Reachy with
 `--platforms=//payload/reachy:cm4`.
 
-The archive built so carries no settings, and its `run` exits naming
+The archive built so carries no settings. Its `run` starts the assistant,
+which ends at once on `assistant_not_started`, reason `usage`, naming
 `settings.toml`. The device's settings, and any other file the public tree
 must not hold, such as the bus token or a site wake head, are added by
 `payload/reachy/push.sh`, a plain script run from a checkout, which takes

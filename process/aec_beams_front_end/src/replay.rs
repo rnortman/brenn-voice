@@ -7,9 +7,10 @@
 //! | Step | Handed to the consumer |
 //! |---|---|
 //! | `Audio` | a block of the recorded stream's spec at its `first_frame` |
-//! | `FrontEndLoss` | `not_taken` over its frames; the `Audio` after it is not handed |
+//! | `FrontEndDropped` (schema 3) | a drop over its frames of its recorded cause, `dropped_queue_full` or `dropped_catching_up`; the `Audio` after it is not handed |
+//! | `FrontEndLoss` (schemas 1 and 2) | a drop over its frames, `dropped_cause_not_recorded`; the `Audio` after it is not handed |
 //! | `Loss` of cause `overrun`, `suspend`, `transfer_error` | a gap of that cause, `at_frame` and `samples` as recorded |
-//! | `Loss` of cause `writer_backlog` with a count | `not_taken` over its frames |
+//! | `Loss` of cause `writer_backlog` with a count | a drop over its frames, `dropped_by_recorder` |
 //! | every other step | nothing |
 //!
 //! A `writer_backlog` loss with no count, which no recorder writes, and
@@ -22,8 +23,13 @@
 //! stop: a replay of such a run goes on past where the live lines end, and
 //! cannot say so. A `writer_backlog` loss is a block the recorder dropped
 //! that the live front end may have been handed, and the live consumer was
-//! handed one `not_taken` per block where the recording states one loss: the
+//! handed one drop per block where the recording states one loss: the
 //! replay differs from there on, and says so in a `replay_limit` line.
+//! A recording of schema 1 or 2 states that the live front end dropped a
+//! block and not why: its replay's discontinuity at each such drop says
+//! `dropped_cause_not_recorded` where the live run's said the cause, and is
+//! the live run's in every other field. A schema-3 recording's replay states
+//! each drop's cause as the live run did.
 //!
 //! After a missing prefix, the replay starts at the first surviving index
 //! and differs from the live run in four ways, none of which converging
@@ -39,7 +45,7 @@
 //!   index 0 and the live stages one at the frame after the last they
 //!   consumed.
 //! - Every `front_end_observation` span differs until the first gap or
-//!   `not_taken` after the first surviving index, unless the grids coincide:
+//!   drop after the first surviving index, unless the grids coincide:
 //!   the canceller's grid starts at the first span it consumes after
 //!   construction or after a loss, the live run's at its start or its last
 //!   loss before that index, the replay's at that index.
@@ -78,7 +84,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 
 use aec_beams_pipeline::PipelineError;
-use audio_input::{Gap, InputBlock, StreamSpec};
+use audio_input::{DropCause, Gap, InputBlock, StreamSpec};
 use block_relay::{Consumer, Handed};
 use brenn_stage::{ClockId, ClockSpec, EpochId, Span, StreamKey};
 use event_lines::Lines;
@@ -88,7 +94,7 @@ use frame_log::{
     SeriesWalk, Step, Verdict,
 };
 use serde::{Serialize, Serializer};
-use wire_frames::wide::LossCause;
+use wire_frames::wide::{FrontEndDropCause, LossCause};
 
 use crate::front::{Announcement, FrontEnd, build};
 use crate::settings::FrontArgs;
@@ -556,10 +562,10 @@ where
         end,
         detail,
         tail,
-        lines_failed: out.failed() || consumer.lines_failed(),
+        lines_failed: out.failure().is_some() || consumer.lines_failed(),
     };
     out.emit("replay_ended", &ended);
-    ended.lines_failed |= out.failed();
+    ended.lines_failed |= out.failure().is_some();
     ReplayEnd::Ended(ended)
 }
 
@@ -662,15 +668,16 @@ impl Replaying<'_> {
                 self.blocks += 1;
                 self.frames += audio.frames;
             }
-            Step::FrontEndLoss {
+            Step::FrontEndDropped {
                 first_frame,
                 frames,
+                cause,
                 ..
             } => {
                 let span = Span::from_len(first_frame, frames).expect(
-                    "the walker yields a front-end loss only with its audio, whose end it checked",
+                    "the walker yields a front-end drop only with its audio, whose end it checked",
                 );
-                hand(consumer, Handed::NotTaken(span))?;
+                hand(consumer, Handed::Dropped(span, drop_cause(cause)))?;
                 self.skip_audio = true;
                 self.front_end_losses += 1;
             }
@@ -703,7 +710,7 @@ impl Replaying<'_> {
                         self.limit(out, LimitKind::WriterBacklog, at_frame, Some(frames));
                         let span = Span::new(at_frame, at_frame + frames)
                             .expect("the walker refuses a loss whose end overflows");
-                        hand(consumer, Handed::NotTaken(span))?;
+                        hand(consumer, Handed::Dropped(span, DropCause::ByRecorder))?;
                         self.writer_backlog_losses += 1;
                         return Ok(());
                     }
@@ -735,13 +742,23 @@ impl Replaying<'_> {
     }
 }
 
+/// A recorded front-end drop's cause as the live front end stated it, or
+/// [`DropCause::CauseNotRecorded`] where the record states none.
+fn drop_cause(cause: Option<FrontEndDropCause>) -> DropCause {
+    match cause {
+        Some(FrontEndDropCause::QueueFull) => DropCause::QueueFull,
+        Some(FrontEndDropCause::CatchingUp) => DropCause::CatchingUp,
+        None => DropCause::CauseNotRecorded,
+    }
+}
+
 /// The first frame and the end of the frames `step` states, for a step the
 /// mapping hands something for; `None` for every other. A loss with no count
 /// states its index alone.
 fn frames_of(step: &Step) -> Option<(u64, u64)> {
     match step {
         Step::Audio(audio) => Some((audio.first_frame, audio.first_frame + audio.frames)),
-        Step::FrontEndLoss {
+        Step::FrontEndDropped {
             first_frame,
             frames,
             ..

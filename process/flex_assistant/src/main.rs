@@ -65,17 +65,31 @@
 //! **Alerts.** Once the bus is attached, the process's troubles are raised
 //! as operator alerts on the attachment, on a thread of their own, as
 //! `//sansio/alert_policy` decides: a transcription or a synthesis that
-//! failed, the bus lost and attached again, and every ending on a failure
-//! (the bus ended for good, the pipeline's thread ended, the playback
-//! stream died, `capture_failed` with its reason, or else the exit status).
-//! A kind of trouble that is not an ending is alerted again no sooner than
-//! `alerts.repeat_after_ms` after its last alert. The origin each alert's
-//! body names is `flex_assistant, pod <recording.pod_id>`. Each alert's
-//! outcome is a line on stdout, `alert_handed_off` or `alert_not_handed_off`,
+//! failed, the bus lost and attached again, the front end's drops and the
+//! capture's gaps, each told by the capture's thread at the end of an
+//! interval, stdout found lost at a step, a reply that underran, a
+//! checkpoint not written, the chip's state not read at the start, a
+//! publish to the brain that failed, a subscription not held and a channel
+//! the bus named that no route holds, and every ending on a failure, one alert for each failure the
+//! session ended on: the bus ended for good, the pipeline's thread ended or
+//! was given up, the playback stream died or the playback refused at the
+//! start, `capture_failed` and `routing_refused` with their reasons, the
+//! routing not put back, a thread that panicked, with its name, place and
+//! message, or else the exit status. A service's kind of trouble is
+//! alerted again no sooner than `alerts.repeat_after_ms` after its last
+//! alert, the brain's three sharing one hold-down; the front end's drops,
+//! the capture's gaps, stdout lost, an underrun, a checkpoint not written
+//! and the chip's state not read once a run. The
+//! origin each alert's body names is `flex_assistant, pod
+//! <recording.pod_id>`. What became of each trouble is a line on stdout,
+//! `alert_handed_off`, `alert_not_handed_off` or `alert_not_raised`,
 //! written on the capture's thread and once more after the session, when
-//! every trouble still queued has been raised and before the attachment is
+//! every trouble still queued has been taken and before the attachment is
 //! closed. Nothing is raised before the bus is attached, so a bus that never
-//! attaches and graphs that do not load are alerted to nobody; and an alert
+//! attaches and graphs that do not load are alerted to nobody: each return
+//! before the session is `assistant_not_started` on stdout, with its reason
+//! (`usage`, `head`, `models`, `bus` or `stopped`), the refusal's text and
+//! the exit status; and an alert
 //! raised after the bus has ended for good is received by nobody, which its
 //! line states.
 //!
@@ -89,19 +103,25 @@
 //! resolved for it: the standing volume, `volume.db` at start, or the
 //! reply's own `<volume db>`, inside `volume.min_db` to `volume.max_db`,
 //! each stated on the record's `turn_gain`. Lines on
-//! stdout: the capture's, the routing's, the playback's, `front_end_failed`
-//! and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`,
+//! stdout: the capture's, the routing's, the playback's, `front_end_dropped`,
+//! `front_end_failed` and `front_end_stopped`, `turn_pipeline_started`, `turn_record_pruned`,
 //! `turn_checkpoint_written`, `turn_checkpoint_pruned`,
-//! `turn_checkpoint_failed`, `assistant_stopping`, `alert_handed_off` and `alert_not_handed_off`. Prose on stderr: a command line or a statement
-//! not understood,
-//! a failed attach, a stop while attaching, a state the chip would not
-//! give, a routing not put back, and a panic's message.
+//! `turn_checkpoint_failed`, `assistant_not_started`, `assistant_stopping`,
+//! `alert_handed_off`, `alert_not_handed_off` and `alert_not_raised`; and,
+//! on lines of their own, `assistant_panicked`, written by the panic's hook,
+//! and `routing_restore_failed` for a routing the routing's guard could not
+//! put back while a panic unwound the capture's thread. Prose on stderr: the
+//! usage after a command line, a statement or a configuration not
+//! understood, a state the chip would not give, and a panic's message.
 //!
 //! **Panics.** `main` installs `//io/panic_flag`'s hook before anything
-//! else, so a panic on any thread raises a flag after its message is
-//! written. The capture's thread reads it at each turn, before the bus's
-//! end: once it is raised, `assistant_stopping` with reason
-//! `thread_panicked`, and the capture stops as for any halt. A run in which
+//! else, so a panic on any thread is `assistant_panicked` on stdout, its
+//! thread's name, place and message, then its message on stderr, and then
+//! raises a flag that keeps the first panic. The capture's thread reads it at
+//! each turn, before the bus's end: once it is raised, `assistant_stopping`
+//! with reason `thread_panicked`, and the capture stops as for any halt.
+//! After the session, a flag raised is the alert `stopping: a thread
+//! panicked`, its body the first panic's. A run in which
 //! a thread panicked never exits 0. A panic of the pipeline's thread ends
 //! the run by `front_end_failed` as well, and the run reports it by
 //! whichever of the two lines it finds first.
@@ -180,11 +200,12 @@ use brenn_stage::{ClockId, ClockSpec, EpochId, StreamKey};
 use bus_attachment::{AttachFailure, Attachment};
 use capture_lines::CaptureLines;
 use event_lines::{Lines, note};
-use flex_card::{Announce, Beside, CardArgs, Front, Halt, OnEnd, Running, Session};
+use flex_card::{Announce, Beside, CardArgs, Ended, Failure, Front, Halt, OnEnd, Running, Session};
 use frame_log::Timebase;
 use http_synthesiser::{HttpSynthesiser, Params as SynthParams};
 use http_transcriber::{Budgets as HttpBudgets, HttpTranscriber, Params as TranscribeParams};
 use line_series::{LineSeries, Name};
+use panic_flag::{Flag, Panic};
 use playback_lines::Device;
 use silero_vad::SileroModel;
 use state_series::StateSeries;
@@ -194,7 +215,7 @@ use turn_front_end::{
     CHECKPOINT_KIND, CheckpointEvent, Checkpointer, Live, Replies, Run, Services, Settings,
     Workers, checkpoint_pruned, checkpoint_room, serve,
 };
-use turn_lines::{RECORD_KIND, Started, Stopping};
+use turn_lines::{NotStarted, RECORD_KIND, Started, Stopping};
 use turn_pipeline::Models;
 use wake_head_files::Heads;
 use wake_scoring_front_end::{WordArgs, model_key, model_paths, names_and_models};
@@ -228,7 +249,7 @@ const AFTER_PLAYBACK_FAILED: &str = "playback failed";
 const AFTER_PANIC: &str = "a thread panicked";
 
 fn main() -> ExitCode {
-    let panicked = panic_flag::install();
+    let panicked = panic_flag::install(panicked_line);
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ExitCode::from(main_with(
         &args,
@@ -239,63 +260,66 @@ fn main() -> ExitCode {
     ))
 }
 
+/// A panic, as `assistant_panicked` on stdout, on lines of its own, since
+/// the panic's hook calls it on the panicking thread.
+fn panicked_line(panic: &Panic) {
+    turn_lines::assistant_panicked(
+        &mut Lines::new(PROGRAM, std::io::stdout()),
+        panic.thread.as_deref(),
+        panic.location.as_deref(),
+        panic.message.as_deref(),
+    );
+}
+
 /// The whole process: `args` without the program name, event lines on `out`,
 /// the host's boot identity read under `proc_root`, `panicked` raised once a
 /// thread of the process panics, and
 /// `stop` the stop flag, called once the statement is checked and before the
-/// bus is attached. Returns the exit status.
+/// bus is attached. Every return before the session is an
+/// `assistant_not_started` line. Returns the exit status.
 fn main_with<W: Write>(
     args: &[OsString],
     out: W,
     proc_root: &Path,
-    panicked: &AtomicBool,
+    panicked: &Flag,
     stop: fn() -> &'static AtomicBool,
 ) -> u8 {
+    let mut out = Lines::new(PROGRAM, out);
     let args = match cli::parse(args) {
         Ok(args) => args,
-        Err(why) => return usage_error(&why),
+        Err(why) => return usage_error(&mut out, &why),
     };
     let heads = match read_heads(&args.settings.wake.words) {
         Ok(heads) => heads,
-        Err(why) => {
-            note(PROGRAM, format_args!("{why}"));
-            return flex_card::FAILED;
-        }
+        Err(why) => return not_started(&mut out, NotStarted::Head, &why, flex_card::FAILED),
     };
     let checked = match models(&heads) {
         Ok(models) => models,
-        Err(why) => {
-            note(PROGRAM, format_args!("{why}"));
-            return flex_card::FAILED;
-        }
+        Err((refused, why)) => return not_started(&mut out, refused, &why, flex_card::FAILED),
     };
     let clients = match Clients::new(&args) {
         Ok(clients) => clients,
-        Err(why) => return usage_error(&why),
+        Err(why) => return usage_error(&mut out, &why),
     };
     if let Err(why) = check(&args, checked) {
-        return usage_error(&why);
+        return usage_error(&mut out, &why);
     }
     let stop = stop();
     let attachment = match attach(&args.settings, stop) {
         Ok(attachment) => Arc::new(attachment),
         Err(Unattached::Stopped) => {
-            note(
-                PROGRAM,
-                format_args!("stopped while attaching to {}", args.settings.bus.url),
-            );
-            return flex_card::STOPPED;
+            let why = format!("stopped while attaching to {}", args.settings.bus.url);
+            return not_started(&mut out, NotStarted::Stopped, &why, flex_card::STOPPED);
         }
         Err(Unattached::Failed(why)) => {
-            note(PROGRAM, format_args!("{why}"));
-            return flex_card::FAILED;
+            return not_started(&mut out, NotStarted::Bus, &why, flex_card::FAILED);
         }
     };
     let (alerting, outcomes) = alerting(&attachment, &args);
     let troubles = alerting.troubles.clone();
     let (deleting, pruned) = mpsc::channel();
     let (checkpointing, checkpoints) = mpsc::channel();
-    let mut lines = CaptureLines::new(Lines::new(PROGRAM, out));
+    let mut lines = CaptureLines::new(out);
     let session = Session {
         args: &args.card,
         program: PROGRAM,
@@ -324,7 +348,10 @@ fn main_with<W: Write>(
                 .playback
                 .ok_or("the card's playback device was not opened")?;
             let device = Device::from(playback.opened());
-            let models = models(&heads)?;
+            if let Some(detail) = opening.device_state.and_then(flex_card::state_not_read) {
+                let _ = troubles.send(Trouble::ChipStateNotRead { detail });
+            }
+            let models = models(&heads).map_err(|(_, why)| why)?;
             let record = open_record(
                 opening.dir,
                 opening.run,
@@ -415,64 +442,118 @@ struct After<'a> {
     waiting: Waiting<'a>,
     attachment: &'a Attachment,
     alerting: Alerting,
-    panicked: &'a AtomicBool,
+    panicked: &'a Flag,
 }
 
-/// `capture` run on `lines`, its status 0 made [`flex_card::FAILED`] where
-/// a thread has panicked by the time it returns; then `CaptureFailed` sent
-/// where `lines` wrote a `capture_failed`, and `Stopped` where the exit
-/// status is not zero; the
-/// alerts' thread finished, raising what is queued; every outcome and every
-/// deletion still waiting written; then the attachment closed, and the flag
-/// read once more. Returns `capture`'s exit status, 0 made
+/// `capture` run on `lines`, and the exit status of how it ended made
+/// [`flex_card::FAILED`] where it is 0 and a thread has panicked by the
+/// time it returns; then `Panicked`, the first panic, where a thread has
+/// panicked by then; then one trouble sent for each failure it ended on, in
+/// order ([`trouble_of`]), and `Stopped` where the exit status is not zero,
+/// which the policy drops after any of them; every outcome, deletion and
+/// checkpoint's event still waiting written, a checkpoint not written sent
+/// as its trouble; the alerts' thread finished, raising what is queued;
+/// every outcome still waiting written; then the attachment closed, and the
+/// flag read once more. Returns that exit status, 0 made
 /// [`flex_card::FAILED`] where a thread panicked by the end of the close; a
 /// panic after the first read is not alerted. The pipeline's finish runs
-/// after the capture's `Beside` has stopped, so a deletion made by a roll during the finish is
-/// found by this last read alone. An alert handed off is written to the bus
+/// after the capture's `Beside` has stopped, so a deletion made by a roll
+/// during the finish, and a checkpoint the finish failed to write, are found
+/// here alone. An alert handed off is written to the bus
 /// before the close: the attachment takes its commands in order.
 fn served<W: Write>(
     lines: &mut CaptureLines<W>,
     after: After<'_>,
-    capture: impl FnOnce(&mut CaptureLines<W>) -> u8,
+    capture: impl FnOnce(&mut CaptureLines<W>) -> Ended,
 ) -> u8 {
-    let status = capture(lines);
+    let ended = capture(lines);
     let After {
         waiting,
         attachment,
         alerting: Alerting { alerter, troubles },
         panicked,
     } = after;
-    let status = panicked_from_zero(status, panicked);
-    if let Some(failed) = lines.failure() {
-        let _ = troubles.send(Trouble::CaptureFailed {
-            reason: failed.reason.name().to_owned(),
-            detail: failed.detail.clone(),
+    let status = panicked_from_zero(ended.status(), panicked);
+    if let Some(panic) = panicked.first() {
+        let _ = troubles.send(Trouble::Panicked {
+            thread: panic.thread.clone(),
+            location: panic.location.clone(),
+            message: panic.message.clone(),
         });
+    }
+    for trouble in ended.failures.iter().filter_map(trouble_of) {
+        let _ = troubles.send(trouble);
     }
     if status != 0 {
         let _ = troubles.send(Trouble::Stopped { status });
     }
+    waiting.write(lines.lines(), &troubles);
     drop(troubles);
     alerter.finish();
-    waiting.write(lines.lines());
+    write_outcomes(waiting.outcomes, lines.lines());
     attachment.close();
     panicked_from_zero(status, panicked)
 }
 
+/// The trouble a failure the session ended on is, its reason's name and its
+/// detail the line's. A halt is none: the party that halted sent its own.
+fn trouble_of(failure: &Failure) -> Option<Trouble> {
+    Some(match failure {
+        Failure::Capture { reason, detail } => Trouble::CaptureFailed {
+            reason: reason.name().to_owned(),
+            detail: detail.clone(),
+        },
+        Failure::Routing { reason, detail } => Trouble::RoutingRefused {
+            reason: reason.name().to_owned(),
+            detail: detail.clone(),
+        },
+        Failure::Playback { reason, detail } => Trouble::PlaybackRefused {
+            reason: reason.name().to_owned(),
+            detail: detail.clone(),
+        },
+        Failure::FrontEnd {
+            stalled: true,
+            detail,
+        } => Trouble::FrontEndGivenUp {
+            detail: detail.clone(),
+        },
+        Failure::FrontEnd {
+            stalled: false,
+            detail,
+        } => Trouble::PipelineEnded {
+            detail: detail.clone(),
+        },
+        Failure::RoutingNotRestored { detail } => Trouble::RoutingNotRestored {
+            detail: detail.clone(),
+        },
+        Failure::Halted { .. } => return None,
+    })
+}
+
 /// `status`, made [`flex_card::FAILED`] where it is 0 and `panicked` is
 /// raised.
-fn panicked_from_zero(status: u8, panicked: &AtomicBool) -> u8 {
-    if status == flex_card::STOPPED && panicked.load(Ordering::SeqCst) {
+fn panicked_from_zero(status: u8, panicked: &Flag) -> u8 {
+    if status == flex_card::STOPPED && panicked.raised() {
         flex_card::FAILED
     } else {
         status
     }
 }
 
-/// `why` and the usage on stderr; the exit status [`USAGE_ERROR`].
-fn usage_error(why: &str) -> u8 {
+/// `assistant_not_started` with reason `usage` and `why` on `lines`, then
+/// `why` and the usage on stderr, for a person at a terminal; the exit
+/// status [`USAGE_ERROR`].
+fn usage_error<W: Write>(lines: &mut Lines<W>, why: &str) -> u8 {
+    not_started(lines, NotStarted::Usage, why, USAGE_ERROR);
     note(PROGRAM, format_args!("{why}\n{}", cli::usage()));
     USAGE_ERROR
+}
+
+/// `assistant_not_started` on `lines` for `reason`, `why` and `status`;
+/// returns `status`.
+fn not_started<W: Write>(lines: &mut Lines<W>, reason: NotStarted, why: &str, status: u8) -> u8 {
+    turn_lines::assistant_not_started(lines, reason, why, status);
+    status
 }
 
 /// The files of `words`' heads read, head `i` the file word `i`'s `model`
@@ -482,13 +563,28 @@ fn read_heads(words: &[WordArgs]) -> Result<Heads, String> {
 }
 
 /// The two scorers' models: openWakeWord's front and `heads`, loaded and
-/// checked; Silero's own. `Err` is the reason, naming the word's key where
-/// a head is refused.
-fn models(heads: &Heads) -> Result<Models, String> {
+/// checked; Silero's own. `Err` is what was refused, [`NotStarted::Head`]
+/// with the word's key for a head and [`NotStarted::Models`] for a graph
+/// the binary embeds, and the reason.
+fn models(heads: &Heads) -> Result<Models, (NotStarted, String)> {
+    let wake = match heads.models() {
+        Ok(wake) => wake.into(),
+        Err(e) => {
+            let refused = match e.index() {
+                Some(_) => NotStarted::Head,
+                None => NotStarted::Models,
+            };
+            return Err((refused, e.keyed(model_key)));
+        }
+    };
     Ok(Models {
-        wake: heads.models().map_err(|e| e.keyed(model_key))?.into(),
-        speech: SileroModel::from_bytes(silero_vad::GRAPH)
-            .map_err(|e| format!("loading the speech scorer's graph: {e}"))?,
+        wake,
+        speech: SileroModel::from_bytes(silero_vad::GRAPH).map_err(|e| {
+            (
+                NotStarted::Models,
+                format!("loading the speech scorer's graph: {e}"),
+            )
+        })?,
     })
 }
 
@@ -665,8 +761,8 @@ fn save_heads(
         .map_err(|e| format!("the heads: {e}"))
 }
 
-/// Every outcome waiting in `outcomes`, as `alert_handed_off` or
-/// `alert_not_handed_off`.
+/// Every outcome waiting in `outcomes`, as `alert_handed_off`,
+/// `alert_not_handed_off` or `alert_not_raised`.
 fn write_outcomes<W: Write>(outcomes: &Receiver<Outcome>, lines: &mut Lines<W>) {
     for outcome in outcomes.try_iter() {
         alert_bus::line(lines, &outcome);
@@ -731,7 +827,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
     checkpoints: Checkpoints,
     troubles: Sender<Trouble>,
     waiting: Waiting<'p>,
-    panicked: &'p AtomicBool,
+    panicked: &'p Flag,
 ) -> Result<Wired<'p, O, F, impl FnMut() -> Duration + Send + 'static + use<O, F>>, String> {
     let settings = &args.settings;
     let card = &args.card;
@@ -809,7 +905,7 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
         served.spoken,
         served.cuts,
         served.voices,
-        troubles,
+        troubles.clone(),
         clock_pair as fn() -> ClockPair,
     );
     Ok(Running {
@@ -818,6 +914,8 @@ fn assist<'p, O: FramesOut, F: Write + Send + 'static>(
             waiting,
             workers: served.workers,
             panicked,
+            troubles,
+            lines_lost: false,
         }),
         front: Some(Front {
             consumer: live,
@@ -881,18 +979,23 @@ struct Waiting<'p> {
 
 impl Waiting<'_> {
     /// Every outcome waiting, then every deletion, then every checkpoint's
-    /// event.
-    fn write<W: Write>(&self, lines: &mut Lines<W>) {
+    /// event, each checkpoint not written sent to `troubles` after its line.
+    fn write<W: Write>(&self, lines: &mut Lines<W>, troubles: &Sender<Trouble>) {
         write_outcomes(self.outcomes, lines);
         write_pruned(self.pruned, lines);
-        write_checkpoints(self.checkpoints, lines);
+        write_checkpoints(self.checkpoints, lines, troubles);
     }
 }
 
 /// Every checkpoint's event waiting in `checkpoints`, as
 /// `turn_checkpoint_written`, `turn_checkpoint_pruned` or
-/// `turn_checkpoint_failed`.
-fn write_checkpoints<W: Write>(checkpoints: &Receiver<CheckpointEvent>, lines: &mut Lines<W>) {
+/// `turn_checkpoint_failed`; after each `turn_checkpoint_failed`,
+/// [`Trouble::CheckpointFailed`] sent to `troubles`.
+fn write_checkpoints<W: Write>(
+    checkpoints: &Receiver<CheckpointEvent>,
+    lines: &mut Lines<W>,
+    troubles: &Sender<Trouble>,
+) {
     for event in checkpoints.try_iter() {
         match event {
             CheckpointEvent::Written { file, bytes } => {
@@ -902,18 +1005,19 @@ fn write_checkpoints<W: Write>(checkpoints: &Receiver<CheckpointEvent>, lines: &
                 turn_lines::checkpoint_pruned(lines, &file, bytes)
             }
             CheckpointEvent::Failed { file, detail } => {
-                turn_lines::checkpoint_failed(lines, &file, &detail)
+                turn_lines::checkpoint_failed(lines, &file, &detail);
+                let _ = troubles.send(Trouble::CheckpointFailed { file, detail });
             }
         }
     }
 }
 
 /// What runs beside the capture: the bus's end checked, the alerts'
-/// outcomes and the turn record's deletions written, and the replies
-/// played.
+/// outcomes and the turn record's deletions written, the replies played,
+/// and the front end's drops and the capture's gaps sent as troubles.
 ///
-/// **Clocks.** `at_frame` is the capture's position, a frame index of its
-/// clock in the session's epoch; the replies are on the playback device's
+/// **Clocks.** `at_frame` and the troubles' positions are the capture's, a
+/// frame index of its clock in the session's epoch; the replies are on the playback device's
 /// clock, which nothing numbers, and the lines carry this host's readings,
 /// through `//io/alsa_pcm`.
 struct Assisting<'p, O: FramesOut> {
@@ -924,37 +1028,88 @@ struct Assisting<'p, O: FramesOut> {
     /// is stopped and joined when this is dropped.
     workers: Workers,
     /// Raised once a thread of the process has panicked.
-    panicked: &'p AtomicBool,
+    panicked: &'p Flag,
+    /// Where the capture's own troubles are sent: the front end's drops,
+    /// the capture's gaps, the checkpoints not written and stdout lost.
+    troubles: Sender<Trouble>,
+    /// Whether stdout's loss has been sent.
+    lines_lost: bool,
 }
 
 impl<O: FramesOut> Beside for Assisting<'_, O> {
-    /// A panic first: once a thread has panicked, `assistant_stopping` and a
-    /// halt. Then the bus's end: once the attachment is over for good,
-    /// `assistant_stopping` and a halt. Then the outcomes and the deletions,
-    /// then one step of the replies, whose stream dying is a halt.
+    /// Stdout's loss first: the first step that finds a write to `lines`
+    /// failed sends [`Trouble::LinesLost`] with its error. Then a panic: once
+    /// a thread has panicked, `assistant_stopping` and a halt. Then the bus's
+    /// end: once the attachment is over for good, `assistant_stopping` and a
+    /// halt. Then the outcomes, the deletions and the checkpoints, then one
+    /// step of the replies, whose stream dying is a halt.
     fn step<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
-        if let Some(why) = stopping(self.panicked.load(Ordering::SeqCst), || {
-            self.workers.bus_ended()
-        }) {
+        if let Some(trouble) = lines_lost(&mut self.lines_lost, lines) {
+            let _ = self.troubles.send(trouble);
+        }
+        if let Some(why) = stopping(self.panicked.raised(), || self.workers.bus_ended()) {
             turn_lines::assistant_stopping(lines, why);
             return Err(halt(match why {
                 Stopping::ThreadPanicked => AFTER_PANIC,
                 Stopping::BusEnded => AFTER_BUS_ENDED,
             }));
         }
-        self.waiting.write(lines);
+        self.waiting.write(lines, &self.troubles);
         self.replies
             .step(at_frame, lines)
             .map_err(|_| halt(AFTER_PLAYBACK_FAILED))
     }
 
-    /// The outcomes and the deletions, then everything the replies hold
-    /// ended.
+    /// The outcomes, the deletions and the checkpoints, then everything the
+    /// replies hold ended.
     fn stop<W: Write>(&mut self, at_frame: u64, lines: &mut Lines<W>) -> Result<(), Halt> {
-        self.waiting.write(lines);
+        self.waiting.write(lines, &self.troubles);
         self.replies
             .stop(at_frame, lines)
             .map_err(|_| halt(AFTER_PLAYBACK_FAILED))
+    }
+
+    /// [`Trouble::FrontEndDropped`], with the figures of the
+    /// `front_end_dropped` line.
+    fn dropped(&mut self, dropped: &front_end_lines::Dropped) {
+        let _ = self.troubles.send(front_end_dropped(dropped));
+    }
+
+    /// [`Trouble::CaptureGaps`], with the stretch and its count.
+    fn gaps(&mut self, since_frame: u64, at_frame: u64, gaps: u64) {
+        let _ = self.troubles.send(Trouble::CaptureGaps {
+            since_frame,
+            at_frame,
+            gaps,
+        });
+    }
+}
+
+/// [`Trouble::LinesLost`] with the error of the write that failed, where a
+/// write to `lines` has failed and `said` is not yet set; `said` is set
+/// then.
+fn lines_lost<W: Write>(said: &mut bool, lines: &Lines<W>) -> Option<Trouble> {
+    if *said {
+        return None;
+    }
+    let detail = lines.failure()?;
+    *said = true;
+    Some(Trouble::LinesLost {
+        detail: detail.to_owned(),
+    })
+}
+
+/// The trouble a `front_end_dropped` line is, its figures the line's.
+///
+/// **Clocks.** The positions and the frames are the line's: the capture's
+/// clock, in the session's epoch.
+fn front_end_dropped(dropped: &front_end_lines::Dropped) -> Trouble {
+    Trouble::FrontEndDropped {
+        since_frame: dropped.since_frame,
+        at_frame: dropped.at_frame,
+        blocks_queue_full: dropped.blocks_queue_full,
+        blocks_catching_up: dropped.blocks_catching_up,
+        frames: dropped.frames,
     }
 }
 
@@ -977,7 +1132,9 @@ fn halt(after: &str) -> Halt {
     }
 }
 
-/// A restore of the routing that failed: one line of prose on stderr.
+/// A routing the routing's guard could not put back:
+/// `routing_restore_failed` on stdout, on lines of its own, since the
+/// guard calls it while the capture's thread unwinds.
 fn unrestored(not: &NotRestored) {
-    note(PROGRAM, format_args!("{not}"));
+    route_lines::restore_failed(&mut Lines::new(PROGRAM, std::io::stdout()), not);
 }

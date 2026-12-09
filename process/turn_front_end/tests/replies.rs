@@ -512,6 +512,38 @@ fn five_clips_of_one_turn_against_a_queue_of_two_waiting_all_play_in_order() {
 const FIFTY: Duration = Duration::from_micros(3_125);
 
 #[test]
+fn an_underrun_is_its_line_then_a_trouble_with_the_play_and_its_count() {
+    let mut out = FakeOut::default();
+    out.writes
+        .extend([OutWrite::Take(10), OutWrite::Underrun, OutWrite::Take(40)]);
+    let mut rig = rig(out);
+    rig.spoken.send(ready("t-a", 1, "Words.", 50, 1)).unwrap();
+    for at in [0, 160, 320, 480] {
+        assert_eq!(rig.step(at, 1), Ok(()));
+    }
+    let lines = rig.lines();
+    let underrun = lines
+        .iter()
+        .find(|l| l["event"] == "playback_underrun")
+        .expect("the underrun is a line");
+    assert_eq!(underrun["play"], 1);
+    assert_eq!(underrun["frames_taken"], 10);
+    assert_eq!(underrun["underruns"], 1);
+    assert_eq!(
+        rig.troubles(),
+        [Trouble::PlaybackUnderrun {
+            detail: "play 1 underran after 10 frames taken; 1 underruns in the play".to_owned(),
+        }]
+    );
+    assert!(
+        rig.fates()
+            .iter()
+            .all(|(_, voice)| matches!(voice, Voice::Started { .. } | Voice::Played)),
+        "an underrun tells the turn nothing"
+    );
+}
+
+#[test]
 fn a_stream_that_dies_tells_lost_for_the_running_the_waiting_and_the_kept() {
     let mut out = FakeOut::default();
     out.writes

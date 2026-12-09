@@ -19,6 +19,7 @@ load("//third_party/alsa:defs.bzl", "alsa_rust_test")
 rust_library(
     name = "flex_card",
     srcs = [
+        "src/ended.rs",
         "src/lib.rs",
         "src/recording.rs",
         "src/run.rs",
@@ -77,6 +78,7 @@ alsa_rust_test(
         "//io/capture_recorder",
         "//io/event_lines",
         "//io/frame_log_file",
+        "//io/front_end_lines",
         "//io/xvf_device_state",
         "//sansio/audio_input",
         "//sansio/frame_log",

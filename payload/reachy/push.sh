@@ -99,9 +99,10 @@ for i in "${!args[@]}"; do
     [ "$path" != settings.toml ] || has_settings=yes
 done
 
-# A payload without settings.toml is the public one: its run exits naming
-# settings.toml, and brenn-app.service would restart it every 5 s.
-[ -n "$has_settings" ] || fail "no settings.toml=<file> among the arguments; the payload's run needs one"
+# A payload without settings.toml is the public one: the assistant it starts
+# refuses to run without settings.toml, and brenn-app.service would restart
+# it every 5 s.
+[ -n "$has_settings" ] || fail "no settings.toml=<file> among the arguments; the assistant refuses a payload without one"
 
 root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)
 status=0

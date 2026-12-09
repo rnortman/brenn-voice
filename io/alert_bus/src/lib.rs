@@ -6,22 +6,24 @@
 //! cloned to each place a trouble is seen; nothing a sender sends waits, and
 //! a send after the thread has ended is dropped by its sender. The thread
 //! takes each [`Trouble`] in the order sent and hands it to the [`Policy`].
-//! For each [`Raise`](alert_policy::Raise) the policy answers, it makes the
-//! one call on the [`Attachment`] within its budget, tells the policy when
-//! the alert was not sent, and hands the [`Outcome`] to its caller's closure
-//! on its own thread. One call at a time: alerts are raised in order, and a
-//! slow one delays only those after it.
+//! For each [`Told`](alert_policy::Told) the policy answers, it makes the
+//! one call on the [`Attachment`] within its budget where the policy raises
+//! it, and tells the policy when the alert was not sent; it hands the
+//! [`Outcome`] of every one, raised or not, to its caller's closure on its
+//! own thread. One call at a time: alerts are raised in order, and a slow
+//! one delays only those after it.
 //!
 //! [`Alerter::finish`] lets every trouble sent before it be taken, each
 //! alert still queued tried within its budget, and joins the thread. An
 //! [`Alerter`] dropped without it stops the thread within one 100 ms slice,
 //! giving up the call under way; what was queued is not raised.
 //!
-//! [`line`] writes an outcome as `alert_handed_off` or
-//! `alert_not_handed_off`, each carrying the whole alert: the line is the
-//! only record of an alert the server drops or the attachment never took.
-//! `alert_handed_off` says `"delivery": "unconfirmed"`, because a hand-off is
-//! all the attachment knows of an alert.
+//! [`line`] writes an outcome as `alert_handed_off`, `alert_not_handed_off`
+//! or `alert_not_raised`, each carrying the whole alert: the line is the
+//! only record of an alert the server drops, the attachment never took or
+//! the policy did not raise. `alert_handed_off` says
+//! `"delivery": "unconfirmed"`, because a hand-off is all the attachment
+//! knows of an alert.
 //!
 //! Clocks: the thread reads the host's monotonic clock, from one origin taken
 //! by [`start`], when it takes a trouble and not when the trouble was sent;
@@ -36,7 +38,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use alert_policy::{Kind, Policy, Trouble};
+use alert_policy::{Kind, NotRaised, Policy, Trouble};
 use bus::{Alert, AlertFailure};
 use bus_attachment::Attachment;
 use event_lines::Lines;
@@ -51,15 +53,25 @@ pub const BUDGET: Duration = Duration::from_secs(10);
 /// The longest the thread waits before it reads its flags again.
 const SLICE: Duration = Duration::from_millis(100);
 
-/// What became of one alert the policy said.
+/// What became of one trouble the policy told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub kind: Kind,
+    /// The alert as raised, or as it would have been.
     pub alert: Alert,
     /// Troubles of the kind not alerted since the last alert of it.
     pub earlier: u32,
-    /// Whether the alert was handed to the live attachment, and why not.
-    pub handed: Result<(), AlertFailure>,
+    pub raised: Raised,
+}
+
+/// Whether an alert was raised and handed to the live attachment, and why
+/// not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Raised {
+    HandedOff,
+    NotHandedOff(AlertFailure),
+    /// The policy did not raise it.
+    NotRaised(NotRaised),
 }
 
 /// The thread that raises alerts. Finish it with [`Alerter::finish`]; a drop
@@ -164,19 +176,28 @@ impl Raising {
         }
     }
 
-    /// Asks the policy of `trouble` and raises what it says.
+    /// Asks the policy of `trouble` and raises what it says to raise.
     fn raise(&mut self, trouble: &Trouble) -> Option<Outcome> {
-        let raise = self.policy.take(trouble, self.origin.elapsed())?;
-        let abandoned = &self.abandoned;
-        let handed = self.attachment.alert(&raise.alert, self.budget, &mut || {
-            abandoned.load(Ordering::SeqCst)
-        });
-        settle(&mut self.policy, raise.kind, &handed);
+        let said = self.policy.take(trouble, self.origin.elapsed())?;
+        let raised = match said.not_raised {
+            Some(not) => Raised::NotRaised(not),
+            None => {
+                let abandoned = &self.abandoned;
+                let handed = self.attachment.alert(&said.alert, self.budget, &mut || {
+                    abandoned.load(Ordering::SeqCst)
+                });
+                settle(&mut self.policy, said.kind, &handed);
+                match handed {
+                    Ok(()) => Raised::HandedOff,
+                    Err(failure) => Raised::NotHandedOff(failure),
+                }
+            }
+        };
         Some(Outcome {
-            kind: raise.kind,
-            alert: raise.alert,
-            earlier: raise.earlier,
-            handed,
+            kind: said.kind,
+            alert: said.alert,
+            earlier: said.earlier,
+            raised,
         })
     }
 }
@@ -191,7 +212,7 @@ fn settle(policy: &mut Policy, kind: Kind, handed: &Result<(), AlertFailure>) {
     }
 }
 
-/// The fields both lines carry: the whole alert and its count.
+/// The fields every line carries: the whole alert and its count.
 #[derive(Serialize)]
 struct Said<'a> {
     kind: &'static str,
@@ -217,11 +238,20 @@ struct NotHandedOff<'a> {
     may_still_page: bool,
 }
 
+#[derive(Serialize)]
+struct NotRaisedLine<'a> {
+    #[serde(flatten)]
+    said: Said<'a>,
+    reason: &'static str,
+}
+
 /// Writes `outcome` as `alert_handed_off`, with `kind`, `severity`, `title`,
-/// `body`, `earlier` and `"delivery": "unconfirmed"`, or as
+/// `body`, `earlier` and `"delivery": "unconfirmed"`; as
 /// `alert_not_handed_off`, with the same five, `reason` (`not_attached`,
 /// `not_granted`, `timed_out`, `interrupted`, `ended` or `fault`), `detail`,
-/// the failure's text, and `may_still_page`.
+/// the failure's text, and `may_still_page`; or as `alert_not_raised`, with
+/// the same five and `reason` (`held_down`, `once_per_run` or
+/// `at_next_attach`).
 pub fn line<W: Write>(lines: &mut Lines<W>, outcome: &Outcome) {
     let said = Said {
         kind: outcome.kind.name(),
@@ -230,21 +260,28 @@ pub fn line<W: Write>(lines: &mut Lines<W>, outcome: &Outcome) {
         body: &outcome.alert.body,
         earlier: outcome.earlier,
     };
-    match &outcome.handed {
-        Ok(()) => lines.emit(
+    match &outcome.raised {
+        Raised::HandedOff => lines.emit(
             "alert_handed_off",
             &HandedOff {
                 said,
                 delivery: "unconfirmed",
             },
         ),
-        Err(failure) => lines.emit(
+        Raised::NotHandedOff(failure) => lines.emit(
             "alert_not_handed_off",
             &NotHandedOff {
                 said,
                 reason: failure.name(),
                 detail: failure.to_string(),
                 may_still_page: failure.may_still_page(),
+            },
+        ),
+        Raised::NotRaised(not) => lines.emit(
+            "alert_not_raised",
+            &NotRaisedLine {
+                said,
+                reason: not.name(),
             },
         ),
     }

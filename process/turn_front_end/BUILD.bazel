@@ -69,6 +69,7 @@ rust_library(
         "//sansio/barge",
         "//sansio/brain_codec",
         "//sansio/brain_link",
+        "//sansio/bus",
         "//sansio/frame_log",
         "//sansio/own_playback",
         "//sansio/reply_playback",
@@ -94,7 +95,6 @@ alsa_rust_test(
     crate = ":turn_front_end",
     rule = onnxruntime_rust_test,
     deps = [
-        "//sansio/bus",
         "//tools/statement_text",
         "@brenn_voice_crates//:hound",
         "@brenn_voice_crates//:tempfile",
@@ -245,6 +245,7 @@ alsa_rust_test(
         "//process/aec_beams_front_end",
         "//process/turn_pipeline",
         "//sansio/announcements",
+        "//sansio/audio_input",
         "//sansio/barge",
         "//sansio/brain_link",
         "//sansio/bus",

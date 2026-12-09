@@ -20,15 +20,17 @@
 //! minted; every reading on its lines is this host's, through
 //! `//io/alsa_pcm`.
 
+mod ended;
 mod recording;
 mod run;
 mod session;
 mod settings;
 
 pub use self::settings::{CardArgs, RecordArgs, RelayArgs, read_card, read_relay};
+pub use ended::{Ended, FAILED, Failure, STOPPED};
 pub use recording::recording;
 pub use run::{
-    Announce, Beside, FAILED, Front, Halt, LEVEL_INTERVAL_SECONDS, OnEnd, Record, STOPPED, Stream,
-    open_record, opened, run,
+    Announce, Beside, Front, Halt, LEVEL_INTERVAL_SECONDS, OnEnd, Record, Stream, open_record,
+    opened, run,
 };
-pub use session::{Opening, Running, Session, session};
+pub use session::{Opening, Running, Session, session, state_not_read};

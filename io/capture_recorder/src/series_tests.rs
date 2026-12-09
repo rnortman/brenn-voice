@@ -16,7 +16,7 @@ use frame_log::capture_stream::{
 use frame_log::{FrameLogReader, walk};
 use wire_frames::wide::StreamEndReason;
 
-use audio_input::{InputBlock, SampleFormat, StreamSpec};
+use audio_input::{DropCause, InputBlock, SampleFormat, StreamSpec};
 
 use crate::series::{RollError, SeriesWriter};
 use crate::tests::{
@@ -249,7 +249,7 @@ fn write_block<S: SeriesDir>(
             first_frame: *position,
             backlog_frames: 0,
             pcm: expected_bytes(*position, BLOCK_FRAMES),
-            front_end_lost: false,
+            front_end_dropped: None,
         })
         .unwrap();
     *position += BLOCK_FRAMES;
@@ -973,15 +973,15 @@ struct Ran {
 /// capture loop feeds it, draining the series' events after each, then
 /// stopped as a capture loop stops it.
 fn record(series: Series<MemDir>, clock: &StepClock, blocks: usize) -> Ran {
-    record_with(series, clock, blocks, false)
+    record_with(series, clock, blocks, None)
 }
 
-/// As [`record`], every block flagged `front_end_lost` as given.
+/// As [`record`], every block's front-end drop as given.
 fn record_with(
     series: Series<MemDir>,
     clock: &StepClock,
     blocks: usize,
-    front_end_lost: bool,
+    front_end_dropped: Option<DropCause>,
 ) -> Ran {
     // These runs expect no stall, so they stop under the recorder's own bound;
     // `BOUND` is short for the tests that wait a stall out.
@@ -993,7 +993,7 @@ fn record_with(
     for _ in 0..blocks {
         let bytes = expected_bytes(position, BLOCK_FRAMES);
         let block = InputBlock::new(spec, position, &bytes).unwrap();
-        let offered = rec.block(&block, 0, clock.pair(), front_end_lost, &mut no_backlog);
+        let offered = rec.block(&block, 0, clock.pair(), front_end_dropped, &mut no_backlog);
         if offered == Offered::Queued {
             position += BLOCK_FRAMES;
         }
@@ -1113,10 +1113,15 @@ fn a_recorder_rolls_its_series_within_the_budget_and_reports_each_roll_and_delet
 }
 
 #[test]
-fn a_roll_never_separates_a_front_end_loss_from_its_block() {
+fn a_roll_never_separates_a_front_end_drop_from_its_block() {
     let dir = MemDir::default();
     let clock = StepClock::new();
-    let ran = record_with(opened(&dir, limits(3), &clock), &clock, 30, true);
+    let ran = record_with(
+        opened(&dir, limits(3), &clock),
+        &clock,
+        30,
+        Some(DropCause::QueueFull),
+    );
     assert_eq!(ran.end, RecordEnd::Ended);
     assert_eq!(ran.position, 30 * BLOCK_FRAMES);
     assert!(!rolls(&ran.events).is_empty());

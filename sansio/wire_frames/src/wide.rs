@@ -26,7 +26,7 @@ use crate::wire::{
 };
 
 /// The version of the capture schema a [`CaptureFrame::Describe`] states.
-pub const CAPTURE_SCHEMA_VERSION: u8 = 2;
+pub const CAPTURE_SCHEMA_VERSION: u8 = 3;
 
 /// The most postcard bytes one wide frame holds: `u16::MAX` less the 2-byte length
 /// prefix, so one framed frame is one frame-log record.
@@ -141,7 +141,10 @@ pub enum CaptureFrame {
         /// The source's or the destination's own error text.
         detail: String,
     },
-    /// The capturing process's front end did not take the audio frame that follows:
+    /// Schema 2's form of [`CaptureFrame::FrontEndDropped`], which states no cause. No
+    /// writer writes it any more; a reader still reads it from a schema-1 or -2 record.
+    ///
+    /// The capturing process's front end dropped the audio frame that follows:
     /// `samples` frames from `first_sample_index`, indices of the capture clock in the
     /// recording's epoch. The frames are in the record; this is not a loss of the
     /// recording and moves no position.
@@ -151,6 +154,29 @@ pub enum CaptureFrame {
         /// The frames of that audio frame, all of them.
         samples: u64,
     },
+    /// The capturing process's front end dropped the audio frame that follows, for
+    /// `cause`: `samples` frames from `first_sample_index`, indices of the capture clock
+    /// in the recording's epoch. The frames are in the record; this is not a loss of
+    /// the recording and moves no position. Schema 3 on.
+    FrontEndDropped {
+        /// The `first_sample_index` of the audio frame after it.
+        first_sample_index: u64,
+        /// The frames of that audio frame, all of them.
+        samples: u64,
+        /// Why the front end dropped it.
+        cause: FrontEndDropCause,
+    },
+}
+
+/// Why the capturing process's front end dropped a block. Positional and append-only
+/// under [`CAPTURE_SCHEMA_VERSION`].
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontEndDropCause {
+    /// The queue behind the capture had no free place.
+    QueueFull,
+    /// Notices of earlier events were still waiting for a place before it.
+    CatchingUp,
 }
 
 /// What lost audio.
@@ -470,7 +496,7 @@ mod tests {
 
     #[test]
     fn capture_bodies_golden_bytes() {
-        let cases: [(CaptureFrame, &[u8]); 5] = [
+        let cases: [(CaptureFrame, &[u8]); 7] = [
             (
                 CaptureFrame::Describe {
                     schema: CAPTURE_SCHEMA_VERSION,
@@ -478,9 +504,9 @@ mod tests {
                     period_frames: 320,
                     mono_us: 5,
                 },
-                // tag 64, Describe 0, schema 2, two names, period 320 = 0xC0 0x02, mono 5
+                // tag 64, Describe 0, schema 3, two names, period 320 = 0xC0 0x02, mono 5
                 &[
-                    0x40, 0x00, 0x02, 0x02, 0x01, b'a', 0x02, b'b', b'c', 0xC0, 0x02, 0x05,
+                    0x40, 0x00, 0x03, 0x02, 0x01, b'a', 0x02, b'b', b'c', 0xC0, 0x02, 0x05,
                 ],
             ),
             (
@@ -516,6 +542,22 @@ mod tests {
                     samples: 13,
                 },
                 &[0x40, 0x04, 0xC0, 0x02, 0x0D],
+            ),
+            (
+                CaptureFrame::FrontEndDropped {
+                    first_sample_index: 320,
+                    samples: 14,
+                    cause: FrontEndDropCause::QueueFull,
+                },
+                &[0x40, 0x05, 0xC0, 0x02, 0x0E, 0x00],
+            ),
+            (
+                CaptureFrame::FrontEndDropped {
+                    first_sample_index: 320,
+                    samples: 15,
+                    cause: FrontEndDropCause::CatchingUp,
+                },
+                &[0x40, 0x05, 0xC0, 0x02, 0x0F, 0x01],
             ),
         ];
         for (body, payload) in cases {
@@ -553,6 +595,15 @@ mod tests {
         assert_eq!(end(StreamEndReason::DestinationFull), 1);
         assert_eq!(end(StreamEndReason::StreamDied), 2);
         assert_eq!(end(StreamEndReason::WriteFailed), 3);
+        let dropped = |cause| {
+            wide_bytes(&WideFrame::Capture(CaptureFrame::FrontEndDropped {
+                first_sample_index: 0,
+                samples: 0,
+                cause,
+            }))[6]
+        };
+        assert_eq!(dropped(FrontEndDropCause::QueueFull), 0);
+        assert_eq!(dropped(FrontEndDropCause::CatchingUp), 1);
     }
 
     #[test]
@@ -571,6 +622,8 @@ mod tests {
         );
         assert_eq!(json(&StreamEndReason::StreamDied), "\"stream_died\"");
         assert_eq!(json(&StreamEndReason::WriteFailed), "\"write_failed\"");
+        assert_eq!(json(&FrontEndDropCause::QueueFull), "\"queue_full\"");
+        assert_eq!(json(&FrontEndDropCause::CatchingUp), "\"catching_up\"");
     }
 
     #[test]
@@ -644,7 +697,7 @@ mod tests {
         );
         // Tag 64 with a nested tag no capture body has.
         assert_eq!(
-            decode_wide(&[0x02, 0x00, 0x40, 0x05]),
+            decode_wide(&[0x02, 0x00, 0x40, 0x06]),
             Err(DecodeError::PostcardError)
         );
     }

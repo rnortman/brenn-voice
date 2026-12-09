@@ -96,9 +96,9 @@ pub enum Source {
     Speech { text: String },
 }
 
-/// Why playback failed, as `playback_failed`'s `reason` states it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Why playback failed; `playback_failed`'s `reason` states its
+/// [`FailReason::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailReason {
     /// The file could not be read, or is not frames for the stream.
     File,
@@ -119,6 +119,18 @@ pub enum FailReason {
 }
 
 impl FailReason {
+    /// The text `playback_failed`'s `reason` states for this reason.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Synthesis => "synthesis",
+            Self::Open => "open",
+            Self::Params => "params",
+            Self::StreamDied => "stream_died",
+            Self::Mixer => "mixer",
+        }
+    }
+
     /// The reason a playback stream that would not open failed.
     pub fn of(error: &PlaybackOpenError) -> Self {
         match error {
@@ -320,7 +332,7 @@ struct SpeechSynthesised<'a> {
 
 #[derive(Serialize)]
 struct PlaybackFailed {
-    reason: FailReason,
+    reason: &'static str,
     detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     play: Option<u64>,
@@ -764,7 +776,7 @@ pub fn failed<W: Write>(
     lines.emit(
         "playback_failed",
         &PlaybackFailed {
-            reason,
+            reason: reason.name(),
             detail: detail.to_string(),
             play: during.map(|p| p.play),
             frames: during.map(|p| p.frames),
@@ -1347,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn each_reason_has_its_name() {
+    fn each_reason_has_its_name_and_its_line_states_it() {
         for (reason, name) in [
             (FailReason::File, "file"),
             (FailReason::Synthesis, "synthesis"),
@@ -1356,7 +1368,9 @@ mod tests {
             (FailReason::StreamDied, "stream_died"),
             (FailReason::Mixer, "mixer"),
         ] {
-            assert_eq!(serde_json::to_value(reason).unwrap(), name);
+            assert_eq!(reason.name(), name);
+            let line = one(|l| failed(l, reason, &"d", None, CLOCKS));
+            assert_eq!(line["reason"], name, "{reason:?}");
         }
     }
 

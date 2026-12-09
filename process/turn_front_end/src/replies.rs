@@ -95,8 +95,9 @@ struct Kept {
 ///
 /// A synthesis that failed is also sent as a [`Trouble::Synthesis`], or a
 /// [`Trouble::SynthesisShape`] where the service's frames are not for the
-/// stream, and a stream that died as a [`Trouble::PlaybackDied`] with the
-/// device's reason, each after its line is written.
+/// stream, a stream that died as a [`Trouble::PlaybackDied`] with the
+/// device's reason, and an underrun as a [`Trouble::PlaybackUnderrun`] with
+/// the play and its count of underruns, each after its line is written.
 ///
 /// One value, driven from one thread; no call waits. A send into an inbox,
 /// or of a trouble, whose receiver is gone is dropped.
@@ -481,7 +482,20 @@ impl<O: FramesOut, C: FnMut() -> ClockPair> Replies<O, C> {
                 Event::Died { reason, .. } => Some(Trouble::PlaybackDied {
                     detail: reason.to_owned(),
                 }),
-                _ => None,
+                Event::Underrun {
+                    play,
+                    frames_taken,
+                    underruns,
+                    ..
+                } => Some(Trouble::PlaybackUnderrun {
+                    detail: format!(
+                        "play {play} underran after {frames_taken} frames taken; \
+                         {underruns} underruns in the play"
+                    ),
+                }),
+                // Not errors: a play's start, its end and its eviction are
+                // what became of a reply.
+                Event::Started { .. } | Event::Ended { .. } | Event::Evicted { .. } => None,
             };
             playback_lines::event(lines, said, |play| &play.source, device, at);
             if let Some(trouble) = trouble {

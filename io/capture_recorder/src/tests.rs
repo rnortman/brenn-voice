@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use audio_input::{ChannelRole, ClockPair, InputBlock, SampleFormat, StreamSpec};
+use audio_input::{ChannelRole, ClockPair, DropCause, InputBlock, SampleFormat, StreamSpec};
 use frame_log::capture_stream::{Granted, Limits, Recording, Truncate};
 use frame_log::{
     BuildSource, Cause, Device, DeviceControl, Epoch, FrameLogReader, Step, Summary, Timebase,
     WriterBuild, WriterInfo, summarize, walk,
 };
 use frame_log_file::LogFile;
-use wire_frames::wide::{LossCause, StreamEndReason};
+use wire_frames::wide::{FrontEndDropCause, LossCause, StreamEndReason};
 use wire_frames::wire::{ChannelSource, EndReason};
 
 use crate::{
@@ -328,11 +328,16 @@ impl Session {
 
     /// One read of `frames` with `backlog` frames waiting behind it.
     fn read(&mut self, frames: u64, backlog: u32) -> Offered {
-        self.read_with(frames, backlog, false)
+        self.read_with(frames, backlog, None)
     }
 
-    /// As [`Session::read`], the block flagged `front_end_lost` as given.
-    fn read_with(&mut self, frames: u64, backlog: u32, front_end_lost: bool) -> Offered {
+    /// As [`Session::read`], the block's front-end drop as given.
+    fn read_with(
+        &mut self,
+        frames: u64,
+        backlog: u32,
+        front_end_dropped: Option<DropCause>,
+    ) -> Offered {
         let bytes = expected_bytes(self.position, frames);
         let spec = StreamSpec::new(RATE, SampleFormat::S16Le, &ROLES).unwrap();
         let block = InputBlock::new(spec, self.position, &bytes).unwrap();
@@ -340,7 +345,7 @@ impl Session {
         let queued = &mut self.queued;
         let offered = self
             .rec
-            .block(&block, backlog, read_at, front_end_lost, &mut |g| {
+            .block(&block, backlog, read_at, front_end_dropped, &mut |g| {
                 queued.push(g.clone())
             });
         self.position += frames;
@@ -486,6 +491,14 @@ fn held_writer(dest: &MemDest) -> Session {
 }
 
 #[test]
+#[should_panic(expected = "which only a replay states")]
+fn a_cause_only_a_replay_states_is_refused() {
+    let dest = MemDest::new();
+    let mut s = Session::start(&dest, &StepClock::new());
+    s.read_with(u64::from(PERIOD), 0, Some(DropCause::CauseNotRecorded));
+}
+
+#[test]
 fn a_blocked_destination_drops_blocks_into_one_exact_backlog_gap() {
     let dest = MemDest::new();
     let mut session = held_writer(&dest);
@@ -529,21 +542,30 @@ fn a_blocked_destination_drops_blocks_into_one_exact_backlog_gap() {
 }
 
 #[test]
-fn a_block_the_front_end_lost_is_named_in_its_item_and_a_dropped_one_takes_the_flag() {
+fn a_block_the_front_end_dropped_is_named_with_its_cause_in_its_item_and_one_the_recorder_drops_takes_it()
+ {
     let dest = MemDest::new();
     let period = u64::from(PERIOD);
     let mut session = held_writer(&dest);
     session.periods(49);
-    // Period 50 is queued with its flag.
-    assert_eq!(session.read_with(period, 0, true), Offered::Queued);
+    assert_eq!(
+        session.read_with(period, 0, Some(DropCause::QueueFull)),
+        Offered::Queued
+    );
     session.periods(50);
-    // The queue is full: period 101 is dropped, flag and all.
-    assert_eq!(session.read_with(period, 0, true), Offered::Dropped);
+    // The queue is full: period 101 is dropped, cause and all.
+    assert_eq!(
+        session.read_with(period, 0, Some(DropCause::QueueFull)),
+        Offered::Dropped
+    );
     session.periods(4);
     dest.open();
     dest.until_writes(102);
-    // Period 106 follows the backlog gap and is queued with its flag.
-    assert_eq!(session.read_with(period, 0, true), Offered::Queued);
+    // Period 106 follows the backlog gap and is queued with its cause.
+    assert_eq!(
+        session.read_with(period, 0, Some(DropCause::CatchingUp)),
+        Offered::Queued
+    );
     let ran = session.stop();
     assert_eq!(ran.end, RecordEnd::Ended);
     let bytes = dest.bytes();
@@ -552,12 +574,18 @@ fn a_block_the_front_end_lost_is_named_in_its_item_and_a_dropped_one_takes_the_f
         gaps(&s),
         [(LossCause::WriterBacklog, 2020, Some(5 * period))]
     );
-    let losses: Vec<(u64, u64)> = s
+    let losses: Vec<_> = s
         .front_end_losses
         .iter()
-        .map(|l| (l.at_frame, l.frames))
+        .map(|l| (l.at_frame, l.frames, l.cause))
         .collect();
-    assert_eq!(losses, [(50 * period, period), (106 * period, period)]);
+    assert_eq!(
+        losses,
+        [
+            (50 * period, period, Some(FrontEndDropCause::QueueFull)),
+            (106 * period, period, Some(FrontEndDropCause::CatchingUp))
+        ]
+    );
     assert_eq!(s.frames_delivered, 107 * period);
     assert_eq!(s.frames_recorded + 5 * period, s.frames_delivered);
     // Each loss is the record directly before its audio, with the audio's
@@ -566,14 +594,15 @@ fn a_block_the_front_end_lost_is_named_in_its_item_and_a_dropped_one_takes_the_f
     assert_eq!(verdict, "ended");
     let mut named = 0;
     for pair in steps.windows(2) {
-        if let Step::FrontEndLoss {
+        if let Step::FrontEndDropped {
             stamp,
             first_frame,
             frames,
+            ..
         } = &pair[0]
         {
             let Step::Audio(a) = &pair[1] else {
-                panic!("{:?} follows a front-end loss", pair[1])
+                panic!("{:?} follows a front-end drop", pair[1])
             };
             assert_eq!((a.first_frame, a.frames), (*first_frame, *frames));
             assert_eq!(a.stamp, *stamp);
@@ -1058,7 +1087,7 @@ fn a_block_of_another_stream_than_the_grant_is_refused() {
         let block = InputBlock::new(spec, session.position, &bytes).unwrap();
         let read_at = session.clock.pair();
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session.rec.block(&block, 0, read_at, false, &mut |_| {})
+            session.rec.block(&block, 0, read_at, None, &mut |_| {})
         }));
         let message = *refused.unwrap_err().downcast::<String>().unwrap();
         assert_eq!(
@@ -1176,7 +1205,7 @@ fn a_log_file_is_a_destination_a_recorder_ends() {
     let block = InputBlock::new(spec, 0, &bytes).unwrap();
     let mut none = |g: &BacklogGap| panic!("{g:?}");
     assert_eq!(
-        rec.block(&block, 0, clock.pair(), false, &mut none),
+        rec.block(&block, 0, clock.pair(), None, &mut none),
         Offered::Queued
     );
     let end = StreamEnd {

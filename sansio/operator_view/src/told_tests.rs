@@ -192,10 +192,18 @@ fn every_told_event_says_its_sentence() {
         (
             "front_end_discontinuity",
             json!({"stream_key": 1, "epoch_id": "0123456789abcdef", "at_frame": 48000,
-                   "frames": 1600, "cause": "not_taken",
+                   "frames": 1600, "cause": "dropped_queue_full",
                    "cancelled_flushed": [0, 0], "beams_flushed": [0, 0]}),
             "capture",
-            "front end discontinuity: not_taken at frame 48000, 0.10 s",
+            "front end discontinuity: dropped_queue_full at frame 48000, 0.10 s",
+        ),
+        (
+            "front_end_dropped",
+            json!({"since_frame": 160000, "at_frame": 320000, "blocks_queue_full": 3,
+                   "blocks_catching_up": 5, "frames": 8000}),
+            "capture",
+            "front end DROPPED 0.50 s between frames 160000 and 320000: 3 blocks with the \
+             queue full, 5 catching up",
         ),
         (
             "front_end_failed",
@@ -205,10 +213,12 @@ fn every_told_event_says_its_sentence() {
         ),
         (
             "front_end_stopped",
-            json!({"blocks_offered": 100, "blocks_not_taken": 3, "frames_not_taken": 768,
+            json!({"blocks_offered": 100, "blocks_dropped_queue_full": 1,
+                   "blocks_dropped_catching_up": 2, "frames_dropped": 768,
                    "end": "stalled", "detail": null}),
             "capture",
-            "front end ended stalled: 3 of 100 blocks not taken, 768 frames",
+            "front end ended stalled: of 100 blocks, 1 dropped with the queue full and 2 \
+             catching up, 768 frames",
         ),
         (
             "wake_claim",
@@ -983,6 +993,13 @@ fn every_told_event_says_its_sentence() {
             "critical bus alert \"Bus gone\" NOT handed off: timed_out: 5 s, may still page",
         ),
         (
+            "alert_not_raised",
+            json!({"kind": "front_end", "severity": "warning", "title": "the front end dropped audio",
+                   "body": "b", "earlier": 4, "reason": "once_per_run"}),
+            "alert",
+            "warning front_end alert \"the front end dropped audio\" (4 earlier) not raised: once_per_run",
+        ),
+        (
             "assistant_stopping",
             json!({"reason": "bus_ended"}),
             "stop",
@@ -993,6 +1010,24 @@ fn every_told_event_says_its_sentence() {
             json!({"reason": "thread_panicked"}),
             "stop",
             "stopping: thread_panicked",
+        ),
+        (
+            "assistant_not_started",
+            json!({"reason": "bus", "detail": "attaching to ws://x: refused", "status": 1}),
+            "stop",
+            "NOT STARTED: bus: attaching to ws://x: refused, exit status 1",
+        ),
+        (
+            "assistant_panicked",
+            json!({"thread": "capture", "location": "src/run.rs:3:5", "message": "boom"}),
+            "stop",
+            "thread \"capture\" PANICKED at src/run.rs:3:5: boom",
+        ),
+        (
+            "assistant_panicked",
+            json!({"thread": null, "location": null, "message": null}),
+            "stop",
+            "thread (unnamed) PANICKED at an unknown place: (the message is not text)",
         ),
     ];
     let mut view = at_16k();

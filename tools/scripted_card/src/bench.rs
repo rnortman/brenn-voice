@@ -202,8 +202,9 @@ pub fn record_behind<K: Consumer, A: Announce>(
                 no_play(),
                 front,
             )
+            .status()
         }
-        Err(status) => status,
+        Err(_) => flex_card::FAILED,
     };
     (status, parsed(&lines.into_inner()))
 }

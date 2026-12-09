@@ -23,7 +23,7 @@ pub const MAX_RECORD_BYTES: u64 = (RECORD_HEADER_BYTES + MAX_PAYLOAD) as u64;
 
 /// The room a file keeps after an item, which holds the largest item and the
 /// largest end together: an item is a block's `Audio` record and at most
-/// three short records (`SegmentStart`, `FrontEndLoss`, `Read`), and an end at
+/// three short records (`SegmentStart`, `FrontEndDropped`, `Read`), and an end at
 /// most two records (`SegmentEnd`, `End`).
 pub const ROLL_RESERVE_BYTES: u64 = 5 * MAX_RECORD_BYTES;
 
@@ -371,7 +371,7 @@ mod tests {
     use crate::capture_stream::{Block, FrameWriter, Granted, MAX_DETAIL_BYTES};
     use crate::{CaptureGranted, CaptureMeta, Clocks, HostMicros, LogMeta};
     use audio_input::SampleFormat;
-    use wire_frames::wide::{MAX_WIDE_PCM_BYTES, StreamEndReason};
+    use wire_frames::wide::{FrontEndDropCause, MAX_WIDE_PCM_BYTES, StreamEndReason};
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -523,7 +523,7 @@ mod tests {
             first_frame: u64::MAX / 2,
             backlog_frames: u32::MAX,
             pcm: vec![0xff; pcm],
-            front_end_lost: true,
+            front_end_dropped: Some(FrontEndDropCause::CatchingUp),
         })
         .unwrap();
         let block = w.bytes() - before;

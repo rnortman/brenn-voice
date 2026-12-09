@@ -14,11 +14,11 @@ use frame_log::{
 };
 use front_end_lines::Detail;
 use recorded_series::{
-    BLOCK, CLOCK_ID, Capture, EPOCH, ID, RATE, ROLES, STREAM_KEY, Shared, name, of, parsed,
-    walk_of, without_ts,
+    BLOCK, CLOCK_ID, Capture, EPOCH, ID, RATE, ROLES, STREAM_KEY, Shared, as_schema_2, name, of,
+    parsed, walk_of, without_ts,
 };
 use serde_json::Value;
-use wire_frames::wide::LossCause;
+use wire_frames::wide::{FrontEndDropCause, LossCause};
 
 use crate::front::{Announcement, Follow, FrontEnd, build};
 use crate::replay::{
@@ -161,19 +161,44 @@ fn audio_is_handed_as_blocks_and_the_replay_states_what_it_replays() {
 }
 
 #[test]
-fn a_front_end_loss_is_not_taken_over_its_block_and_its_audio_is_not_handed() {
+fn a_front_end_drop_is_a_drop_of_its_recorded_cause_and_its_audio_is_not_handed() {
     let mut c = Capture::new(&ROLES);
     c.blocks(3);
-    c.lost_block();
+    c.dropped_block(FrontEndDropCause::QueueFull);
+    c.dropped_block(FrontEndDropCause::CatchingUp);
     c.blocks(3);
     let files = c.end();
+    let r = run(&files);
+    let ended = r.ended();
+    assert_eq!((ended.blocks, ended.front_end_losses), (6, 2));
+    assert_eq!(ended.end_frame, Some(8 * BLOCK));
+    assert_eq!(
+        r.discontinuities(),
+        [
+            ("dropped_queue_full".to_owned(), 3 * BLOCK, Some(BLOCK)),
+            ("dropped_catching_up".to_owned(), 4 * BLOCK, Some(BLOCK)),
+        ]
+    );
+}
+
+#[test]
+fn a_schema_2_front_end_loss_is_a_drop_whose_cause_was_not_recorded() {
+    let mut c = Capture::new(&ROLES);
+    c.blocks(3);
+    c.dropped_block(FrontEndDropCause::QueueFull);
+    c.blocks(3);
+    let files = as_schema_2(&c.end());
     let r = run(&files);
     let ended = r.ended();
     assert_eq!((ended.blocks, ended.front_end_losses), (6, 1));
     assert_eq!(ended.end_frame, Some(7 * BLOCK));
     assert_eq!(
         r.discontinuities(),
-        [("not_taken".to_owned(), 3 * BLOCK, Some(BLOCK))]
+        [(
+            "dropped_cause_not_recorded".to_owned(),
+            3 * BLOCK,
+            Some(BLOCK)
+        )]
     );
 }
 
@@ -204,7 +229,7 @@ fn a_capture_s_loss_is_a_gap_of_its_cause_as_recorded() {
 }
 
 #[test]
-fn a_recorder_s_loss_is_not_taken_over_its_frames_and_a_limit() {
+fn a_recorder_s_loss_is_a_drop_by_the_recorder_over_its_frames_and_a_limit() {
     let mut c = Capture::new(&ROLES);
     c.blocks(2);
     c.gap(LossCause::WriterBacklog, Some(BLOCK));
@@ -216,7 +241,7 @@ fn a_recorder_s_loss_is_not_taken_over_its_frames_and_a_limit() {
     assert_eq!(ended.capture_gaps, 0);
     assert_eq!(
         r.discontinuities(),
-        [("not_taken".to_owned(), 2 * BLOCK, Some(BLOCK))]
+        [("dropped_by_recorder".to_owned(), 2 * BLOCK, Some(BLOCK))]
     );
     let limits = r.out_of("replay_limit");
     assert_eq!(limits.len(), 1);
@@ -269,7 +294,7 @@ fn a_writer_backlog_loss_with_no_count_ends_the_replay_as_refused() {
 fn a_recorded_jump_ends_the_replay_as_the_front_end_s_refusal() {
     let mut c = Capture::new(&ROLES);
     c.blocks(2);
-    c.block_at(3 * BLOCK, false);
+    c.block_at(3 * BLOCK, None);
     c.blocks(1);
     let files = c.end();
     let r = run(&files);
@@ -360,7 +385,7 @@ impl ReplayedConsumer for Following {
 fn replay_with_a_follower_is_replay_and_the_follower_follows() {
     let mut c = Capture::new(&ROLES);
     c.blocks(4);
-    c.lost_block();
+    c.dropped_block(FrontEndDropCause::QueueFull);
     c.blocks(3);
     c.gap(LossCause::Overrun, None);
     c.blocks(3);
@@ -470,7 +495,7 @@ fn a_rolled_recording_replays_as_the_same_items_in_one_file() {
             match item {
                 0 | 2 | 6 => c.blocks(3),
                 1 => c.gap(LossCause::Overrun, None),
-                3 => c.lost_block(),
+                3 => c.dropped_block(FrontEndDropCause::CatchingUp),
                 4 => c.gap(LossCause::WriterBacklog, Some(BLOCK)),
                 5 => c.blocks(1),
                 _ => unreachable!(),
@@ -1033,7 +1058,7 @@ impl Consumer for Logged {
         let item = match handed {
             Handed::Block(block) => ("block", block.first_frame()),
             Handed::Gap(gap) => ("gap", gap.at_frame),
-            Handed::NotTaken(span) => ("not_taken", span.start()),
+            Handed::Dropped(span, _) => ("dropped", span.start()),
         };
         self.0.lock().unwrap().push(item);
         Ok(())
@@ -1076,12 +1101,12 @@ fn logged_from(
 fn mixed() -> Vec<(String, Vec<u8>)> {
     let mut c = Capture::new(&ROLES);
     c.blocks(3);
-    c.lost_block();
+    c.dropped_block(FrontEndDropCause::QueueFull);
     c.blocks(2);
     c.gap(LossCause::Suspend, Some(100));
     c.blocks(2);
     c.gap(LossCause::Overrun, None);
-    c.block_at(c.position() + 500, false);
+    c.block_at(c.position() + 500, None);
     c.blocks(1);
     c.end()
 }
@@ -1108,7 +1133,7 @@ fn a_replay_from_a_frame_hands_and_counts_only_the_steps_from_there() {
         let count = |kind: &str| handed.iter().filter(|h| h.0 == kind).count() as u64;
         assert_eq!(ended.blocks, count("block"), "from {at}");
         assert_eq!(ended.frames, count("block") * BLOCK, "from {at}");
-        assert_eq!(ended.front_end_losses, count("not_taken"), "from {at}");
+        assert_eq!(ended.front_end_losses, count("dropped"), "from {at}");
         assert_eq!(ended.capture_gaps, count("gap"), "from {at}");
         assert_eq!(ended.first_frame, whole_ended.first_frame);
         assert_eq!(ended.end_frame, whole_ended.end_frame);
@@ -1124,7 +1149,7 @@ fn a_replay_from_a_frame_hands_and_counts_only_the_steps_from_there() {
 fn a_replay_from_a_frame_no_step_starts_at_is_refused() {
     let files = mixed();
     let (_, _, whole) = logged_from(&files, None);
-    let lost = whole.iter().find(|h| h.0 == "not_taken").unwrap().1;
+    let lost = whole.iter().find(|h| h.0 == "dropped").unwrap().1;
     let broken = whole.iter().filter(|h| h.0 == "gap").nth(1).unwrap().1;
     let end = whole.last().unwrap().1 + BLOCK;
     for at in [BLOCK / 2, lost + 1, broken + 1, end, end + 1] {

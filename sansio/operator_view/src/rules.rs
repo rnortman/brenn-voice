@@ -237,11 +237,20 @@ fn rule(h: &mut Health, ev: &Ev, said: &mut Vec<String>) -> Result<Outcome, Miss
             h.capture.seen = true;
             h.capture.failed = true;
         }
+        "front_end_dropped" => {
+            let queue_full = ev.u64("blocks_queue_full")?;
+            let catching_up = ev.u64("blocks_catching_up")?;
+            h.capture.seen = true;
+            h.capture.blocks_dropped_queue_full += queue_full;
+            h.capture.blocks_dropped_catching_up += catching_up;
+        }
         "front_end_stopped" => {
             let end = ev.str("end")?;
-            let not_taken = ev.u64("blocks_not_taken")?;
+            let queue_full = ev.u64("blocks_dropped_queue_full")?;
+            let catching_up = ev.u64("blocks_dropped_catching_up")?;
             h.capture.seen = true;
-            h.capture.blocks_not_taken = not_taken;
+            h.capture.blocks_dropped_queue_full = queue_full;
+            h.capture.blocks_dropped_catching_up = catching_up;
             if end != "stopped" {
                 h.capture.failed = true;
             }
@@ -437,12 +446,32 @@ fn rule(h: &mut Health, ev: &Ev, said: &mut Vec<String>) -> Result<Outcome, Miss
             h.alerts.last = Some((severity, title));
             h.alerts.last_failed = failed;
         }
+        "alert_not_raised" => {
+            h.alerts.seen = true;
+            h.alerts.not_raised += 1;
+        }
         "assistant_stopping" => {
             let reason = ev.str("reason")?;
             stop_in_trouble(h, format!("stopping: {reason}"));
         }
         "routing_restore_failed" => {
             stop_in_trouble(h, "routing not restored".to_owned());
+        }
+        "assistant_not_started" => {
+            let reason = ev.str("reason")?;
+            let status = ev.u64("status")?;
+            if status == 0 {
+                h.stop.seen = true;
+                if !h.stop.trouble {
+                    h.stop.reason = Some(format!("not started: {reason}"));
+                }
+            } else {
+                stop_in_trouble(h, format!("not started: {reason}"));
+            }
+        }
+        "assistant_panicked" => {
+            let thread = ev.opt_str("thread")?.unwrap_or("an unnamed thread");
+            stop_in_trouble(h, format!("panicked: {thread}"));
         }
         _ => {}
     }

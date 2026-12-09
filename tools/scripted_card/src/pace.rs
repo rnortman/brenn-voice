@@ -124,7 +124,7 @@ impl<K: Consumer> Consumer for Paced<K> {
     fn handed(&mut self, handed: Handed<'_>) -> Result<(), K::Error> {
         let frames = match &handed {
             Handed::Block(block) => Some(block.frames() as u64),
-            Handed::Gap(_) | Handed::NotTaken(_) => None,
+            Handed::Gap(_) | Handed::Dropped(..) => None,
         };
         self.pace.change(|s| s.waiting = true);
         self.pace.wait_until(|s| s.open || s.events < s.admitted);

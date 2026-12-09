@@ -222,7 +222,7 @@ fn live_run(dir: &Path) -> Vec<Value> {
         Some(Box::new(move |said| tee.borrow_mut().said(said))),
     );
     whole_turn(&mut run);
-    assert!(!record.borrow().failed());
+    assert!(record.borrow().failure().is_none());
     let files = write_recording(dir, &run.calls);
     assert!(files > 2, "{files}");
     let lines = record_in(dir);
@@ -282,7 +282,7 @@ fn short_run(dir: &Path, blocks: u64, rolls: &[u64]) {
     write_files(dir, &c.end());
     save_heads(dir, 1);
     let record = Record::start(Lines::new("test", record_series(dir)), &header()).unwrap();
-    assert!(!record.failed());
+    assert!(record.failure().is_none());
 }
 
 /// `lines` appended, each with a newline, to file `name` in `dir`.
@@ -732,7 +732,7 @@ fn checkpointed_run(dir: &Path) -> (Vec<Value>, [u64; 2]) {
         name = name.next().unwrap();
     }
     whole_turn(&mut run);
-    assert!(!record.borrow().failed());
+    assert!(record.borrow().failure().is_none());
     write_recording(dir, &run.calls);
     let lines = record_in(dir);
     // Each checkpoint states no discontinuity, and none is said before it.

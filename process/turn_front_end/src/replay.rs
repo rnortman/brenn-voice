@@ -579,7 +579,7 @@ where
         let first = match &handed {
             Handed::Block(block) => block.first_frame(),
             Handed::Gap(gap) => gap.at_frame,
-            Handed::NotTaken(span) => span.start(),
+            Handed::Dropped(span, _) => span.start(),
         };
         self.hand_inputs(Some(first))?;
         let Replaying {
@@ -592,7 +592,7 @@ where
         match handed {
             Handed::Block(block) => pipeline.block(&block, sink),
             Handed::Gap(gap) => pipeline.gap(&gap, sink),
-            Handed::NotTaken(span) => pipeline.not_taken(span, sink),
+            Handed::Dropped(span, cause) => pipeline.dropped(span, cause, sink),
         }
         .map_err(|e| format!("the turn pipeline refused the capture call at frame {first}: {e}"))
     }
@@ -615,7 +615,7 @@ where
     }
 
     fn lines_failed(&self) -> bool {
-        self.record.failed()
+        self.record.failure().is_some()
     }
 
     fn refuser(&self) -> &'static str {

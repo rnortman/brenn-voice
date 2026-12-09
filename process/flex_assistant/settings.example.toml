@@ -351,7 +351,11 @@ checkpoint_budget_bytes = 536870912
 [alerts]
 # The least time between two operator alerts of one kind of trouble, in
 # milliseconds; 0 alerts every trouble. An ending is alerted whatever this
-# is. The bus's server gives each connection five alerts and one more every
-# 300 seconds and drops the rest without a word, so a figure under 900000
-# can lose alerts once three kinds are in trouble.
+# is, and the front end's and the capture's lost audio, stdout lost, a reply
+# underrun, a checkpoint not written and the chip's state not read once a run
+# whatever this is. The bus's server gives each connection five alerts and one more
+# every 300 seconds and drops the rest without a word. Every kind's alerts,
+# those raised once a run included, spend from that one allowance, and no
+# figure here keeps an alert back for a stop: more than five alerts within
+# five minutes lose the later ones, a stop's alert possibly among them.
 repeat_after_ms = 900000

@@ -1,5 +1,5 @@
 //! After construction the pipeline allocates nothing: a run of blocks with a
-//! break, a loss not taken and a capture's loss among them, the reference's
+//! break, a block dropped and a capture's loss among them, the reference's
 //! activity stage saying its blocks and one cut short, through a tap
 //! that reads the beams at each `wrote`, is counted by a global allocator
 //! that counts this thread's allocations. So are a save of the pipeline into
@@ -8,7 +8,7 @@
 mod signals;
 
 use aec_beams_pipeline::{Config, Pipeline, Rings, Said, Tap};
-use audio_input::{Gap, InputBlock, LossCause};
+use audio_input::{DropCause, Gap, InputBlock, LossCause};
 use brenn_stage::saved::{Put, Take};
 use brenn_stage::{EpochId, FrameSource, MessageSink, Span, chunks};
 use counting_alloc::{Counting, allocations};
@@ -93,7 +93,9 @@ fn a_run_with_discontinuities_allocates_nothing() {
                 }
                 40 => {
                     let span = Span::from_len(first, BLOCK as u64).unwrap();
-                    pipeline.not_taken(span, &mut sink).unwrap();
+                    pipeline
+                        .dropped(span, DropCause::QueueFull, &mut sink)
+                        .unwrap();
                     discontinuities += 1;
                     at += BLOCK;
                     continue;

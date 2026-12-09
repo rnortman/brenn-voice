@@ -56,7 +56,8 @@ pub(crate) struct Capture {
     pub(crate) late: u64,
     pub(crate) last_gap_cause: Option<String>,
     pub(crate) discontinuities: u64,
-    pub(crate) blocks_not_taken: u64,
+    pub(crate) blocks_dropped_queue_full: u64,
+    pub(crate) blocks_dropped_catching_up: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -166,6 +167,7 @@ pub(crate) struct Alerts {
     pub(crate) seen: bool,
     pub(crate) handed: u64,
     pub(crate) not_handed: u64,
+    pub(crate) not_raised: u64,
     pub(crate) last: Option<(String, String)>,
     pub(crate) last_failed: bool,
 }
@@ -278,12 +280,14 @@ impl Health {
                     }
                 }
                 s.push_str(&format!(
-                    " · gaps {} · late {} · last gap {} · discontinuities {} · blocks not taken {}",
+                    " · gaps {} · late {} · last gap {} · discontinuities {} · blocks dropped \
+                     queue full {} · blocks dropped catching up {}",
                     c.gaps,
                     c.late,
                     opt(&c.last_gap_cause),
                     c.discontinuities,
-                    c.blocks_not_taken
+                    c.blocks_dropped_queue_full,
+                    c.blocks_dropped_catching_up
                 ));
                 s
             }
@@ -397,8 +401,8 @@ impl Health {
                     None => "-".to_owned(),
                 };
                 format!(
-                    "handed off {} · not handed off {} · last {last}",
-                    a.handed, a.not_handed
+                    "handed off {} · not handed off {} · not raised {} · last {last}",
+                    a.handed, a.not_handed, a.not_raised
                 )
             }
             Item::Stop => opt(&self.stop.reason),

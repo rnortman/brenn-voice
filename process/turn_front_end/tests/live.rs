@@ -7,7 +7,7 @@
 //! **Clocks.** Every frame index is of `turn_script`'s capture clock in the
 //! epoch the `Live` was told: [`EPOCH`], or the recording's for a run that
 //! is replayed. Blocks are handed consecutively from frame 0; a gap moves
-//! the index by the frames it lost and a block not taken by a block's
+//! the index by the frames it lost and a block dropped by a block's
 //! frames. `now` is a scripted clock that moves one millisecond at each
 //! reading, from zero. The synthesiser's clock is the synthesiser's thread's
 //! own scripted reading, which moves [`SYNTHESIS_TAKES`] at each synthesis
@@ -26,7 +26,7 @@ use aec_beams_front_end::replay::{EndKind, ReplayEnd};
 use alert_policy::Trouble;
 use alsa_pcm::{Opened, StreamGranted};
 use announcements::Owner;
-use audio_input::{ClockPair, Gap, InputBlock, LossCause, SampleFormat};
+use audio_input::{ClockPair, DropCause, Gap, InputBlock, LossCause, SampleFormat};
 use block_relay::{Consumer, Handed};
 use brain_codec::TurnRef;
 use brenn_stage::{Address, Span, StreamKey};
@@ -52,6 +52,7 @@ use turn_ledger::{Notice, Voice, What};
 use turn_lines::{Detail, Input, Started};
 use turn_pipeline::Pipeline;
 use turn_script::{BLOCK, CAPTURED, CLOCK, EPOCH, spoken};
+use wire_frames::wide::FrontEndDropCause;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -437,15 +438,16 @@ impl Rig {
         self.live.handed(Handed::Gap(gap))
     }
 
-    /// One block of the wave that the relay did not take.
-    fn not_taken(&mut self) -> Result<(), String> {
+    /// One block of the wave that the relay dropped with the queue full.
+    fn dropped(&mut self) -> Result<(), String> {
         self.wave.drain(..BLOCK.min(self.wave.len()));
         if let Some(capture) = &mut self.capture {
-            capture.lost_block();
+            capture.dropped_block(FrontEndDropCause::QueueFull);
         }
         let span = Span::new(self.next, self.next + BLOCK as u64).unwrap();
         self.next += BLOCK as u64;
-        self.live.handed(Handed::NotTaken(span))
+        self.live
+            .handed(Handed::Dropped(span, DropCause::QueueFull))
     }
 
     fn lines(&self) -> Vec<Value> {
@@ -814,7 +816,7 @@ fn a_refused_input_ends_the_consumer_with_the_reason() {
     rig.input(unasked());
     let error = rig.block().unwrap_err();
     assert!(error.contains("refused"), "{error}");
-    assert_eq!(rig.troubles(), [Trouble::PipelineEnded { detail: error }]);
+    assert_eq!(rig.troubles(), [], "the relay's runner reports the end");
 }
 
 #[test]
@@ -826,15 +828,12 @@ fn a_record_that_cannot_be_written_ends_the_consumer() {
     rig.broken.store(true, Ordering::Release);
     rig.input(detached("unwritten"));
     let error = rig.block().unwrap_err();
-    assert!(error.contains("turn record"), "{error}");
+    assert_eq!(error, "a write to the turn record failed: the disk is full");
     assert_eq!(
         rig.troubles(),
-        [
-            Trouble::BusDetached {
-                detail: "unwritten".to_owned()
-            },
-            Trouble::PipelineEnded { detail: error }
-        ]
+        [Trouble::BusDetached {
+            detail: "unwritten".to_owned()
+        }]
     );
 }
 
@@ -863,14 +862,17 @@ fn finish_returns_a_refusal_left_in_the_inbox_and_a_record_that_failed() {
     rig.input(unasked());
     let error = rig.live.finish().unwrap_err();
     assert!(error.contains("refused"), "{error}");
-    assert_eq!(rig.troubles(), [Trouble::PipelineEnded { detail: error }]);
+    assert_eq!(rig.troubles(), [], "the relay's runner reports the end");
 
     let (_server, served) = quiet_services();
     let mut rig = Rig::new(served);
     rig.block().unwrap();
     rig.broken.store(true, Ordering::Release);
     rig.input(detached("unwritten"));
-    assert!(rig.live.finish().unwrap_err().contains("turn record"));
+    assert_eq!(
+        rig.live.finish().unwrap_err(),
+        "a write to the turn record failed: the disk is full"
+    );
 }
 
 /// The inputs on `inbox` that are not the bus's own, until `count` are
@@ -1553,7 +1555,7 @@ fn recorded_header(detail: Detail) -> Started {
 enum Losses {
     None,
     /// An overrun after the reply is handed and before the play's start
-    /// is, and a block not taken after the start and before the play's
+    /// is, and a block dropped after the start and before the play's
     /// end.
     BetweenInputs,
 }
@@ -1612,7 +1614,7 @@ fn live_turn(detail: Detail, losses: Losses, message: &str) -> LiveRun {
         voice: turn_script::started(1),
     });
     if losses == Losses::BetweenInputs {
-        rig.not_taken().unwrap();
+        rig.dropped().unwrap();
     }
     turn_script::sound(&mut rig.wave, 3_200);
     for _ in 0..3_200 / BLOCK {
@@ -1745,20 +1747,17 @@ fn a_whole_turn_through_live_with_a_loss_between_two_inputs_replays_as_recorded(
             .filter(|(_, l)| l["input"]["kind"] == "voice")
             .map(|(i, _)| i)
             .collect();
-        let not_taken = first_where(record, discontinuity("not_taken"));
+        let dropped = first_where(record, discontinuity("dropped_queue_full"));
         assert_eq!(voices.len(), 2, "{detail:?}: {record:?}");
         assert!(
-            reply < overrun
-                && overrun < voices[0]
-                && voices[0] < not_taken
-                && not_taken < voices[1],
-            "{detail:?}: reply {reply}, overrun {overrun}, started {}, not taken {not_taken}, \
+            reply < overrun && overrun < voices[0] && voices[0] < dropped && dropped < voices[1],
+            "{detail:?}: reply {reply}, overrun {overrun}, started {}, dropped {dropped}, \
              played {}",
             voices[0],
             voices[1]
         );
         assert_eq!(record[overrun]["frames"], 320, "{detail:?}");
-        assert_eq!(record[not_taken]["frames"], BLOCK as u64, "{detail:?}");
+        assert_eq!(record[dropped]["frames"], BLOCK as u64, "{detail:?}");
         assert!(events(record).contains(&"turn_ended"), "{detail:?}");
         assert_replays(&run, detail);
     }

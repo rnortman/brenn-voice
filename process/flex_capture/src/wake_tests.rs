@@ -22,7 +22,7 @@
 //!   blocks before it, and the last turn waits until it has been handed
 //!   every block, so the stop's bound is never reached; in a run whose
 //!   consumer fails, that wait ends on the failure. Where a script needs a
-//!   block not taken, the consumer
+//!   block dropped, the consumer
 //!   is held at the gate at the offer, so what the relay's queue holds then
 //!   is set by the script.
 //! - No turn waits on a count that only a later offer of the capture's
@@ -366,23 +366,24 @@ fn a_phrase_from_a_beam_s_angle_is_claimed_live_on_that_beam() {
     );
 }
 
-/// Blocks held at the gate, queued behind it, and not taken while it holds
-/// the consumer.
+/// Blocks held at the gate, queued behind it, and dropped while it holds
+/// the consumer: the first of those with the queue full, the other two
+/// catching up behind its notice.
 const HELD: u64 = 1;
 const QUEUED: u64 = 2;
-const NOT_TAKEN: u64 = 3;
-/// Blocks not taken after the first three: the relay queues its pending
+const DROPPED: u64 = 3;
+/// Blocks dropped after the first three: the relay queues its pending
 /// losses one place each before a block, so with the queue empty and the
 /// consumer held at each offer, the first offer queues two of the three and
-/// is not taken, and the second queues the third and the first's and is not
-/// taken.
+/// is dropped catching up behind the third, and the second queues the third
+/// and the first's and is dropped with the queue full.
 const LOST_AFTER: u64 = 2;
 /// Periods of signal from the first of those offers, and after the break.
 const SIGNAL: usize = 20;
 
 /// The phrase, each block handed before the next is captured; then the gate
-/// closes on one block, two fill the queue of two and three are not taken;
-/// then signal, of which the first two blocks are not taken, a break and
+/// closes on one block, two fill the queue of two and three are dropped;
+/// then signal, of which the first two blocks are dropped, a break and
 /// signal. Recorded in `dir`, its claims decided, listening as `listening`
 /// says when given.
 fn held_up_run(dir: &Path, listening: Option<ListenArgs>) -> Live {
@@ -399,11 +400,11 @@ fn held_up_run(dir: &Path, listening: Option<ListenArgs>) -> Live {
     script.push(act(move || close.change(|s| s.open = false)));
     script.extend(periods_of(PERIOD, 1));
     script.push(act(move || held.wait_until(|s| s.waiting)));
-    script.extend(periods_of(PERIOD, (QUEUED + NOT_TAKEN) as usize));
+    script.extend(periods_of(PERIOD, (QUEUED + DROPPED) as usize));
     // Before each of the next two offers the gate admits two items and holds
     // the consumer on the third, taken from the queue, which is then empty
     // and stays so until the offer: the first offer queues two losses and is
-    // not taken, the second two more and is not taken. A third admission
+    // dropped, the second two more and is dropped. A third admission
     // leaves the queue empty again and the gate opens, so the next offer
     // queues the last loss and its block, whether or not the consumer takes
     // the loss in between.
@@ -452,8 +453,9 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
     let stopped = of(&held_up.out, "front_end_stopped");
     assert_eq!(stopped.len(), 1, "{:?}", held_up.out);
     assert_eq!(stopped[0]["end"], "stopped");
-    let lost = NOT_TAKEN + LOST_AFTER;
-    assert_eq!(stopped[0]["blocks_not_taken"], lost);
+    let lost = DROPPED + LOST_AFTER;
+    assert_eq!(stopped[0]["blocks_dropped_queue_full"], 2);
+    assert_eq!(stopped[0]["blocks_dropped_catching_up"], lost - 2);
 
     let summary = frame_log_file::summarize(&held_up.path).unwrap();
     let recorded: Vec<(u64, u64)> = summary
@@ -467,16 +469,31 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
         .collect();
     assert_eq!(recorded, expected, "{:?}", held_up.out);
     let breaks: Vec<u64> = summary.discontinuities.iter().map(|d| d.at_frame).collect();
-    let at_break = first + (NOT_TAKEN + SIGNAL as u64) * u64::from(PERIOD);
+    let at_break = first + (DROPPED + SIGNAL as u64) * u64::from(PERIOD);
     assert_eq!(breaks, [at_break]);
 
     let lines = &held_up.front;
-    let not_taken: Vec<(u64, u64)> = of(lines, "front_end_discontinuity")
+    let dropped: Vec<(u64, u64)> = of(lines, "front_end_discontinuity")
         .iter()
-        .filter(|d| d["cause"] == "not_taken")
+        .filter(|d| d["cause"].as_str().unwrap().starts_with("dropped_"))
         .map(|d| (u(d, "at_frame"), u(d, "frames")))
         .collect();
-    assert_eq!(not_taken, recorded);
+    assert_eq!(dropped, recorded);
+    let causes: Vec<&str> = of(lines, "front_end_discontinuity")
+        .iter()
+        .filter_map(|d| d["cause"].as_str())
+        .filter(|c| c.starts_with("dropped_"))
+        .collect();
+    assert_eq!(
+        causes,
+        [
+            "dropped_queue_full",
+            "dropped_catching_up",
+            "dropped_catching_up",
+            "dropped_catching_up",
+            "dropped_queue_full"
+        ]
+    );
     let mut told = 0;
     for (i, line) in lines.iter().enumerate() {
         if line["event"] != "front_end_discontinuity" {
@@ -498,7 +515,7 @@ fn a_live_run_and_its_replay_write_the_same_lines_across_a_loss_and_a_break() {
             );
         }
     }
-    assert_eq!(told, not_taken.len() + 1);
+    assert_eq!(told, dropped.len() + 1);
 
     assert_eq!(compared(&replayed(&held_up)), compared(lines));
 }

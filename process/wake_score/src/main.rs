@@ -535,7 +535,8 @@ mod tests {
     use frame_log_file::LogFile;
     use serde_json::Value;
     use wire_frames::wide::{
-        CAPTURE_SCHEMA_VERSION, CaptureFrame, StreamEndReason, WideFrame, encode_wide,
+        CAPTURE_SCHEMA_VERSION, CaptureFrame, FrontEndDropCause, StreamEndReason, WideFrame,
+        encode_wide,
     };
     use wire_frames::wire::{AUDIO_PROTOCOL_VERSION, SegmentStart};
 
@@ -634,11 +635,12 @@ mod tests {
         write_log_with(items, |_| false)
     }
 
-    /// As [`write_log`], each block whose first frame `front_end_lost` names
-    /// flagged as not taken by the capturing process's front end.
+    /// As [`write_log`], each block whose first frame `front_end_dropped`
+    /// names recorded as dropped by the capturing process's front end with
+    /// the queue full.
     fn write_log_with(
         items: &[Item],
-        front_end_lost: impl Fn(u64) -> bool,
+        front_end_dropped: impl Fn(u64) -> bool,
     ) -> (tempfile::TempDir, PathBuf) {
         let reference = reference();
         let dir = tempfile::tempdir().unwrap();
@@ -670,7 +672,8 @@ mod tests {
                             first_frame,
                             backlog_frames: 0,
                             pcm,
-                            front_end_lost: front_end_lost(first_frame),
+                            front_end_dropped: front_end_dropped(first_frame)
+                                .then_some(FrontEndDropCause::QueueFull),
                         })
                         .unwrap();
                     }
@@ -1144,7 +1147,7 @@ mod tests {
                         first_frame: START + (from + i * PERIOD) as u64,
                         backlog_frames: 0,
                         pcm,
-                        front_end_lost: false,
+                        front_end_dropped: None,
                     })
                     .unwrap();
                 }
@@ -1328,7 +1331,7 @@ mod tests {
             first_frame: 0,
             backlog_frames: 0,
             pcm: vec![0; bytes],
-            front_end_lost: false,
+            front_end_dropped: None,
         })
         .unwrap();
         (dir, path)
@@ -1504,7 +1507,7 @@ mod tests {
         for i in 0..blocks {
             let block = InputBlock::new(spec, i * PERIOD as u64, &pcm).unwrap();
             assert_eq!(
-                recorder.block(&block, 0, pair(), false, &mut none),
+                recorder.block(&block, 0, pair(), None, &mut none),
                 capture_recorder::Offered::Queued
             );
         }

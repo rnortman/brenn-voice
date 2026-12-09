@@ -4,9 +4,12 @@
   Reachy's computer (a Raspberry Pi CM4, linux on aarch64), ONNX Runtime
   beside it, the three wake heads under `models/` and the licences under
   `licences/`. `run` makes `$TMPDIR/recordings` as the recording directory
-  in RAM and starts the assistant on `settings.toml` at the payload's root.
-  - The archive the public tree builds carries no settings, and its `run`
-    exits saying so. `payload/reachy/push.sh` adds the device's settings,
+  in RAM, where `TMPDIR` names a directory, and starts the assistant on
+  `settings.toml` at the payload's root; it refuses nothing of its own.
+  - The archive the public tree builds carries no settings. Its `run`
+    starts the assistant all the same, and the assistant refuses on stdout
+    as `assistant_not_started`, reason `usage`, naming `settings.toml`.
+    `payload/reachy/push.sh` adds the device's settings,
     and any other file that must not be public, from files named as its
     arguments; the README's "The Reachy payload" shows how.
   - The aarch64 build is hermetic, like the x86_64 one: its compilers,

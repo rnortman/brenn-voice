@@ -2,8 +2,8 @@
 //! summary's tests.
 
 use wire_frames::wide::{
-    CAPTURE_SCHEMA_VERSION, CaptureFrame, LossCause, StreamEndReason, WideAudio, WideFrame,
-    encode_wide,
+    CAPTURE_SCHEMA_VERSION, CaptureFrame, FrontEndDropCause, LossCause, StreamEndReason, WideAudio,
+    WideFrame, encode_wide,
 };
 use wire_frames::wire::{
     AUDIO_PROTOCOL_VERSION, ChannelSource, Codec, EndReason, Hello, SegmentEnd, SegmentStart,
@@ -182,16 +182,22 @@ impl Cap {
 
     /// A block of `frames`, read `backlog` frames behind the source.
     pub fn block(&mut self, frames: u32, backlog: u32) {
-        self.block_with(frames, backlog, false);
+        self.block_with(frames, backlog, None);
     }
 
-    /// A block of `frames` the front end did not take: its `FrontEndLoss`
-    /// directly before its audio.
-    pub fn lost_block(&mut self, frames: u32) {
-        self.block_with(frames, 0, true);
+    /// A block of `frames` the front end dropped: its `FrontEndDropped` of
+    /// `cause` directly before its audio, or schema 2's `FrontEndLoss` for
+    /// `None`.
+    pub fn dropped_block(&mut self, frames: u32, cause: Option<FrontEndDropCause>) {
+        self.block_with(frames, 0, Some(cause));
     }
 
-    fn block_with(&mut self, frames: u32, backlog: u32, front_end_lost: bool) {
+    fn block_with(
+        &mut self,
+        frames: u32,
+        backlog: u32,
+        dropped: Option<Option<FrontEndDropCause>>,
+    ) {
         self.mono += u64::from(frames) * 1_000_000 / u64::from(RATE);
         let mono = self.mono + u64::from(backlog) * 1_000_000 / u64::from(RATE);
         let ts = mono - u64::from(backlog + frames) * 1_000_000 / u64::from(RATE);
@@ -211,14 +217,23 @@ impl Cap {
         self.pcm.extend_from_slice(&pcm);
         let first = self.pos;
         let stamp = mono + self.wall_offset;
-        if front_end_lost {
-            self.log.frame(
+        match dropped {
+            None => {}
+            Some(None) => self.log.frame(
                 stamp,
                 WideFrame::Capture(CaptureFrame::FrontEndLoss {
                     first_sample_index: first,
                     samples: u64::from(frames),
                 }),
-            );
+            ),
+            Some(Some(cause)) => self.log.frame(
+                stamp,
+                WideFrame::Capture(CaptureFrame::FrontEndDropped {
+                    first_sample_index: first,
+                    samples: u64::from(frames),
+                    cause,
+                }),
+            ),
         }
         self.log.frame(stamp, audio(id, first, ts, pcm));
         self.log.frame(

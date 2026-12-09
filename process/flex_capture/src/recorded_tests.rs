@@ -42,7 +42,8 @@ fn record_playing(
         record,
         plays,
         no_front(),
-    );
+    )
+    .status();
     (status, parsed(&lines.into_inner()))
 }
 
